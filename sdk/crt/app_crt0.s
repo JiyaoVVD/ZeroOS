@@ -1,6 +1,9 @@
 ; =============================================================================
-; ZeroOS User App Startup & Syscall Bridge (05_sdk/app_crt0.s)
-; Loaded by ZeroOS from ZeroFS into User App Slot at 0x00080000.
+; ZeroOS 3.0 User App Startup & ECALL Syscall Bridge (sdk/crt/app_crt0.s)
+; Linked at Virtual 0x00080000.
+; Works BOTH as:
+;   - MMU-isolated User-Mode windowed process (entered via ERET with LR == 0 -> SYS_EXIT on return)
+;   - Legacy fullscreen app (entered via JALR with LR != 0 -> RET on return)
 ; =============================================================================
 .org 0x00080000
 
@@ -8,11 +11,17 @@ _app_start:
     PUSH LR
     CALL _F_main
     POP  LR
+    BEQ  LR, R0, _app_do_exit
     RET
 
+_app_do_exit:
+    MOV  R2, R1             ; exit code in a1 (R2)
+    LI   R1, 0              ; SYS_EXIT = 0
+    ECALL
+_app_hang:
+    JMP  _app_hang
+
 ; os_syscall(num, a1, a2, a3, a4) -> hardware ECALL into ZeroOS Kernel!
-; Stack after PUSH LR, PUSH FP, MOV FP, SP:
-;   [FP+24]=num, [FP+20]=a1, [FP+16]=a2, [FP+12]=a3, [FP+8]=a4
 _F_os_syscall:
     PUSH LR
     PUSH FP

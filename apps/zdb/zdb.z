@@ -1,30 +1,35 @@
 // =============================================================================
-// ZDB - ZeroOS 2.0 Disassembler & Live Process Debugger (08_apps/zdb.z)
-// Written in ZLang 2.0 using struct PCB!
+// ZDB - ZeroOS 3.0 Disassembler, Live Process & Hardware MMU Inspector
+// Written in ZLang 2.0 (apps/zdb/zdb.z -> zdb.app)
 // Features:
 //   - [DISASM] : Full 44-opcode ZS-32 machine-code disassembler
 //   - [HEX]    : Live Hex + ASCII memory/binary dump
-//   - [PROCS]  : Live ZeroOS 2.0 Kernel PCB & 16-register inspector via ECALL!
-//   - Targets  : [KERN] (0x000000 live Kernel), [GAME] (vanguard.app), [SELF] (zdb.app)
+//   - [PROCS]  : Live ZeroOS 3.0 Kernel PCB (PRIV, PTBR, PC, 16 Regs) via ECALL
+//   - [MMU]    : Live Hardware 4KB Page Table inspector via SYS_PT_READ ECALL!
 // =============================================================================
 
 const VIEW_DISASM = 0;
 const VIEW_HEX    = 1;
 const VIEW_PROCS  = 2;
+const VIEW_MMU    = 3;
 
 const TGT_KERN    = 0;
 const TGT_GAME    = 1;
 const TGT_SELF    = 2;
+const TGT_ARENA   = 3;
 
-// Matches ZeroOS 2.0 Kernel struct PCB layout byte-for-byte!
+// Matches ZeroOS 3.0 Kernel struct PCB layout byte-for-byte (116 bytes)!
 struct PCB {
     regs[16];
     pc;
+    ptbr;
+    priv;
     pid;
     state;
     ticks;
     win_slot;
     task_kind;
+    arena_phys;
     byte name[16];
 };
 
@@ -34,18 +39,17 @@ const MEM_WIN_SZ = 512;
 byte mem_buf[512];
 byte line_buf[48];
 byte tmp_num[16];
-byte target_lbl[24];
+byte target_lbl[28];
 
-var cur_view   = VIEW_DISASM;
-var cur_target = TGT_KERN;
-var cur_addr   = 0;
-var base_addr  = 0;
-var sel_pid    = 0;
+var cur_view    = VIEW_DISASM;
+var cur_target  = TGT_KERN;
+var cur_addr    = 0;
+var base_addr   = 0;
+var sel_pid     = 2;
 var file_loaded = 0;
 
-// File cache buffer on heap (up to 80 KB) for inspecting ZeroFS .app binaries
-var app_buf    = 0;
-var app_len    = 0;
+var app_buf     = 0;
+var app_len     = 0;
 
 func s_cat(dst, src) {
     var n = strlen(dst);
@@ -115,7 +119,6 @@ func fetch_mem_window() {
     }
 }
 
-// Decode one 32-bit ZS-32 instruction word into line_buf!
 func disasm_word(inst, dst) {
     var op  = (inst >>> 26) & 63;
     var rd  = (inst >>> 22) & 15;
@@ -125,7 +128,7 @@ func disasm_word(inst, dst) {
     var s14 = (inst << 18) >> 18;
     var u18 = inst & 0x3FFFF;
     var s22 = (inst << 10) >> 10;
-    var fmt = 0; // 1=R, 2=I(s), 3=I(u), 4=B, 5=U, 6=J, 0=none
+    var fmt = 0;
 
     w8(dst, 0);
     if (inst == 0)     { s_cat(dst, "HALT"); return; }
@@ -206,9 +209,9 @@ func draw_disasm_view() {
         w8(addr_s, 0); s_hex(addr_s, cur_addr + (i << 2), 6);
         w8(hex_s, 0);  s_hex(hex_s, w, 8);
         disasm_word(w, line_buf);
-        gfx_text(6,   y, addr_s,   COL_CYAN,   1);
-        gfx_text(60,  y, hex_s,    0x7890B8,   1);
-        gfx_text(132, y, line_buf, COL_WHITE,  1);
+        gfx_text(6,   y, addr_s,   COL_CYAN,  1);
+        gfx_text(60,  y, hex_s,    0x7890B8,  1);
+        gfx_text(132, y, line_buf, COL_WHITE, 1);
     }
 }
 
@@ -240,22 +243,29 @@ func draw_hex_view() {
     }
 }
 
+func draw_pid_selector() {
+    var i = 0;
+    var bg = 0;
+    byte plbl[4];
+    gfx_text(6, 37, "SELECT PID:", COL_GRAY, 1);
+    for (i = 0; i < 5; i++) {
+        w8(plbl, 'P'); w8(plbl + 1, '0' + i); w8(plbl + 2, 0);
+        bg = 0x162646;
+        if (sel_pid == i) { bg = 0x2A4878; }
+        if (ui_button(100 + i * 36, 34, 32, 14, plbl, bg, COL_CYAN)) {
+            sel_pid = i;
+        }
+    }
+}
+
 func draw_procs_view() {
     var i = 0;
     var active = 0;
     var rx = 0;
     var ry = 0;
     byte rbuf[24];
-    byte plbl[4];
 
-    gfx_text(6, 37, "SELECT PID:", COL_GRAY, 1);
-    for (i = 0; i < 5; i++) {
-        w8(plbl, 'P'); w8(plbl + 1, '0' + i); w8(plbl + 2, 0);
-        if (ui_button(100 + i * 36, 34, 32, 14, plbl, 0x162646, COL_CYAN)) {
-            sel_pid = i;
-        }
-    }
-
+    draw_pid_selector();
     active = os_proc_info(sel_pid, &dbg_pcb);
     gfx_fill_rect(6, 52, 308, 128, 0x0B1224);
     gfx_rect(6, 52, 308, 128, 0x264070);
@@ -265,20 +275,28 @@ func draw_procs_view() {
         return;
     }
 
-    // Header: PID, Name, PC, Ticks
-    gfx_text(12, 57, "PROC:", COL_GRAY, 1);
-    gfx_text(54, 57, dbg_pcb.name, COL_GREEN, 1);
-    gfx_text(132, 57, "PC:0x", COL_GRAY, 1);
+    // Header Row 1: Name, Privilege, PTBR, PC
+    gfx_text(12, 56, dbg_pcb.name, COL_GREEN, 1);
+    if (dbg_pcb.priv == PRIV_USER) {
+        gfx_text(86, 56, "USR", COL_YELLOW, 1);
+        gfx_text(118, 56, "PT:", COL_GRAY, 1);
+        w8(rbuf, 0); s_hex(rbuf, dbg_pcb.ptbr, 6);
+        gfx_text(142, 56, rbuf, COL_ORANGE, 1);
+    } else {
+        gfx_text(86, 56, "KRN", COL_CYAN, 1);
+        gfx_text(118, 56, "PT:DIRECT", 0x5880B0, 1);
+    }
+    gfx_text(198, 56, "PC:", COL_GRAY, 1);
     w8(rbuf, 0); s_hex(rbuf, dbg_pcb.pc, 6);
-    gfx_text(174, 57, rbuf, COL_YELLOW, 1);
-    gfx_text(230, 57, "TK:", COL_GRAY, 1);
-    gfx_num(256, 57, dbg_pcb.ticks, COL_CYAN, 1);
-    gfx_hline(10, 68, 300, 0x20345C);
+    gfx_text(222, 56, rbuf, COL_YELLOW, 1);
+    gfx_text(276, 56, "T:", COL_GRAY, 1);
+    gfx_num(290, 56, dbg_pcb.ticks, COL_CYAN, 1);
+    gfx_hline(10, 67, 300, 0x20345C);
 
     // 16 CPU Registers in 2 columns x 8 rows!
     for (i = 0; i < 16; i++) {
         rx = 12 + (i >> 3) * 152;
-        ry = 73 + (i & 7) * 13;
+        ry = 72 + (i & 7) * 13;
         w8(rbuf, 0);
         s_reg(rbuf, i);
         if (strlen(rbuf) == 2) { s_cat(rbuf, " :0x"); }
@@ -286,6 +304,74 @@ func draw_procs_view() {
         s_hex(rbuf, dbg_pcb.regs[i], 8);
         gfx_text(rx, ry, rbuf, COL_WHITE, 1);
     }
+}
+
+func draw_pte_row(y, vpn, tag, col_tag) {
+    var pte = os_pt_read(sel_pid, vpn);
+    var pa  = pte & 0xFFFFF000;
+    byte buf[44];
+    w8(buf, 0);
+    s_hex(buf, vpn << 12, 6);
+    s_cat(buf, " ");
+    s_cat(buf, tag);
+    gfx_text(12, y, buf, col_tag, 1);
+
+    w8(buf, 0);
+    if ((pte & PTE_V) != 0) {
+        s_cat(buf, "-> PA 0x");
+        s_hex(buf, pa, 6);
+        s_cat(buf, " [");
+        if ((pte & PTE_V) != 0) { s_cat(buf, "V"); } else { s_cat(buf, "-"); }
+        if ((pte & PTE_W) != 0) { s_cat(buf, "W"); } else { s_cat(buf, "-"); }
+        if ((pte & PTE_U) != 0) { s_cat(buf, "U"); } else { s_cat(buf, "-"); }
+        s_cat(buf, "]");
+        gfx_text(118, y, buf, COL_GREEN, 1);
+    } else {
+        gfx_text(118, y, "-> UNMAPPED [FAULT!]", COL_RED, 1);
+    }
+}
+
+func draw_mmu_view() {
+    var active = 0;
+    byte hdr[44];
+
+    draw_pid_selector();
+    active = os_proc_info(sel_pid, &dbg_pcb);
+    gfx_fill_rect(6, 52, 308, 128, 0x0B1224);
+    gfx_rect(6, 52, 308, 128, 0x264070);
+
+    if (active == 0) {
+        gfx_text(16, 62, "PID SLOT IS FREE / INACTIVE", COL_GRAY, 1);
+        return;
+    }
+
+    if (dbg_pcb.priv == PRIV_KERN) {
+        gfx_text(12, 58, "MODE: KERNEL (PRIV_KERN = 0)", COL_CYAN, 1);
+        gfx_text(12, 74, "MMU BYPASSED: DIRECT PHYSICAL RAM", COL_WHITE, 1);
+        gfx_text(12, 90, "ACCESS: 0x000000 - 0x7FFFFF + MMIO", COL_GREEN, 1);
+        gfx_text(12, 110, "TIP: SELECT A USER PID (E.G. P2)", COL_YELLOW, 1);
+        gfx_text(12, 122, "TO INSPECT LIVE 4KB PAGE TABLES!", COL_YELLOW, 1);
+        return;
+    }
+
+    w8(hdr, 0);
+    s_cat(hdr, dbg_pcb.name);
+    s_cat(hdr, " PTBR:0x");
+    s_hex(hdr, dbg_pcb.ptbr, 6);
+    s_cat(hdr, " PA:0x");
+    s_hex(hdr, dbg_pcb.arena_phys, 6);
+    gfx_text(12, 56, hdr, COL_YELLOW, 1);
+    gfx_hline(10, 67, 300, 0x20345C);
+
+    gfx_text(12, 70, "VIRT   REGION   HARDWARE PTE MAPPING", COL_GRAY, 1);
+    draw_pte_row(82,  0x000, "KERN", COL_RED);
+    draw_pte_row(93,  0x080, "CODE", COL_CYAN);
+    draw_pte_row(104, 0x0BF, "CD+ ", COL_CYAN);
+    draw_pte_row(115, 0x1C0, "HEAP", COL_GREEN);
+    draw_pte_row(126, 0x300, "STAK", COL_YELLOW);
+    draw_pte_row(137, 0x33F, "SP+ ", COL_YELLOW);
+    draw_pte_row(148, 0x380, "VRAM", COL_RED);
+    draw_pte_row(159, 0x3F0, "MMIO", COL_RED);
 }
 
 func main() {
@@ -302,31 +388,32 @@ func main() {
         if (ch == CH_DOWN) { cur_addr += 16; }
 
         gfx_clear(0x080D1C);
-        if (ui_titlebar("ZDB - ZS-32 DISASSEMBLER & DEBUGGER", COL_ORANGE)) {
+        if (ui_titlebar("ZDB 3.0 - DISASM, PROCS & MMU", COL_ORANGE)) {
             return 0;
         }
 
-        // Toolbar (y=15..31)
+        // Toolbar (y=14..32)
         gfx_fill_rect(0, 14, SCREEN_W, 19, 0x0E162C);
         gfx_hline(0, 33, SCREEN_W, 0x243A68);
-        if (ui_button(4,   16, 54, 15, "DISASM", 0x182848, COL_CYAN))   { cur_view = VIEW_DISASM; }
-        if (ui_button(61,  16, 34, 15, "HEX",    0x182848, COL_CYAN))   { cur_view = VIEW_HEX; }
-        if (ui_button(98,  16, 48, 15, "PROCS",  0x282010, COL_YELLOW)) { cur_view = VIEW_PROCS; }
-        if (ui_button(152, 16, 40, 15, "KERN",   0x123028, COL_GREEN))  { load_target(TGT_KERN); }
-        if (ui_button(195, 16, 40, 15, "GAME",   0x123028, COL_GREEN))  { load_target(TGT_GAME); }
-        if (ui_button(238, 16, 38, 15, "SELF",   0x123028, COL_GREEN))  { load_target(TGT_SELF); }
-        if (ui_button(279, 16, 18, 15, "^",      0x202A44, COL_WHITE))  { if (cur_addr >= base_addr + 32) { cur_addr -= 32; } }
-        if (ui_button(299, 16, 18, 15, "V",      0x202A44, COL_WHITE))  { cur_addr += 32; }
+        if (ui_button(4,   16, 50, 15, "DISASM", 0x182848, COL_CYAN))   { cur_view = VIEW_DISASM; }
+        if (ui_button(56,  16, 30, 15, "HEX",    0x182848, COL_CYAN))   { cur_view = VIEW_HEX; }
+        if (ui_button(88,  16, 44, 15, "PROCS",  0x282010, COL_YELLOW)) { cur_view = VIEW_PROCS; }
+        if (ui_button(134, 16, 32, 15, "MMU",    0x341838, COL_MAGENTA)){ cur_view = VIEW_MMU; }
+        if (ui_button(170, 16, 36, 15, "KERN",   0x123028, COL_GREEN))  { load_target(TGT_KERN); cur_view = VIEW_DISASM; }
+        if (ui_button(208, 16, 36, 15, "GAME",   0x123028, COL_GREEN))  { load_target(TGT_GAME); cur_view = VIEW_DISASM; }
+        if (ui_button(246, 16, 34, 15, "SELF",   0x123028, COL_GREEN))  { load_target(TGT_SELF); cur_view = VIEW_DISASM; }
+        if (ui_button(282, 16, 16, 15, "^",      0x202A44, COL_WHITE))  { if (cur_addr >= base_addr + 32) { cur_addr -= 32; } }
+        if (ui_button(300, 16, 16, 15, "V",      0x202A44, COL_WHITE))  { cur_addr += 32; }
 
         if (cur_view == VIEW_DISASM)     { draw_disasm_view(); }
         else if (cur_view == VIEW_HEX)   { draw_hex_view(); }
-        else                             { draw_procs_view(); }
+        else if (cur_view == VIEW_PROCS) { draw_procs_view(); }
+        else                             { draw_mmu_view(); }
 
-        // Status bar
         gfx_fill_rect(0, 184, SCREEN_W, 16, 0x0A1024);
         gfx_hline(0, 184, SCREEN_W, 0x203868);
         gfx_text(6, 188, target_lbl, COL_YELLOW, 1);
-        gfx_text(210, 188, "UP/DN:SCROLL", 0x6880A8, 1);
+        gfx_text(206, 188, "ESC:DESKTOP", 0x6880A8, 1);
 
         ui_draw_cursor();
         gfx_present();

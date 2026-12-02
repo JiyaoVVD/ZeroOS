@@ -1,0 +1,98 @@
+// =============================================================================
+// ZeroOS 3.0 User-Space Windowed Graphics Library (sdk/win_gfx.z)
+// Renders into the process's private MMU-mapped virtual canvas (0x001C0000)
+// and submits frames to the Microkernel compositor via ECALL (SYS_WIN_BLIT).
+// ZERO direct MMIO or VRAM access — 100% PRIV_USER hardware isolated!
+// =============================================================================
+
+const WIN_CANVAS = 0x001C0000; // Inside private 512KB MMU-mapped User Heap!
+
+var wg_w    = 132;
+var wg_h    = 84;
+var wg_slot = 0;
+
+func wg_init() {
+    wg_slot = os_win_info(&wg_w, &wg_h);
+    return wg_slot;
+}
+
+func wg_clear(col) {
+    fast_memset32(WIN_CANVAS, col, wg_w * wg_h);
+}
+
+func wg_present() {
+    os_win_blit(WIN_CANVAS);
+}
+
+func wg_pixel(x, y, col) {
+    if (x < 0 || x >= wg_w || y < 0 || y >= wg_h) { return; }
+    w32(WIN_CANVAS + ((y * wg_w + x) << 2), col);
+}
+
+func wg_hline(x, y, rw, col) {
+    var x0 = x;
+    var x1 = x + rw;
+    if (y < 0 || y >= wg_h || rw <= 0) { return; }
+    if (x0 < 0) { x0 = 0; }
+    if (x1 > wg_w) { x1 = wg_w; }
+    if (x1 <= x0) { return; }
+    fast_memset32(WIN_CANVAS + ((y * wg_w + x0) << 2), col, x1 - x0);
+}
+
+func wg_fill_rect(x, y, rw, rh, col) {
+    var r = 0;
+    for (r = 0; r < rh; r++) {
+        wg_hline(x, y + r, rw, col);
+    }
+}
+
+func wg_fill_circle(cx, cy, r, col) {
+    var x = r;
+    var y = 0;
+    var err = 1 - r;
+    while (x >= y) {
+        wg_hline(cx - x, cy + y, (x << 1) + 1, col);
+        wg_hline(cx - x, cy - y, (x << 1) + 1, col);
+        wg_hline(cx - y, cy + x, (y << 1) + 1, col);
+        wg_hline(cx - y, cy - x, (y << 1) + 1, col);
+        y++;
+        if (err < 0) { err += (y << 1) + 1; }
+        else { x--; err += ((y - x) << 1) + 1; }
+    }
+}
+
+func wg_char(x, y, ch, col) {
+    var row = 0;
+    var bit = 0;
+    var bits = 0;
+    var base = 0;
+    if (ch >= 'a' && ch <= 'z') { ch -= 32; }
+    else if (ch >= 123 && ch <= 126) { ch = ch - 123 + 96; }
+    if (ch < 32 || ch > 99) { return; }
+    base = (ch - 32) << 3;
+    for (row = 0; row < 8; row++) {
+        bits = font8x8[base + row];
+        if (bits == 0) { continue; }
+        for (bit = 0; bit < 8; bit++) {
+            if ((bits & (128 >> bit)) != 0) {
+                wg_pixel(x + bit, y + row, col);
+            }
+        }
+    }
+}
+
+func wg_text(x, y, s, col) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) {
+        wg_char(x + (i << 3), y, c, col);
+        i++;
+        c = r8(s + i);
+    }
+}
+
+func wg_num(x, y, val, col) {
+    byte nb[16];
+    int_to_str(val, nb);
+    wg_text(x, y, nb, col);
+}

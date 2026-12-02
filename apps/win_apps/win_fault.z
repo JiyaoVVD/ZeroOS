@@ -1,0 +1,40 @@
+// =============================================================================
+// ZeroOS 3.0 Hardware Memory-Protection Stress Test App: Rogue Kernel Attacker!
+// Runs in PRIV_USER with 4KB Hardware MMU enabled. Displays a countdown warning
+// inside its window, then deliberately writes 0xDEADBEEF to Kernel Physical
+// Address 0x00000000!
+//
+// Expected Hardware Result:
+//   - ZS-32 MMU raises a Hardware Page Fault (cause=3, addr=0x00000000)
+//   - ZeroOS 3.0 _fault_handler isolates & kills ONLY this offending PID
+//   - Kernel, Desktop, PROCMON, and all other User Windows stay 100% ALIVE!
+// =============================================================================
+
+func main() {
+    var f = 0;
+    var spin = 0;
+
+    wg_init();
+
+    for (f = 6; f >= 1; f--) {
+        wg_clear(0x280810);
+        wg_fill_rect(2, 2, wg_w - 4, 12, 0x601020);
+        wg_text(6, 4, "ROGUE USER PROCESS", COL_YELLOW);
+        wg_text(6, 20, "PRIV: USR (MMU ON)", COL_WHITE);
+        wg_text(6, 32, "WRITE 0x00000000!", COL_RED);
+        wg_text(6, 46, "ATTACK IN:", COL_ORANGE);
+        wg_num(90, 46, f, COL_YELLOW);
+        wg_present();
+        for (spin = 0; spin < 2200; spin++) {}
+    }
+
+    // DELIBERATE ILLEGAL WRITE TO KERNEL MEMORY 0x00000000!
+    w32(0x00000000, 0xDEADBEEF);
+
+    // Must NEVER reach here under Hardware MMU isolation!
+    wg_clear(0xFF0000);
+    wg_text(4, 20, "ISOLATION FAILED!", COL_WHITE);
+    wg_present();
+    while (1) {}
+    return 0;
+}

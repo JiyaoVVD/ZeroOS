@@ -1,6 +1,6 @@
 // =============================================================================
-// ZeroOS User-Space Syscall API & ZSPR Sprite Helpers (05_sdk/os_api.z)
-// Communicates with ZeroOS Kernel via hardware ECALL (os_syscall in app_crt0.s).
+// ZeroOS 3.0 User-Space Syscall API, Window Graphics & ZSPR Helpers (sdk/os_api.z)
+// Communicates with ZeroOS 3.0 Microkernel via hardware ECALL.
 // =============================================================================
 
 const SYS_EXIT       = 0;
@@ -14,6 +14,11 @@ const SYS_BUILD      = 7;
 const SYS_EXEC_NEXT  = 8;
 const SYS_PROC_INFO  = 9;
 const SYS_PEEK_MEM   = 10;
+const SYS_WIN_INFO   = 11;
+const SYS_WIN_BLIT   = 12;
+const SYS_TIME_MS    = 13;
+const SYS_RAND       = 14;
+const SYS_PT_READ    = 15;
 
 const FS_FLAG_FILE   = 1;
 const FS_FLAG_APP    = 2;
@@ -22,72 +27,35 @@ const FS_FLAG_SRC    = 4;
 
 const ZSPR_MAGIC     = 0x5A535052; // "ZSPR"
 
-func os_exit(code) {
-    os_syscall(SYS_EXIT, code, 0, 0, 0);
-}
-
-func os_fs_read(name, dst_buf, max_len) {
-    return os_syscall(SYS_FS_READ, name, dst_buf, max_len, 0);
-}
-
-func os_fs_write(name, src_buf, len, flags) {
-    return os_syscall(SYS_FS_WRITE, name, src_buf, len, flags);
-}
-
-func os_fs_delete(name) {
-    return os_syscall(SYS_FS_DELETE, name, 0, 0, 0);
-}
-
-func os_fs_entry(idx, out_64b) {
-    return os_syscall(SYS_FS_ENTRY, idx, out_64b, 0, 0);
-}
-
-func os_fs_info(out_used_sec, out_file_cnt) {
-    return os_syscall(SYS_FS_INFO, out_used_sec, out_file_cnt, 0, 0);
-}
-
-func os_fs_bitmap(dst_512b) {
-    return os_syscall(SYS_FS_BITMAP, dst_512b, 0, 0, 0);
-}
-
-func os_build(src_name, out_app_name) {
-    return os_syscall(SYS_BUILD, src_name, out_app_name, 0, 0);
-}
-
-func os_exec_next(app_name) {
-    return os_syscall(SYS_EXEC_NEXT, app_name, 0, 0, 0);
-}
-
-func os_proc_info(pid, dst_pcb_104b) {
-    return os_syscall(SYS_PROC_INFO, pid, dst_pcb_104b, 0, 0);
-}
-
-func os_peek_mem(addr, dst, len) {
-    return os_syscall(SYS_PEEK_MEM, addr, dst, len, 0);
-}
+func os_exit(code)                        { os_syscall(SYS_EXIT, code, 0, 0, 0); }
+func os_fs_read(name, dst_buf, max_len)   { return os_syscall(SYS_FS_READ, name, dst_buf, max_len, 0); }
+func os_fs_write(name, src_buf, len, flg) { return os_syscall(SYS_FS_WRITE, name, src_buf, len, flg); }
+func os_fs_delete(name)                   { return os_syscall(SYS_FS_DELETE, name, 0, 0, 0); }
+func os_fs_entry(idx, out_64b)            { return os_syscall(SYS_FS_ENTRY, idx, out_64b, 0, 0); }
+func os_fs_info(out_used, out_files)      { return os_syscall(SYS_FS_INFO, out_used, out_files, 0, 0); }
+func os_fs_bitmap(dst_512b)               { return os_syscall(SYS_FS_BITMAP, dst_512b, 0, 0, 0); }
+func os_build(src_name, out_app)          { return os_syscall(SYS_BUILD, src_name, out_app, 0, 0); }
+func os_exec_next(app_name)               { return os_syscall(SYS_EXEC_NEXT, app_name, 0, 0, 0); }
+func os_proc_info(pid, dst_pcb)           { return os_syscall(SYS_PROC_INFO, pid, dst_pcb, 0, 0); }
+func os_peek_mem(addr, dst, len)          { return os_syscall(SYS_PEEK_MEM, addr, dst, len, 0); }
+func os_win_info(out_w, out_h)            { return os_syscall(SYS_WIN_INFO, out_w, out_h, 0, 0); }
+func os_win_blit(user_buf_va)             { return os_syscall(SYS_WIN_BLIT, user_buf_va, 0, 0, 0); }
+func os_time_ms()                         { return os_syscall(SYS_TIME_MS, 0, 0, 0, 0); }
+func os_rand()                            { return os_syscall(SYS_RAND, 0, 0, 0, 0); }
+func os_pt_read(pid, vpn)                 { return os_syscall(SYS_PT_READ, pid, vpn, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
-// Header (16 bytes): [0..3]="ZSPR", [4]=w, [5]=h, [6]=pal_n, [7..15]=0
-// Palette: [16 .. 16 + pal_n*4 - 1] (32-bit RGB words)
-// Pixels : [16 + pal_n*4 .. end]    (w*h palette index bytes, 0=transparent)
-func zspr_valid(buf) {
-    return r32(buf) == ZSPR_MAGIC;
-}
-
-func zspr_w(buf) { return r8(buf + 4); }
-func zspr_h(buf) { return r8(buf + 5); }
-func zspr_pal_n(buf) { return r8(buf + 6); }
+func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }
+func zspr_w(buf)       { return r8(buf + 4); }
+func zspr_h(buf)       { return r8(buf + 5); }
+func zspr_pal_n(buf)   { return r8(buf + 6); }
 func zspr_pal_ptr(buf) { return buf + 16; }
 func zspr_pix_ptr(buf) { return buf + 16 + (r8(buf + 6) << 2); }
 
 func zspr_draw(x, y, buf, scale) {
-    var w = zspr_w(buf);
-    var h = zspr_h(buf);
-    gfx_sprite(x, y, zspr_pix_ptr(buf), w, h, zspr_pal_ptr(buf), scale);
+    gfx_sprite(x, y, zspr_pix_ptr(buf), zspr_w(buf), zspr_h(buf), zspr_pal_ptr(buf), scale);
 }
 
 func zspr_draw_flash(x, y, buf, flash_col, scale) {
-    var w = zspr_w(buf);
-    var h = zspr_h(buf);
-    gfx_sprite_flash(x, y, zspr_pix_ptr(buf), w, h, flash_col, scale);
+    gfx_sprite_flash(x, y, zspr_pix_ptr(buf), zspr_w(buf), zspr_h(buf), flash_col, scale);
 }

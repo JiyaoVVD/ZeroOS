@@ -1,0 +1,63 @@
+// =============================================================================
+// ZeroOS 3.0 External MMU-Isolated User-Space Windowed App: Neon Bounce
+// Runs in PRIV_USER at Virtual 0x00080000 with private MMU-mapped Heap & Stack.
+// Multiple concurrent instances share the exact same VA 0x00080000 & 0x001C0000
+// while residing in completely separate 1 MB physical arenas!
+// =============================================================================
+
+func main() {
+    var bx0 = 0; var by0 = 0; var vx0 = 2;  var vy0 = 1;
+    var bx1 = 0; var by1 = 0; var vx1 = -1; var vy1 = 2;
+    var bx2 = 0; var by2 = 0; var vx2 = -2; var vy2 = -1;
+    var bx3 = 0; var by3 = 0; var vx3 = 2;  var vy3 = -2;
+    var frame = 0;
+    var spin = 0;
+    var seed = 0;
+
+    wg_init();
+    seed = os_rand() & 31;
+    bx0 = 18 + (seed & 15);        by0 = 20 + ((seed >> 1) & 15);
+    bx1 = 56 + ((seed * 3) & 31);  by1 = 36 + ((seed * 5) & 15);
+    bx2 = 84 + ((seed * 7) & 15);  by2 = 24 + ((seed * 3) & 15);
+    bx3 = 34 + ((seed * 5) & 31);  by3 = 52 + ((seed * 7) & 15);
+
+    while (1) {
+        frame++;
+        bx0 += vx0; by0 += vy0;
+        if (bx0 < 10 || bx0 > wg_w - 11) { vx0 = -vx0; }
+        if (by0 < 12 || by0 > wg_h - 14) { vy0 = -vy0; }
+
+        bx1 += vx1; by1 += vy1;
+        if (bx1 < 10 || bx1 > wg_w - 11) { vx1 = -vx1; }
+        if (by1 < 12 || by1 > wg_h - 14) { vy1 = -vy1; }
+
+        bx2 += vx2; by2 += vy2;
+        if (bx2 < 10 || bx2 > wg_w - 11) { vx2 = -vx2; }
+        if (by2 < 12 || by2 > wg_h - 14) { vy2 = -vy2; }
+
+        bx3 += vx3; by3 += vy3;
+        if (bx3 < 10 || bx3 > wg_w - 11) { vx3 = -vx3; }
+        if (by3 < 12 || by3 > wg_h - 14) { vy3 = -vy3; }
+
+        wg_clear(0x070B1A);
+        wg_fill_circle(bx0, by0, 8, COL_CYAN);
+        wg_fill_circle(bx0 - 2, by0 - 2, 2, COL_WHITE);
+        wg_fill_circle(bx1, by1, 8, COL_RED);
+        wg_fill_circle(bx1 - 2, by1 - 2, 2, COL_WHITE);
+        wg_fill_circle(bx2, by2, 8, COL_GREEN);
+        wg_fill_circle(bx2 - 2, by2 - 2, 2, COL_WHITE);
+        wg_fill_circle(bx3, by3, 8, COL_YELLOW);
+        wg_fill_circle(bx3 - 2, by3 - 2, 2, COL_WHITE);
+
+        wg_text(4, 2, "VA:080000", 0x5878A8);
+        wg_text(88, 2, "USR", COL_YELLOW);
+        wg_text(4, wg_h - 10, "FRM:", COL_GRAY);
+        wg_num(38, wg_h - 10, frame, COL_CYAN);
+        wg_text(88, wg_h - 10, "S", COL_GRAY);
+        wg_num(98, wg_h - 10, wg_slot, COL_ORANGE);
+
+        wg_present();
+        for (spin = 0; spin < 1600; spin++) {}
+    }
+    return 0;
+}

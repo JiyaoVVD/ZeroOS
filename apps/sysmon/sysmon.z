@@ -1,7 +1,7 @@
 // =============================================================================
-// ZeroOS System & Storage Monitor (08_apps/sysmon.z -> sysmon.app)
-// Visualizes ZS-32 hardware, 4MB RAM layout, live ZeroFS 4096-sector allocation
-// bitmap, and ZeroFS file directory via hardware ECALL syscalls!
+// ZeroOS 3.0 System & Storage Monitor (apps/sysmon/sysmon.z -> sysmon.app)
+// Visualizes ZS-32 hardware, 8MB Physical RAM (4MB Kernel + 4x1MB MMU User
+// Arenas), live ZeroFS 4096-sector allocation bitmap, and file directory!
 // =============================================================================
 
 byte bm_buf[512];
@@ -12,7 +12,7 @@ var file_cnt = 0;
 func draw_mem_seg(x, w, col, lbl) {
     gfx_fill_rect(x, 42, w, 14, col);
     gfx_rect(x, 42, w, 14, 0x080C18);
-    if (w >= 26) {
+    if (w >= 20) {
         gfx_text(x + 2, 45, lbl, 0x080C18, 1);
     }
 }
@@ -37,24 +37,25 @@ func main() {
         if (ch == 27) { return 0; }
 
         gfx_clear(0x080D1C);
-        if (ui_titlebar("ZEROOS SYSTEM MONITOR (ZS-32)", COL_YELLOW)) {
+        if (ui_titlebar("ZEROOS 3.0 SYSTEM MONITOR (ZS-32 MMU)", COL_YELLOW)) {
             return 0;
         }
 
         // Hardware Summary Bar
-        gfx_text(8, 18, "CPU:ZS-32 32B  RAM:4MB  VRAM:320X200", COL_CYAN, 1);
+        gfx_text(8, 18, "CPU:ZS-32 MMU  RAM:8MB  4KB PAGING", COL_CYAN, 1);
 
-        // 4 MB RAM Map Visualization (304px = 4096KB)
-        gfx_text(8, 31, "4MB MEMORY MAP (0x000000 - 0x3FFFFF):", COL_GRAY, 1);
-        draw_mem_seg(8,   38, 0x3090FF, "OS");    // 512KB Kernel
-        draw_mem_seg(46,  19, 0x38FF70, "A");     // 256KB App
-        draw_mem_seg(65,  19, 0xFFE840, "T");     // 256KB Tool
-        draw_mem_seg(84,  38, 0xFF8820, "PIPE");  // 512KB Pipes
-        draw_mem_seg(122, 19, 0xD048FF, "F");     // 256KB FS Cache
-        draw_mem_seg(141, 76, 0x30F0FF, "HEAP");  // 1MB User Heap
-        draw_mem_seg(217, 19, 0x8090B0, "B");     // 256KB Backbuf
-        draw_mem_seg(236, 38, 0xFF4058, "STK");   // 512KB Stacks
-        draw_mem_seg(274, 38, 0xE8F4FF, "VRAM");  // 512KB VRAM+MMIO
+        // 8 MB Physical RAM Map Visualization (304px = 8192KB -> 38px per 1MB!)
+        gfx_text(8, 31, "8MB RAM: 0-4MB KERN | 4-8MB USER U0-U3", COL_GRAY, 1);
+        draw_mem_seg(8,   28, 0x3090FF, "OS");   // Kernel + App + Tool
+        draw_mem_seg(36,  28, 0xFF8820, "FS");   // Pipes + ZeroFS + 4x4KB Page Tables
+        draw_mem_seg(64,  38, 0x30F0FF, "WFB");  // Heap + Window FBs + Backbuf
+        draw_mem_seg(102, 28, 0xFF4058, "SK");   // Kernel/App Stacks
+        draw_mem_seg(130, 30, 0xE8F4FF, "IO");   // VRAM + MMIO
+        // Upper 4 MB: 4 x 1MB Isolated User Arenas (38px each = 152px)
+        draw_mem_seg(160, 38, 0x38FF70, "U0");   // 0x400000..0x4FFFFF
+        draw_mem_seg(198, 38, 0xFFE840, "U1");   // 0x500000..0x5FFFFF
+        draw_mem_seg(236, 38, 0xD048FF, "U2");   // 0x600000..0x6FFFFF
+        draw_mem_seg(274, 38, 0xFF68A0, "U3");   // 0x700000..0x7FFFFF
 
         // ZeroFS 4096-Sector Visual Bitmap (128 cols x 32 rows, 2x1 px each = 256x32)
         gfx_text(8, 62, "ZEROFS DISK MAP (4096 SEC = 2048 KB):", COL_GRAY, 1);
@@ -69,7 +70,6 @@ func main() {
             gfx_pixel(bx, by, col);
             gfx_pixel(bx + 1, by, col);
         }
-        // Stats next to bitmap
         gfx_text(270, 74, "USED:", COL_GRAY, 1);
         gfx_num(270, 84, used_sec / 2, COL_GREEN, 1);
         gfx_text(270, 96, "FILE:", COL_GRAY, 1);

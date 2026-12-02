@@ -1,52 +1,74 @@
-# ZeroStack (ZS-32) & ZeroOS 2.0 — 从机器码到抢占式多任务窗口操作系统的封闭软件生态
+# ZeroStack (ZS-32) & ZeroOS 3.0 — 从机器码到硬件分页 MMU 微内核操作系统的全自举封闭生态
 
-**ZeroStack** 是一个完全从零造轮子、零第三方库、零现成代码的垂直自举软件生态：从自定义 32 位虚拟硬件（CPU / 4MB RAM / 320×200×32bpp VRAM / 2MB 虚拟磁盘 / 鼠标键盘 / 音频 / 硬件 `ECALL` 陷阱 / **硬件定时中断 Timer IRQ + `ERET`**）出发，由 41 条手写机器码五级自举至 **ZLang 2.0 自托管优化编译器 `zsc3`** 与 **ZLang 托管汇编器 `zsasm2`**，进而构建出支持**硬件抢占式多任务、可拖拽双缓冲多窗口合成器、机内全指令集反汇编与进程寄存器调试器 (`zdb.app`)** 的完整操作系统 **ZeroOS 2.0**。
+**ZeroStack** 是一个完全从零造轮子、零第三方库、零现成代码的垂直自举软件生态：从自定义 32 位虚拟硬件（CPU / 8MB RAM / **4KB 单级硬件分页 MMU** / **Kernel/User 双特权级** / 硬件页错误异常 / 硬件抢占式定时中断 Timer IRQ + `ERET` / 320×200×32bpp VRAM / 2MB 虚拟磁盘 / 鼠标键盘 / 芯片音频）出发，由 41 条手写机器码五级自举至 **ZLang 2.0 自托管优化编译器 `zsc3`** 与 **ZLang 托管汇编器 `zsasm2`**，最终构建出具备**硬件虚拟地址隔离、页错误进程级容错、抢占式多任务窗口合成与机内反汇编/MMU 调试器**的完整操作系统 **ZeroOS 3.0**。
 
-## 五级垂直自举链（除 Layer 0 虚拟硬件外，全部工具均在虚拟机内构建与运行）
-
-| 层级 | 核心文件 | 虚拟机内产物 | 自举与校验 |
-|------|----------|--------------|------------|
-| **Layer 0 虚拟硬件 v3.0** | `00_vm/zsvm.c` | `build/zsvm.exe` | 纯 C + 原生 Win32 API（零警告），44 条指令含 `ECALL` 与 `ERET`、硬件定时中断 Timer IRQ、4MB RAM、320×200 显存、鼠标/ASCII 键盘、2MB 块磁盘、RAM-Pipe DMA、芯片音效 |
-| **Layer 1 原始机器码** | `01_machine_code/hex0.hex` | `build/hex0.bin` (164 B) | 41 条手写十六进制 ZS-32 机器码，**SHA-256 位级自举一致** |
-| **Layer 2 引导汇编器** | `02_asm0/asm0.hex` | `build/asm0.bin` (1,192 B) | 由 `hex0.bin` 在 VM 内编译，双遍符号标签与 32 位立即数 |
-| **Layer 3 完整汇编器** | `03_assembler/zsasm.a0` | `build/zsasm.bin` (3,116 B) | 由 `asm0.bin` 在 VM 内编译，支持 `ECALL`/`ERET`/`.org`/`.equ`；通过双任务硬件抢占中断测试 `test_irq.s` |
-| **Layer 4 汇编 → ZLang 1.0** | `04_compiler/zsc.s`, `zsc2.z` | `zsc.bin`, `zsc2.bin` | 逐级自举至全 ZLang 实现的编译器 |
-| **Layer 4b ZLang 2.0 自托管优化编译器 + 汇编器** | `04_compiler/zsc3.z`, `03_assembler/zsasm2.z` | `zsc3.bin` (~49 KB), `zsasm2.bin` (~14 KB), `zsc3.tool`, `zsasm2.tool` | 支持 `struct`、`sizeof`、`->`、结构体数组、常量表达式折叠、`++`/`--`、`*=`/`|=`/`&=` 及立即数指令优化（体积缩减 ~14%）；**Gen2 == Gen3 SHA-256 定点自托管通过**；`zsasm2` 位级一致通过 |
-| **Layer 5 ZeroOS 2.0 内核与多窗口合成器** | `07_os/kernel_crt0.s`, `07_os/zeroos2.z` | `build/zeroos.rom` (~61 KB) | `struct PCB` 抢占式轮转调度器（硬件 Timer IRQ 保存/恢复全部 16 寄存器 + EPC 并以 `ERET` 切回）、**每窗口独立双缓冲原子翻页（零撕裂）**、鼠标拖拽标题栏/置顶/关闭、并发窗口进程（`PROCMON`/`BOUNCE`/`WAVELAB`/`SHELL`） |
-| **Layer 6 原生应用与调试器生态** | `08_apps/{zdb,spredit,codeedit,sysmon}.z`, `06_game/star_vanguard_os.z` | 全部打包进 `build/zeroos.img` (ZeroFS 2 MB) | **ZDB 反汇编与进程调试器**（44 条指令全反汇编 + Hex + 实时 16 寄存器 PCB 检查）、**Star Vanguard**（动态 `.zspr` 精灵 + ZeroFS 存档）、**Sprite Editor**、**Code Studio IDE**（机内 `zsc3.tool` 编译）、**Disk/RAM SysMon** |
-
-## 内存布局（4 MB 平坦物理内存）
+## 工程化目录结构
 
 ```
-0x00000000 - 0x0007FFFF (512 KB) : ZeroOS 2.0 内核 + 抢占式调度器 + 窗口合成器
-0x00080000 - 0x000BFFFF (256 KB) : 全屏用户应用槽位 (.app)
-0x000C0000 - 0x000FFFFF (256 KB) : 机内工具链槽位 (zsc3.tool / zsasm2.tool)
-0x00100000 - 0x0017FFFF (512 KB) : RAM-Pipe DMA 管道缓冲 A / B
-0x00180000 - 0x001BFFFF (256 KB) : ZeroFS 元数据缓存与陷阱上下文保存区
-0x001C0000 - 0x0023FFFF (512 KB) : 用户堆 / 编译器工作区
-0x00240000 - 0x002BFFFF (512 KB) : 4 路并发窗口帧缓冲 (每窗口 64KB 前缓冲 + 64KB 后缓冲)
-0x002C0000 - 0x002FE7FF (256 KB) : 320×200×32bpp 桌面合成后缓冲
-0x00300000 - 0x0033FFFF (256 KB) : 4 路并发进程私有栈 (各 32KB) + 全屏应用栈
-0x00340000 - 0x0037FFFF (256 KB) : 内核栈 / IRQ 栈 / 工具链栈
-0x00380000 - 0x003BE7FF (256 KB) : 320×200×32bpp 显存 VRAM
-0x003F0000 - 0x003FFFFF ( 64 KB) : MMIO 硬件寄存器（含 Timer IRQ / EPC / ECALL / 键鼠 / 磁盘 / 音频 / 管道）
+ZeroStack/
+├── vm/                     # Layer 0: ZS-32 v4.0 虚拟硬件 (纯 C + Win32, 零依赖)
+├── bootstrap/              # Layer 1-4: 原始自举链 (不依赖外部编译器)
+│   ├── stage0_hex0/        #   41 条手写机器码十六进制加载器 (164 B 位级自举)
+│   ├── stage1_asm0/        #   双遍符号引导汇编器
+│   ├── stage2_zsasm/       #   完整指令集汇编器 (支持 ECALL/ERET/.org/.equ)
+│   └── stage3_zsc/         #   汇编 -> ZLang 1.0 过渡编译器 (zsc.s -> zsc2.z)
+├── toolchain/              # Layer 4b: 生产级自托管工具链
+│   ├── compiler/           #   ZLang 2.0 优化编译器 zsc3.z (Gen2 == Gen3 定点自举)
+│   └── assembler/          #   ZLang 托管汇编器 zsasm2.z (与 zsasm.bin 位级一致)
+├── sdk/                    # ZeroOS 3.0 系统 SDK (sys/gfx/audio/fs/ui/os_api/win_gfx)
+│   └── crt/                #   运行时启动代码 (crt0.s / app_crt0.s / tool_crt0.s)
+├── kernel/                 # Layer 5: ZeroOS 3.0 硬件分页 MMU 微内核
+│   ├── boot.s              #   ECALL / Timer IRQ / Page Fault 硬件异常与页表切换
+│   └── zeroos.z            #   4KB 页表管理、跨特权拷贝、抢占调度与多窗口合成器
+├── apps/                   # Layer 6: 原生应用、用户态隔离窗口程序与游戏生态
+│   ├── win_apps/           #   外部 MMU 隔离用户态窗口应用 (wbounce/wwave/wplasma/wfault)
+│   ├── zdb/                #   ZDB 3.0 反汇编、实时 PCB 与 4KB 硬件页表检查器
+│   ├── sysmon/             #   SysMon 3.0 (8MB RAM + 4x1MB 用户 Arena + ZeroFS 监视器)
+│   ├── star_vanguard/      #   Star Vanguard 纵向弹幕射击游戏 (.zspr 动态精灵)
+│   ├── spredit/            #   Sprite Editor (.zspr 像素画编辑器)
+│   ├── codeedit/           #   Code Studio (机内 ZLang 2.0 IDE + 一键编译运行)
+│   └── demos/              #   示例源码 (demo_plasma.z / demo_bounce.z)
+├── tools/                  # 虚拟机内 ZeroFS 镜像打包与精灵初始化工具
+├── tests/                  # 自动化测试 (asm0 / zsasm / IRQ / 硬件 MMU / OS 3.0 全验收)
+├── docs/                   # 架构与 ISA/MMU/ABI 规范文档
+├── build.ps1               # 一键 7 阶段全量自举构建流水线 (输出至 build/)
+└── boot_zeroos.bat         # 一键启动 ZeroOS 3.0 图形桌面
 ```
+
+## ZeroOS 3.0 核心架构特性
+
+1. **硬件 4KB 分页 MMU & Kernel/User 特权级隔离 (`vm/zsvm.c` v4.0)**
+   - 8 MB 物理内存划分为：低 4 MB 内核区（Kernel Mode 直通物理访问）+ 高 4 MB **4 × 1 MB 独立用户进程物理 Arena**（`0x00400000..0x007FFFFF`）。
+   - 每个用户态窗口 `.app` 拥有专属 4 KB 硬件页表（`PTBR` 位于 `0x00190000..0x00193FFF`），均将各自独立的代码/堆/栈映射到相同的虚拟地址空间：
+     - `VA 0x00080000..0x000BFFFF` (Code/Data, 256 KB) → `Arena + 0x00000` `[V|W|U]`
+     - `VA 0x001C0000..0x0023FFFF` (Private Heap/Canvas, 512 KB) → `Arena + 0x40000` `[V|W|U]`
+     - `VA 0x00300000..0x0033FFFF` (Private Stack, 256 KB) → `Arena + 0xC0000` `[V|W|U]`
+     - 内核区 (`0x000000..0x07FFFF`)、显存 (`0x380000..`) 与 MMIO (`0x3F0000..`) 在用户页表中保持未映射 (`PTE = 0`)，用户态任何越权访问均触发真实硬件页错误。
+2. **多实例同虚拟地址并发 + 页错误进程级隔离容错**
+   - 可同时运行多个 `wbounce.app` 实例，全部加载在相同虚拟地址 `0x00080000` 并绘制到私有虚拟画布 `0x001C0000`，由硬件 MMU 透明隔离到不同物理 Arena，经 `ECALL SYS_WIN_BLIT` 跨页安全拷贝提交至合成器。
+   - 点击 Dock **`+FLT`** 或终端输入 `spawn fault` 启动恶意测试程序 `wfault.app`：该程序在用户态蓄意向内核 `0x00000000` 写入 `0xDEADBEEF`，硬件 MMU 立即触发 `Page Fault` 陷入 `_fault_handler`，ZeroOS 3.0 精准查杀违规 PID 并在底栏亮起红色告警 `FAULT PID X @0x000000 KILLED!`，内核、桌面与其他窗口进程 100% 持续正常运行。
+3. **机内反汇编与实时硬件页表检查器 (`zdb.app` v3.0)**
+   - 支持 `[DISASM]`（全 44 条 ZS-32 指令反汇编）、`[HEX]`、`[PROCS]`（实时查看内核/用户 PCB、特权模式 `USR`/`KRN`、`PTBR` 与 16 个寄存器）以及 **`[MMU]`**（通过 `SYS_PT_READ` 直接读取并展示指定 PID 的实时 4 KB 硬件页表映射与 `[VWU]`/`[FAULT!]` 权限）。
 
 ## 快速开始
 
-### 1. 启动 ZeroOS 2.0 多任务多窗口桌面（推荐）
+### 1. 一键全量自举构建（从纯 C 虚拟机与手写机器码构建整套系统）
+```powershell
+powershell -ExecutionPolicy Bypass -File D:\ZeroStack\build.ps1
+```
+
+### 2. 启动 ZeroOS 3.0 图形桌面
 ```powershell
 D:\ZeroStack\boot_zeroos.bat
 ```
-- 开机即自动并发运行 **PROCMON**（实时 IRQ 曲线与 PCB 进程表）与 **BOUNCE**（物理弹球窗口），可按住标题栏自由拖拽、点击置顶或关闭。
-- 左侧 Dock 上半区一键启动全屏应用：**`PLAY`**（Star Vanguard）、**`SPR`**（像素精灵编辑器）、**`CODE`**（ZLang 2.0 代码 IDE）、**`ZDB`**（反汇编与进程寄存器调试器）、**`DISK`**（内存与磁盘监视器）。
-- 左侧 Dock 下半区 **`+SHL` / `+MON` / `+BNC` / `+WAV`** 可动态派生并发多任务窗口，终端内支持 `ps`、`spawn <wave|bounce|procmon>`、`kill <pid>`、`ls`、`df`、`build <src.z> <out.app>`、`run <app>`、`zdb`。
+- 开机自动并发启动 **`PROCMON [KRN]`**（内核态进程/IRQ/Fault 监视器）与 **`BOUNCE [USR]`**（MMU 隔离外部用户态窗口应用）。
+- 左侧 Dock 上半区：`PLAY` / `SPR` / `CODE` / `ZDB` / `DISK`；下半区 `MMU`：`+SHL`（终端）/ `+BNC`（用户态弹球）/ `+WAV`（用户态示波器）/ `+FLT`（用户态页错误攻击容错演示）。
+- 终端支持：`ps`、`spawn <bounce|wave|plasma|fault|procmon|*.app>`、`kill <pid>`、`ls`、`df`、`build <src.z> <out.app>`、`run <app>`、`zdb`。
 
-### 2. 一键全量自举重建与自动化验收
+### 3. 运行 ZeroOS 3.0 端到端自动化验收与截屏测试
 ```powershell
-& D:\ZeroStack\build.ps1
-& D:\ZeroStack\scripts\verify_os2.ps1
+powershell -ExecutionPolicy Bypass -File D:\ZeroStack\tests\verify_os3.ps1
 ```
 
 ## 更多文档
-- [ZS-32 v3.0 指令集、Timer IRQ、MMIO 与系统调用规范](docs/ISA_SPEC.md)
+- [ZS-32 v4.0 指令集、硬件分页 MMU、Timer IRQ 与 ZeroOS 3.0 系统调用规范](docs/ISA_SPEC.md)

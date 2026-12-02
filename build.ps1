@@ -33,7 +33,11 @@ if ($t2.Trim() -ne "ZSASM OK *") { throw "zsasm test failed: $t2" }
 & $VM --headless "$Build\zsasm.bin" --in "$Root\tests\test_irq.s" --out "$Build\test_irq.bin"
 $tirq = & $VM --headless "$Build\test_irq.bin" --max-cycles 200000
 if ($tirq.Trim() -ne "PREEMPTIVE IRQ+ERET PASS!") { throw "IRQ test failed: $tirq" }
-Write-Host "  [PASS] asm0 + zsasm + Timer IRQ ($tirq)" -ForegroundColor Green
+
+& $VM --headless "$Build\zsasm.bin" --in "$Root\tests\test_mmu.s" --out "$Build\test_mmu.bin"
+$tmmu = & $VM --headless "$Build\test_mmu.bin" --max-cycles 200000
+if ($tmmu.Trim() -ne "HARDWARE MMU + PAGE FAULT ISOLATION PASS!") { throw "MMU test failed: $tmmu" }
+Write-Host "  [PASS] asm0 + zsasm + Timer IRQ + Hardware MMU ($tmmu)" -ForegroundColor Green
 
 Write-Host "=== [4/7] Self-Hosted ZLang 2.0 Compiler (zsc3) & Assembler (zsasm2) ===" -ForegroundColor Cyan
 & $VM --headless "$Build\zsasm.bin" --in "$Root\bootstrap\stage3_zsc\zsc.s" --out "$Build\zsc.bin"
@@ -107,6 +111,22 @@ Compile-ZApp "zdb" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\zdb\zdb.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zdb.app"
 
+Compile-ZApp "wbounce" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_bounce.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wbounce.app"
+
+Compile-ZApp "wwave" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_wave.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wwave.app"
+
+Compile-ZApp "wplasma" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_plasma.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wplasma.app"
+
+Compile-ZApp "wfault" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_fault.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wfault.app"
+
 Compile-ZApp "star_vanguard" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\apps\star_vanguard\star_vanguard.z"
 ) "$Root\sdk\crt\crt0.s" "$Build\star_vanguard.rom"
@@ -116,7 +136,7 @@ $Disk = "$Build\zeroos.img"
 if (Test-Path $Disk) { Remove-Item $Disk -Force }
 
 $SdkBundle = "$Build\sdk.z"
-$sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk\gfx.z" -Raw) + "`n" + (Get-Content "$Root\sdk\os_api.z" -Raw)
+$sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk\gfx.z" -Raw) + "`n" + (Get-Content "$Root\sdk\os_api.z" -Raw) + "`n" + (Get-Content "$Root\sdk\win_gfx.z" -Raw)
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 function Import-ZeroFS($fsName, $flagChar, $hostPath) {
@@ -136,6 +156,10 @@ Import-ZeroFS "spredit.app"    "2" "$Build\spredit.app"
 Import-ZeroFS "codeedit.app"   "2" "$Build\codeedit.app"
 Import-ZeroFS "zdb.app"        "2" "$Build\zdb.app"
 Import-ZeroFS "sysmon.app"     "2" "$Build\sysmon.app"
+Import-ZeroFS "wbounce.app"    "2" "$Build\wbounce.app"
+Import-ZeroFS "wwave.app"      "2" "$Build\wwave.app"
+Import-ZeroFS "wplasma.app"    "2" "$Build\wplasma.app"
+Import-ZeroFS "wfault.app"     "2" "$Build\wfault.app"
 Import-ZeroFS "zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "zsasm2.tool"    "1" "$Build\zsasm2.tool"
 Import-ZeroFS "app_crt0.s"     "1" "$Root\sdk\crt\app_crt0.s"

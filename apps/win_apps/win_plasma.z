@@ -1,0 +1,35 @@
+// =============================================================================
+// ZeroOS 3.0 External MMU-Isolated User-Space Windowed App: Rainbow Plasma
+// Runs in PRIV_USER at Virtual 0x00080000 via ECALL SYS_WIN_BLIT.
+// =============================================================================
+
+func main() {
+    var t = 0;
+    var x = 0;
+    var y = 0;
+    var v = 0;
+    var r = 0;
+    var g = 0;
+    var b = 0;
+    var col = 0;
+
+    wg_init();
+
+    while (1) {
+        t++;
+        for (y = 0; y < wg_h; y += 2) {
+            for (x = 0; x < wg_w; x += 2) {
+                v = (sin256((x >> 2) + t) + cos256((y >> 2) - t) + sin256(((x + y) >> 3) + (t >> 1))) >> 3;
+                r = clamp(128 + (sin256(v) >> 1), 0, 255);
+                g = clamp(128 + (sin256(v + 21) >> 1), 0, 255);
+                b = clamp(128 + (sin256(v + 42) >> 1), 0, 255);
+                col = (r << 16) | (g << 8) | b;
+                wg_fill_rect(x, y, 2, 2, col);
+            }
+        }
+        wg_fill_rect(2, 2, 114, 11, 0x080C18);
+        wg_text(4, 4, "PLASMA USR/MMU", COL_YELLOW);
+        wg_present();
+    }
+    return 0;
+}

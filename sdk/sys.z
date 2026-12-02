@@ -45,6 +45,20 @@ const MMIO_PIPE_OUT_LEN = 0x003F0088;
 const MMIO_IRQ_CAUSE    = 0x003F008C;
 const MMIO_CYCLES_LO    = 0x003F0090;
 const MMIO_PREV_IRQ_EN  = 0x003F0094;
+const MMIO_PTBR         = 0x003F0098;
+const MMIO_MMU_EN       = 0x003F009C;
+const MMIO_NEXT_PRIV    = 0x003F00A0;
+const MMIO_FAULT_VEC    = 0x003F00A4;
+const MMIO_FAULT_ADDR   = 0x003F00A8;
+const MMIO_CUR_PRIV     = 0x003F00AC;
+const MMIO_PREV_PRIV    = 0x003F00B0;
+const MMIO_XLAT_VA      = 0x003F00B4;
+
+const PTE_V             = 1;
+const PTE_W             = 2;
+const PTE_U             = 4;
+const PRIV_KERN         = 0;
+const PRIV_USER         = 1;
 
 const KEY_UP         = 1;
 const KEY_DOWN       = 2;

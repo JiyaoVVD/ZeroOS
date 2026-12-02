@@ -1,0 +1,33 @@
+// =============================================================================
+// ZeroOS 3.0 External MMU-Isolated User-Space Windowed App: Dual-Channel Wave Lab
+// Runs in PRIV_USER at Virtual 0x00080000 via ECALL SYS_WIN_BLIT.
+// =============================================================================
+
+func main() {
+    var ph = 0;
+    var x = 0;
+    var y1 = 0;
+    var y2 = 0;
+    var mid = 0;
+    var spin = 0;
+
+    wg_init();
+    mid = wg_h >> 1;
+
+    while (1) {
+        ph++;
+        wg_clear(0x060D1A);
+        wg_hline(0, mid, wg_w, 0x162844);
+        for (x = 0; x < wg_w; x++) {
+            y1 = mid + ((sin256((x >> 1) + ph) * 26) >> 8);
+            y2 = mid + ((cos256(x + (ph << 1)) * 18) >> 8);
+            wg_fill_rect(x, y1, 2, 2, COL_CYAN);
+            wg_fill_rect(x, y2, 2, 2, COL_MAGENTA);
+        }
+        wg_text(4, 3, "SIN/COS", COL_YELLOW);
+        wg_text(74, 3, "USR/MMU", COL_GREEN);
+        wg_present();
+        for (spin = 0; spin < 1800; spin++) {}
+    }
+    return 0;
+}

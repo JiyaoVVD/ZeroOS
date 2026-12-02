@@ -1,18 +1,21 @@
 // =============================================================================
-// ZeroOS 2.0 Preemptive Multitasking Kernel & Multi-Window Compositor
-// Written in ZLang 2.0 (using struct PCB, struct Win, optimizing codegen!).
+// ZeroOS 3.0 Microkernel: Hardware 4KB Paging MMU + Kernel/User Privilege
+// Isolation + Preemptive Multitasking + Multi-Window Compositor
+// Written in ZLang 2.0 (self-hosted by zsc3 + zsasm2).
 //
-// Features:
-//   - Hardware Timer IRQ preemptive Round-Robin scheduler (up to 5 live PCBs)
-//   - Draggable, focusable, Z-ordered multi-window compositor (up to 4 windows)
-//   - Lock-free per-window offscreen pixel buffers (0x00240000..0x002BFFFF)
-//   - Concurrent live windowed processes:
-//       * PROCMON  : Real-time IRQ CPU activity sparkline + live PCB table
-//       * BOUNCE   : Live animated physics spheres window
-//       * WAVELAB  : Live dual-channel harmonic sine/cosine oscilloscope window
-//       * TERMINAL : Interactive multitasking CLI (ps/spawn/kill/ls/df/build/run)
-//   - Fullscreen ZeroOS App Launcher (Star Vanguard, Sprite Editor, Code Studio,
-//     SysMon, ZDB Disassembler/Debugger) + In-OS ZLang 2.0 build pipeline!
+// Physical Memory Map (8 MB RAM):
+//   0x00000000..0x0007FFFF : ZeroOS 3.0 Kernel (PRIV_KERN direct physical)
+//   0x00080000..0x000BFFFF : Fullscreen legacy app slot
+//   0x000C0000..0x000FFFFF : In-OS Toolchain slot (zsc3.tool / zsasm2.tool)
+//   0x00100000..0x0017FFFF : Compiler RAM-Pipe Buffers A & B
+//   0x00180000..0x0018FFFF : ZeroFS cache & Trap/Context save
+//   0x00190000..0x00193FFF : 4 x 4KB Hardware Page Tables (PT[0..3])
+//   0x00240000..0x002BFFFF : 4 x 128KB Double-Buffered Window Framebuffers
+//   0x002C0000..0x002FE7FF : Desktop 320x200x32bpp Backbuffer
+//   0x00300000..0x0033FFFF : Kernel thread stacks & Fullscreen app stack
+//   0x00380000..0x003BE7FF : VRAM
+//   0x003F0000..0x003FFFFF : MMIO (Kernel-only under MMU!)
+//   0x00400000..0x007FFFFF : 4 x 1MB Isolated User Process Physical Arenas!
 // =============================================================================
 
 const USER_LOAD_ADDR  = 0x00080000;
@@ -23,22 +26,26 @@ const PIPE_A_ADDR     = 0x00100000;
 const PIPE_B_ADDR     = 0x00140000;
 const PIPE_CAP        = 262144;
 
-const WIN_FB_BASE     = 0x00240000;
-const WIN_FB_STRIDE   = 0x00020000; // 128 KB per window
-const PROC_STK_BASE   = 0x00300000;
-const PROC_STK_STRIDE = 0x00008000; // 32 KB stack per concurrent process
+const PT_BASE         = 0x00190000;
+const PT_STRIDE       = 0x00001000; // 4 KB Page Table per window slot
+const ARENA_BASE      = 0x00400000;
+const ARENA_STRIDE    = 0x00100000; // 1 MB Physical Arena per User Process
 
-const MAX_PROCS       = 5; // PID 0 = Desktop/Compositor, PID 1..4 = Windowed Tasks
+const WIN_FB_BASE     = 0x00240000;
+const WIN_FB_STRIDE   = 0x00020000; // 128 KB per window (64KB front + 64KB back)
+const PROC_STK_BASE   = 0x00300000;
+const PROC_STK_STRIDE = 0x00008000; // 32 KB stack per kernel thread
+
+const MAX_PROCS       = 5; // PID 0 = Desktop/Compositor, PID 1..4 = Windowed Processes
 const MAX_WINS        = 4;
 const WIN_BAR_H       = 11;
 const IRQ_SLICE_CYC   = 25000;
 
 const TASK_TERM       = 1;
 const TASK_PROCMON    = 2;
-const TASK_BOUNCE     = 3;
-const TASK_WAVE       = 4;
+const TASK_USER_APP   = 5;
 
-// Syscall IDs
+// Syscall IDs (must match sdk/os_api.z)
 const SYS_EXIT        = 0;
 const SYS_FS_READ     = 1;
 const SYS_FS_WRITE    = 2;
@@ -50,18 +57,26 @@ const SYS_BUILD       = 7;
 const SYS_EXEC_NEXT   = 8;
 const SYS_PROC_INFO   = 9;
 const SYS_PEEK_MEM    = 10;
+const SYS_WIN_INFO    = 11;
+const SYS_WIN_BLIT    = 12;
+const SYS_TIME_MS     = 13;
+const SYS_RAND        = 14;
+const SYS_PT_READ     = 15;
 
 // --- Kernel Data Structures (ZLang 2.0 structs!) ---
-// MUST match kernel_crt0.s offsets: regs[0..15]=0..63, pc=64!
+// MUST match kernel/boot.s offsets: regs[0..15]=0..63, pc=64, ptbr=68, priv=72!
 struct PCB {
     regs[16];
     pc;
-    pid;
-    state;          // 0=FREE, 1=RUNNABLE
-    ticks;          // Total hardware Timer IRQ ticks received
-    win_slot;       // -1 for desktop, 0..3 for windowed processes
-    task_kind;      // 0=desktop, 1=term, 2=procmon, 3=bounce, 4=wave
-    byte name[16];
+    ptbr;           // +68: 4KB Hardware Page Table physical addr (0 = Kernel direct)
+    priv;           // +72: 0=PRIV_KERN, 1=PRIV_USER
+    pid;            // +76
+    state;          // +80: 0=FREE, 1=RUNNABLE
+    ticks;          // +84: Total hardware Timer IRQ ticks received
+    win_slot;       // +88: -1 for desktop, 0..3 for windowed processes
+    task_kind;      // +92: 0=desktop, 1=term, 2=procmon, 5=external user app
+    arena_phys;     // +96: Physical 1MB arena base for PRIV_USER (0 for Kernel)
+    byte name[16];  // +100..115
 };
 
 struct Win {
@@ -71,7 +86,7 @@ struct Win {
     w;
     h;
     fb;         // Front buffer (read by Compositor PID 0)
-    back_fb;    // Back buffer  (drawn into by owning PID, atomically swapped via w_swap!)
+    back_fb;    // Back buffer  (written by owning PID or SYS_WIN_BLIT, flipped via w_swap)
     pid;
     accent;
     z;
@@ -81,30 +96,37 @@ struct Win {
 struct PCB procs[MAX_PROCS];
 struct Win wins[MAX_WINS];
 
-var cur_pid        = 0;
-var total_irqs     = 0;
-var top_z          = 1;
-var focused_win    = -1;
-var drag_win       = -1;
-var drag_ox        = 0;
-var drag_oy        = 0;
-var os_tick        = 0;
-var toast_timer    = 0;
+var cur_pid         = 0;
+var total_irqs      = 0;
+var total_faults    = 0;
+var last_fault_pid  = -1;
+var last_fault_addr = 0;
+var top_z           = 1;
+var focused_win     = -1;
+var drag_win        = -1;
+var drag_ox         = 0;
+var drag_oy         = 0;
+var os_tick         = 0;
+var toast_timer     = 0;
+var toast_is_err    = 0;
 
 byte toast_msg[48];
 byte pending_exec[40];
 byte pending_fs_app[40];
 byte tmp_app_name[40];
+byte u_fname[40];
+byte u_num_tmp[16];
+byte flt_hex[8];
 
 // Focused window keyboard ring buffer (written by PID 0, read by terminal task)
 byte term_kbuf[64];
 var  term_khead = 0;
 var  term_ktail = 0;
 
-// Windowed Terminal state (7 rows x 23 cols fits cleanly in 192x84 < 64KB!)
+// Windowed Terminal state (7 rows x 23 cols)
 const WTERM_ROWS = 7;
 const WTERM_COLS = 23;
-byte wterm_lines[240]; // 10 * 24
+byte wterm_lines[240];
 var  wterm_cols[10];
 var  wterm_n     = 0;
 byte wterm_in[28];
@@ -113,11 +135,12 @@ byte wterm_arg1[32];
 byte wterm_arg2[32];
 byte wterm_num[16];
 
-// ProcMon sparkline history
+// ProcMon sparkline history & Z-sort scratch
 var pm_hist[32];
 var pm_last_irqs = 0;
 var win_order[4];
 byte tab_lbl[6];
+byte pm_name[8];
 
 // --- Critical Section IRQ Helpers ---
 func irq_off() { w32(MMIO_IRQ_EN, 0); }
@@ -126,23 +149,175 @@ func irq_on()  { w32(MMIO_IRQ_EN, 1); }
 func set_toast(s) {
     strcpy(toast_msg, s);
     toast_timer = 150;
+    toast_is_err = 0;
+}
+
+func set_err_toast(s) {
+    strcpy(toast_msg, s);
+    toast_timer = 260;
+    toast_is_err = 1;
+}
+
+func fmt_hex6(val, dst) {
+    var i = 0;
+    var d = 0;
+    for (i = 0; i < 6; i++) {
+        d = (val >>> ((5 - i) << 2)) & 15;
+        if (d < 10) { w8(dst + i, '0' + d); }
+        else { w8(dst + i, 'A' + d - 10); }
+    }
+    w8(dst + 6, 0);
+}
+
+func str_append(dst, src, max_len) {
+    var n = strlen(dst);
+    var i = 0;
+    var c = r8(src);
+    while (c != 0 && n + i < max_len - 1) {
+        w8(dst + n + i, c);
+        i++;
+        c = r8(src + i);
+    }
+    w8(dst + n + i, 0);
 }
 
 // =============================================================================
-// Hardware Preemptive Round-Robin Scheduler (called from _irq_handler!)
+// Hardware MMU Page Table Builder & Safe Cross-Privilege User Memory Copy
+// =============================================================================
+func mmu_build_user_pt(pt_phys, arena_phys) {
+    var p = 0;
+    var flags = PTE_V | PTE_W | PTE_U; // 7
+    fast_memset32(pt_phys, 0, 1024);   // Unmap entire 4MB VA space (Kernel + MMIO blocked!)
+
+    // 1. Code + Data: VA 0x00080000..0x000BFFFF (64 pages = 256 KB) -> arena + 0x00000
+    for (p = 0; p < 64; p++) {
+        w32(pt_phys + ((0x80 + p) << 2), (arena_phys + (p << 12)) | flags);
+    }
+    // 2. Private User Heap: VA 0x001C0000..0x0023FFFF (128 pages = 512 KB) -> arena + 0x40000
+    for (p = 0; p < 128; p++) {
+        w32(pt_phys + ((0x1C0 + p) << 2), (arena_phys + 0x40000 + (p << 12)) | flags);
+    }
+    // 3. Private User Stack: VA 0x00300000..0x0033FFFF (64 pages = 256 KB) -> arena + 0xC0000
+    for (p = 0; p < 64; p++) {
+        w32(pt_phys + ((0x300 + p) << 2), (arena_phys + 0xC0000 + (p << 12)) | flags);
+    }
+}
+
+func mmu_xlat_cur(va) {
+    w32(MMIO_XLAT_VA, va);
+    return r32(MMIO_XLAT_VA);
+}
+
+func copy_from_user(dst_pa, src_va, len) {
+    var done = 0;
+    var va = 0;
+    var pa = 0;
+    var pgoff = 0;
+    var chunk = 0;
+
+    if (len <= 0) { return 0; }
+    if (r32(MMIO_PREV_PRIV) == PRIV_KERN) {
+        if (((dst_pa | src_va | len) & 3) == 0) {
+            fast_memcpy32(dst_pa, src_va, len >> 2);
+        } else {
+            memcpy8(dst_pa, src_va, len);
+        }
+        return len;
+    }
+
+    while (done < len) {
+        va = src_va + done;
+        pa = mmu_xlat_cur(va);
+        if (pa == -1) { return -1; }
+        pgoff = va & 4095;
+        chunk = 4096 - pgoff;
+        if (chunk > len - done) { chunk = len - done; }
+        if ((((dst_pa + done) | pa | chunk) & 3) == 0) {
+            fast_memcpy32(dst_pa + done, pa, chunk >> 2);
+        } else {
+            memcpy8(dst_pa + done, pa, chunk);
+        }
+        done += chunk;
+    }
+    return done;
+}
+
+func copy_to_user(dst_va, src_pa, len) {
+    var done = 0;
+    var va = 0;
+    var pa = 0;
+    var pgoff = 0;
+    var chunk = 0;
+
+    if (len <= 0) { return 0; }
+    if (r32(MMIO_PREV_PRIV) == PRIV_KERN) {
+        if (((dst_va | src_pa | len) & 3) == 0) {
+            fast_memcpy32(dst_va, src_pa, len >> 2);
+        } else {
+            memcpy8(dst_va, src_pa, len);
+        }
+        return len;
+    }
+
+    while (done < len) {
+        va = dst_va + done;
+        pa = mmu_xlat_cur(va);
+        if (pa == -1) { return -1; }
+        pgoff = va & 4095;
+        chunk = 4096 - pgoff;
+        if (chunk > len - done) { chunk = len - done; }
+        if (((pa | (src_pa + done) | chunk) & 3) == 0) {
+            fast_memcpy32(pa, src_pa + done, chunk >> 2);
+        } else {
+            memcpy8(pa, src_pa + done, chunk);
+        }
+        done += chunk;
+    }
+    return done;
+}
+
+func copy_str_from_user(dst_pa, src_va, max_len) {
+    var i = 0;
+    var pa = 0;
+    var c = 0;
+    if (r32(MMIO_PREV_PRIV) == PRIV_KERN) {
+        while (i < max_len - 1) {
+            c = r8(src_va + i);
+            w8(dst_pa + i, c);
+            if (c == 0) { return i; }
+            i++;
+        }
+        w8(dst_pa + max_len - 1, 0);
+        return i;
+    }
+    while (i < max_len - 1) {
+        pa = mmu_xlat_cur(src_va + i);
+        if (pa == -1) { w8(dst_pa + i, 0); return -1; }
+        c = r8(pa);
+        w8(dst_pa + i, c);
+        if (c == 0) { return i; }
+        i++;
+    }
+    w8(dst_pa + max_len - 1, 0);
+    return i;
+}
+
+// =============================================================================
+// Hardware Preemptive Round-Robin Scheduler, Fault Isolation & User Exit
 // =============================================================================
 func kernel_schedule() {
     var i = 0;
     var nxt = 0;
     total_irqs++;
-    procs[cur_pid].ticks++;
+    if (procs[cur_pid].state == 1) {
+        procs[cur_pid].ticks++;
+    }
 
-    // Round-robin scan for next runnable process
     for (i = 1; i <= MAX_PROCS; i++) {
         nxt = (cur_pid + i) % MAX_PROCS;
         if (procs[nxt].state == 1) {
             cur_pid = nxt;
-            w32(12, &procs[cur_pid]); // update _cur_pcb_ptr at 0x000C
+            w32(12, &procs[cur_pid]);
             return;
         }
     }
@@ -150,20 +325,83 @@ func kernel_schedule() {
     w32(12, &procs[0]);
 }
 
+func kill_pid_noirq(pid) {
+    var slot = 0;
+    if (pid <= 0 || pid >= MAX_PROCS) { return -1; }
+    if (procs[pid].state == 0) { return -1; }
+    slot = procs[pid].win_slot;
+    procs[pid].state = 0;
+    procs[pid].ptbr = 0;
+    procs[pid].priv = PRIV_KERN;
+    procs[pid].arena_phys = 0;
+    if (slot >= 0 && slot < MAX_WINS) {
+        wins[slot].active = 0;
+        if (focused_win == slot) { focused_win = -1; }
+        if (drag_win == slot) { drag_win = -1; }
+    }
+    return 0;
+}
+
+func kill_pid(pid) {
+    var rc = 0;
+    irq_off();
+    rc = kill_pid_noirq(pid);
+    irq_on();
+    return rc;
+}
+
+// Called from _fault_handler (IRQs OFF) when a User Process triggers a hardware
+// Page Fault or Privilege Violation! Kills ONLY the offending PID!
+func kernel_on_fault(fault_addr, cause, epc) {
+    var bad_pid = cur_pid;
+    byte msg[48];
+
+    total_faults++;
+    last_fault_pid = bad_pid;
+    last_fault_addr = fault_addr;
+
+    strcpy(msg, "FAULT PID ");
+    int_to_str(bad_pid, u_num_tmp);
+    str_append(msg, u_num_tmp, 48);
+    str_append(msg, " @0x", 48);
+    fmt_hex6(fault_addr, flt_hex);
+    str_append(msg, flt_hex, 48);
+    str_append(msg, " KILLED!", 48);
+    set_err_toast(msg);
+
+    dbg_puts("[ZeroOS 3.0] MMU ISOLATION: ");
+    dbg_puts(msg);
+    dbg_puts(" (EPC=0x");
+    fmt_hex6(epc, flt_hex);
+    dbg_puts(flt_hex);
+    dbg_puts(")\n");
+
+    kill_pid_noirq(bad_pid);
+    kernel_schedule();
+}
+
+// Called from _handle_sys_exit (IRQs OFF) when a User Process exits cleanly.
+func kernel_user_exit(code) {
+    kill_pid_noirq(cur_pid);
+    kernel_schedule();
+}
+
 // =============================================================================
-// Lock-Free Double-Buffered Per-Window Graphics (draws into win->back_fb,
-// atomically page-flips win->fb <-> win->back_fb via w_swap() for ZERO tearing!)
+// Lock-Free Double-Buffered Per-Window Graphics
 // =============================================================================
 func w_clear(struct Win* win, col) {
     fast_memset32(win->back_fb, col, win->w * win->h);
 }
 
-func w_swap(struct Win* win) {
-    var tmp = 0;
-    irq_off();
-    tmp = win->fb;
+func w_swap_noirq(struct Win* win) {
+    var tmp = win->fb;
     win->fb = win->back_fb;
     win->back_fb = tmp;
+}
+
+func w_swap(struct Win* win) {
+    irq_off();
+    w_swap_noirq(win);
     irq_on();
 }
 
@@ -186,21 +424,6 @@ func w_fill_rect(struct Win* win, x, y, rw, rh, col) {
     var r = 0;
     for (r = 0; r < rh; r++) {
         w_hline(win, x, y + r, rw, col);
-    }
-}
-
-func w_fill_circle(struct Win* win, cx, cy, r, col) {
-    var x = r;
-    var y = 0;
-    var err = 1 - r;
-    while (x >= y) {
-        w_hline(win, cx - x, cy + y, (x << 1) + 1, col);
-        w_hline(win, cx - x, cy - y, (x << 1) + 1, col);
-        w_hline(win, cx - y, cy + x, (y << 1) + 1, col);
-        w_hline(win, cx - y, cy - x, (y << 1) + 1, col);
-        y++;
-        if (err < 0) { err += (y << 1) + 1; }
-        else { x--; err += ((y - x) << 1) + 1; }
     }
 }
 
@@ -242,87 +465,156 @@ func w_num(struct Win* win, x, y, val, col) {
 
 func w_hex6(struct Win* win, x, y, val, col) {
     byte hb[8];
-    var i = 0;
-    var d = 0;
-    for (i = 0; i < 6; i++) {
-        d = (val >>> ((5 - i) << 2)) & 15;
-        if (d < 10) { w8(hb + i, '0' + d); }
-        else { w8(hb + i, 'A' + d - 10); }
-    }
-    w8(hb + 6, 0);
+    fmt_hex6(val, hb);
     w_text(win, x, y, hb, col);
 }
 
 // =============================================================================
-// Process Spawner & Killer (called inside PID 0 critical section!)
+// Kernel Thread Spawner & Isolated User-Space MMU Process Spawner!
 // =============================================================================
-func spawn_win_task(kind, x, y, w, h, accent, title, pname) {
+func find_free_pid_and_slot(out_pid, out_slot) {
+    var i = 0;
     var pid = -1;
     var slot = -1;
-    var i = 0;
-    var sp_top = 0;
-
-    irq_off();
-    // Find free PID (1..4) and free Window slot (0..3)
     for (i = 1; i < MAX_PROCS; i++) {
         if (procs[i].state == 0) { pid = i; break; }
     }
     for (i = 0; i < MAX_WINS; i++) {
         if (wins[i].active == 0) { slot = i; break; }
     }
-    if (pid < 0 || slot < 0) {
-        irq_on();
-        set_toast("MAX 4 CONCURRENT WINDOWS!");
-        return -1;
-    }
+    w32(out_pid, pid);
+    w32(out_slot, slot);
+    if (pid < 0 || slot < 0) { return 0; }
+    return 1;
+}
 
-    // Initialize Window (Front 64KB + Back 64KB inside 128KB window slot!)
-    wins[slot].active = 1;
-    wins[slot].x = x;
-    wins[slot].y = y;
-    wins[slot].w = w;
-    wins[slot].h = h;
+func adjust_overlap_xy(px, py, w, h) {
+    var i = 0;
+    var x = r32(px);
+    var y = r32(py);
+    var bumped = 1;
+    var tries = 0;
+    while (bumped != 0 && tries < 4) {
+        bumped = 0;
+        for (i = 0; i < MAX_WINS; i++) {
+            if (wins[i].active != 0 && abs(wins[i].x - x) < 10 && abs(wins[i].y - y) < 10) {
+                x += 16;
+                y += 14;
+                if (x + w + 2 > SCREEN_W) { x = 52; }
+                if (y + h + WIN_BAR_H + 2 > 184) { y = 18; }
+                bumped = 1;
+                break;
+            }
+        }
+        tries++;
+    }
+    w32(px, x);
+    w32(py, y);
+}
+
+func init_window_slot(slot, pid, x, y, w, h, accent, title) {
+    wins[slot].active  = 1;
+    wins[slot].x       = x;
+    wins[slot].y       = y;
+    wins[slot].w       = w;
+    wins[slot].h       = h;
     wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
     wins[slot].back_fb = WIN_FB_BASE + slot * WIN_FB_STRIDE + 0x10000;
-    wins[slot].pid = pid;
-    wins[slot].accent = accent;
+    wins[slot].pid     = pid;
+    wins[slot].accent  = accent;
     top_z++;
-    wins[slot].z = top_z;
+    wins[slot].z       = top_z;
     strcpy(wins[slot].title, title);
     focused_win = slot;
     fast_memset32(wins[slot].fb, 0x0A1020, w * h);
     fast_memset32(wins[slot].back_fb, 0x0A1020, w * h);
+}
 
-    // Initialize PCB
+func spawn_win_task(kind, x, y, w, h, accent, title, pname) {
+    var pid = -1;
+    var slot = -1;
+    var sp_top = 0;
+    var wx = x;
+    var wy = y;
+
+    irq_off();
+    if (!find_free_pid_and_slot(&pid, &slot)) {
+        irq_on();
+        set_toast("MAX 4 CONCURRENT WINDOWS!");
+        return -1;
+    }
+    adjust_overlap_xy(&wx, &wy, w, h);
+    init_window_slot(slot, pid, wx, wy, w, h, accent, title);
+
     memset8(&procs[pid], 0, sizeof(PCB));
     sp_top = PROC_STK_BASE + pid * PROC_STK_STRIDE - 16;
-    procs[pid].regs[14] = sp_top;               // SP
-    procs[pid].regs[13] = sp_top;               // FP
-    procs[pid].pc = get_task_entry(kind);       // Entry PC
-    procs[pid].pid = pid;
-    procs[pid].state = 1;                       // RUNNABLE!
-    procs[pid].ticks = 0;
-    procs[pid].win_slot = slot;
+    procs[pid].regs[14]  = sp_top;
+    procs[pid].regs[13]  = sp_top;
+    procs[pid].pc        = get_task_entry(kind);
+    procs[pid].ptbr      = 0;
+    procs[pid].priv      = PRIV_KERN;
+    procs[pid].pid       = pid;
+    procs[pid].state     = 1;
+    procs[pid].ticks     = 0;
+    procs[pid].win_slot  = slot;
     procs[pid].task_kind = kind;
+    procs[pid].arena_phys= 0;
     strcpy(procs[pid].name, pname);
     irq_on();
     return pid;
 }
 
-func kill_pid(pid) {
-    var slot = 0;
-    if (pid <= 0 || pid >= MAX_PROCS) { return -1; }
+// Loads an external .app binary from ZeroFS into its own 1MB Physical Arena
+// (0x00400000..0x007FFFFF), builds its 4KB Hardware Page Table mapping VA
+// 0x00080000 -> Arena, and schedules it in Hardware User Mode (PRIV_USER)!
+func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
+    var pid = -1;
+    var slot = -1;
+    var arena = 0;
+    var pt = 0;
+    var sz = 0;
+    var wx = x;
+    var wy = y;
+
     irq_off();
-    if (procs[pid].state == 0) { irq_on(); return -1; }
-    slot = procs[pid].win_slot;
-    procs[pid].state = 0;
-    if (slot >= 0 && slot < MAX_WINS) {
-        wins[slot].active = 0;
-        if (focused_win == slot) { focused_win = -1; }
-        if (drag_win == slot) { drag_win = -1; }
+    if (!find_free_pid_and_slot(&pid, &slot)) {
+        irq_on();
+        set_toast("MAX 4 CONCURRENT WINDOWS!");
+        return -1;
     }
+
+    arena = ARENA_BASE + slot * ARENA_STRIDE;
+    pt    = PT_BASE + slot * PT_STRIDE;
+
+    // Load .app directly into isolated physical arena!
+    sz = fs_read(filename, arena, USER_MAX_SZ);
+    if (sz <= 0) {
+        irq_on();
+        set_err_toast("USER APP NOT FOUND ON ZEROFS!");
+        return -1;
+    }
+
+    // Build 4KB hardware page table for this process!
+    mmu_build_user_pt(pt, arena);
+    adjust_overlap_xy(&wx, &wy, w, h);
+    init_window_slot(slot, pid, wx, wy, w, h, accent, title);
+
+    memset8(&procs[pid], 0, sizeof(PCB));
+    procs[pid].regs[14]   = 0x0033FFF0;       // Virtual User SP!
+    procs[pid].regs[13]   = 0x0033FFF0;       // Virtual User FP!
+    procs[pid].regs[15]   = 0;                // LR=0 -> app_crt0 invokes SYS_EXIT on return
+    procs[pid].pc         = USER_LOAD_ADDR;   // Virtual Entry 0x00080000!
+    procs[pid].ptbr       = pt;               // 4KB Page Table Physical Address
+    procs[pid].priv       = PRIV_USER;        // Hardware User Privilege Mode!
+    procs[pid].pid        = pid;
+    procs[pid].state      = 1;
+    procs[pid].ticks      = 0;
+    procs[pid].win_slot   = slot;
+    procs[pid].task_kind  = TASK_USER_APP;
+    procs[pid].arena_phys = arena;
+    strcpy(procs[pid].name, pname);
     irq_on();
-    return 0;
+    return pid;
 }
 
 // =============================================================================
@@ -379,40 +671,97 @@ func kernel_build_z(src_name, out_app) {
 }
 
 // =============================================================================
-// Kernel Hardware ECALL Syscall Dispatcher
+// Kernel Hardware ECALL Syscall Dispatcher (Safe for both PRIV_USER & PRIV_KERN)
+// Runs with IRQs OFF — MUST NOT call irq_on()!
 // =============================================================================
 func kernel_syscall(num, a1, a2, a3, a4) {
     var e = 0;
-    if (num == SYS_FS_READ)   { return fs_read(a1, a2, a3); }
-    if (num == SYS_FS_WRITE)  { return fs_write(a1, a2, a3, a4); }
-    if (num == SYS_FS_DELETE) { return fs_delete(a1); }
+    var slot = 0;
+    var nbytes = 0;
+    var sz = 0;
+    var val = 0;
+
+    // --- Windowed User-Space Graphics & Timing Syscalls (ZeroOS 3.0) ---
+    if (num == SYS_WIN_INFO) {
+        slot = procs[cur_pid].win_slot;
+        if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
+        if (a1 != 0) {
+            val = wins[slot].w;
+            if (copy_to_user(a1, &val, 4) < 0) { return -1; }
+        }
+        if (a2 != 0) {
+            val = wins[slot].h;
+            if (copy_to_user(a2, &val, 4) < 0) { return -1; }
+        }
+        return slot;
+    }
+    if (num == SYS_WIN_BLIT) {
+        slot = procs[cur_pid].win_slot;
+        if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
+        nbytes = (wins[slot].w * wins[slot].h) << 2;
+        if (nbytes > 65536) { nbytes = 65536; }
+        if (copy_from_user(wins[slot].back_fb, a1, nbytes) < 0) { return -1; }
+        w_swap_noirq(&wins[slot]);
+        return 0;
+    }
+    if (num == SYS_TIME_MS) { return sys_time_ms(); }
+    if (num == SYS_RAND)    { return sys_rand(); }
+    if (num == SYS_PT_READ) {
+        if (a1 < 0 || a1 >= MAX_PROCS) { return 0; }
+        if (procs[a1].ptbr == 0 || a2 < 0 || a2 >= 1024) { return 0; }
+        return r32(procs[a1].ptbr + (a2 << 2));
+    }
+
+    // --- ZeroFS & Process Introspection Syscalls ---
+    if (num == SYS_FS_READ) {
+        if (r32(MMIO_PREV_PRIV) == PRIV_KERN) { return fs_read(a1, a2, a3); }
+        if (copy_str_from_user(u_fname, a1, 36) < 0) { return -1; }
+        if (a3 > PIPE_CAP) { a3 = PIPE_CAP; }
+        sz = fs_read(u_fname, PIPE_A_ADDR, a3);
+        if (sz > 0 && copy_to_user(a2, PIPE_A_ADDR, sz) < 0) { return -1; }
+        return sz;
+    }
+    if (num == SYS_FS_WRITE) {
+        if (r32(MMIO_PREV_PRIV) == PRIV_KERN) { return fs_write(a1, a2, a3, a4); }
+        if (copy_str_from_user(u_fname, a1, 36) < 0) { return -1; }
+        if (a3 > PIPE_CAP) { return -1; }
+        if (copy_from_user(PIPE_A_ADDR, a2, a3) < 0) { return -1; }
+        return fs_write(u_fname, PIPE_A_ADDR, a3, a4);
+    }
+    if (num == SYS_FS_DELETE) {
+        if (copy_str_from_user(u_fname, a1, 36) < 0) { return -1; }
+        return fs_delete(u_fname);
+    }
     if (num == SYS_FS_ENTRY) {
         if (a1 < 0 || a1 >= FS_MAX_FILES) { return 0; }
         e = fs_entry_ptr(a1);
         if (r32(e + 32) == 0) { return 0; }
-        memcpy8(a2, e, FS_ENTRY_SZ);
+        if (copy_to_user(a2, e, FS_ENTRY_SZ) < 0) { return -1; }
         return 1;
     }
     if (num == SYS_FS_INFO) {
-        if (a1 != 0) { w32(a1, fs_used_sectors()); }
-        if (a2 != 0) { w32(a2, fs_file_count()); }
+        if (a1 != 0) { val = fs_used_sectors(); copy_to_user(a1, &val, 4); }
+        if (a2 != 0) { val = fs_file_count();   copy_to_user(a2, &val, 4); }
         return FS_TOTAL_SEC;
     }
     if (num == SYS_FS_BITMAP) {
-        memcpy8(a1, FS_BM_BUF, 512);
+        if (copy_to_user(a1, FS_BM_BUF, 512) < 0) { return -1; }
         return 512;
     }
     if (num == SYS_BUILD)     { return kernel_build_z(a1, a2); }
     if (num == SYS_EXEC_NEXT) { strcpy(pending_exec, a1); return 0; }
     if (num == SYS_PROC_INFO) {
         if (a1 < 0 || a1 >= MAX_PROCS) { return 0; }
-        memcpy8(a2, &procs[a1], sizeof(PCB));
+        if (copy_to_user(a2, &procs[a1], sizeof(PCB)) < 0) { return -1; }
         return procs[a1].state;
     }
     if (num == SYS_PEEK_MEM) {
-        if (a1 < 0 || a1 + a3 > 0x00380000) { return -1; }
-        memcpy8(a2, a1, a3);
-        return a3;
+        if (a1 < 0 || a3 <= 0) { return -1; }
+        if (a1 + a3 <= 0x00380000 || (a1 >= 0x00400000 && a1 + a3 <= 0x00800000)) {
+            if (copy_to_user(a2, a1, a3) < 0) { return -1; }
+            return a3;
+        }
+        return -1;
     }
     return -1;
 }
@@ -429,7 +778,7 @@ func launch_fullscreen_app(name) {
         w8(pending_exec, 0);
         sz = fs_read(tmp_app_name, USER_LOAD_ADDR, USER_MAX_SZ);
         if (sz <= 0) {
-            set_toast("APP NOT FOUND ON ZEROFS");
+            set_err_toast("APP NOT FOUND ON ZEROFS");
             irq_on();
             return -1;
         }
@@ -448,13 +797,13 @@ func launch_fullscreen_app(name) {
 }
 
 // =============================================================================
-// CONCURRENT WINDOWED TASK 1: Live Process & CPU Monitor (PROCMON)
-// Runs preemptively in its own PCB & stack!
+// KERNEL WINDOWED TASK 1: Live Process, MMU & Fault Monitor (PROCMON)
 // =============================================================================
 func task_procmon() {
     struct PCB* me = r32(12);
     struct Win* win = &wins[me->win_slot];
     var i = 0;
+    var k = 0;
     var y = 0;
     var delta = 0;
     var bar = 0;
@@ -462,30 +811,45 @@ func task_procmon() {
 
     while (1) {
         w_clear(win, 0x091022);
-        // Rolling IRQ sparkline
         delta = total_irqs - pm_last_irqs;
         pm_last_irqs = total_irqs;
         for (i = 0; i < 31; i++) { pm_hist[i] = pm_hist[i + 1]; }
-        pm_hist[31] = clamp(delta * 2, 2, 22);
+        pm_hist[31] = clamp(delta * 2, 2, 20);
 
-        w_text(win, 4, 3, "IRQ ACTIVITY:", COL_YELLOW);
-        w_num(win, 112, 3, total_irqs, COL_CYAN);
-        w_fill_rect(win, 4, 13, 158, 24, 0x050914);
+        w_text(win, 3, 2, "IRQ:", COL_YELLOW);
+        w_num(win, 36, 2, total_irqs, COL_CYAN);
+        w_text(win, 102, 2, "FLT:", COL_GRAY);
+        if (total_faults > 0) { w_num(win, 136, 2, total_faults, COL_RED); }
+        else { w_num(win, 136, 2, 0, COL_GREEN); }
+
+        w_fill_rect(win, 3, 12, 160, 22, 0x050914);
         for (i = 0; i < 32; i++) {
             bar = pm_hist[i];
-            w_fill_rect(win, 6 + i * 5, 36 - bar, 3, bar, COL_GREEN);
+            w_fill_rect(win, 5 + i * 5, 33 - bar, 3, bar, COL_GREEN);
         }
 
-        // Live PCB table
-        w_text(win, 4, 39, "ID NAME    TK  PC", COL_GRAY);
-        w_hline(win, 4, 48, 158, 0x243864);
-        y = 50;
+        // Live PCB + Privilege + Page Table Base table
+        w_text(win, 3, 37, "ID NAME   M TK  PTBR", COL_GRAY);
+        w_hline(win, 3, 46, 160, 0x243864);
+        y = 48;
         for (i = 0; i < MAX_PROCS; i++) {
             if (procs[i].state != 0) {
-                w_num(win, 4, y, i, COL_YELLOW);
-                w_text(win, 18, y, procs[i].name, COL_WHITE);
-                w_num(win, 82, y, procs[i].ticks, COL_GREEN);
-                w_hex6(win, 114, y, procs[i].pc, COL_CYAN);
+                w_num(win, 3, y, i, COL_YELLOW);
+                for (k = 0; k < 6; k++) {
+                    w8(pm_name + k, r8(procs[i].name + k));
+                    if (r8(procs[i].name + k) == 0) { break; }
+                }
+                w8(pm_name + 6, 0);
+                w_text(win, 15, y, pm_name, COL_WHITE);
+                if (procs[i].priv == PRIV_USER) {
+                    w_text(win, 67, y, "U", COL_YELLOW);
+                    w_num(win, 79, y, procs[i].ticks, COL_GREEN);
+                    w_hex6(win, 114, y, procs[i].ptbr, COL_ORANGE);
+                } else {
+                    w_text(win, 67, y, "K", COL_CYAN);
+                    w_num(win, 79, y, procs[i].ticks, COL_GREEN);
+                    w_text(win, 114, y, "DIRECT", 0x5078A8);
+                }
                 y += 9;
             }
         }
@@ -495,83 +859,7 @@ func task_procmon() {
 }
 
 // =============================================================================
-// CONCURRENT WINDOWED TASK 2: Live Neon Bounce Animation (BOUNCE)
-// =============================================================================
-func task_bounce() {
-    struct PCB* me = r32(12);
-    struct Win* win = &wins[me->win_slot];
-    var bx0 = 24; var by0 = 22; var vx0 = 2; var vy0 = 1;
-    var bx1 = 68; var by1 = 44; var vx1 = -1; var vy1 = 2;
-    var bx2 = 96; var by2 = 28; var vx2 = -2; var vy2 = -1;
-    var bx3 = 44; var by3 = 66; var vx3 = 2; var vy3 = -2;
-    var frame = 0;
-    var spin = 0;
-
-    while (1) {
-        frame++;
-        bx0 += vx0; by0 += vy0;
-        if (bx0 < 10 || bx0 > win->w - 11) { vx0 = -vx0; }
-        if (by0 < 10 || by0 > win->h - 11) { vy0 = -vy0; }
-
-        bx1 += vx1; by1 += vy1;
-        if (bx1 < 10 || bx1 > win->w - 11) { vx1 = -vx1; }
-        if (by1 < 10 || by1 > win->h - 11) { vy1 = -vy1; }
-
-        bx2 += vx2; by2 += vy2;
-        if (bx2 < 10 || bx2 > win->w - 11) { vx2 = -vx2; }
-        if (by2 < 10 || by2 > win->h - 11) { vy2 = -vy2; }
-
-        bx3 += vx3; by3 += vy3;
-        if (bx3 < 10 || bx3 > win->w - 11) { vx3 = -vx3; }
-        if (by3 < 10 || by3 > win->h - 11) { vy3 = -vy3; }
-
-        w_clear(win, 0x070B1A);
-        w_fill_circle(win, bx0, by0, 8, COL_CYAN);
-        w_fill_circle(win, bx0 - 2, by0 - 2, 2, COL_WHITE);
-        w_fill_circle(win, bx1, by1, 8, COL_RED);
-        w_fill_circle(win, bx1 - 2, by1 - 2, 2, COL_WHITE);
-        w_fill_circle(win, bx2, by2, 8, COL_GREEN);
-        w_fill_circle(win, bx2 - 2, by2 - 2, 2, COL_WHITE);
-        w_fill_circle(win, bx3, by3, 8, COL_YELLOW);
-        w_fill_circle(win, bx3 - 2, by3 - 2, 2, COL_WHITE);
-        w_text(win, 4, win->h - 10, "FRM:", COL_GRAY);
-        w_num(win, 38, win->h - 10, frame, COL_CYAN);
-        w_swap(win);
-
-        for (spin = 0; spin < 1800; spin++) {}
-    }
-}
-
-// =============================================================================
-// CONCURRENT WINDOWED TASK 3: Live Dual-Channel Wave Lab (WAVELAB)
-// =============================================================================
-func task_wave() {
-    struct PCB* me = r32(12);
-    struct Win* win = &wins[me->win_slot];
-    var ph = 0;
-    var x = 0;
-    var y1 = 0;
-    var y2 = 0;
-    var spin = 0;
-
-    while (1) {
-        ph++;
-        w_clear(win, 0x060D1A);
-        w_hline(win, 0, win->h >> 1, win->w, 0x162844);
-        for (x = 0; x < win->w; x++) {
-            y1 = (win->h >> 1) + ((sin256((x >> 1) + ph) * 28) >> 8);
-            y2 = (win->h >> 1) + ((cos256(x + (ph << 1)) * 18) >> 8);
-            w_fill_rect(win, x, y1, 2, 2, COL_CYAN);
-            w_fill_rect(win, x, y2, 2, 2, COL_MAGENTA);
-        }
-        w_text(win, 4, 3, "CH1:SIN CH2:COS", COL_YELLOW);
-        w_swap(win);
-        for (spin = 0; spin < 2200; spin++) {}
-    }
-}
-
-// =============================================================================
-// CONCURRENT WINDOWED TASK 4: Interactive Multitasking Terminal (SHELL)
+// KERNEL WINDOWED TASK 2: Interactive Multitasking & MMU Shell (SHELL)
 // =============================================================================
 func wterm_print(msg, col) {
     var i = 0;
@@ -596,15 +884,7 @@ func wterm_print(msg, col) {
 }
 
 func wt_append(dst, src) {
-    var n = strlen(dst);
-    var i = 0;
-    var c = r8(src);
-    while (c != 0 && n + i < 23) {
-        w8(dst + n + i, c);
-        i++;
-        c = r8(src + i);
-    }
-    w8(dst + n + i, 0);
+    str_append(dst, src, 24);
 }
 
 func wt_tok(src, dst, max_n) {
@@ -624,6 +904,7 @@ func wt_tok(src, dst, max_n) {
 func wterm_exec(line) {
     byte cmd[20];
     byte out[28];
+    byte hx[8];
     var p = 0;
     var i = 0;
     var e = 0;
@@ -641,16 +922,21 @@ func wterm_exec(line) {
     }
     if (str_eq(cmd, "clear")) { wterm_n = 0; return; }
     if (str_eq(cmd, "ps")) {
-        wterm_print("PID NAME      TICKS", COL_YELLOW);
+        wterm_print("ID NAME    M PTBR", COL_YELLOW);
         for (i = 0; i < MAX_PROCS; i++) {
             if (procs[i].state != 0) {
                 int_to_str(i, out);
                 wt_append(out, " ");
                 wt_append(out, procs[i].name);
-                wt_append(out, " ");
-                int_to_str(procs[i].ticks, wterm_num);
-                wt_append(out, wterm_num);
-                wterm_print(out, COL_GREEN);
+                if (procs[i].priv == PRIV_USER) {
+                    wt_append(out, " U ");
+                    fmt_hex6(procs[i].ptbr, hx);
+                    wt_append(out, hx);
+                    wterm_print(out, COL_YELLOW);
+                } else {
+                    wt_append(out, " K DIR");
+                    wterm_print(out, COL_CYAN);
+                }
             }
         }
         return;
@@ -686,17 +972,27 @@ func wterm_exec(line) {
     }
     if (str_eq(cmd, "spawn")) {
         p = wt_tok(p, wterm_arg1, 24);
-        if (str_eq(wterm_arg1, "wave")) {
-            spawn_win_task(TASK_WAVE, 140, 72, 132, 84, COL_MAGENTA, "WAVE LAB", "wavelab");
-            wterm_print("SPAWNED WAVELAB", COL_GREEN);
-        } else if (str_eq(wterm_arg1, "bounce")) {
-            spawn_win_task(TASK_BOUNCE, 176, 22, 132, 92, COL_ORANGE, "NEON BOUNCE", "bounce");
-            wterm_print("SPAWNED BOUNCE", COL_GREEN);
+        if (str_eq(wterm_arg1, "bounce") || str_eq(wterm_arg1, "wbounce")) {
+            rc = spawn_user_app("wbounce.app", 176, 22, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
+            if (rc > 0) { wterm_print("SPAWNED USR WBOUNCE", COL_YELLOW); }
+        } else if (str_eq(wterm_arg1, "wave") || str_eq(wterm_arg1, "wwave")) {
+            rc = spawn_user_app("wwave.app", 140, 72, 132, 84, COL_MAGENTA, "WAVE [USR]", "wwave");
+            if (rc > 0) { wterm_print("SPAWNED USR WWAVE", COL_YELLOW); }
+        } else if (str_eq(wterm_arg1, "plasma") || str_eq(wterm_arg1, "wplasma")) {
+            rc = spawn_user_app("wplasma.app", 110, 42, 128, 84, COL_CYAN, "PLASMA [USR]", "wplasma");
+            if (rc > 0) { wterm_print("SPAWNED USR WPLASMA", COL_YELLOW); }
+        } else if (str_eq(wterm_arg1, "fault") || str_eq(wterm_arg1, "wfault")) {
+            rc = spawn_user_app("wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
+            if (rc > 0) { wterm_print("SPAWNED USR WFAULT!", COL_RED); }
         } else if (str_eq(wterm_arg1, "procmon")) {
-            spawn_win_task(TASK_PROCMON, 52, 20, 166, 108, COL_YELLOW, "PROC MONITOR", "procmon");
-            wterm_print("SPAWNED PROCMON", COL_GREEN);
+            rc = spawn_win_task(TASK_PROCMON, 52, 20, 166, 98, COL_YELLOW, "PROCMON [KRN]", "procmon");
+            if (rc > 0) { wterm_print("SPAWNED KRN PROCMON", COL_CYAN); }
+        } else if (r8(wterm_arg1) != 0) {
+            rc = spawn_user_app(wterm_arg1, 132, 48, 132, 84, COL_CYAN, wterm_arg1, wterm_arg1);
+            if (rc > 0) { wterm_print("SPAWNED USER APP!", COL_YELLOW); }
+            else { wterm_print("NOT FOUND ON ZEROFS", COL_RED); }
         } else {
-            wterm_print("USE:WAVE/BOUNCE/PROCMON", COL_ORANGE);
+            wterm_print("BOUNCE/WAVE/PLASMA/FAULT", COL_ORANGE);
         }
         return;
     }
@@ -749,12 +1045,11 @@ func task_term() {
     wterm_n = 0;
     wterm_in_n = 0;
     w8(wterm_in, 0);
-    wterm_print("ZEROOS 2.0 SHELL", COL_CYAN);
-    wterm_print("TRY: PS, SPAWN WAVE", COL_GRAY);
+    wterm_print("ZEROOS 3.0 MMU SHELL", COL_CYAN);
+    wterm_print("TRY: PS, SPAWN FAULT", COL_GRAY);
 
     while (1) {
         blink++;
-        // Drain characters routed to terminal ring buffer
         while (term_khead != term_ktail) {
             ch = r8(term_kbuf + term_khead);
             term_khead = (term_khead + 1) & 63;
@@ -809,17 +1104,14 @@ func blit_window(struct Win* win, is_focused) {
         bd_col  = win->accent;
     }
 
-    // Drop shadow + window frame + titlebar
     gfx_fill_rect(wx + 2, wy + 2, ww + 2, wh + WIN_BAR_H + 2, 0x04060E);
     gfx_fill_rect(wx, wy, ww + 2, WIN_BAR_H, bar_col);
     gfx_fill_rect(wx + 2, wy + 2, 3, 7, win->accent);
     gfx_text(wx + 8, wy + 2, win->title, COL_WHITE, 1);
 
-    // [X] Close button
     gfx_fill_rect(wx + ww - 10, wy + 1, 11, 9, 0x601828);
     gfx_text(wx + ww - 8, wy + 2, "X", COL_WHITE, 1);
 
-    // Blit offscreen window pixel buffer fast row-by-row (clipped to screen!)
     for (row = 0; row < wh; row++) {
         sy = wy + WIN_BAR_H + row;
         if (sy < 14 || sy >= 186) { continue; }
@@ -848,7 +1140,6 @@ func handle_window_mouse() {
     var ww = 0;
     var wh = 0;
 
-    // Active drag
     if (drag_win >= 0) {
         if ((ui_mbtn & 1) != 0) {
             wins[drag_win].x = clamp(ui_mx - drag_ox, 47, SCREEN_W - 24);
@@ -861,7 +1152,6 @@ func handle_window_mouse() {
 
     if (!ui_mclick) { return 0; }
 
-    // Find topmost window under mouse click
     for (i = 0; i < MAX_WINS; i++) {
         if (wins[i].active == 0) { continue; }
         wx = wins[i].x; wy = wins[i].y; ww = wins[i].w; wh = wins[i].h;
@@ -872,19 +1162,16 @@ func handle_window_mouse() {
 
     if (hit < 0) { return 0; }
 
-    // Bring to front & focus!
     top_z++;
     wins[hit].z = top_z;
     focused_win = hit;
 
-    // Check [X] Close button hit
     wx = wins[hit].x; wy = wins[hit].y; ww = wins[hit].w;
     if (ui_mx >= wx + ww - 10 && ui_mx < wx + ww + 1 && ui_my >= wy && ui_my < wy + WIN_BAR_H) {
         kill_pid(wins[hit].pid);
         return 1;
     }
 
-    // Check Titlebar drag start
     if (ui_my >= wy && ui_my < wy + WIN_BAR_H) {
         drag_win = hit;
         drag_ox = ui_mx - wx;
@@ -902,12 +1189,11 @@ func draw_desktop_and_composite() {
     var tx = 96;
     var k = 0;
 
-    // Workspace Wallpaper (x=46..319, y=14..185)
     gfx_vgrad(46, 14, SCREEN_W - 46, 172, 8, 14, 30, 14, 10, 34);
     for (i = 64; i < SCREEN_W; i += 32) { gfx_vline(i, 14, 172, 0x111A36); }
     for (i = 34; i < 186; i += 32) { gfx_hline(46, i, SCREEN_W - 46, 0x111A36); }
 
-    // Left App & Window Dock (x=0..45, y=14..185)
+    // Left App & MMU Process Dock (x=0..45, y=14..185)
     gfx_fill_rect(0, 14, 46, 172, 0x0B1224);
     gfx_vline(45, 14, 172, 0x244278);
     if (ui_button(3, 17,  40, 15, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("vanguard.app"); return; }
@@ -917,21 +1203,21 @@ func draw_desktop_and_composite() {
     if (ui_button(3, 85,  40, 15, "DISK", 0x18263C, COL_WHITE))   { launch_fullscreen_app("sysmon.app"); return; }
 
     gfx_hline(3, 104, 40, 0x284070);
-    gfx_text(7, 107, "WINS", 0x6078A8, 1);
+    gfx_text(7, 107, "MMU", COL_YELLOW, 1);
     if (ui_button(3, 117, 40, 15, "+SHL", 0x103224, COL_GREEN)) {
-        spawn_win_task(TASK_TERM, 52, 80, 192, 84, COL_GREEN, "SHELL", "terminal");
+        spawn_win_task(TASK_TERM, 52, 82, 192, 84, COL_GREEN, "SHELL [KRN]", "terminal");
     }
-    if (ui_button(3, 134, 40, 15, "+MON", 0x2E2810, COL_YELLOW)) {
-        spawn_win_task(TASK_PROCMON, 52, 20, 166, 96, COL_YELLOW, "PROCMON", "procmon");
+    if (ui_button(3, 134, 40, 15, "+BNC", 0x361C12, COL_ORANGE)) {
+        spawn_user_app("wbounce.app", 178, 22, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
     }
-    if (ui_button(3, 151, 40, 15, "+BNC", 0x361C12, COL_ORANGE)) {
-        spawn_win_task(TASK_BOUNCE, 178, 22, 132, 92, COL_ORANGE, "BOUNCE", "bounce");
+    if (ui_button(3, 151, 40, 15, "+WAV", 0x2C143C, COL_MAGENTA)) {
+        spawn_user_app("wwave.app", 146, 76, 132, 84, COL_MAGENTA, "WAVE [USR]", "wwave");
     }
-    if (ui_button(3, 168, 40, 15, "+WAV", 0x2C143C, COL_MAGENTA)) {
-        spawn_win_task(TASK_WAVE, 146, 76, 132, 84, COL_MAGENTA, "WAVELAB", "wavelab");
+    if (ui_button(3, 168, 40, 15, "+FLT", 0x481018, COL_RED)) {
+        spawn_user_app("wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
     }
 
-    // Sort active windows by Z-order ascending (back-to-front painter's algorithm!)
+    // Painter's algorithm Z-order window compositing
     for (i = 0; i < MAX_WINS; i++) {
         if (wins[i].active != 0) { win_order[cnt] = i; cnt++; }
     }
@@ -949,10 +1235,9 @@ func draw_desktop_and_composite() {
     // Top Taskbar (y=0..13)
     gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0A1024);
     gfx_hline(0, 13, SCREEN_W, 0x2870D0);
-    gfx_fill_rect(3, 3, 4, 8, COL_CYAN);
-    gfx_text(10, 3, "ZEROOS 2.0", COL_WHITE, 1);
+    gfx_fill_rect(3, 3, 4, 8, COL_YELLOW);
+    gfx_text(10, 3, "ZEROOS 3.0", COL_WHITE, 1);
 
-    // Live Taskbar Window Tabs (4-char compact labels, click to bring to front!)
     tx = 96;
     for (i = 0; i < MAX_WINS; i++) {
         if (wins[i].active != 0 && tx < 236) {
@@ -965,23 +1250,31 @@ func draw_desktop_and_composite() {
         }
     }
 
-    // Live Hardware Timer IRQ Counter on right of Taskbar
     gfx_text(244, 3, "IRQ:", COL_GRAY, 1);
     gfx_num(276, 3, total_irqs, COL_GREEN, 1);
 
     // Bottom Status Strip (y=186..199)
-    gfx_fill_rect(0, 186, SCREEN_W, 14, 0x0A1024);
-    gfx_hline(0, 186, SCREEN_W, 0x203868);
-    if (toast_timer > 0) {
+    if (toast_timer > 0 && toast_is_err != 0) {
+        gfx_fill_rect(0, 186, SCREEN_W, 14, 0x4C1018);
+        gfx_hline(0, 186, SCREEN_W, COL_RED);
         toast_timer--;
         gfx_text(6, 189, toast_msg, COL_YELLOW, 1);
     } else {
-        gfx_text(6, 189, "PREEMPTIVE IRQ MULTITASKING | DRAG TITLEBARS", 0x6C88B4, 1);
+        gfx_fill_rect(0, 186, SCREEN_W, 14, 0x0A1024);
+        gfx_hline(0, 186, SCREEN_W, 0x203868);
+        if (toast_timer > 0) {
+            toast_timer--;
+            gfx_text(6, 189, toast_msg, COL_YELLOW, 1);
+        } else {
+            gfx_text(6, 189, "MMU 4KB PAGING | USR/KRN | FLT:", 0x6C88B4, 1);
+            if (total_faults > 0) { gfx_num(256, 189, total_faults, COL_RED, 1); }
+            else { gfx_num(256, 189, 0, COL_GREEN, 1); }
+        }
     }
 }
 
 // =============================================================================
-// ZeroOS 2.0 Kernel Main (PID 0: Desktop & Window Compositor)
+// ZeroOS 3.0 Microkernel Main (PID 0: Desktop & Window Compositor)
 // =============================================================================
 func main() {
     var ch = 0;
@@ -991,21 +1284,26 @@ func main() {
         fs_format();
         set_toast("ZEROFS FORMATTED (2048 KB)");
     } else {
-        set_toast("ZEROOS 2.0 PREEMPTIVE KERNEL READY");
+        set_toast("ZEROOS 3.0 MMU MICROKERNEL READY");
     }
 
-    // Initialize PID 0 (Desktop/Compositor PCB)
+    // Initialize PID 0 (Desktop/Compositor PCB, Kernel Mode)
     memset8(&procs[0], 0, sizeof(PCB));
-    procs[0].pid = 0;
-    procs[0].state = 1;
+    procs[0].pid      = 0;
+    procs[0].state    = 1;
+    procs[0].priv     = PRIV_KERN;
+    procs[0].ptbr     = 0;
     procs[0].win_slot = -1;
     strcpy(procs[0].name, "desktop");
     cur_pid = 0;
-    w32(12, &procs[0]); // set _cur_pcb_ptr = &procs[0]
+    w32(12, &procs[0]);
 
-    // Spawn 2 initial live showcase windows (PROCMON + BOUNCE, both < 64KB per buffer!)
-    spawn_win_task(TASK_PROCMON, 52, 20, 166, 96, COL_YELLOW, "PROCMON", "procmon");
-    spawn_win_task(TASK_BOUNCE, 180, 74, 132, 92, COL_ORANGE, "BOUNCE",  "bounce");
+    // Enable Hardware 4KB Paging MMU! (Kernel Mode bypasses, User Mode translates via PTBR!)
+    w32(MMIO_MMU_EN, 1);
+
+    // Boot Showcase: Kernel PROCMON + External MMU-Isolated User-Space WBOUNCE.APP!
+    spawn_win_task(TASK_PROCMON, 52, 20, 166, 98, COL_YELLOW, "PROCMON [KRN]", "procmon");
+    spawn_user_app("wbounce.app", 180, 74, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
 
     // Engage Hardware Preemptive Timer Interrupts!
     w32(MMIO_IRQ_PERIOD, IRQ_SLICE_CYC);
@@ -1015,7 +1313,6 @@ func main() {
         os_tick++;
         ui_poll_mouse();
 
-        // Check if Terminal queued a fullscreen app launch
         if (r8(pending_fs_app) != 0) {
             strcpy(tmp_app_name, pending_fs_app);
             w8(pending_fs_app, 0);
@@ -1023,7 +1320,6 @@ func main() {
             continue;
         }
 
-        // Route keyboard characters to focused Terminal window (or desktop hotkeys)
         ch = sys_char_in();
         while (ch != 0) {
             if (focused_win >= 0 && wins[focused_win].active != 0 &&

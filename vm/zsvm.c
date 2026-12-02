@@ -20,7 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define RAM_SIZE          (4 * 1024 * 1024)
+#define RAM_SIZE          (8 * 1024 * 1024)
+#define USER_VA_LIMIT     (4 * 1024 * 1024)
 #define VRAM_BASE         0x00380000u
 #define VRAM_W            320
 #define VRAM_H            200
@@ -28,6 +29,13 @@
 #define MMIO_BASE         0x003F0000u
 #define MMIO_END          0x00400000u
 #define INITIAL_SP        0x0037FFF0u
+
+/* Hardware MMU Page Table Entry (PTE) flags (4 KB pages) */
+#define PTE_V             1u  /* Present / Valid */
+#define PTE_W             2u  /* Writable */
+#define PTE_U             4u  /* User-Mode accessible */
+#define PRIV_KERN         0u
+#define PRIV_USER         1u
 
 /* MMIO Registers */
 #define MMIO_KEY_STATE    0x003F0000u
@@ -65,6 +73,15 @@
 #define MMIO_IRQ_CAUSE    0x003F008Cu
 #define MMIO_CYCLES_LO    0x003F0090u
 #define MMIO_PREV_IRQ_EN  0x003F0094u
+/* Hardware MMU & Privilege Registers (v4.0) */
+#define MMIO_PTBR         0x003F0098u /* Physical address of 4KB Page Table (1024 PTEs) */
+#define MMIO_MMU_EN       0x003F009Cu /* 0=MMU off, 1=MMU active in User Mode */
+#define MMIO_NEXT_PRIV    0x003F00A0u /* Privilege loaded on next ERET (0=Kern, 1=User) */
+#define MMIO_FAULT_VEC    0x003F00A4u /* Page Fault / Protection Fault handler PC */
+#define MMIO_FAULT_ADDR   0x003F00A8u /* Faulting virtual address */
+#define MMIO_CUR_PRIV     0x003F00ACu /* Current privilege (0=Kern, 1=User) */
+#define MMIO_PREV_PRIV    0x003F00B0u /* Saved privilege prior to last trap/IRQ/fault */
+#define MMIO_XLAT_VA      0x003F00B4u /* W: VA to translate via PTBR, R: PA (or 0xFFFFFFFF) */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -159,6 +176,16 @@ typedef struct {
     uint32_t irq_period;
     uint32_t irq_counter;
     uint32_t irq_cause;
+    /* Hardware MMU & Privilege State (v4.0) */
+    uint32_t ptbr;
+    uint32_t mmu_en;
+    uint32_t priv_mode;
+    uint32_t prev_priv;
+    uint32_t next_priv;
+    uint32_t fault_vec;
+    uint32_t fault_addr;
+    uint32_t xlat_res;
+    int      trapped_inst;
     int      halted;
     int      exit_code;
     uint64_t cycles;
@@ -692,6 +719,14 @@ static uint32_t mmio_read(VM *vm, uint32_t addr) {
         case MMIO_IRQ_CAUSE:    return vm->irq_cause;
         case MMIO_CYCLES_LO:    return (uint32_t)(vm->cycles & 0xFFFFFFFFu);
         case MMIO_PREV_IRQ_EN:  return vm->prev_irq_en;
+        case MMIO_PTBR:         return vm->ptbr;
+        case MMIO_MMU_EN:       return vm->mmu_en;
+        case MMIO_NEXT_PRIV:    return vm->next_priv;
+        case MMIO_FAULT_VEC:    return vm->fault_vec;
+        case MMIO_FAULT_ADDR:   return vm->fault_addr;
+        case MMIO_CUR_PRIV:     return vm->priv_mode;
+        case MMIO_PREV_PRIV:    return vm->prev_priv;
+        case MMIO_XLAT_VA:      return vm->xlat_res;
         case MMIO_PIPE_MODE:    return vm->pipe_mode;
         case MMIO_PIPE_IN_ADDR: return vm->pipe_in_addr;
         case MMIO_PIPE_IN_LEN:  return vm->pipe_in_len;
@@ -737,7 +772,9 @@ static void mmio_write(VM *vm, uint32_t addr, uint32_t val) {
         case MMIO_DISK_SEC:  vm->disk_sec = val; break;
         case MMIO_DISK_ADDR: vm->disk_addr = val; break;
         case MMIO_DISK_CMD:
-            if (vm->disk_sec < DISK_SECTORS && vm->disk_addr + SECTOR_SIZE <= VRAM_BASE) {
+            if (vm->disk_sec < DISK_SECTORS &&
+                (vm->disk_addr + SECTOR_SIZE <= VRAM_BASE ||
+                 (vm->disk_addr >= MMIO_END && vm->disk_addr + SECTOR_SIZE <= RAM_SIZE))) {
                 if (val == 1) {
                     memcpy(vm->ram + vm->disk_addr, vm->disk + vm->disk_sec * SECTOR_SIZE, SECTOR_SIZE);
                 } else if (val == 2) {
@@ -753,6 +790,24 @@ static void mmio_write(VM *vm, uint32_t addr, uint32_t val) {
         case MMIO_IRQ_VEC:      vm->irq_vec = val; break;
         case MMIO_IRQ_EN:       vm->irq_enable = val ? 1u : 0u; break;
         case MMIO_IRQ_PERIOD:   vm->irq_period = val; vm->irq_counter = 0; break;
+        case MMIO_PTBR:         vm->ptbr = val & 0xFFFFF000u; break;
+        case MMIO_MMU_EN:       vm->mmu_en = val ? 1u : 0u; break;
+        case MMIO_NEXT_PRIV:    vm->next_priv = val ? PRIV_USER : PRIV_KERN; break;
+        case MMIO_FAULT_VEC:    vm->fault_vec = val; break;
+        case MMIO_XLAT_VA: {
+            if (val < USER_VA_LIMIT && vm->ptbr + 4096u <= RAM_SIZE) {
+                uint32_t pte = read_u32_le(vm->ram + vm->ptbr + ((val >> 12) << 2));
+                if ((pte & PTE_V) && (pte & PTE_U)) {
+                    uint32_t pa = (pte & 0xFFFFF000u) | (val & 0xFFFu);
+                    vm->xlat_res = (pa < RAM_SIZE) ? pa : 0xFFFFFFFFu;
+                } else {
+                    vm->xlat_res = 0xFFFFFFFFu;
+                }
+            } else {
+                vm->xlat_res = 0xFFFFFFFFu;
+            }
+            break;
+        }
         case MMIO_PIPE_MODE:    vm->pipe_mode = val; break;
         case MMIO_PIPE_IN_ADDR: vm->pipe_in_addr = val; break;
         case MMIO_PIPE_IN_LEN:  vm->pipe_in_len = val; break;
@@ -779,13 +834,56 @@ static void vm_fault(VM *vm, const char *reason, uint32_t addr) {
     vm->exit_code = 2;
 }
 
-static uint32_t mem_load(VM *vm, uint32_t addr, int width, int is_signed) {
-    if (addr >= MMIO_BASE && addr < MMIO_END) return mmio_read(vm, addr);
-    if (addr + (uint32_t)width > RAM_SIZE) {
-        vm_fault(vm, "Load out of bounds", addr);
+/* --- Hardware MMU Translation & Fault Dispatch --- */
+static int raise_user_fault(VM *vm, uint32_t cause, uint32_t bad_addr) {
+    if (vm->priv_mode == PRIV_USER && vm->fault_vec != 0 && !(vm->fault_vec & 3u) && vm->fault_vec < RAM_SIZE) {
+        vm->prev_priv = vm->priv_mode;
+        vm->priv_mode = PRIV_KERN;
+        vm->irq_enable = 0;
+        vm->epc = vm->pc;
+        vm->fault_addr = bad_addr;
+        vm->irq_cause = cause;
+        vm->pc = vm->fault_vec;
+        vm->trapped_inst = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int mmu_translate(VM *vm, uint32_t vaddr, int is_write, uint32_t *out_pa) {
+    if (!vm->mmu_en || vm->priv_mode == PRIV_KERN) {
+        *out_pa = vaddr;
+        return 1;
+    }
+    if (vaddr >= USER_VA_LIMIT || vm->ptbr + 4096u > RAM_SIZE) {
+        if (!raise_user_fault(vm, 3u, vaddr)) vm_fault(vm, "User VA out of bounds", vaddr);
         return 0;
     }
-    const uint8_t *p = vm->ram + addr;
+    uint32_t pte = read_u32_le(vm->ram + vm->ptbr + ((vaddr >> 12) << 2));
+    if (!(pte & PTE_V) || !(pte & PTE_U) || (is_write && !(pte & PTE_W))) {
+        if (!raise_user_fault(vm, 3u, vaddr)) vm_fault(vm, "Page fault", vaddr);
+        return 0;
+    }
+    uint32_t pa = (pte & 0xFFFFF000u) | (vaddr & 0xFFFu);
+    if (pa >= RAM_SIZE) {
+        if (!raise_user_fault(vm, 3u, vaddr)) vm_fault(vm, "Translated PA out of bounds", pa);
+        return 0;
+    }
+    *out_pa = pa;
+    return 1;
+}
+
+static uint32_t mem_load(VM *vm, uint32_t addr, int width, int is_signed) {
+    if ((!vm->mmu_en || vm->priv_mode == PRIV_KERN) && addr >= MMIO_BASE && addr < MMIO_END) {
+        return mmio_read(vm, addr);
+    }
+    uint32_t pa = 0;
+    if (!mmu_translate(vm, addr, 0, &pa)) return 0;
+    if (pa + (uint32_t)width > RAM_SIZE) {
+        vm_fault(vm, "Load out of bounds", pa);
+        return 0;
+    }
+    const uint8_t *p = vm->ram + pa;
     if (width == 4) return read_u32_le(p);
     if (width == 2) {
         uint16_t v = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -796,15 +894,17 @@ static uint32_t mem_load(VM *vm, uint32_t addr, int width, int is_signed) {
 }
 
 static void mem_store(VM *vm, uint32_t addr, uint32_t val, int width) {
-    if (addr >= MMIO_BASE && addr < MMIO_END) {
+    if ((!vm->mmu_en || vm->priv_mode == PRIV_KERN) && addr >= MMIO_BASE && addr < MMIO_END) {
         mmio_write(vm, addr, val);
         return;
     }
-    if (addr + (uint32_t)width > RAM_SIZE) {
-        vm_fault(vm, "Store out of bounds", addr);
+    uint32_t pa = 0;
+    if (!mmu_translate(vm, addr, 1, &pa)) return;
+    if (pa + (uint32_t)width > RAM_SIZE) {
+        vm_fault(vm, "Store out of bounds", pa);
         return;
     }
-    uint8_t *p = vm->ram + addr;
+    uint8_t *p = vm->ram + pa;
     if (width == 4) {
         write_u32_le(p, val);
     } else if (width == 2) {
@@ -824,24 +924,36 @@ static void vm_run(VM *vm) {
             vm->exit_code = 3;
             break;
         }
-        if (vm->pc + 4 > RAM_SIZE || (vm->pc & 3u)) {
-            vm_fault(vm, "Invalid PC", vm->pc);
-            break;
-        }
-
         /* Hardware Preemptive Timer Interrupt check */
         if (vm->irq_enable && vm->irq_period > 0 && vm->irq_vec != 0) {
             vm->irq_counter++;
             if (vm->irq_counter >= vm->irq_period) {
                 vm->irq_counter = 0;
                 vm->irq_enable = 0;
+                vm->prev_priv = vm->priv_mode;
+                vm->priv_mode = PRIV_KERN;
                 vm->epc = vm->pc;
                 vm->irq_cause = 1;
                 vm->pc = vm->irq_vec;
             }
         }
 
-        uint32_t inst = read_u32_le(vm->ram + vm->pc);
+        if (vm->pc & 3u) {
+            if (!raise_user_fault(vm, 3u, vm->pc)) vm_fault(vm, "Unaligned PC", vm->pc);
+            continue;
+        }
+        uint32_t pc_pa = 0;
+        vm->trapped_inst = 0;
+        if (!mmu_translate(vm, vm->pc, 0, &pc_pa)) {
+            if (vm->trapped_inst) continue;
+            break;
+        }
+        if (pc_pa + 4 > RAM_SIZE) {
+            vm_fault(vm, "Invalid PC", pc_pa);
+            break;
+        }
+
+        uint32_t inst = read_u32_le(vm->ram + pc_pa);
         uint32_t op   = (inst >> 26) & 0x3Fu;
         uint32_t rd   = (inst >> 22) & 0x0Fu;
         uint32_t rs1  = (inst >> 18) & 0x0Fu;
@@ -859,7 +971,9 @@ static void vm_run(VM *vm) {
         int write_rd = 0;
 
         switch (op) {
-            case OP_HALT: vm->halted = 1; break;
+            case OP_HALT:
+                if (!raise_user_fault(vm, 4u, vm->pc)) vm->halted = 1;
+                break;
 
             /* R-type ALU */
             case OP_ADD:  res = vm->r[rs1] + vm->r[rs2]; write_rd = 1; break;
@@ -945,12 +1059,14 @@ static void vm_run(VM *vm) {
                 break;
             }
 
-            /* Hardware System Call Trap: masks IRQ, saves return PC in LR (R15), jumps to MMIO_TRAP_VEC */
+            /* Hardware System Call Trap: switches to Kernel Mode, masks IRQ, jumps to MMIO_TRAP_VEC */
             case OP_ECALL: {
                 if (vm->trap_vec == 0 || (vm->trap_vec & 3u) || vm->trap_vec >= RAM_SIZE) {
                     vm_fault(vm, "ECALL with unset trap vector", vm->trap_vec);
                 } else {
                     vm->prev_irq_en = vm->irq_enable;
+                    vm->prev_priv = vm->priv_mode;
+                    vm->priv_mode = PRIV_KERN;
                     vm->irq_enable = 0;
                     vm->irq_cause = 2;
                     vm->r[15] = next_pc;
@@ -959,21 +1075,28 @@ static void vm_run(VM *vm) {
                 break;
             }
 
-            /* Hardware Interrupt / Trap Return: atomically re-enables IRQ and jumps to EPC */
+            /* Hardware Interrupt / Privilege Return: Kernel-only; atomically sets priv, enables IRQ, jumps to EPC */
             case OP_ERET: {
-                vm->irq_enable = 1;
-                next_pc = vm->epc;
+                if (vm->priv_mode == PRIV_USER) {
+                    raise_user_fault(vm, 4u, vm->pc);
+                } else {
+                    vm->priv_mode = vm->next_priv;
+                    vm->irq_enable = 1;
+                    next_pc = vm->epc;
+                }
                 break;
             }
 
             default:
-                vm_fault(vm, "Illegal opcode", op);
+                if (!raise_user_fault(vm, 4u, op)) vm_fault(vm, "Illegal opcode", op);
                 break;
         }
 
-        if (write_rd && rd != 0) vm->r[rd] = res;
-        vm->r[0] = 0;
-        vm->pc = next_pc;
+        if (!vm->trapped_inst) {
+            if (write_rd && rd != 0) vm->r[rd] = res;
+            vm->r[0] = 0;
+            vm->pc = next_pc;
+        }
         vm->cycles++;
 
         if (!vm->headless && (vm->cycles & 0x3FFFFu) == 0) {
