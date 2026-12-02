@@ -1,0 +1,1163 @@
+/*
+ * ZeroStack ZS-32 Virtual Machine v2.0 (Layer 0 - Virtual Hardware)
+ * Pure C + native Win32 API (zero third-party libraries).
+ *
+ * Implements:
+ *   - ZS-32 32-bit RISC-like CPU (16 registers, 43 instructions incl. ECALL)
+ *   - 4 MB flat RAM + 320x200 32-bit RGB framebuffer + BMP screenshot dumper
+ *   - Keyboard bitmask + ASCII/Navigation char FIFO + Mouse MMIO
+ *   - Serial I/O MMIO + In-RAM Pipe DMA (for in-OS self-hosted compilation)
+ *   - Virtual 2 MB (4096 x 512B sector) persistent block disk DMA
+ *   - Hardware ECALL trap vector (MMIO_TRAP_VEC) for ZeroOS syscalls
+ *   - Win32 waveOut chiptune audio synthesizer (square / saw / noise)
+ */
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <mmsystem.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RAM_SIZE          (4 * 1024 * 1024)
+#define VRAM_BASE         0x00380000u
+#define VRAM_W            320
+#define VRAM_H            200
+#define VRAM_BYTES        (VRAM_W * VRAM_H * 4)
+#define MMIO_BASE         0x003F0000u
+#define MMIO_END          0x00400000u
+#define INITIAL_SP        0x0037FFF0u
+
+/* MMIO Registers */
+#define MMIO_KEY_STATE    0x003F0000u
+#define MMIO_KEY_EVENT    0x003F0004u
+#define MMIO_TIMER_MS     0x003F0008u
+#define MMIO_FRAMES       0x003F000Cu
+#define MMIO_VSYNC        0x003F0010u
+#define MMIO_RAND         0x003F0014u
+#define MMIO_MOUSE_X      0x003F0018u
+#define MMIO_MOUSE_Y      0x003F001Cu
+#define MMIO_SER_IN       0x003F0020u
+#define MMIO_SER_OUT      0x003F0024u
+#define MMIO_DBG_OUT      0x003F0028u
+#define MMIO_DISK_SEC     0x003F0030u
+#define MMIO_DISK_ADDR    0x003F0034u
+#define MMIO_DISK_CMD     0x003F0038u
+#define MMIO_AUD_FREQ     0x003F0040u
+#define MMIO_AUD_CTRL     0x003F0044u
+#define MMIO_EXIT         0x003F0050u
+#define MMIO_TRAP_VEC     0x003F0054u
+#define MMIO_EPC          0x003F0058u
+#define MMIO_IRQ_VEC      0x003F005Cu
+#define MMIO_MOUSE_BTN    0x003F0060u
+#define MMIO_CHAR_IN      0x003F0064u
+#define MMIO_IRQ_EN       0x003F0068u
+#define MMIO_IRQ_PERIOD   0x003F006Cu
+/* RAM-Pipe MMIO (redirects SER_IN / SER_OUT to RAM buffers for in-OS toolchain) */
+#define MMIO_PIPE_MODE    0x003F0070u /* bit0: redirect SER_IN, bit1: redirect SER_OUT */
+#define MMIO_PIPE_IN_ADDR 0x003F0074u
+#define MMIO_PIPE_IN_LEN  0x003F0078u
+#define MMIO_PIPE_IN_POS  0x003F007Cu
+#define MMIO_PIPE_OUT_ADR 0x003F0080u
+#define MMIO_PIPE_OUT_CAP 0x003F0084u
+#define MMIO_PIPE_OUT_LEN 0x003F0088u
+#define MMIO_IRQ_CAUSE    0x003F008Cu
+#define MMIO_CYCLES_LO    0x003F0090u
+#define MMIO_PREV_IRQ_EN  0x003F0094u
+
+/* Key bitmasks */
+#define KEY_UP     (1u << 0)
+#define KEY_DOWN   (1u << 1)
+#define KEY_LEFT   (1u << 2)
+#define KEY_RIGHT  (1u << 3)
+#define KEY_SPACE  (1u << 4)
+#define KEY_ENTER  (1u << 5)
+#define KEY_ESC    (1u << 6)
+#define KEY_Z      (1u << 7)
+#define KEY_X      (1u << 8)
+#define KEY_P      (1u << 9)
+
+/* Special char codes for MMIO_CHAR_IN */
+#define CH_UP      0x80u
+#define CH_DOWN    0x81u
+#define CH_LEFT    0x82u
+#define CH_RIGHT   0x83u
+#define CH_F5      0x85u
+
+/* Opcodes */
+enum {
+    OP_HALT  = 0x00,
+    OP_ADD   = 0x01, OP_SUB  = 0x02, OP_MUL  = 0x03, OP_DIV  = 0x04,
+    OP_MOD   = 0x05, OP_AND  = 0x06, OP_OR   = 0x07, OP_XOR  = 0x08,
+    OP_SHL   = 0x09, OP_SHR  = 0x0A, OP_SAR  = 0x0B, OP_SLT  = 0x0C,
+    OP_SLTU  = 0x0D, OP_SEQ  = 0x0E, OP_SNE  = 0x0F,
+    OP_ADDI  = 0x10, OP_ANDI = 0x11, OP_ORI  = 0x12, OP_XORI = 0x13,
+    OP_SHLI  = 0x14, OP_SHRI = 0x15, OP_SARI = 0x16, OP_SLTI = 0x17,
+    OP_LUI   = 0x18,
+    OP_LDW   = 0x19, OP_LDH  = 0x1A, OP_LDHU = 0x1B, OP_LDB  = 0x1C, OP_LDBU = 0x1D,
+    OP_STW   = 0x1E, OP_STH  = 0x1F, OP_STB  = 0x20,
+    OP_BEQ   = 0x21, OP_BNE  = 0x22, OP_BLT  = 0x23, OP_BGE  = 0x24,
+    OP_BLTU  = 0x25, OP_BGEU = 0x26,
+    OP_JAL   = 0x27, OP_JALR = 0x28,
+    OP_UDIV  = 0x29, OP_UMOD = 0x2A,
+    OP_ECALL = 0x2B, OP_ERET = 0x2C
+};
+
+#define DISK_SECTORS 4096
+#define SECTOR_SIZE  512
+#define DISK_SIZE    (DISK_SECTORS * SECTOR_SIZE)
+
+/* Scripted inputs for headless verification */
+typedef struct {
+    uint32_t start_frame;
+    uint32_t end_frame;
+    uint32_t mask;
+} KeyScript;
+
+typedef struct {
+    uint32_t start_frame;
+    uint32_t end_frame;
+    int32_t  x;
+    int32_t  y;
+    uint32_t btn;
+} MouseScript;
+
+typedef struct {
+    uint32_t frame;
+    char     text[128];
+    int      sent;
+} TypeScript;
+
+/* Audio synthesizer state (Win32 waveOut) */
+#define AUD_RATE    22050
+#define AUD_SAMPLES 368
+#define AUD_BUFS    4
+
+typedef struct {
+    HWAVEOUT hwo;
+    WAVEHDR  hdr[AUD_BUFS];
+    uint8_t  buf[AUD_BUFS][AUD_SAMPLES];
+    int      cur_buf;
+    int      active;
+    uint32_t phase;
+    uint32_t lfsr;
+    uint32_t freq;
+    uint32_t ctrl;
+} AudioState;
+
+/* Virtual Machine State */
+typedef struct {
+    uint8_t  ram[RAM_SIZE];
+    uint32_t r[16];
+    uint32_t pc;
+    uint32_t trap_vec;
+    uint32_t epc;
+    uint32_t irq_vec;
+    uint32_t irq_enable;
+    uint32_t prev_irq_en;
+    uint32_t irq_period;
+    uint32_t irq_counter;
+    uint32_t irq_cause;
+    int      halted;
+    int      exit_code;
+    uint64_t cycles;
+    uint64_t max_cycles;
+    int      trace;
+
+    /* Display & Timing */
+    int      headless;
+    int      scale;
+    uint32_t frame_count;
+    uint32_t max_frames;
+    uint32_t sim_timer_ms;
+    LARGE_INTEGER qpc_freq;
+    LARGE_INTEGER qpc_start;
+    LARGE_INTEGER qpc_last_frame;
+    HWND     hwnd;
+    HDC      hdc;
+    int      win_closed;
+    const char *dump_fb_path;
+
+    /* Keyboard & ASCII Char FIFO */
+    uint32_t key_state;
+    uint32_t key_fifo[64];
+    int      key_head, key_tail;
+    uint32_t char_fifo[256];
+    int      char_head, char_tail;
+    KeyScript key_scripts[64];
+    int      key_script_count;
+    TypeScript type_scripts[32];
+    int      type_script_count;
+
+    /* Mouse */
+    int32_t  mouse_x;
+    int32_t  mouse_y;
+    uint32_t mouse_btn;
+    MouseScript mouse_scripts[64];
+    int      mouse_script_count;
+
+    /* Hardware PRNG */
+    uint32_t prng;
+
+    /* Serial I/O & RAM-Pipe */
+    const char *in_paths[32];
+    int      in_path_count;
+    int      in_path_idx;
+    FILE    *ser_in;
+    FILE    *ser_out;
+    int      ser_in_owns;
+    int      ser_out_owns;
+    uint32_t pipe_mode;
+    uint32_t pipe_in_addr;
+    uint32_t pipe_in_len;
+    uint32_t pipe_in_pos;
+    uint32_t pipe_out_addr;
+    uint32_t pipe_out_cap;
+    uint32_t pipe_out_len;
+
+    /* Virtual Disk (2 MB) */
+    uint8_t  disk[DISK_SIZE];
+    const char *disk_path;
+    uint32_t disk_sec;
+    uint32_t disk_addr;
+    int      disk_dirty;
+
+    /* Audio */
+    AudioState audio;
+    int        no_audio;
+} VM;
+
+static VM g_vm;
+
+static inline int32_t sext14(uint32_t x) {
+    return (int32_t)(x << 18) >> 18;
+}
+
+static inline int32_t sext22(uint32_t x) {
+    return (int32_t)(x << 10) >> 10;
+}
+
+static inline uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+/* --- BMP Framebuffer Writer (Zero external libs!) --- */
+static int save_bmp(const char *path, const uint8_t *vram) {
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "[zsvm] Failed to open BMP output: %s\n", path);
+        return -1;
+    }
+    uint32_t row_bytes = VRAM_W * 3;
+    uint32_t img_size = row_bytes * VRAM_H;
+    uint32_t file_size = 54 + img_size;
+    uint8_t hdr[54];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    write_u32_le(hdr + 2, file_size);
+    write_u32_le(hdr + 10, 54);
+    write_u32_le(hdr + 14, 40);
+    write_u32_le(hdr + 18, VRAM_W);
+    write_u32_le(hdr + 22, VRAM_H);
+    hdr[26] = 1;
+    hdr[28] = 24;
+    write_u32_le(hdr + 34, img_size);
+    fwrite(hdr, 1, 54, f);
+
+    uint8_t row[VRAM_W * 3];
+    for (int y = VRAM_H - 1; y >= 0; y--) {
+        const uint8_t *src = vram + (size_t)y * VRAM_W * 4;
+        for (int x = 0; x < VRAM_W; x++) {
+            uint32_t px = read_u32_le(src + x * 4);
+            row[x * 3 + 0] = (uint8_t)(px & 0xFF);
+            row[x * 3 + 1] = (uint8_t)((px >> 8) & 0xFF);
+            row[x * 3 + 2] = (uint8_t)((px >> 16) & 0xFF);
+        }
+        fwrite(row, 1, row_bytes, f);
+    }
+    fclose(f);
+    return 0;
+}
+
+/* --- Win32 Audio Synthesizer --- */
+static void audio_init(AudioState *a) {
+    memset(a, 0, sizeof(*a));
+    a->lfsr = 0xACE1u;
+    WAVEFORMATEX wf;
+    memset(&wf, 0, sizeof(wf));
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = 1;
+    wf.nSamplesPerSec = AUD_RATE;
+    wf.wBitsPerSample = 8;
+    wf.nBlockAlign = 1;
+    wf.nAvgBytesPerSec = AUD_RATE;
+    if (waveOutOpen(&a->hwo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+        a->active = 0;
+        return;
+    }
+    for (int i = 0; i < AUD_BUFS; i++) {
+        memset(a->buf[i], 128, AUD_SAMPLES);
+        a->hdr[i].lpData = (LPSTR)a->buf[i];
+        a->hdr[i].dwBufferLength = AUD_SAMPLES;
+        waveOutPrepareHeader(a->hwo, &a->hdr[i], sizeof(WAVEHDR));
+        a->hdr[i].dwFlags |= WHDR_DONE;
+    }
+    a->active = 1;
+}
+
+static void audio_push_frame(AudioState *a) {
+    if (!a->active) return;
+    WAVEHDR *h = &a->hdr[a->cur_buf];
+    if (!(h->dwFlags & WHDR_DONE)) return;
+
+    uint32_t freq = a->freq;
+    uint32_t vol  = a->ctrl & 0xFFu;
+    uint32_t wave = (a->ctrl >> 8) & 3u;
+    uint8_t *dst  = a->buf[a->cur_buf];
+
+    if (freq == 0 || vol == 0) {
+        memset(dst, 128, AUD_SAMPLES);
+    } else {
+        uint32_t step = (uint32_t)(((uint64_t)freq << 32) / AUD_RATE);
+        int amp = (int)(vol >> 2);
+        for (int i = 0; i < AUD_SAMPLES; i++) {
+            uint32_t prev = a->phase;
+            a->phase += step;
+            int s = 0;
+            if (wave == 0) {
+                s = (a->phase & 0x80000000u) ? amp : -amp;
+            } else if (wave == 1) {
+                s = (int)(((a->phase >> 24) - 128) * amp) / 128;
+            } else {
+                if (a->phase < prev) {
+                    uint32_t bit = ((a->lfsr >> 0) ^ (a->lfsr >> 2) ^ (a->lfsr >> 3) ^ (a->lfsr >> 5)) & 1u;
+                    a->lfsr = (a->lfsr >> 1) | (bit << 15);
+                }
+                s = (a->lfsr & 1u) ? amp : -amp;
+            }
+            int v = 128 + s;
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            dst[i] = (uint8_t)v;
+        }
+    }
+    waveOutWrite(a->hwo, h, sizeof(WAVEHDR));
+    a->cur_buf = (a->cur_buf + 1) % AUD_BUFS;
+}
+
+static void audio_shutdown(AudioState *a) {
+    if (!a->active) return;
+    waveOutReset(a->hwo);
+    for (int i = 0; i < AUD_BUFS; i++) {
+        waveOutUnprepareHeader(a->hwo, &a->hdr[i], sizeof(WAVEHDR));
+    }
+    waveOutClose(a->hwo);
+    a->active = 0;
+}
+
+/* --- Keyboard & Mouse Helpers --- */
+static uint32_t vk_to_keybit(WPARAM vk) {
+    switch (vk) {
+        case VK_UP:     case 'W': return KEY_UP;
+        case VK_DOWN:   case 'S': return KEY_DOWN;
+        case VK_LEFT:   case 'A': return KEY_LEFT;
+        case VK_RIGHT:  case 'D': return KEY_RIGHT;
+        case VK_SPACE:  case 'J': return KEY_SPACE;
+        case VK_RETURN:           return KEY_ENTER;
+        case VK_ESCAPE:           return KEY_ESC;
+        case 'Z':       case 'K': return KEY_Z;
+        case 'X':       case 'L': return KEY_X;
+        case 'P':                 return KEY_P;
+        default: return 0;
+    }
+}
+
+static void push_key_event(VM *vm, uint32_t code) {
+    int next = (vm->key_tail + 1) & 63;
+    if (next != vm->key_head) {
+        vm->key_fifo[vm->key_tail] = code;
+        vm->key_tail = next;
+    }
+}
+
+static void push_char_event(VM *vm, uint32_t ch) {
+    int next = (vm->char_tail + 1) & 255;
+    if (next != vm->char_head) {
+        vm->char_fifo[vm->char_tail] = ch;
+        vm->char_tail = next;
+    }
+}
+
+static void update_mouse_pos(VM *vm, HWND hwnd, LPARAM lp) {
+    int mx = (int)(short)LOWORD(lp);
+    int my = (int)(short)HIWORD(lp);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (rc.right > 0 && rc.bottom > 0) {
+        vm->mouse_x = (mx * VRAM_W) / rc.right;
+        vm->mouse_y = (my * VRAM_H) / rc.bottom;
+        if (vm->mouse_x < 0) vm->mouse_x = 0;
+        if (vm->mouse_x >= VRAM_W) vm->mouse_x = VRAM_W - 1;
+        if (vm->mouse_y < 0) vm->mouse_y = 0;
+        if (vm->mouse_y >= VRAM_H) vm->mouse_y = VRAM_H - 1;
+    }
+}
+
+static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CLOSE:
+        case WM_DESTROY:
+            g_vm.win_closed = 1;
+            g_vm.halted = 1;
+            PostQuitMessage(0);
+            return 0;
+        case WM_KEYDOWN: {
+            uint32_t bit = vk_to_keybit(wp);
+            if (bit) {
+                if (!(g_vm.key_state & bit)) push_key_event(&g_vm, bit);
+                g_vm.key_state |= bit;
+            }
+            if (wp == VK_UP)    push_char_event(&g_vm, CH_UP);
+            if (wp == VK_DOWN)  push_char_event(&g_vm, CH_DOWN);
+            if (wp == VK_LEFT)  push_char_event(&g_vm, CH_LEFT);
+            if (wp == VK_RIGHT) push_char_event(&g_vm, CH_RIGHT);
+            if (wp == VK_F5)    push_char_event(&g_vm, CH_F5);
+            return 0;
+        }
+        case WM_KEYUP: {
+            uint32_t bit = vk_to_keybit(wp);
+            if (bit) g_vm.key_state &= ~bit;
+            return 0;
+        }
+        case WM_CHAR: {
+            uint32_t ch = (uint32_t)(wp & 0xFF);
+            if (ch == 13 || ch == 8 || ch == 9 || ch == 27 || (ch >= 32 && ch <= 126)) {
+                push_char_event(&g_vm, ch);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            update_mouse_pos(&g_vm, hwnd, lp);
+            return 0;
+        case WM_LBUTTONDOWN:
+            update_mouse_pos(&g_vm, hwnd, lp);
+            g_vm.mouse_btn |= 1u;
+            SetCapture(hwnd);
+            return 0;
+        case WM_LBUTTONUP:
+            update_mouse_pos(&g_vm, hwnd, lp);
+            g_vm.mouse_btn &= ~1u;
+            ReleaseCapture();
+            return 0;
+        case WM_RBUTTONDOWN:
+            update_mouse_pos(&g_vm, hwnd, lp);
+            g_vm.mouse_btn |= 2u;
+            return 0;
+        case WM_RBUTTONUP:
+            update_mouse_pos(&g_vm, hwnd, lp);
+            g_vm.mouse_btn &= ~2u;
+            return 0;
+        case WM_KILLFOCUS:
+            g_vm.key_state = 0;
+            g_vm.mouse_btn = 0;
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            BITMAPINFO bmi;
+            memset(&bmi, 0, sizeof(bmi));
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = VRAM_W;
+            bmi.bmiHeader.biHeight = -VRAM_H;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            StretchDIBits(hdc, 0, 0, rc.right, rc.bottom,
+                          0, 0, VRAM_W, VRAM_H,
+                          g_vm.ram + VRAM_BASE, &bmi, DIB_RGB_COLORS, SRCCOPY);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static int gui_init(VM *vm) {
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = vm_wndproc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "ZeroStackZS32";
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    RegisterClassA(&wc);
+
+    RECT rc = {0, 0, VRAM_W * vm->scale, VRAM_H * vm->scale};
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    AdjustWindowRect(&rc, style, FALSE);
+
+    vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
+                               "ZeroStack ZS-32 / ZeroOS 1.0 (320x200 @ 60Hz)",
+                               style, CW_USEDEFAULT, CW_USEDEFAULT,
+                               rc.right - rc.left, rc.bottom - rc.top,
+                               NULL, NULL, wc.hInstance, NULL);
+    if (!vm->hwnd) return -1;
+    ShowWindow(vm->hwnd, SW_SHOW);
+    UpdateWindow(vm->hwnd);
+    vm->hdc = GetDC(vm->hwnd);
+    if (!vm->no_audio) audio_init(&vm->audio);
+    return 0;
+}
+
+static void gui_present_and_sync(VM *vm) {
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+    if (vm->win_closed) return;
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = VRAM_W;
+    bmi.bmiHeader.biHeight = -VRAM_H;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    RECT rc;
+    GetClientRect(vm->hwnd, &rc);
+    StretchDIBits(vm->hdc, 0, 0, rc.right, rc.bottom,
+                  0, 0, VRAM_W, VRAM_H,
+                  vm->ram + VRAM_BASE, &bmi, DIB_RGB_COLORS, SRCCOPY);
+
+    audio_push_frame(&vm->audio);
+
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    double target_ticks = (double)vm->qpc_freq.QuadPart / 60.0;
+    double elapsed = (double)(now.QuadPart - vm->qpc_last_frame.QuadPart);
+    if (elapsed < target_ticks) {
+        DWORD ms = (DWORD)((target_ticks - elapsed) * 1000.0 / (double)vm->qpc_freq.QuadPart);
+        if (ms > 1) Sleep(ms - 1);
+        do {
+            QueryPerformanceCounter(&now);
+        } while ((double)(now.QuadPart - vm->qpc_last_frame.QuadPart) < target_ticks);
+    }
+    vm->qpc_last_frame = now;
+}
+
+/* --- Serial Input with RAM-Pipe or multi-file chaining --- */
+static int32_t ser_in_read(VM *vm) {
+    if (vm->pipe_mode & 1u) {
+        if (vm->pipe_in_pos >= vm->pipe_in_len) return -1;
+        uint32_t addr = vm->pipe_in_addr + vm->pipe_in_pos;
+        if (addr >= RAM_SIZE) return -1;
+        vm->pipe_in_pos++;
+        return (int32_t)vm->ram[addr];
+    }
+    for (;;) {
+        if (!vm->ser_in) {
+            if (vm->in_path_idx < vm->in_path_count) {
+                vm->ser_in = fopen(vm->in_paths[vm->in_path_idx], "rb");
+                if (!vm->ser_in) {
+                    fprintf(stderr, "[zsvm] Cannot open input file: %s\n", vm->in_paths[vm->in_path_idx]);
+                    vm->halted = 1;
+                    vm->exit_code = 1;
+                    return -1;
+                }
+                vm->in_path_idx++;
+                vm->ser_in_owns = 1;
+            } else {
+                return -1;
+            }
+        }
+        int c = fgetc(vm->ser_in);
+        if (c != EOF) return (int32_t)(c & 0xFF);
+        if (vm->ser_in_owns) {
+            fclose(vm->ser_in);
+            vm->ser_in = NULL;
+            vm->ser_in_owns = 0;
+            continue;
+        }
+        return -1;
+    }
+}
+
+static void update_headless_inputs(VM *vm) {
+    /* Keys */
+    uint32_t prev = vm->key_state;
+    uint32_t mask = 0;
+    for (int i = 0; i < vm->key_script_count; i++) {
+        if (vm->frame_count >= vm->key_scripts[i].start_frame &&
+            vm->frame_count <= vm->key_scripts[i].end_frame) {
+            mask |= vm->key_scripts[i].mask;
+        }
+    }
+    vm->key_state = mask;
+    uint32_t pressed = mask & ~prev;
+    for (int b = 0; b < 16; b++) {
+        if (pressed & (1u << b)) push_key_event(vm, 1u << b);
+    }
+
+    /* Mouse */
+    uint32_t mbtn = 0;
+    for (int i = 0; i < vm->mouse_script_count; i++) {
+        if (vm->frame_count >= vm->mouse_scripts[i].start_frame &&
+            vm->frame_count <= vm->mouse_scripts[i].end_frame) {
+            vm->mouse_x = vm->mouse_scripts[i].x;
+            vm->mouse_y = vm->mouse_scripts[i].y;
+            mbtn |= vm->mouse_scripts[i].btn;
+        }
+    }
+    vm->mouse_btn = mbtn;
+
+    /* Typed text */
+    for (int i = 0; i < vm->type_script_count; i++) {
+        if (!vm->type_scripts[i].sent && vm->frame_count >= vm->type_scripts[i].frame) {
+            vm->type_scripts[i].sent = 1;
+            const char *s = vm->type_scripts[i].text;
+            for (; *s; s++) {
+                if (s[0] == '\\' && s[1] == 'n') {
+                    push_char_event(vm, 13);
+                    s++;
+                } else if (s[0] == '\\' && s[1] == 'b') {
+                    push_char_event(vm, 8);
+                    s++;
+                } else if (s[0] == '\\' && s[1] == 'e') {
+                    push_char_event(vm, 27);
+                    s++;
+                } else if (s[0] == '\\' && s[1] == '5') {
+                    push_char_event(vm, CH_F5);
+                    s++;
+                } else {
+                    push_char_event(vm, (uint8_t)*s);
+                }
+            }
+        }
+    }
+}
+
+/* --- MMIO Handlers --- */
+static uint32_t mmio_read(VM *vm, uint32_t addr) {
+    switch (addr) {
+        case MMIO_KEY_STATE: return vm->key_state;
+        case MMIO_KEY_EVENT: {
+            if (vm->key_head == vm->key_tail) return 0;
+            uint32_t v = vm->key_fifo[vm->key_head];
+            vm->key_head = (vm->key_head + 1) & 63;
+            return v;
+        }
+        case MMIO_CHAR_IN: {
+            if (vm->char_head == vm->char_tail) return 0;
+            uint32_t v = vm->char_fifo[vm->char_head];
+            vm->char_head = (vm->char_head + 1) & 255;
+            return v;
+        }
+        case MMIO_MOUSE_X:   return (uint32_t)vm->mouse_x;
+        case MMIO_MOUSE_Y:   return (uint32_t)vm->mouse_y;
+        case MMIO_MOUSE_BTN: return vm->mouse_btn;
+        case MMIO_TIMER_MS: {
+            if (vm->headless) return vm->sim_timer_ms;
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            return (uint32_t)((now.QuadPart - vm->qpc_start.QuadPart) * 1000 / vm->qpc_freq.QuadPart);
+        }
+        case MMIO_FRAMES: return vm->frame_count;
+        case MMIO_RAND: {
+            uint32_t x = vm->prng;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            vm->prng = x;
+            return x;
+        }
+        case MMIO_SER_IN:       return (uint32_t)ser_in_read(vm);
+        case MMIO_DISK_SEC:     return vm->disk_sec;
+        case MMIO_DISK_ADDR:    return vm->disk_addr;
+        case MMIO_TRAP_VEC:     return vm->trap_vec;
+        case MMIO_EPC:          return vm->epc;
+        case MMIO_IRQ_VEC:      return vm->irq_vec;
+        case MMIO_IRQ_EN:       return vm->irq_enable;
+        case MMIO_IRQ_PERIOD:   return vm->irq_period;
+        case MMIO_IRQ_CAUSE:    return vm->irq_cause;
+        case MMIO_CYCLES_LO:    return (uint32_t)(vm->cycles & 0xFFFFFFFFu);
+        case MMIO_PREV_IRQ_EN:  return vm->prev_irq_en;
+        case MMIO_PIPE_MODE:    return vm->pipe_mode;
+        case MMIO_PIPE_IN_ADDR: return vm->pipe_in_addr;
+        case MMIO_PIPE_IN_LEN:  return vm->pipe_in_len;
+        case MMIO_PIPE_IN_POS:  return vm->pipe_in_pos;
+        case MMIO_PIPE_OUT_ADR: return vm->pipe_out_addr;
+        case MMIO_PIPE_OUT_CAP: return vm->pipe_out_cap;
+        case MMIO_PIPE_OUT_LEN: return vm->pipe_out_len;
+        default: return 0;
+    }
+}
+
+static void mmio_write(VM *vm, uint32_t addr, uint32_t val) {
+    switch (addr) {
+        case MMIO_VSYNC:
+            vm->frame_count++;
+            if (vm->headless) {
+                vm->sim_timer_ms += 16;
+                update_headless_inputs(vm);
+                if (vm->max_frames > 0 && vm->frame_count >= vm->max_frames) {
+                    vm->halted = 1;
+                }
+            } else {
+                gui_present_and_sync(vm);
+            }
+            break;
+        case MMIO_SER_OUT:
+            if (vm->pipe_mode & 2u) {
+                if (vm->pipe_out_len < vm->pipe_out_cap) {
+                    uint32_t dst = vm->pipe_out_addr + vm->pipe_out_len;
+                    if (dst < RAM_SIZE) {
+                        vm->ram[dst] = (uint8_t)(val & 0xFF);
+                        vm->pipe_out_len++;
+                    }
+                }
+            } else if (vm->ser_out) {
+                fputc((int)(val & 0xFF), vm->ser_out);
+            }
+            break;
+        case MMIO_DBG_OUT:
+            fputc((int)(val & 0xFF), stderr);
+            if ((val & 0xFF) == '\n') fflush(stderr);
+            break;
+        case MMIO_DISK_SEC:  vm->disk_sec = val; break;
+        case MMIO_DISK_ADDR: vm->disk_addr = val; break;
+        case MMIO_DISK_CMD:
+            if (vm->disk_sec < DISK_SECTORS && vm->disk_addr + SECTOR_SIZE <= VRAM_BASE) {
+                if (val == 1) {
+                    memcpy(vm->ram + vm->disk_addr, vm->disk + vm->disk_sec * SECTOR_SIZE, SECTOR_SIZE);
+                } else if (val == 2) {
+                    memcpy(vm->disk + vm->disk_sec * SECTOR_SIZE, vm->ram + vm->disk_addr, SECTOR_SIZE);
+                    vm->disk_dirty = 1;
+                }
+            }
+            break;
+        case MMIO_AUD_FREQ:     vm->audio.freq = val; break;
+        case MMIO_AUD_CTRL:     vm->audio.ctrl = val; break;
+        case MMIO_TRAP_VEC:     vm->trap_vec = val; break;
+        case MMIO_EPC:          vm->epc = val; break;
+        case MMIO_IRQ_VEC:      vm->irq_vec = val; break;
+        case MMIO_IRQ_EN:       vm->irq_enable = val ? 1u : 0u; break;
+        case MMIO_IRQ_PERIOD:   vm->irq_period = val; vm->irq_counter = 0; break;
+        case MMIO_PIPE_MODE:    vm->pipe_mode = val; break;
+        case MMIO_PIPE_IN_ADDR: vm->pipe_in_addr = val; break;
+        case MMIO_PIPE_IN_LEN:  vm->pipe_in_len = val; break;
+        case MMIO_PIPE_IN_POS:  vm->pipe_in_pos = val; break;
+        case MMIO_PIPE_OUT_ADR: vm->pipe_out_addr = val; break;
+        case MMIO_PIPE_OUT_CAP: vm->pipe_out_cap = val; break;
+        case MMIO_PIPE_OUT_LEN: vm->pipe_out_len = val; break;
+        case MMIO_EXIT:
+            vm->exit_code = (int)val;
+            vm->halted = 1;
+            break;
+        default: break;
+    }
+}
+
+/* --- Fault Diagnostics --- */
+static void vm_fault(VM *vm, const char *reason, uint32_t addr) {
+    fprintf(stderr, "\n[zsvm] CPU FAULT: %s at addr=0x%08X (PC=0x%08X, cycles=%I64u)\n",
+            reason, addr, vm->pc, (unsigned long long)vm->cycles);
+    for (int i = 0; i < 16; i++) {
+        fprintf(stderr, "  R%-2d=0x%08X%s", i, vm->r[i], ((i & 3) == 3) ? "\n" : "");
+    }
+    vm->halted = 1;
+    vm->exit_code = 2;
+}
+
+static uint32_t mem_load(VM *vm, uint32_t addr, int width, int is_signed) {
+    if (addr >= MMIO_BASE && addr < MMIO_END) return mmio_read(vm, addr);
+    if (addr + (uint32_t)width > RAM_SIZE) {
+        vm_fault(vm, "Load out of bounds", addr);
+        return 0;
+    }
+    const uint8_t *p = vm->ram + addr;
+    if (width == 4) return read_u32_le(p);
+    if (width == 2) {
+        uint16_t v = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+        return is_signed ? (uint32_t)(int32_t)(int16_t)v : (uint32_t)v;
+    }
+    uint8_t v = p[0];
+    return is_signed ? (uint32_t)(int32_t)(int8_t)v : (uint32_t)v;
+}
+
+static void mem_store(VM *vm, uint32_t addr, uint32_t val, int width) {
+    if (addr >= MMIO_BASE && addr < MMIO_END) {
+        mmio_write(vm, addr, val);
+        return;
+    }
+    if (addr + (uint32_t)width > RAM_SIZE) {
+        vm_fault(vm, "Store out of bounds", addr);
+        return;
+    }
+    uint8_t *p = vm->ram + addr;
+    if (width == 4) {
+        write_u32_le(p, val);
+    } else if (width == 2) {
+        p[0] = (uint8_t)(val & 0xFF);
+        p[1] = (uint8_t)((val >> 8) & 0xFF);
+    } else {
+        p[0] = (uint8_t)(val & 0xFF);
+    }
+}
+
+/* --- Main CPU Execution Loop --- */
+static void vm_run(VM *vm) {
+    while (!vm->halted) {
+        if (vm->max_cycles > 0 && vm->cycles >= vm->max_cycles) {
+            fprintf(stderr, "[zsvm] Watchdog: exceeded %I64u cycles at PC=0x%08X\n",
+                    (unsigned long long)vm->max_cycles, vm->pc);
+            vm->exit_code = 3;
+            break;
+        }
+        if (vm->pc + 4 > RAM_SIZE || (vm->pc & 3u)) {
+            vm_fault(vm, "Invalid PC", vm->pc);
+            break;
+        }
+
+        /* Hardware Preemptive Timer Interrupt check */
+        if (vm->irq_enable && vm->irq_period > 0 && vm->irq_vec != 0) {
+            vm->irq_counter++;
+            if (vm->irq_counter >= vm->irq_period) {
+                vm->irq_counter = 0;
+                vm->irq_enable = 0;
+                vm->epc = vm->pc;
+                vm->irq_cause = 1;
+                vm->pc = vm->irq_vec;
+            }
+        }
+
+        uint32_t inst = read_u32_le(vm->ram + vm->pc);
+        uint32_t op   = (inst >> 26) & 0x3Fu;
+        uint32_t rd   = (inst >> 22) & 0x0Fu;
+        uint32_t rs1  = (inst >> 18) & 0x0Fu;
+        uint32_t rs2  = (inst >> 14) & 0x0Fu;
+        uint32_t u14  = inst & 0x3FFFu;
+        int32_t  s14  = sext14(u14);
+
+        if (vm->trace) {
+            fprintf(stderr, "PC=%06X INST=%08X op=%02X rd=%u rs1=%u(%08X) rs2=%u(%08X) s14=%d\n",
+                    vm->pc, inst, op, rd, rs1, vm->r[rs1], rs2, vm->r[rs2], s14);
+        }
+
+        uint32_t next_pc = vm->pc + 4;
+        uint32_t res = 0;
+        int write_rd = 0;
+
+        switch (op) {
+            case OP_HALT: vm->halted = 1; break;
+
+            /* R-type ALU */
+            case OP_ADD:  res = vm->r[rs1] + vm->r[rs2]; write_rd = 1; break;
+            case OP_SUB:  res = vm->r[rs1] - vm->r[rs2]; write_rd = 1; break;
+            case OP_MUL:  res = (uint32_t)((int32_t)vm->r[rs1] * (int32_t)vm->r[rs2]); write_rd = 1; break;
+            case OP_DIV: {
+                int32_t a = (int32_t)vm->r[rs1], b = (int32_t)vm->r[rs2];
+                res = (b == 0) ? 0u : (a == INT32_MIN && b == -1) ? (uint32_t)INT32_MIN : (uint32_t)(a / b);
+                write_rd = 1; break;
+            }
+            case OP_MOD: {
+                int32_t a = (int32_t)vm->r[rs1], b = (int32_t)vm->r[rs2];
+                res = (b == 0) ? 0u : (a == INT32_MIN && b == -1) ? 0u : (uint32_t)(a % b);
+                write_rd = 1; break;
+            }
+            case OP_UDIV: {
+                uint32_t a = vm->r[rs1], b = vm->r[rs2];
+                res = (b == 0) ? 0u : (a / b);
+                write_rd = 1; break;
+            }
+            case OP_UMOD: {
+                uint32_t a = vm->r[rs1], b = vm->r[rs2];
+                res = (b == 0) ? 0u : (a % b);
+                write_rd = 1; break;
+            }
+            case OP_AND:  res = vm->r[rs1] & vm->r[rs2]; write_rd = 1; break;
+            case OP_OR:   res = vm->r[rs1] | vm->r[rs2]; write_rd = 1; break;
+            case OP_XOR:  res = vm->r[rs1] ^ vm->r[rs2]; write_rd = 1; break;
+            case OP_SHL:  res = vm->r[rs1] << (vm->r[rs2] & 31u); write_rd = 1; break;
+            case OP_SHR:  res = vm->r[rs1] >> (vm->r[rs2] & 31u); write_rd = 1; break;
+            case OP_SAR:  res = (uint32_t)((int32_t)vm->r[rs1] >> (vm->r[rs2] & 31u)); write_rd = 1; break;
+            case OP_SLT:  res = ((int32_t)vm->r[rs1] < (int32_t)vm->r[rs2]) ? 1u : 0u; write_rd = 1; break;
+            case OP_SLTU: res = (vm->r[rs1] < vm->r[rs2]) ? 1u : 0u; write_rd = 1; break;
+            case OP_SEQ:  res = (vm->r[rs1] == vm->r[rs2]) ? 1u : 0u; write_rd = 1; break;
+            case OP_SNE:  res = (vm->r[rs1] != vm->r[rs2]) ? 1u : 0u; write_rd = 1; break;
+
+            /* I-type ALU */
+            case OP_ADDI: res = (uint32_t)((int32_t)vm->r[rs1] + s14); write_rd = 1; break;
+            case OP_ANDI: res = vm->r[rs1] & u14; write_rd = 1; break;
+            case OP_ORI:  res = vm->r[rs1] | u14; write_rd = 1; break;
+            case OP_XORI: res = vm->r[rs1] ^ u14; write_rd = 1; break;
+            case OP_SHLI: res = vm->r[rs1] << (u14 & 31u); write_rd = 1; break;
+            case OP_SHRI: res = vm->r[rs1] >> (u14 & 31u); write_rd = 1; break;
+            case OP_SARI: res = (uint32_t)((int32_t)vm->r[rs1] >> (u14 & 31u)); write_rd = 1; break;
+            case OP_SLTI: res = ((int32_t)vm->r[rs1] < s14) ? 1u : 0u; write_rd = 1; break;
+
+            /* U-type */
+            case OP_LUI:  res = (inst & 0x3FFFFu) << 14; write_rd = 1; break;
+
+            /* Loads */
+            case OP_LDW:  res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 4, 0); write_rd = 1; break;
+            case OP_LDH:  res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 2, 1); write_rd = 1; break;
+            case OP_LDHU: res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 2, 0); write_rd = 1; break;
+            case OP_LDB:  res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 1, 1); write_rd = 1; break;
+            case OP_LDBU: res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 1, 0); write_rd = 1; break;
+
+            /* Stores */
+            case OP_STW:  mem_store(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), vm->r[rd], 4); break;
+            case OP_STH:  mem_store(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), vm->r[rd], 2); break;
+            case OP_STB:  mem_store(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), vm->r[rd], 1); break;
+
+            /* Branches */
+            case OP_BEQ:  if (vm->r[rd] == vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
+            case OP_BNE:  if (vm->r[rd] != vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
+            case OP_BLT:  if ((int32_t)vm->r[rd] <  (int32_t)vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
+            case OP_BGE:  if ((int32_t)vm->r[rd] >= (int32_t)vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
+            case OP_BLTU: if (vm->r[rd] <  vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
+            case OP_BGEU: if (vm->r[rd] >= vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
+
+            /* Jumps */
+            case OP_JAL: {
+                int32_t s22 = sext22(inst & 0x3FFFFFu);
+                res = next_pc;
+                write_rd = 1;
+                next_pc = (uint32_t)((int32_t)vm->pc + (s22 << 2));
+                break;
+            }
+            case OP_JALR: {
+                uint32_t target = (uint32_t)((int32_t)vm->r[rs1] + s14) & ~3u;
+                res = next_pc;
+                write_rd = 1;
+                next_pc = target;
+                break;
+            }
+
+            /* Hardware System Call Trap: masks IRQ, saves return PC in LR (R15), jumps to MMIO_TRAP_VEC */
+            case OP_ECALL: {
+                if (vm->trap_vec == 0 || (vm->trap_vec & 3u) || vm->trap_vec >= RAM_SIZE) {
+                    vm_fault(vm, "ECALL with unset trap vector", vm->trap_vec);
+                } else {
+                    vm->prev_irq_en = vm->irq_enable;
+                    vm->irq_enable = 0;
+                    vm->irq_cause = 2;
+                    vm->r[15] = next_pc;
+                    next_pc = vm->trap_vec;
+                }
+                break;
+            }
+
+            /* Hardware Interrupt / Trap Return: atomically re-enables IRQ and jumps to EPC */
+            case OP_ERET: {
+                vm->irq_enable = 1;
+                next_pc = vm->epc;
+                break;
+            }
+
+            default:
+                vm_fault(vm, "Illegal opcode", op);
+                break;
+        }
+
+        if (write_rd && rd != 0) vm->r[rd] = res;
+        vm->r[0] = 0;
+        vm->pc = next_pc;
+        vm->cycles++;
+
+        if (!vm->headless && (vm->cycles & 0x3FFFFu) == 0) {
+            MSG msg;
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+        }
+    }
+}
+
+/* --- Front-Panel Hex Loader (Stage 0 Bootstrap Only) --- */
+static int hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int load_hex_rom(VM *vm, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "[zsvm] Cannot open hex ROM: %s\n", path); return -1; }
+    uint32_t addr = 0;
+    int hi = -1, c;
+    while ((c = fgetc(f)) != EOF) {
+        if (c == '#' || c == ';') { while ((c = fgetc(f)) != EOF && c != '\n') {} continue; }
+        int v = hex_val(c);
+        if (v < 0) continue;
+        if (hi < 0) hi = v;
+        else {
+            if (addr >= 0x00100000u) { fclose(f); return -1; }
+            vm->ram[addr++] = (uint8_t)((hi << 4) | v);
+            hi = -1;
+        }
+    }
+    fclose(f);
+    return (int)addr;
+}
+
+static int load_bin_rom(VM *vm, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "[zsvm] Cannot open binary ROM: %s\n", path); return -1; }
+    size_t n = fread(vm->ram, 1, 0x00100000u, f);
+    fclose(f);
+    return (int)n;
+}
+
+static void parse_key_script(VM *vm, const char *spec) {
+    const char *p = spec;
+    while (*p && vm->key_script_count < 64) {
+        char *end = NULL;
+        uint32_t a = (uint32_t)strtoul(p, &end, 0), b = a, m = 0;
+        if (*end == '-') b = (uint32_t)strtoul(end + 1, &end, 0);
+        if (*end == ':') m = (uint32_t)strtoul(end + 1, &end, 0);
+        vm->key_scripts[vm->key_script_count].start_frame = a;
+        vm->key_scripts[vm->key_script_count].end_frame = b;
+        vm->key_scripts[vm->key_script_count].mask = m;
+        vm->key_script_count++;
+        p = (*end == ',') ? end + 1 : end;
+    }
+}
+
+static void parse_mouse_script(VM *vm, const char *spec) {
+    /* Format: "f1-f2:x:y:btn,..." */
+    const char *p = spec;
+    while (*p && vm->mouse_script_count < 64) {
+        char *end = NULL;
+        uint32_t a = (uint32_t)strtoul(p, &end, 0), b = a;
+        int32_t x = 0, y = 0;
+        uint32_t btn = 0;
+        if (*end == '-') b = (uint32_t)strtoul(end + 1, &end, 0);
+        if (*end == ':') x = (int32_t)strtol(end + 1, &end, 0);
+        if (*end == ':') y = (int32_t)strtol(end + 1, &end, 0);
+        if (*end == ':') btn = (uint32_t)strtoul(end + 1, &end, 0);
+        vm->mouse_scripts[vm->mouse_script_count].start_frame = a;
+        vm->mouse_scripts[vm->mouse_script_count].end_frame = b;
+        vm->mouse_scripts[vm->mouse_script_count].x = x;
+        vm->mouse_scripts[vm->mouse_script_count].y = y;
+        vm->mouse_scripts[vm->mouse_script_count].btn = btn;
+        vm->mouse_script_count++;
+        p = (*end == ',') ? end + 1 : end;
+    }
+}
+
+static void parse_type_script(VM *vm, const char *spec) {
+    /* Format: "frame:text" (can pass --type multiple times) */
+    if (vm->type_script_count >= 32) return;
+    char *end = NULL;
+    uint32_t f = (uint32_t)strtoul(spec, &end, 0);
+    if (*end == ':') end++;
+    vm->type_scripts[vm->type_script_count].frame = f;
+    strncpy(vm->type_scripts[vm->type_script_count].text, end, 127);
+    vm->type_scripts[vm->type_script_count].text[127] = 0;
+    vm->type_scripts[vm->type_script_count].sent = 0;
+    vm->type_script_count++;
+}
+
+int main(int argc, char **argv) {
+    VM *vm = &g_vm;
+    memset(vm, 0, sizeof(*vm));
+    vm->scale = 3;
+    vm->r[14] = INITIAL_SP;
+    vm->prng = 0x2468ACE1u;
+    vm->mouse_x = 160;
+    vm->mouse_y = 100;
+
+    const char *rom_path = NULL;
+    const char *out_path = NULL;
+    int load_hex = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--headless") == 0) vm->headless = 1;
+        else if (strcmp(argv[i], "--load-hex") == 0) load_hex = 1;
+        else if (strcmp(argv[i], "--trace") == 0) vm->trace = 1;
+        else if (strcmp(argv[i], "--no-audio") == 0) vm->no_audio = 1;
+        else if (strcmp(argv[i], "--in") == 0 && i + 1 < argc) {
+            if (vm->in_path_count < 32) vm->in_paths[vm->in_path_count++] = argv[++i];
+        } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
+        else if (strcmp(argv[i], "--disk") == 0 && i + 1 < argc) vm->disk_path = argv[++i];
+        else if (strcmp(argv[i], "--dump-fb") == 0 && i + 1 < argc) vm->dump_fb_path = argv[++i];
+        else if (strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) vm->max_frames = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--max-cycles") == 0 && i + 1 < argc) vm->max_cycles = strtoull(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+            vm->scale = atoi(argv[++i]);
+            if (vm->scale < 1) vm->scale = 1;
+            if (vm->scale > 6) vm->scale = 6;
+        } else if (strcmp(argv[i], "--keys") == 0 && i + 1 < argc) parse_key_script(vm, argv[++i]);
+        else if (strcmp(argv[i], "--mouse") == 0 && i + 1 < argc) parse_mouse_script(vm, argv[++i]);
+        else if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) parse_type_script(vm, argv[++i]);
+        else if (argv[i][0] != '-') rom_path = argv[i];
+        else { fprintf(stderr, "[zsvm] Unknown option: %s\n", argv[i]); return 1; }
+    }
+
+    if (!rom_path) {
+        fprintf(stderr, "Usage: zsvm <rom.bin> [--headless] [--load-hex] [--in file]... [--out file] [--disk img] [--dump-fb out.bmp] [--max-frames N] [--keys spec] [--mouse spec] [--type f:text]\n");
+        return 1;
+    }
+
+    int rom_bytes = load_hex ? load_hex_rom(vm, rom_path) : load_bin_rom(vm, rom_path);
+    if (rom_bytes <= 0) {
+        fprintf(stderr, "[zsvm] Empty or failed ROM load: %s\n", rom_path);
+        return 1;
+    }
+
+    if (out_path) {
+        vm->ser_out = fopen(out_path, "wb");
+        if (!vm->ser_out) { fprintf(stderr, "[zsvm] Cannot open output: %s\n", out_path); return 1; }
+        vm->ser_out_owns = 1;
+    } else {
+        vm->ser_out = stdout;
+    }
+
+    if (vm->disk_path) {
+        FILE *df = fopen(vm->disk_path, "rb");
+        if (df) { fread(vm->disk, 1, DISK_SIZE, df); fclose(df); }
+    }
+
+    QueryPerformanceFrequency(&vm->qpc_freq);
+    QueryPerformanceCounter(&vm->qpc_start);
+    vm->qpc_last_frame = vm->qpc_start;
+
+    if (!vm->headless) {
+        if (gui_init(vm) != 0) { fprintf(stderr, "[zsvm] Failed to create GUI window\n"); return 1; }
+    } else {
+        update_headless_inputs(vm);
+    }
+
+    vm_run(vm);
+
+    if (vm->dump_fb_path) save_bmp(vm->dump_fb_path, vm->ram + VRAM_BASE);
+
+    if (vm->disk_path && vm->disk_dirty) {
+        FILE *df = fopen(vm->disk_path, "wb");
+        if (df) { fwrite(vm->disk, 1, DISK_SIZE, df); fclose(df); }
+    }
+
+    if (vm->ser_in && vm->ser_in_owns) fclose(vm->ser_in);
+    if (vm->ser_out && vm->ser_out_owns) fclose(vm->ser_out);
+
+    if (!vm->headless) {
+        audio_shutdown(&vm->audio);
+        if (vm->hwnd) { ReleaseDC(vm->hwnd, vm->hdc); DestroyWindow(vm->hwnd); }
+    }
+
+    return vm->exit_code;
+}

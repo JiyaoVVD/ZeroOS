@@ -1,0 +1,148 @@
+# =============================================================================
+# ZeroStack + ZeroOS Full Self-Bootstrapping Build Pipeline
+# Builds every layer from bare metal (vm/zsvm.c) -> bootstrap stages ->
+# self-hosted ZLang 2.0 toolchain -> ZeroOS Kernel + ZeroFS + Apps!
+# =============================================================================
+$ErrorActionPreference = "Stop"
+$Root  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Build = "$Root\build"
+New-Item -ItemType Directory -Path $Build -Force | Out-Null
+
+Write-Host "=== [1/7] Building ZS-32 Virtual Machine (vm/zsvm.c) ===" -ForegroundColor Cyan
+gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm
+if ($LASTEXITCODE -ne 0) { throw "Failed to compile vm/zsvm.c" }
+$VM = "$Build\zsvm.exe"
+
+Write-Host "=== [2/7] Stage-0 Machine Code Bootstrap (hex0) ===" -ForegroundColor Cyan
+& $VM --headless --load-hex "$Root\bootstrap\stage0_hex0\hex0.hex" --in "$Root\bootstrap\stage0_hex0\hex0.hex" --out "$Build\hex0.bin" --max-cycles 2000000
+& $VM --headless "$Build\hex0.bin" --in "$Root\bootstrap\stage0_hex0\hex0.hex" --out "$Build\hex0_verify.bin" --max-cycles 2000000
+if ((Get-FileHash "$Build\hex0.bin").Hash -ne (Get-FileHash "$Build\hex0_verify.bin").Hash) { throw "hex0 self-hosting mismatch!" }
+Write-Host "  [PASS] hex0.bin ($((Get-Item "$Build\hex0.bin").Length) B) bit-identical self-host!" -ForegroundColor Green
+
+Write-Host "=== [3/7] Stage-1 (asm0) & Stage-2 (zsasm) Assemblers + Hardware Tests ===" -ForegroundColor Cyan
+& $VM --headless "$Build\hex0.bin" --in "$Root\bootstrap\stage1_asm0\asm0.hex" --out "$Build\asm0.bin" --max-cycles 5000000
+& $VM --headless "$Build\asm0.bin" --in "$Root\tests\test_asm0.a0" --out "$Build\test_asm0.bin" --max-cycles 2000000
+$t1 = & $VM --headless "$Build\test_asm0.bin" --max-cycles 2000000
+if ($t1.Trim() -ne "ASM0 OK") { throw "asm0 test failed: $t1" }
+
+& $VM --headless "$Build\asm0.bin" --in "$Root\bootstrap\stage2_zsasm\zsasm.a0" --out "$Build\zsasm.bin" --max-cycles 10000000
+& $VM --headless "$Build\zsasm.bin" --in "$Root\tests\test_zsasm.s" --out "$Build\test_zsasm.bin" --max-cycles 5000000
+$t2 = & $VM --headless "$Build\test_zsasm.bin" --max-cycles 5000000
+if ($t2.Trim() -ne "ZSASM OK *") { throw "zsasm test failed: $t2" }
+
+& $VM --headless "$Build\zsasm.bin" --in "$Root\tests\test_irq.s" --out "$Build\test_irq.bin"
+$tirq = & $VM --headless "$Build\test_irq.bin" --max-cycles 200000
+if ($tirq.Trim() -ne "PREEMPTIVE IRQ+ERET PASS!") { throw "IRQ test failed: $tirq" }
+Write-Host "  [PASS] asm0 + zsasm + Timer IRQ ($tirq)" -ForegroundColor Green
+
+Write-Host "=== [4/7] Self-Hosted ZLang 2.0 Compiler (zsc3) & Assembler (zsasm2) ===" -ForegroundColor Cyan
+& $VM --headless "$Build\zsasm.bin" --in "$Root\bootstrap\stage3_zsc\zsc.s" --out "$Build\zsc.bin"
+& $VM --headless "$Build\zsc.bin" --in "$Root\bootstrap\stage3_zsc\zsc2.z" --out "$Build\zsc2.s"
+& $VM --headless "$Build\zsasm.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zsc2.s" --out "$Build\zsc2.bin"
+
+& $VM --headless "$Build\zsc2.bin" --in "$Root\toolchain\compiler\zsc3.z" --out "$Build\zsc3_g1.s"
+& $VM --headless "$Build\zsasm.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zsc3_g1.s" --out "$Build\zsc3_g1.bin"
+& $VM --headless "$Build\zsc3_g1.bin" --in "$Root\toolchain\compiler\zsc3.z" --out "$Build\zsc3_g2.s"
+& $VM --headless "$Build\zsasm.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zsc3_g2.s" --out "$Build\zsc3.bin"
+& $VM --headless "$Build\zsc3.bin" --in "$Root\toolchain\compiler\zsc3.z" --out "$Build\zsc3_g3.s"
+& $VM --headless "$Build\zsasm.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zsc3_g3.s" --out "$Build\zsc3_g3.bin"
+if ((Get-FileHash "$Build\zsc3.bin").Hash -ne (Get-FileHash "$Build\zsc3_g3.bin").Hash) { throw "zsc3 fixed-point mismatch!" }
+
+& $VM --headless "$Build\zsc3.bin" --in "$Root\tests\test_zsc3.z" --out "$Build\test_zsc3.s"
+& $VM --headless "$Build\zsasm.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\test_zsc3.s" --out "$Build\test_zsc3.rom"
+$t3 = & $VM --headless "$Build\test_zsc3.rom"
+if ($LASTEXITCODE -ne 0) { throw "test_zsc3 failed: $t3" }
+
+& $VM --headless "$Build\zsc3.bin" --in "$Root\toolchain\assembler\zsasm2.z" --out "$Build\zsasm2.s"
+& $VM --headless "$Build\zsasm.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zsasm2.s" --out "$Build\zsasm2.bin"
+& $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zsc3_g2.s" --out "$Build\zsc3_chk.bin"
+if ((Get-FileHash "$Build\zsc3.bin").Hash -ne (Get-FileHash "$Build\zsc3_chk.bin").Hash) { throw "zsasm2 bit-exact mismatch!" }
+
+& $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\tool_crt0.s" --in "$Build\zsc3_g2.s" --out "$Build\zsc3.tool"
+& $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\tool_crt0.s" --in "$Build\zsasm2.s" --out "$Build\zsasm2.tool"
+Write-Host "  [PASS] zsc3 ($((Get-Item "$Build\zsc3.bin").Length) B fixed-point) + zsasm2 ($((Get-Item "$Build\zsasm2.bin").Length) B bit-exact) + $t3" -ForegroundColor Green
+
+function Compile-ZApp($name, $zfiles, $crt, $outFile) {
+    $sFile = "$Build\$name.s"
+    $inArgs = @()
+    foreach ($f in $zfiles) { $inArgs += "--in"; $inArgs += $f }
+    & $VM --headless "$Build\zsc3.bin" @inArgs --out $sFile
+    if ($LASTEXITCODE -ne 0) { throw "zsc3 failed on $name" }
+    & $VM --headless "$Build\zsasm2.bin" --in $crt --in $sFile --out $outFile
+    if ($LASTEXITCODE -ne 0) { throw "zsasm2 failed on $name" }
+    Write-Host "  Built $name -> $((Get-Item $outFile).Length) B"
+}
+
+Write-Host "=== [5/7] Building ZeroOS Kernel & System Tools ===" -ForegroundColor Cyan
+Compile-ZApp "zeroos" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
+) "$Root\kernel\boot.s" "$Build\zeroos.rom"
+
+Compile-ZApp "fs_tool" @(
+    "$Root\sdk\sys.z", "$Root\sdk\fs.z", "$Root\tools\fs_tool.z"
+) "$Root\sdk\crt\crt0.s" "$Build\fs_tool.rom"
+
+Compile-ZApp "init_sprites" @(
+    "$Root\sdk\sys.z", "$Root\sdk\fs.z", "$Root\tools\init_sprites.z"
+) "$Root\sdk\crt\crt0.s" "$Build\init_sprites.rom"
+
+Write-Host "=== [6/7] Building Native ZeroOS Applications & Games ===" -ForegroundColor Cyan
+Compile-ZApp "vanguard" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\sdk\os_api.z", "$Root\apps\star_vanguard\star_vanguard_os.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\vanguard.app"
+
+Compile-ZApp "spredit" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\spredit\spredit.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\spredit.app"
+
+Compile-ZApp "codeedit" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\codeedit\codeedit.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\codeedit.app"
+
+Compile-ZApp "sysmon" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\sysmon\sysmon.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\sysmon.app"
+
+Compile-ZApp "zdb" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\zdb\zdb.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\zdb.app"
+
+Compile-ZApp "star_vanguard" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\apps\star_vanguard\star_vanguard.z"
+) "$Root\sdk\crt\crt0.s" "$Build\star_vanguard.rom"
+
+Write-Host "=== [7/7] Formatting & Packing ZeroFS Disk Image (build/zeroos.img) ===" -ForegroundColor Cyan
+$Disk = "$Build\zeroos.img"
+if (Test-Path $Disk) { Remove-Item $Disk -Force }
+
+$SdkBundle = "$Build\sdk.z"
+$sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk\gfx.z" -Raw) + "`n" + (Get-Content "$Root\sdk\os_api.z" -Raw)
+[IO.File]::WriteAllText($SdkBundle, $sdkText)
+
+function Import-ZeroFS($fsName, $flagChar, $hostPath) {
+    $hdr = "$Build\_fs_hdr.tmp"
+    [IO.File]::WriteAllText($hdr, "W$fsName`n$flagChar")
+    $out = & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in $hdr --in $hostPath
+    if ($LASTEXITCODE -ne 0) { throw "fs_tool import failed for $fsName" }
+    Write-Host "  $out"
+}
+
+[IO.File]::WriteAllText("$Build\_fs_f.tmp", "F")
+& $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_f.tmp" | Out-Null
+& $VM --headless "$Build\init_sprites.rom" --disk $Disk
+
+Import-ZeroFS "vanguard.app"   "2" "$Build\vanguard.app"
+Import-ZeroFS "spredit.app"    "2" "$Build\spredit.app"
+Import-ZeroFS "codeedit.app"   "2" "$Build\codeedit.app"
+Import-ZeroFS "zdb.app"        "2" "$Build\zdb.app"
+Import-ZeroFS "sysmon.app"     "2" "$Build\sysmon.app"
+Import-ZeroFS "zsc3.tool"      "1" "$Build\zsc3.tool"
+Import-ZeroFS "zsasm2.tool"    "1" "$Build\zsasm2.tool"
+Import-ZeroFS "app_crt0.s"     "1" "$Root\sdk\crt\app_crt0.s"
+Import-ZeroFS "sdk.z"          "1" "$SdkBundle"
+Import-ZeroFS "demo_plasma.z"  "4" "$Root\apps\demos\demo_plasma.z"
+Import-ZeroFS "demo_bounce.z"  "4" "$Root\apps\demos\demo_bounce.z"
+
+[IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
+& $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
+Write-Host "`nZeroStack build complete!" -ForegroundColor Yellow

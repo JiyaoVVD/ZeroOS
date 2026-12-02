@@ -1,0 +1,69 @@
+// =============================================================================
+// ZeroOS Retro Chiptune Audio Synthesizer Engine (05_sdk/audio.z)
+// Drives VM MMIO audio registers (square / saw / LFSR noise) per frame.
+// =============================================================================
+
+var aud_timer = 0;
+var aud_freq  = 0;
+var aud_dfreq = 0;
+var aud_vol   = 0;
+var aud_dvol  = 0;
+var aud_wave  = 0;
+var aud_prio  = 0;
+
+func audio_play(freq, dfreq, vol, dvol, wave, frames, prio) {
+    if (aud_timer > 0 && prio < aud_prio) { return; }
+    aud_freq  = freq;
+    aud_dfreq = dfreq;
+    aud_vol   = vol;
+    aud_dvol  = dvol;
+    aud_wave  = wave;
+    aud_timer = frames;
+    aud_prio  = prio;
+}
+
+func audio_update() {
+    var ctrl = 0;
+    if (aud_timer <= 0) {
+        w32(MMIO_AUD_FREQ, 0);
+        w32(MMIO_AUD_CTRL, 0);
+        aud_prio = 0;
+        return;
+    }
+    if (aud_freq < 40) { aud_freq = 40; }
+    if (aud_vol < 0) { aud_vol = 0; }
+    ctrl = (aud_wave << 8) | (aud_vol & 255);
+    w32(MMIO_AUD_FREQ, aud_freq);
+    w32(MMIO_AUD_CTRL, ctrl);
+    aud_freq += aud_dfreq;
+    aud_vol  += aud_dvol;
+    aud_timer -= 1;
+}
+
+func sfx_shoot() {
+    audio_play(880, -65, 130, -18, 0, 6, 1);
+}
+
+func sfx_hit() {
+    audio_play(240, -15, 160, -22, 1, 6, 2);
+}
+
+func sfx_explode() {
+    audio_play(280, -12, 220, -14, 2, 14, 4);
+}
+
+func sfx_powerup() {
+    audio_play(440, 55, 170, -8, 0, 14, 5);
+}
+
+func sfx_bomb() {
+    audio_play(190, -5, 250, -8, 2, 26, 6);
+}
+
+func sfx_start() {
+    audio_play(330, 40, 160, -6, 0, 16, 6);
+}
+
+func sfx_gameover() {
+    audio_play(400, -10, 190, -5, 1, 32, 7);
+}

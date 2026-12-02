@@ -1,0 +1,752 @@
+// =============================================================================
+// STAR VANGUARD (ZeroOS Edition: 06_game/star_vanguard_os.z -> vanguard.app)
+// Native ZeroOS user application loaded at 0x00080000 from ZeroFS.
+//   - Dynamically loads hero.zspr, scout.zspr, cruiser.zspr from ZeroFS via ECALL!
+//     (Any pixel art edited in ZeroOS Sprite Editor appears live in-game!)
+//   - Persists high score to ZeroFS file "hiscore.dat" via ECALL!
+//   - Pressing ESC on Title Screen returns cleanly to ZeroOS Desktop/Terminal!
+// =============================================================================
+
+const STATE_TITLE    = 0;
+const STATE_PLAY     = 1;
+const STATE_PAUSE    = 2;
+const STATE_GAMEOVER = 3;
+
+const MAX_STARS      = 48;
+const MAX_PBULLETS   = 32;
+const MAX_EBULLETS   = 40;
+const MAX_ENEMIES    = 18;
+const MAX_PARTICLES  = 64;
+const MAX_POWERUPS   = 6;
+
+const SAVE_MAGIC     = 0x5A533332;
+
+// Dynamic ZSPR buffers loaded from ZeroFS
+byte zspr_hero_buf[1024];
+byte zspr_scout_buf[1024];
+byte zspr_cruis_buf[1024];
+var has_hero_zspr  = 0;
+var has_scout_zspr = 0;
+var has_cruis_zspr = 0;
+
+// Fallback & Boss/Powerup Palettes
+table pal_player = {
+    0x000000, 0xE8F4FF, 0x7898C0, 0x2878F8,
+    0x40F8FF, 0xFF4050, 0xFFE840, 0xFF7018
+};
+
+table pal_boss = {
+    0x000000, 0x9098B8, 0x505878, 0xFF2848,
+    0xFF9820, 0xFFF860, 0x30F8FF
+};
+
+table pal_powerup = {
+    0x000000, 0x30F8FF, 0x38FF70, 0xFF9020,
+    0xFFFFFF, 0x182040
+};
+
+bytes spr_boss = {
+    0,0,2,2,2,0,0,0,3,3,3,3,0,0,0,2,2,2,0,0,
+    0,2,1,1,1,2,2,3,1,1,1,1,3,2,2,1,1,1,2,0,
+    2,1,1,6,1,1,1,1,1,4,4,1,1,1,1,1,6,1,1,2,
+    2,1,6,6,1,2,1,1,4,5,5,4,1,1,2,1,6,6,1,2,
+    2,1,1,1,1,2,1,4,5,5,5,5,4,1,2,1,1,1,1,2,
+    2,2,3,1,1,1,1,1,4,5,5,4,1,1,1,1,1,3,2,2,
+    0,2,3,2,1,1,1,1,1,4,4,1,1,1,1,1,2,3,2,0,
+    0,2,3,0,2,1,2,1,1,1,1,1,1,2,1,2,0,3,2,0,
+    0,0,4,0,2,6,2,0,2,3,3,2,0,2,6,2,0,4,0,0,
+    0,0,5,0,0,6,0,0,0,3,3,0,0,0,6,0,0,5,0,0,
+    0,0,0,0,0,0,0,0,0,4,4,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,5,5,0,0,0,0,0,0,0,0,0
+};
+
+bytes spr_pow_w = {
+    0,1,1,1,1,1,1,0, 1,5,5,5,5,5,5,1, 1,5,4,4,4,5,5,1, 1,5,4,5,4,5,5,1,
+    1,5,4,4,4,5,5,1, 1,5,4,5,5,5,5,1, 1,5,5,5,5,5,5,1, 0,1,1,1,1,1,1,0
+};
+
+bytes spr_pow_s = {
+    0,2,2,2,2,2,2,0, 2,5,5,5,5,5,5,2, 2,5,5,4,4,5,5,2, 2,5,4,4,4,4,5,2,
+    2,5,5,4,4,5,5,2, 2,5,5,5,5,5,5,2, 2,5,5,5,5,5,5,2, 0,2,2,2,2,2,2,0
+};
+
+bytes spr_pow_b = {
+    0,3,3,3,3,3,3,0, 3,5,5,5,5,5,5,3, 3,5,4,4,4,5,5,3, 3,5,4,5,4,5,5,3,
+    3,5,4,4,4,5,5,3, 3,5,4,5,4,5,5,3, 3,5,4,4,4,5,5,3, 0,3,3,3,3,3,3,0
+};
+
+bytes spr_life = {
+    0,0,1,1,0,0, 0,0,4,4,0,0, 0,3,1,1,3,0,
+    5,3,1,1,3,5, 5,0,2,2,0,5, 0,0,6,6,0,0
+};
+
+// Heap-allocated starfield
+var star_x = 0;
+var star_y = 0;
+var star_spd = 0;
+var star_col = 0;
+
+// Pools
+var pb_active[MAX_PBULLETS];
+var pb_x[MAX_PBULLETS];
+var pb_y[MAX_PBULLETS];
+var pb_vx[MAX_PBULLETS];
+var pb_vy[MAX_PBULLETS];
+var pb_col[MAX_PBULLETS];
+
+var eb_active[MAX_EBULLETS];
+var eb_x[MAX_EBULLETS];
+var eb_y[MAX_EBULLETS];
+var eb_vx[MAX_EBULLETS];
+var eb_vy[MAX_EBULLETS];
+var eb_col[MAX_EBULLETS];
+
+var en_active[MAX_ENEMIES];
+var en_type[MAX_ENEMIES];
+var en_x[MAX_ENEMIES];
+var en_y[MAX_ENEMIES];
+var en_bx[MAX_ENEMIES];
+var en_hp[MAX_ENEMIES];
+var en_maxhp[MAX_ENEMIES];
+var en_age[MAX_ENEMIES];
+var en_fire[MAX_ENEMIES];
+var en_flash[MAX_ENEMIES];
+
+var pt_active[MAX_PARTICLES];
+var pt_x[MAX_PARTICLES];
+var pt_y[MAX_PARTICLES];
+var pt_vx[MAX_PARTICLES];
+var pt_vy[MAX_PARTICLES];
+var pt_life[MAX_PARTICLES];
+var pt_col[MAX_PARTICLES];
+
+var pw_active[MAX_POWERUPS];
+var pw_type[MAX_POWERUPS];
+var pw_x[MAX_POWERUPS];
+var pw_y[MAX_POWERUPS];
+
+var save_buf[8];
+
+// Game State
+var g_state       = STATE_TITLE;
+var g_tick        = 0;
+var g_score       = 0;
+var g_hiscore     = 1500;
+var g_new_hi      = 0;
+var g_wave        = 1;
+var g_wave_kills  = 0;
+var g_wave_goal   = 8;
+var g_wave_banner = 0;
+var g_spawn_cd    = 30;
+var g_boss_alive  = 0;
+var g_boss_idx    = 0;
+
+var pl_x          = 148;
+var pl_y          = 160;
+var pl_lives      = 3;
+var pl_bombs      = 2;
+var pl_power      = 1;
+var pl_fire_cd    = 0;
+var pl_invuln     = 0;
+var pl_bomb_rad   = 0;
+var pl_bomb_x     = 160;
+var pl_bomb_y     = 100;
+var g_shake       = 0;
+var g_prev_keys   = 0;
+
+// --- Load External .ZSPR Assets & High Score via ZeroOS ECALL Syscalls ---
+func load_os_assets() {
+    if (os_fs_read("hero.zspr", zspr_hero_buf, 1024) >= 20 && zspr_valid(zspr_hero_buf)) {
+        has_hero_zspr = 1;
+    }
+    if (os_fs_read("scout.zspr", zspr_scout_buf, 1024) >= 20 && zspr_valid(zspr_scout_buf)) {
+        has_scout_zspr = 1;
+    }
+    if (os_fs_read("cruiser.zspr", zspr_cruis_buf, 1024) >= 20 && zspr_valid(zspr_cruis_buf)) {
+        has_cruis_zspr = 1;
+    }
+    if (os_fs_read("hiscore.dat", save_buf, 32) >= 8) {
+        if (save_buf[0] == SAVE_MAGIC && save_buf[1] > g_hiscore) {
+            g_hiscore = save_buf[1];
+        }
+    }
+}
+
+func save_hiscore() {
+    save_buf[0] = SAVE_MAGIC;
+    save_buf[1] = g_hiscore;
+    os_fs_write("hiscore.dat", save_buf, 8, FS_FLAG_FILE);
+}
+
+func init_stars() {
+    var i = 0;
+    var layer = 0;
+    star_x   = malloc(MAX_STARS * 4);
+    star_y   = malloc(MAX_STARS * 4);
+    star_spd = malloc(MAX_STARS * 4);
+    star_col = malloc(MAX_STARS * 4);
+    for (i = 0; i < MAX_STARS; i += 1) {
+        w32(star_x + (i << 2), sys_rand_range(0, SCREEN_W - 1));
+        w32(star_y + (i << 2), sys_rand_range(0, SCREEN_H - 1));
+        layer = i % 3;
+        w32(star_spd + (i << 2), layer + 1);
+        if (layer == 0) { w32(star_col + (i << 2), 0x384878); }
+        else if (layer == 1) { w32(star_col + (i << 2), 0x80A8E8); }
+        else { w32(star_col + (i << 2), 0xF0F8FF); }
+    }
+}
+
+func update_and_draw_bg(ox, oy) {
+    var i = 0;
+    var sx = 0;
+    var sy = 0;
+    var sp = 0;
+    var cl = 0;
+    gfx_vgrad(0, 0, SCREEN_W, 120, 4, 6, 22, 10, 14, 42);
+    gfx_vgrad(0, 120, SCREEN_W, 80, 10, 14, 42, 22, 10, 36);
+    for (i = 0; i < MAX_STARS; i += 1) {
+        sx = r32(star_x + (i << 2));
+        sy = r32(star_y + (i << 2));
+        sp = r32(star_spd + (i << 2));
+        cl = r32(star_col + (i << 2));
+        if (g_state != STATE_PAUSE) {
+            sy += sp;
+            if (sy >= SCREEN_H) {
+                sy = 0;
+                sx = sys_rand_range(0, SCREEN_W - 1);
+                w32(star_x + (i << 2), sx);
+            }
+            w32(star_y + (i << 2), sy);
+        }
+        gfx_pixel(sx + ox, sy + oy, cl);
+        if (sp == 3) { gfx_pixel(sx + ox, sy + oy + 1, 0x80B0FF); }
+    }
+}
+
+func spawn_particle(x, y, vx, vy, life, col) {
+    var i = 0;
+    for (i = 0; i < MAX_PARTICLES; i += 1) {
+        if (pt_active[i] == 0) {
+            pt_active[i] = 1;
+            pt_x[i] = x << 3; pt_y[i] = y << 3;
+            pt_vx[i] = vx; pt_vy[i] = vy;
+            pt_life[i] = life; pt_col[i] = col;
+            return;
+        }
+    }
+}
+
+func spawn_explosion(x, y, count, big) {
+    var i = 0;
+    var a = 0;
+    var spd = 0;
+    var vx = 0;
+    var vy = 0;
+    var col = 0;
+    var pick = 0;
+    for (i = 0; i < count; i += 1) {
+        a = sys_rand_range(0, 63);
+        spd = sys_rand_range(4, 16 + big * 10);
+        vx = (cos256(a) * spd) >> 8;
+        vy = (sin256(a) * spd) >> 8;
+        pick = i % 4;
+        if (pick == 0) { col = COL_WHITE; }
+        else if (pick == 1) { col = COL_YELLOW; }
+        else if (pick == 2) { col = COL_ORANGE; }
+        else { col = COL_RED; }
+        spawn_particle(x, y, vx, vy, sys_rand_range(10, 22 + big * 8), col);
+    }
+}
+
+func update_particles() {
+    var i = 0;
+    for (i = 0; i < MAX_PARTICLES; i += 1) {
+        if (pt_active[i] != 0) {
+            pt_x[i] += pt_vx[i];
+            pt_y[i] += pt_vy[i];
+            pt_life[i] -= 1;
+            if (pt_life[i] <= 0) { pt_active[i] = 0; }
+        }
+    }
+}
+
+func draw_particles(ox, oy) {
+    var i = 0;
+    var px = 0;
+    var py = 0;
+    for (i = 0; i < MAX_PARTICLES; i += 1) {
+        if (pt_active[i] != 0) {
+            px = (pt_x[i] >> 3) + ox;
+            py = (pt_y[i] >> 3) + oy;
+            if (pt_life[i] > 10) { gfx_fill_rect(px - 1, py - 1, 2, 2, pt_col[i]); }
+            else { gfx_pixel(px, py, pt_col[i]); }
+        }
+    }
+}
+
+func spawn_pbullet(x, y, vx, vy, col) {
+    var i = 0;
+    for (i = 0; i < MAX_PBULLETS; i += 1) {
+        if (pb_active[i] == 0) {
+            pb_active[i] = 1; pb_x[i] = x; pb_y[i] = y;
+            pb_vx[i] = vx; pb_vy[i] = vy; pb_col[i] = col;
+            return;
+        }
+    }
+}
+
+func spawn_ebullet(x, y, vx, vy, col) {
+    var i = 0;
+    for (i = 0; i < MAX_EBULLETS; i += 1) {
+        if (eb_active[i] == 0) {
+            eb_active[i] = 1; eb_x[i] = x << 2; eb_y[i] = y << 2;
+            eb_vx[i] = vx; eb_vy[i] = vy; eb_col[i] = col;
+            return;
+        }
+    }
+}
+
+func spawn_powerup(x, y) {
+    var i = 0;
+    var r = 0;
+    for (i = 0; i < MAX_POWERUPS; i += 1) {
+        if (pw_active[i] == 0) {
+            pw_active[i] = 1;
+            pw_x[i] = clamp(x, 12, SCREEN_W - 28);
+            pw_y[i] = y;
+            r = sys_rand_range(0, 9);
+            if (r < 5) { pw_type[i] = 1; }
+            else if (r < 8) { pw_type[i] = 3; }
+            else { pw_type[i] = 2; }
+            return;
+        }
+    }
+}
+
+func spawn_enemy(etype, x, y) {
+    var i = 0;
+    for (i = 0; i < MAX_ENEMIES; i += 1) {
+        if (en_active[i] == 0) {
+            en_active[i] = 1; en_type[i] = etype;
+            en_x[i] = x; en_y[i] = y; en_bx[i] = x;
+            en_age[i] = sys_rand_range(0, 63); en_flash[i] = 0;
+            if (etype == 1) {
+                en_hp[i] = 1 + (g_wave / 4); en_fire[i] = sys_rand_range(40, 90);
+            } else if (etype == 2) {
+                en_hp[i] = 3 + (g_wave / 2); en_fire[i] = sys_rand_range(35, 65);
+            } else {
+                en_hp[i] = 22 + g_wave * 8; en_fire[i] = 35;
+                g_boss_alive = 1; g_boss_idx = i;
+            }
+            en_maxhp[i] = en_hp[i];
+            return;
+        }
+    }
+}
+
+func clear_entities() {
+    var i = 0;
+    for (i = 0; i < MAX_PBULLETS; i += 1) { pb_active[i] = 0; }
+    for (i = 0; i < MAX_EBULLETS; i += 1) { eb_active[i] = 0; }
+    for (i = 0; i < MAX_ENEMIES; i += 1)  { en_active[i] = 0; }
+    for (i = 0; i < MAX_PARTICLES; i += 1){ pt_active[i] = 0; }
+    for (i = 0; i < MAX_POWERUPS; i += 1) { pw_active[i] = 0; }
+}
+
+func start_new_game() {
+    clear_entities();
+    g_state = STATE_PLAY; g_score = 0; g_new_hi = 0;
+    g_wave = 1; g_wave_kills = 0; g_wave_goal = 8;
+    g_wave_banner = 90; g_spawn_cd = 25; g_boss_alive = 0;
+    pl_x = 148; pl_y = 160; pl_lives = 3; pl_bombs = 2;
+    pl_power = 1; pl_fire_cd = 0; pl_invuln = 60;
+    pl_bomb_rad = 0; g_shake = 0;
+    sfx_start();
+}
+
+func add_score(pts) {
+    g_score += pts;
+    if (g_score > g_hiscore) { g_hiscore = g_score; g_new_hi = 1; }
+}
+
+func damage_player() {
+    if (pl_invuln > 0) { return; }
+    pl_lives -= 1;
+    if (pl_power > 1) { pl_power -= 1; }
+    pl_invuln = 95; g_shake = 12;
+    spawn_explosion(pl_x + 12, pl_y + 12, 18, 1);
+    sfx_explode();
+    if (pl_lives <= 0) {
+        g_state = STATE_GAMEOVER;
+        if (g_new_hi == 1) { save_hiscore(); }
+        sfx_gameover();
+    }
+}
+
+func trigger_bomb() {
+    var i = 0;
+    if (pl_bombs <= 0 || pl_bomb_rad > 0) { return; }
+    pl_bombs -= 1; pl_bomb_rad = 8;
+    pl_bomb_x = pl_x + 12; pl_bomb_y = pl_y + 12;
+    g_shake = 14; sfx_bomb();
+    for (i = 0; i < MAX_EBULLETS; i += 1) {
+        if (eb_active[i] != 0) {
+            spawn_particle(eb_x[i] >> 2, eb_y[i] >> 2, 0, 0, 10, COL_CYAN);
+            eb_active[i] = 0;
+        }
+    }
+    for (i = 0; i < MAX_ENEMIES; i += 1) {
+        if (en_active[i] != 0) { en_hp[i] -= 10; en_flash[i] = 8; }
+    }
+}
+
+func kill_enemy(i) {
+    var et = en_type[i];
+    var cx = en_x[i] + 10;
+    var cy = en_y[i] + 8;
+    if (et == 3) {
+        cx = en_x[i] + 20; cy = en_y[i] + 12;
+        add_score(1000 * g_wave);
+        spawn_explosion(cx, cy, 36, 2);
+        spawn_powerup(cx - 8, cy);
+        g_boss_alive = 0; g_shake = 18;
+        g_wave += 1; g_wave_kills = 0; g_wave_goal = 8 + g_wave * 3;
+        g_wave_banner = 100; sfx_bomb();
+    } else {
+        if (et == 1) { add_score(100); } else { add_score(250); }
+        spawn_explosion(cx, cy, 12, 0);
+        if (sys_rand_range(0, 99) < 22) { spawn_powerup(cx - 8, cy); }
+        g_wave_kills += 1; sfx_explode();
+    }
+    en_active[i] = 0;
+}
+
+func update_play(keys, pressed) {
+    var i = 0;
+    var j = 0;
+    var ew = 0;
+    var eh = 0;
+    var bx = 0;
+    var by = 0;
+    var dx = 0;
+
+    if ((pressed & KEY_PAUSE) != 0) { g_state = STATE_PAUSE; return; }
+    if ((pressed & KEY_ESC) != 0) { g_state = STATE_TITLE; return; }
+
+    if ((keys & KEY_LEFT) != 0)  { pl_x -= 3; }
+    if ((keys & KEY_RIGHT) != 0) { pl_x += 3; }
+    if ((keys & KEY_UP) != 0)    { pl_y -= 3; }
+    if ((keys & KEY_DOWN) != 0)  { pl_y += 3; }
+    pl_x = clamp(pl_x, 4, SCREEN_W - 28);
+    pl_y = clamp(pl_y, 20, SCREEN_H - 26);
+
+    if ((g_tick & 1) == 0) {
+        spawn_particle(pl_x + 9, pl_y + 23, sys_rand_range(-2, 2), sys_rand_range(10, 18), 7, COL_ORANGE);
+        spawn_particle(pl_x + 14, pl_y + 23, sys_rand_range(-2, 2), sys_rand_range(10, 18), 7, COL_YELLOW);
+    }
+
+    if (pl_fire_cd > 0) { pl_fire_cd -= 1; }
+    if ((keys & KEY_FIRE) != 0 && pl_fire_cd == 0) {
+        if (pl_power == 1) {
+            spawn_pbullet(pl_x + 11, pl_y - 2, 0, -6, COL_CYAN); pl_fire_cd = 9;
+        } else if (pl_power == 2) {
+            spawn_pbullet(pl_x + 5, pl_y + 4, 0, -7, COL_CYAN);
+            spawn_pbullet(pl_x + 17, pl_y + 4, 0, -7, COL_CYAN); pl_fire_cd = 8;
+        } else {
+            spawn_pbullet(pl_x + 11, pl_y - 3, 0, -7, COL_YELLOW);
+            spawn_pbullet(pl_x + 4, pl_y + 4, -1, -7, COL_CYAN);
+            spawn_pbullet(pl_x + 18, pl_y + 4, 1, -7, COL_CYAN); pl_fire_cd = 7;
+        }
+        sfx_shoot();
+    }
+
+    if ((pressed & KEY_BOMB) != 0) { trigger_bomb(); }
+    if (pl_bomb_rad > 0) {
+        pl_bomb_rad += 10;
+        if (pl_bomb_rad > 220) { pl_bomb_rad = 0; }
+    }
+    if (pl_invuln > 0) { pl_invuln -= 1; }
+    if (g_shake > 0) { g_shake -= 1; }
+    if (g_wave_banner > 0) { g_wave_banner -= 1; }
+
+    if (g_boss_alive == 0) {
+        if (g_wave_kills >= g_wave_goal) {
+            if ((g_wave % 3) == 0) { spawn_enemy(3, 140, -28); g_wave_banner = 100; }
+            else { g_wave += 1; g_wave_kills = 0; g_wave_goal = 8 + g_wave * 3; g_wave_banner = 90; sfx_powerup(); }
+        } else {
+            g_spawn_cd -= 1;
+            if (g_spawn_cd <= 0) {
+                if (sys_rand_range(0, 99) < 35 + g_wave * 5) {
+                    spawn_enemy(2, sys_rand_range(24, SCREEN_W - 48), -20);
+                } else {
+                    spawn_enemy(1, sys_rand_range(28, SCREEN_W - 48), -16);
+                }
+                g_spawn_cd = max(14, 42 - g_wave * 3);
+            }
+        }
+    }
+
+    for (i = 0; i < MAX_PBULLETS; i += 1) {
+        if (pb_active[i] != 0) {
+            pb_x[i] += pb_vx[i]; pb_y[i] += pb_vy[i];
+            if (pb_y[i] < 12 || pb_x[i] < 0 || pb_x[i] >= SCREEN_W) { pb_active[i] = 0; }
+        }
+    }
+
+    for (i = 0; i < MAX_EBULLETS; i += 1) {
+        if (eb_active[i] != 0) {
+            eb_x[i] += eb_vx[i]; eb_y[i] += eb_vy[i];
+            bx = eb_x[i] >> 2; by = eb_y[i] >> 2;
+            if (by > SCREEN_H || by < 14 || bx < 0 || bx >= SCREEN_W) { eb_active[i] = 0; }
+            else if (bx >= pl_x + 4 && bx <= pl_x + 20 && by >= pl_y + 4 && by <= pl_y + 20) {
+                eb_active[i] = 0; damage_player();
+            }
+        }
+    }
+
+    for (i = 0; i < MAX_ENEMIES; i += 1) {
+        if (en_active[i] == 0) { continue; }
+        if (en_hp[i] <= 0) { kill_enemy(i); continue; }
+        en_age[i] += 1;
+        if (en_flash[i] > 0) { en_flash[i] -= 1; }
+
+        if (en_type[i] == 1) {
+            ew = 20; eh = 16; en_y[i] += 2;
+            en_x[i] = clamp(en_bx[i] + ((sin256(en_age[i]) * 26) >> 8), 4, SCREEN_W - 24);
+            en_fire[i] -= 1;
+            if (en_fire[i] <= 0 && en_y[i] > 20 && en_y[i] < 130) {
+                spawn_ebullet(en_x[i] + 10, en_y[i] + 16, 0, 10, COL_ORANGE); en_fire[i] = 75;
+            }
+        } else if (en_type[i] == 2) {
+            ew = 24; eh = 20;
+            if ((en_age[i] & 1) == 0) { en_y[i] += 2; }
+            en_x[i] = clamp(en_bx[i] + ((sin256(en_age[i] >> 1) * 18) >> 8), 4, SCREEN_W - 28);
+            en_fire[i] -= 1;
+            if (en_fire[i] <= 0 && en_y[i] > 20 && en_y[i] < 140) {
+                dx = clamp((pl_x - en_x[i]) / 16, -6, 6);
+                spawn_ebullet(en_x[i] + 12, en_y[i] + 20, dx, 10, COL_MAGENTA); en_fire[i] = 55;
+            }
+        } else {
+            ew = 40; eh = 24;
+            if (en_y[i] < 28) { en_y[i] += 1; }
+            else {
+                en_x[i] = 140 + ((sin256(en_age[i] >> 1) * 105) >> 8);
+                en_fire[i] -= 1;
+                if (en_fire[i] <= 0) {
+                    spawn_ebullet(en_x[i] + 20, en_y[i] + 24, -6, 10, COL_RED);
+                    spawn_ebullet(en_x[i] + 20, en_y[i] + 24,  0, 12, COL_YELLOW);
+                    spawn_ebullet(en_x[i] + 20, en_y[i] + 24,  6, 10, COL_RED);
+                    en_fire[i] = max(22, 42 - g_wave * 2);
+                }
+            }
+        }
+
+        if (en_y[i] > SCREEN_H + 8) { en_active[i] = 0; continue; }
+
+        for (j = 0; j < MAX_PBULLETS; j += 1) {
+            if (pb_active[j] == 0) { continue; }
+            if (pb_x[j] >= en_x[i] - 2 && pb_x[j] <= en_x[i] + ew + 2 &&
+                pb_y[j] >= en_y[i] && pb_y[j] <= en_y[i] + eh) {
+                pb_active[j] = 0; en_hp[i] -= 1; en_flash[i] = 4;
+                spawn_particle(pb_x[j], pb_y[j], sys_rand_range(-8, 8), sys_rand_range(-8, 8), 8, COL_WHITE);
+                if (en_hp[i] <= 0) { kill_enemy(i); break; } else { sfx_hit(); }
+            }
+        }
+
+        if (en_active[i] != 0) {
+            if (pl_x + 4 < en_x[i] + ew && pl_x + 20 > en_x[i] &&
+                pl_y + 4 < en_y[i] + eh && pl_y + 20 > en_y[i]) {
+                if (en_type[i] != 3) {
+                    en_hp[i] -= 3;
+                    if (en_hp[i] <= 0) { kill_enemy(i); }
+                }
+                damage_player();
+            }
+        }
+    }
+
+    for (i = 0; i < MAX_POWERUPS; i += 1) {
+        if (pw_active[i] == 0) { continue; }
+        pw_y[i] += 1;
+        if (pw_y[i] > SCREEN_H) { pw_active[i] = 0; }
+        else if (pl_x < pw_x[i] + 16 && pl_x + 24 > pw_x[i] &&
+                 pl_y < pw_y[i] + 16 && pl_y + 24 > pw_y[i]) {
+            if (pw_type[i] == 1) { if (pl_power < 3) { pl_power += 1; } else { add_score(500); } }
+            else if (pw_type[i] == 2) { if (pl_lives < 5) { pl_lives += 1; } else { add_score(500); } }
+            else { if (pl_bombs < 5) { pl_bombs += 1; } else { add_score(500); } }
+            spawn_explosion(pw_x[i] + 8, pw_y[i] + 8, 8, 0);
+            sfx_powerup(); pw_active[i] = 0;
+        }
+    }
+    update_particles();
+}
+
+func draw_hud() {
+    var i = 0;
+    var bw = 0;
+    gfx_fill_rect(0, 0, SCREEN_W, 15, 0x0A1026);
+    gfx_hline(0, 15, SCREEN_W, 0x2860B0);
+    gfx_text(6, 4, "SCR", COL_GRAY, 1);
+    gfx_num(34, 4, g_score, COL_WHITE, 1);
+    gfx_text(96, 4, "HI", COL_GRAY, 1);
+    gfx_num(116, 4, g_hiscore, COL_YELLOW, 1);
+    gfx_text(178, 4, "W", COL_CYAN, 1);
+    gfx_num(188, 4, g_wave, COL_CYAN, 1);
+    for (i = 0; i < pl_lives; i += 1) {
+        gfx_sprite(214 + i * 10, 4, spr_life, 6, 6, pal_player, 1);
+    }
+    gfx_text(270, 4, "B:", COL_ORANGE, 1);
+    gfx_num(286, 4, pl_bombs, COL_ORANGE, 1);
+    if (g_boss_alive == 1 && en_active[g_boss_idx] != 0) {
+        gfx_fill_rect(60, 18, 200, 7, 0x200814);
+        gfx_rect(60, 18, 200, 7, COL_RED);
+        bw = (en_hp[g_boss_idx] * 196) / en_maxhp[g_boss_idx];
+        if (bw < 0) { bw = 0; }
+        gfx_fill_rect(62, 20, bw, 3, COL_ORANGE);
+        gfx_text_center(27, "DREADNOUGHT", COL_RED, 1);
+    }
+}
+
+func draw_play(ox, oy) {
+    var i = 0;
+    var bx = 0;
+    var by = 0;
+
+    if (pl_bomb_rad > 0) {
+        gfx_circle(pl_bomb_x + ox, pl_bomb_y + oy, pl_bomb_rad, COL_CYAN);
+        gfx_circle(pl_bomb_x + ox, pl_bomb_y + oy, pl_bomb_rad - 3, COL_WHITE);
+    }
+
+    for (i = 0; i < MAX_POWERUPS; i += 1) {
+        if (pw_active[i] == 0) { continue; }
+        if (pw_type[i] == 1) { gfx_sprite(pw_x[i] + ox, pw_y[i] + oy, spr_pow_w, 8, 8, pal_powerup, 2); }
+        else if (pw_type[i] == 2) { gfx_sprite(pw_x[i] + ox, pw_y[i] + oy, spr_pow_s, 8, 8, pal_powerup, 2); }
+        else { gfx_sprite(pw_x[i] + ox, pw_y[i] + oy, spr_pow_b, 8, 8, pal_powerup, 2); }
+    }
+
+    for (i = 0; i < MAX_ENEMIES; i += 1) {
+        if (en_active[i] == 0) { continue; }
+        if (en_type[i] == 1 && has_scout_zspr) {
+            if (en_flash[i] > 0) { zspr_draw_flash(en_x[i] + ox, en_y[i] + oy, zspr_scout_buf, COL_WHITE, 2); }
+            else { zspr_draw(en_x[i] + ox, en_y[i] + oy, zspr_scout_buf, 2); }
+        } else if (en_type[i] == 2 && has_cruis_zspr) {
+            if (en_flash[i] > 0) { zspr_draw_flash(en_x[i] + ox, en_y[i] + oy, zspr_cruis_buf, COL_WHITE, 2); }
+            else { zspr_draw(en_x[i] + ox, en_y[i] + oy, zspr_cruis_buf, 2); }
+        } else {
+            if (en_flash[i] > 0) { gfx_sprite_flash(en_x[i] + ox, en_y[i] + oy, spr_boss, 20, 12, COL_WHITE, 2); }
+            else { gfx_sprite(en_x[i] + ox, en_y[i] + oy, spr_boss, 20, 12, pal_boss, 2); }
+        }
+    }
+
+    if (pl_invuln == 0 || ((g_tick >> 2) & 1) == 0) {
+        if (has_hero_zspr) {
+            zspr_draw(pl_x + ox, pl_y + oy, zspr_hero_buf, 2);
+        }
+        if (pl_invuln > 0) { gfx_circle(pl_x + 12 + ox, pl_y + 12 + oy, 15, COL_CYAN); }
+    }
+
+    for (i = 0; i < MAX_PBULLETS; i += 1) {
+        if (pb_active[i] != 0) {
+            gfx_fill_rect(pb_x[i] + ox, pb_y[i] + oy, 2, 7, pb_col[i]);
+            gfx_pixel(pb_x[i] + ox, pb_y[i] + oy, COL_WHITE);
+        }
+    }
+
+    for (i = 0; i < MAX_EBULLETS; i += 1) {
+        if (eb_active[i] != 0) {
+            bx = (eb_x[i] >> 2) + ox; by = (eb_y[i] >> 2) + oy;
+            gfx_fill_circle(bx, by, 2, eb_col[i]);
+            gfx_pixel(bx, by, COL_WHITE);
+        }
+    }
+
+    draw_particles(ox, oy);
+
+    if (g_wave_banner > 0 && g_boss_alive == 0) {
+        gfx_text_center_shadow(84, "GET READY!", COL_YELLOW, 0x201000, 2);
+        gfx_text(124, 106, "WAVE", COL_CYAN, 1);
+        gfx_num(164, 106, g_wave, COL_WHITE, 1);
+    }
+    draw_hud();
+}
+
+func draw_title() {
+    var bob = (sin256(g_tick) * 6) >> 8;
+    var ex = 140 + ((cos256(g_tick) * 70) >> 8);
+    var ex2 = 148 + ((sin256(g_tick) * 85) >> 8);
+
+    gfx_rect(6, 6, SCREEN_W - 12, SCREEN_H - 12, 0x204890);
+    gfx_rect(8, 8, SCREEN_W - 16, SCREEN_H - 16, 0x102450);
+    gfx_text_center_shadow(22, "STAR", COL_CYAN, 0x082048, 3);
+    gfx_text_center_shadow(50, "VANGUARD", COL_YELLOW, 0x481800, 3);
+    gfx_text_center(80, "ZEROOS EDITION (.ZSPR ASSETS)", COL_GREEN, 1);
+
+    if (has_cruis_zspr) { zspr_draw(ex, 94, zspr_cruis_buf, 2); }
+    if (has_scout_zspr) { zspr_draw(ex2, 100, zspr_scout_buf, 2); }
+    if (has_hero_zspr)  { zspr_draw(148, 122 + bob, zspr_hero_buf, 2); }
+
+    if (((g_tick >> 4) & 1) == 0) {
+        gfx_text_center_shadow(154, "ENTER:START  ESC:ZEROOS", COL_GREEN, 0x002810, 1);
+    }
+    gfx_text(98, 168, "HIGH SCORE:", COL_ORANGE, 1);
+    gfx_num(192, 168, g_hiscore, COL_WHITE, 1);
+    gfx_text_center(181, "WASD/ARROWS:MOVE SPACE:FIRE Z:BOMB", 0x6880A8, 1);
+}
+
+func main() {
+    var keys = 0;
+    var pressed = 0;
+    var ox = 0;
+    var oy = 0;
+
+    heap_init();
+    load_os_assets();
+    init_stars();
+    g_prev_keys = sys_keys();
+
+    while (1) {
+        g_tick += 1;
+        keys = sys_keys();
+        pressed = keys & (~g_prev_keys);
+        g_prev_keys = keys;
+
+        if (g_shake > 0) { ox = sys_rand_range(-3, 3); oy = sys_rand_range(-3, 3); }
+        else { ox = 0; oy = 0; }
+
+        update_and_draw_bg(ox, oy);
+
+        if (g_state == STATE_TITLE) {
+            draw_title();
+            if ((pressed & (KEY_ENTER | KEY_FIRE)) != 0) { start_new_game(); }
+            if ((pressed & KEY_ESC) != 0) { break; }
+        } else if (g_state == STATE_PLAY) {
+            update_play(keys, pressed);
+            draw_play(ox, oy);
+        } else if (g_state == STATE_PAUSE) {
+            draw_play(0, 0);
+            gfx_fill_rect(90, 80, 140, 40, 0x081028);
+            gfx_rect(90, 80, 140, 40, COL_CYAN);
+            gfx_text_center(92, "PAUSED", COL_YELLOW, 2);
+            if ((pressed & (KEY_PAUSE | KEY_ENTER)) != 0) { g_state = STATE_PLAY; }
+            if ((pressed & KEY_ESC) != 0) { g_state = STATE_TITLE; }
+        } else if (g_state == STATE_GAMEOVER) {
+            update_particles();
+            draw_play(0, 0);
+            gfx_fill_rect(56, 56, 208, 92, 0x100818);
+            gfx_rect(56, 56, 208, 92, COL_RED);
+            gfx_text_center_shadow(66, "GAME OVER", COL_RED, 0x300008, 2);
+            gfx_text(92, 92, "SCORE:", COL_GRAY, 1);
+            gfx_num(148, 92, g_score, COL_WHITE, 1);
+            gfx_text(92, 104, "WAVE:", COL_GRAY, 1);
+            gfx_num(148, 104, g_wave, COL_CYAN, 1);
+            if (g_new_hi == 1) { gfx_text_center(118, "NEW HIGH SCORE!", COL_YELLOW, 1); }
+            if (((g_tick >> 4) & 1) == 0) { gfx_text_center(132, "PRESS ENTER TO RETRY", COL_GREEN, 1); }
+            if ((pressed & (KEY_ENTER | KEY_FIRE)) != 0) { start_new_game(); }
+            if ((pressed & KEY_ESC) != 0) { g_state = STATE_TITLE; }
+        }
+
+        audio_update();
+        gfx_present();
+    }
+    return 0;
+}

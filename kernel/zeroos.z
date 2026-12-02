@@ -1,0 +1,1046 @@
+// =============================================================================
+// ZeroOS 2.0 Preemptive Multitasking Kernel & Multi-Window Compositor
+// Written in ZLang 2.0 (using struct PCB, struct Win, optimizing codegen!).
+//
+// Features:
+//   - Hardware Timer IRQ preemptive Round-Robin scheduler (up to 5 live PCBs)
+//   - Draggable, focusable, Z-ordered multi-window compositor (up to 4 windows)
+//   - Lock-free per-window offscreen pixel buffers (0x00240000..0x002BFFFF)
+//   - Concurrent live windowed processes:
+//       * PROCMON  : Real-time IRQ CPU activity sparkline + live PCB table
+//       * BOUNCE   : Live animated physics spheres window
+//       * WAVELAB  : Live dual-channel harmonic sine/cosine oscilloscope window
+//       * TERMINAL : Interactive multitasking CLI (ps/spawn/kill/ls/df/build/run)
+//   - Fullscreen ZeroOS App Launcher (Star Vanguard, Sprite Editor, Code Studio,
+//     SysMon, ZDB Disassembler/Debugger) + In-OS ZLang 2.0 build pipeline!
+// =============================================================================
+
+const USER_LOAD_ADDR  = 0x00080000;
+const USER_MAX_SZ     = 262144;
+const TOOL_LOAD_ADDR  = 0x000C0000;
+const TOOL_MAX_SZ     = 262144;
+const PIPE_A_ADDR     = 0x00100000;
+const PIPE_B_ADDR     = 0x00140000;
+const PIPE_CAP        = 262144;
+
+const WIN_FB_BASE     = 0x00240000;
+const WIN_FB_STRIDE   = 0x00020000; // 128 KB per window
+const PROC_STK_BASE   = 0x00300000;
+const PROC_STK_STRIDE = 0x00008000; // 32 KB stack per concurrent process
+
+const MAX_PROCS       = 5; // PID 0 = Desktop/Compositor, PID 1..4 = Windowed Tasks
+const MAX_WINS        = 4;
+const WIN_BAR_H       = 11;
+const IRQ_SLICE_CYC   = 25000;
+
+const TASK_TERM       = 1;
+const TASK_PROCMON    = 2;
+const TASK_BOUNCE     = 3;
+const TASK_WAVE       = 4;
+
+// Syscall IDs
+const SYS_EXIT        = 0;
+const SYS_FS_READ     = 1;
+const SYS_FS_WRITE    = 2;
+const SYS_FS_DELETE   = 3;
+const SYS_FS_ENTRY    = 4;
+const SYS_FS_INFO     = 5;
+const SYS_FS_BITMAP   = 6;
+const SYS_BUILD       = 7;
+const SYS_EXEC_NEXT   = 8;
+const SYS_PROC_INFO   = 9;
+const SYS_PEEK_MEM    = 10;
+
+// --- Kernel Data Structures (ZLang 2.0 structs!) ---
+// MUST match kernel_crt0.s offsets: regs[0..15]=0..63, pc=64!
+struct PCB {
+    regs[16];
+    pc;
+    pid;
+    state;          // 0=FREE, 1=RUNNABLE
+    ticks;          // Total hardware Timer IRQ ticks received
+    win_slot;       // -1 for desktop, 0..3 for windowed processes
+    task_kind;      // 0=desktop, 1=term, 2=procmon, 3=bounce, 4=wave
+    byte name[16];
+};
+
+struct Win {
+    active;
+    x;
+    y;
+    w;
+    h;
+    fb;         // Front buffer (read by Compositor PID 0)
+    back_fb;    // Back buffer  (drawn into by owning PID, atomically swapped via w_swap!)
+    pid;
+    accent;
+    z;
+    byte title[20];
+};
+
+struct PCB procs[MAX_PROCS];
+struct Win wins[MAX_WINS];
+
+var cur_pid        = 0;
+var total_irqs     = 0;
+var top_z          = 1;
+var focused_win    = -1;
+var drag_win       = -1;
+var drag_ox        = 0;
+var drag_oy        = 0;
+var os_tick        = 0;
+var toast_timer    = 0;
+
+byte toast_msg[48];
+byte pending_exec[40];
+byte pending_fs_app[40];
+byte tmp_app_name[40];
+
+// Focused window keyboard ring buffer (written by PID 0, read by terminal task)
+byte term_kbuf[64];
+var  term_khead = 0;
+var  term_ktail = 0;
+
+// Windowed Terminal state (7 rows x 23 cols fits cleanly in 192x84 < 64KB!)
+const WTERM_ROWS = 7;
+const WTERM_COLS = 23;
+byte wterm_lines[240]; // 10 * 24
+var  wterm_cols[10];
+var  wterm_n     = 0;
+byte wterm_in[28];
+var  wterm_in_n  = 0;
+byte wterm_arg1[32];
+byte wterm_arg2[32];
+byte wterm_num[16];
+
+// ProcMon sparkline history
+var pm_hist[32];
+var pm_last_irqs = 0;
+var win_order[4];
+byte tab_lbl[6];
+
+// --- Critical Section IRQ Helpers ---
+func irq_off() { w32(MMIO_IRQ_EN, 0); }
+func irq_on()  { w32(MMIO_IRQ_EN, 1); }
+
+func set_toast(s) {
+    strcpy(toast_msg, s);
+    toast_timer = 150;
+}
+
+// =============================================================================
+// Hardware Preemptive Round-Robin Scheduler (called from _irq_handler!)
+// =============================================================================
+func kernel_schedule() {
+    var i = 0;
+    var nxt = 0;
+    total_irqs++;
+    procs[cur_pid].ticks++;
+
+    // Round-robin scan for next runnable process
+    for (i = 1; i <= MAX_PROCS; i++) {
+        nxt = (cur_pid + i) % MAX_PROCS;
+        if (procs[nxt].state == 1) {
+            cur_pid = nxt;
+            w32(12, &procs[cur_pid]); // update _cur_pcb_ptr at 0x000C
+            return;
+        }
+    }
+    cur_pid = 0;
+    w32(12, &procs[0]);
+}
+
+// =============================================================================
+// Lock-Free Double-Buffered Per-Window Graphics (draws into win->back_fb,
+// atomically page-flips win->fb <-> win->back_fb via w_swap() for ZERO tearing!)
+// =============================================================================
+func w_clear(struct Win* win, col) {
+    fast_memset32(win->back_fb, col, win->w * win->h);
+}
+
+func w_swap(struct Win* win) {
+    var tmp = 0;
+    irq_off();
+    tmp = win->fb;
+    win->fb = win->back_fb;
+    win->back_fb = tmp;
+    irq_on();
+}
+
+func w_pixel(struct Win* win, x, y, col) {
+    if (x < 0 || x >= win->w || y < 0 || y >= win->h) { return; }
+    w32(win->back_fb + ((y * win->w + x) << 2), col);
+}
+
+func w_hline(struct Win* win, x, y, rw, col) {
+    var x0 = x;
+    var x1 = x + rw;
+    if (y < 0 || y >= win->h || rw <= 0) { return; }
+    if (x0 < 0) { x0 = 0; }
+    if (x1 > win->w) { x1 = win->w; }
+    if (x1 <= x0) { return; }
+    fast_memset32(win->back_fb + ((y * win->w + x0) << 2), col, x1 - x0);
+}
+
+func w_fill_rect(struct Win* win, x, y, rw, rh, col) {
+    var r = 0;
+    for (r = 0; r < rh; r++) {
+        w_hline(win, x, y + r, rw, col);
+    }
+}
+
+func w_fill_circle(struct Win* win, cx, cy, r, col) {
+    var x = r;
+    var y = 0;
+    var err = 1 - r;
+    while (x >= y) {
+        w_hline(win, cx - x, cy + y, (x << 1) + 1, col);
+        w_hline(win, cx - x, cy - y, (x << 1) + 1, col);
+        w_hline(win, cx - y, cy + x, (y << 1) + 1, col);
+        w_hline(win, cx - y, cy - x, (y << 1) + 1, col);
+        y++;
+        if (err < 0) { err += (y << 1) + 1; }
+        else { x--; err += ((y - x) << 1) + 1; }
+    }
+}
+
+func w_char(struct Win* win, x, y, ch, col) {
+    var row = 0;
+    var bit = 0;
+    var bits = 0;
+    var base = 0;
+    if (ch >= 'a' && ch <= 'z') { ch -= 32; }
+    else if (ch >= 123 && ch <= 126) { ch = ch - 123 + 96; }
+    if (ch < 32 || ch > 99) { return; }
+    base = (ch - 32) << 3;
+    for (row = 0; row < 8; row++) {
+        bits = font8x8[base + row];
+        if (bits == 0) { continue; }
+        for (bit = 0; bit < 8; bit++) {
+            if ((bits & (128 >> bit)) != 0) {
+                w_pixel(win, x + bit, y + row, col);
+            }
+        }
+    }
+}
+
+func w_text(struct Win* win, x, y, s, col) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) {
+        w_char(win, x + (i << 3), y, c, col);
+        i++;
+        c = r8(s + i);
+    }
+}
+
+func w_num(struct Win* win, x, y, val, col) {
+    byte nb[16];
+    int_to_str(val, nb);
+    w_text(win, x, y, nb, col);
+}
+
+func w_hex6(struct Win* win, x, y, val, col) {
+    byte hb[8];
+    var i = 0;
+    var d = 0;
+    for (i = 0; i < 6; i++) {
+        d = (val >>> ((5 - i) << 2)) & 15;
+        if (d < 10) { w8(hb + i, '0' + d); }
+        else { w8(hb + i, 'A' + d - 10); }
+    }
+    w8(hb + 6, 0);
+    w_text(win, x, y, hb, col);
+}
+
+// =============================================================================
+// Process Spawner & Killer (called inside PID 0 critical section!)
+// =============================================================================
+func spawn_win_task(kind, x, y, w, h, accent, title, pname) {
+    var pid = -1;
+    var slot = -1;
+    var i = 0;
+    var sp_top = 0;
+
+    irq_off();
+    // Find free PID (1..4) and free Window slot (0..3)
+    for (i = 1; i < MAX_PROCS; i++) {
+        if (procs[i].state == 0) { pid = i; break; }
+    }
+    for (i = 0; i < MAX_WINS; i++) {
+        if (wins[i].active == 0) { slot = i; break; }
+    }
+    if (pid < 0 || slot < 0) {
+        irq_on();
+        set_toast("MAX 4 CONCURRENT WINDOWS!");
+        return -1;
+    }
+
+    // Initialize Window (Front 64KB + Back 64KB inside 128KB window slot!)
+    wins[slot].active = 1;
+    wins[slot].x = x;
+    wins[slot].y = y;
+    wins[slot].w = w;
+    wins[slot].h = h;
+    wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
+    wins[slot].back_fb = WIN_FB_BASE + slot * WIN_FB_STRIDE + 0x10000;
+    wins[slot].pid = pid;
+    wins[slot].accent = accent;
+    top_z++;
+    wins[slot].z = top_z;
+    strcpy(wins[slot].title, title);
+    focused_win = slot;
+    fast_memset32(wins[slot].fb, 0x0A1020, w * h);
+    fast_memset32(wins[slot].back_fb, 0x0A1020, w * h);
+
+    // Initialize PCB
+    memset8(&procs[pid], 0, sizeof(PCB));
+    sp_top = PROC_STK_BASE + pid * PROC_STK_STRIDE - 16;
+    procs[pid].regs[14] = sp_top;               // SP
+    procs[pid].regs[13] = sp_top;               // FP
+    procs[pid].pc = get_task_entry(kind);       // Entry PC
+    procs[pid].pid = pid;
+    procs[pid].state = 1;                       // RUNNABLE!
+    procs[pid].ticks = 0;
+    procs[pid].win_slot = slot;
+    procs[pid].task_kind = kind;
+    strcpy(procs[pid].name, pname);
+    irq_on();
+    return pid;
+}
+
+func kill_pid(pid) {
+    var slot = 0;
+    if (pid <= 0 || pid >= MAX_PROCS) { return -1; }
+    irq_off();
+    if (procs[pid].state == 0) { irq_on(); return -1; }
+    slot = procs[pid].win_slot;
+    procs[pid].state = 0;
+    if (slot >= 0 && slot < MAX_WINS) {
+        wins[slot].active = 0;
+        if (focused_win == slot) { focused_win = -1; }
+        if (drag_win == slot) { drag_win = -1; }
+    }
+    irq_on();
+    return 0;
+}
+
+// =============================================================================
+// In-OS Self-Hosted Build Pipeline (uses zsc3.tool + zsasm2.tool on ZeroFS!)
+// =============================================================================
+func kernel_build_z(src_name, out_app) {
+    var sdk_len = 0;
+    var src_len = 0;
+    var crt_len = 0;
+    var asm_len = 0;
+    var bin_len = 0;
+    var rc = 0;
+
+    sdk_len = fs_read("sdk.z", PIPE_A_ADDR, PIPE_CAP - 4096);
+    if (sdk_len < 0) { sdk_len = 0; }
+    w8(PIPE_A_ADDR + sdk_len, 10); sdk_len++;
+    src_len = fs_read(src_name, PIPE_A_ADDR + sdk_len, PIPE_CAP - sdk_len - 16);
+    if (src_len < 0) { return -1; }
+    w8(PIPE_A_ADDR + sdk_len + src_len, 10); src_len++;
+
+    crt_len = fs_read("app_crt0.s", PIPE_B_ADDR, 16384);
+    if (crt_len < 0) { return -3; }
+    w8(PIPE_B_ADDR + crt_len, 10); crt_len++;
+
+    if (fs_read("zsc3.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -2; }
+    w32(MMIO_PIPE_IN_ADDR, PIPE_A_ADDR);
+    w32(MMIO_PIPE_IN_LEN, sdk_len + src_len);
+    w32(MMIO_PIPE_IN_POS, 0);
+    w32(MMIO_PIPE_OUT_ADR, PIPE_B_ADDR + crt_len);
+    w32(MMIO_PIPE_OUT_CAP, PIPE_CAP - crt_len - 16);
+    w32(MMIO_PIPE_OUT_LEN, 0);
+    w32(MMIO_PIPE_MODE, 3);
+    rc = kernel_run_tool();
+    w32(MMIO_PIPE_MODE, 0);
+    if (rc != 0) { return -2; }
+    asm_len = r32(MMIO_PIPE_OUT_LEN);
+
+    if (fs_read("zsasm2.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -3; }
+    w32(MMIO_PIPE_IN_ADDR, PIPE_B_ADDR);
+    w32(MMIO_PIPE_IN_LEN, crt_len + asm_len);
+    w32(MMIO_PIPE_IN_POS, 0);
+    w32(MMIO_PIPE_OUT_ADR, PIPE_A_ADDR);
+    w32(MMIO_PIPE_OUT_CAP, PIPE_CAP);
+    w32(MMIO_PIPE_OUT_LEN, 0);
+    w32(MMIO_PIPE_MODE, 3);
+    rc = kernel_run_tool();
+    w32(MMIO_PIPE_MODE, 0);
+    if (rc != 0) { return -3; }
+    bin_len = r32(MMIO_PIPE_OUT_LEN);
+    if (bin_len <= 0) { return -3; }
+
+    if (fs_write(out_app, PIPE_A_ADDR, bin_len, FS_FLAG_APP) < 0) { return -4; }
+    return bin_len;
+}
+
+// =============================================================================
+// Kernel Hardware ECALL Syscall Dispatcher
+// =============================================================================
+func kernel_syscall(num, a1, a2, a3, a4) {
+    var e = 0;
+    if (num == SYS_FS_READ)   { return fs_read(a1, a2, a3); }
+    if (num == SYS_FS_WRITE)  { return fs_write(a1, a2, a3, a4); }
+    if (num == SYS_FS_DELETE) { return fs_delete(a1); }
+    if (num == SYS_FS_ENTRY) {
+        if (a1 < 0 || a1 >= FS_MAX_FILES) { return 0; }
+        e = fs_entry_ptr(a1);
+        if (r32(e + 32) == 0) { return 0; }
+        memcpy8(a2, e, FS_ENTRY_SZ);
+        return 1;
+    }
+    if (num == SYS_FS_INFO) {
+        if (a1 != 0) { w32(a1, fs_used_sectors()); }
+        if (a2 != 0) { w32(a2, fs_file_count()); }
+        return FS_TOTAL_SEC;
+    }
+    if (num == SYS_FS_BITMAP) {
+        memcpy8(a1, FS_BM_BUF, 512);
+        return 512;
+    }
+    if (num == SYS_BUILD)     { return kernel_build_z(a1, a2); }
+    if (num == SYS_EXEC_NEXT) { strcpy(pending_exec, a1); return 0; }
+    if (num == SYS_PROC_INFO) {
+        if (a1 < 0 || a1 >= MAX_PROCS) { return 0; }
+        memcpy8(a2, &procs[a1], sizeof(PCB));
+        return procs[a1].state;
+    }
+    if (num == SYS_PEEK_MEM) {
+        if (a1 < 0 || a1 + a3 > 0x00380000) { return -1; }
+        memcpy8(a2, a1, a3);
+        return a3;
+    }
+    return -1;
+}
+
+// =============================================================================
+// Fullscreen App Launcher (pauses preemptive window IRQs cleanly, then resumes!)
+// =============================================================================
+func launch_fullscreen_app(name) {
+    var sz = 0;
+    var rc = 0;
+    irq_off();
+    strcpy(tmp_app_name, name);
+    while (r8(tmp_app_name) != 0) {
+        w8(pending_exec, 0);
+        sz = fs_read(tmp_app_name, USER_LOAD_ADDR, USER_MAX_SZ);
+        if (sz <= 0) {
+            set_toast("APP NOT FOUND ON ZEROFS");
+            irq_on();
+            return -1;
+        }
+        w32(MMIO_AUD_FREQ, 0);
+        w32(MMIO_AUD_CTRL, 0);
+        rc = kernel_exec_app();
+        w32(MMIO_AUD_FREQ, 0);
+        w32(MMIO_AUD_CTRL, 0);
+        while (sys_char_in() != 0) {}
+        ui_prev_mbtn = sys_mouse_btn();
+        if (r8(pending_exec) != 0) { strcpy(tmp_app_name, pending_exec); }
+        else { w8(tmp_app_name, 0); }
+    }
+    irq_on();
+    return rc;
+}
+
+// =============================================================================
+// CONCURRENT WINDOWED TASK 1: Live Process & CPU Monitor (PROCMON)
+// Runs preemptively in its own PCB & stack!
+// =============================================================================
+func task_procmon() {
+    struct PCB* me = r32(12);
+    struct Win* win = &wins[me->win_slot];
+    var i = 0;
+    var y = 0;
+    var delta = 0;
+    var bar = 0;
+    var spin = 0;
+
+    while (1) {
+        w_clear(win, 0x091022);
+        // Rolling IRQ sparkline
+        delta = total_irqs - pm_last_irqs;
+        pm_last_irqs = total_irqs;
+        for (i = 0; i < 31; i++) { pm_hist[i] = pm_hist[i + 1]; }
+        pm_hist[31] = clamp(delta * 2, 2, 22);
+
+        w_text(win, 4, 3, "IRQ ACTIVITY:", COL_YELLOW);
+        w_num(win, 112, 3, total_irqs, COL_CYAN);
+        w_fill_rect(win, 4, 13, 158, 24, 0x050914);
+        for (i = 0; i < 32; i++) {
+            bar = pm_hist[i];
+            w_fill_rect(win, 6 + i * 5, 36 - bar, 3, bar, COL_GREEN);
+        }
+
+        // Live PCB table
+        w_text(win, 4, 39, "ID NAME    TK  PC", COL_GRAY);
+        w_hline(win, 4, 48, 158, 0x243864);
+        y = 50;
+        for (i = 0; i < MAX_PROCS; i++) {
+            if (procs[i].state != 0) {
+                w_num(win, 4, y, i, COL_YELLOW);
+                w_text(win, 18, y, procs[i].name, COL_WHITE);
+                w_num(win, 82, y, procs[i].ticks, COL_GREEN);
+                w_hex6(win, 114, y, procs[i].pc, COL_CYAN);
+                y += 9;
+            }
+        }
+        w_swap(win);
+        for (spin = 0; spin < 2500; spin++) {}
+    }
+}
+
+// =============================================================================
+// CONCURRENT WINDOWED TASK 2: Live Neon Bounce Animation (BOUNCE)
+// =============================================================================
+func task_bounce() {
+    struct PCB* me = r32(12);
+    struct Win* win = &wins[me->win_slot];
+    var bx0 = 24; var by0 = 22; var vx0 = 2; var vy0 = 1;
+    var bx1 = 68; var by1 = 44; var vx1 = -1; var vy1 = 2;
+    var bx2 = 96; var by2 = 28; var vx2 = -2; var vy2 = -1;
+    var bx3 = 44; var by3 = 66; var vx3 = 2; var vy3 = -2;
+    var frame = 0;
+    var spin = 0;
+
+    while (1) {
+        frame++;
+        bx0 += vx0; by0 += vy0;
+        if (bx0 < 10 || bx0 > win->w - 11) { vx0 = -vx0; }
+        if (by0 < 10 || by0 > win->h - 11) { vy0 = -vy0; }
+
+        bx1 += vx1; by1 += vy1;
+        if (bx1 < 10 || bx1 > win->w - 11) { vx1 = -vx1; }
+        if (by1 < 10 || by1 > win->h - 11) { vy1 = -vy1; }
+
+        bx2 += vx2; by2 += vy2;
+        if (bx2 < 10 || bx2 > win->w - 11) { vx2 = -vx2; }
+        if (by2 < 10 || by2 > win->h - 11) { vy2 = -vy2; }
+
+        bx3 += vx3; by3 += vy3;
+        if (bx3 < 10 || bx3 > win->w - 11) { vx3 = -vx3; }
+        if (by3 < 10 || by3 > win->h - 11) { vy3 = -vy3; }
+
+        w_clear(win, 0x070B1A);
+        w_fill_circle(win, bx0, by0, 8, COL_CYAN);
+        w_fill_circle(win, bx0 - 2, by0 - 2, 2, COL_WHITE);
+        w_fill_circle(win, bx1, by1, 8, COL_RED);
+        w_fill_circle(win, bx1 - 2, by1 - 2, 2, COL_WHITE);
+        w_fill_circle(win, bx2, by2, 8, COL_GREEN);
+        w_fill_circle(win, bx2 - 2, by2 - 2, 2, COL_WHITE);
+        w_fill_circle(win, bx3, by3, 8, COL_YELLOW);
+        w_fill_circle(win, bx3 - 2, by3 - 2, 2, COL_WHITE);
+        w_text(win, 4, win->h - 10, "FRM:", COL_GRAY);
+        w_num(win, 38, win->h - 10, frame, COL_CYAN);
+        w_swap(win);
+
+        for (spin = 0; spin < 1800; spin++) {}
+    }
+}
+
+// =============================================================================
+// CONCURRENT WINDOWED TASK 3: Live Dual-Channel Wave Lab (WAVELAB)
+// =============================================================================
+func task_wave() {
+    struct PCB* me = r32(12);
+    struct Win* win = &wins[me->win_slot];
+    var ph = 0;
+    var x = 0;
+    var y1 = 0;
+    var y2 = 0;
+    var spin = 0;
+
+    while (1) {
+        ph++;
+        w_clear(win, 0x060D1A);
+        w_hline(win, 0, win->h >> 1, win->w, 0x162844);
+        for (x = 0; x < win->w; x++) {
+            y1 = (win->h >> 1) + ((sin256((x >> 1) + ph) * 28) >> 8);
+            y2 = (win->h >> 1) + ((cos256(x + (ph << 1)) * 18) >> 8);
+            w_fill_rect(win, x, y1, 2, 2, COL_CYAN);
+            w_fill_rect(win, x, y2, 2, 2, COL_MAGENTA);
+        }
+        w_text(win, 4, 3, "CH1:SIN CH2:COS", COL_YELLOW);
+        w_swap(win);
+        for (spin = 0; spin < 2200; spin++) {}
+    }
+}
+
+// =============================================================================
+// CONCURRENT WINDOWED TASK 4: Interactive Multitasking Terminal (SHELL)
+// =============================================================================
+func wterm_print(msg, col) {
+    var i = 0;
+    var dst = 0;
+    var c = 0;
+    if (wterm_n >= WTERM_ROWS) {
+        for (i = 0; i < WTERM_ROWS - 1; i++) {
+            memcpy8(wterm_lines + i * 24, wterm_lines + (i + 1) * 24, 24);
+            wterm_cols[i] = wterm_cols[i + 1];
+        }
+        wterm_n = WTERM_ROWS - 1;
+    }
+    dst = wterm_lines + wterm_n * 24;
+    for (i = 0; i < WTERM_COLS; i++) {
+        c = r8(msg + i);
+        if (c == 0) { break; }
+        w8(dst + i, c);
+    }
+    w8(dst + i, 0);
+    wterm_cols[wterm_n] = col;
+    wterm_n++;
+}
+
+func wt_append(dst, src) {
+    var n = strlen(dst);
+    var i = 0;
+    var c = r8(src);
+    while (c != 0 && n + i < 23) {
+        w8(dst + n + i, c);
+        i++;
+        c = r8(src + i);
+    }
+    w8(dst + n + i, 0);
+}
+
+func wt_tok(src, dst, max_n) {
+    var p = src;
+    var i = 0;
+    var c = 0;
+    while (r8(p) == ' ') { p++; }
+    while (i < max_n - 1) {
+        c = r8(p);
+        if (c == 0 || c == ' ') { break; }
+        w8(dst + i, c); i++; p++;
+    }
+    w8(dst + i, 0);
+    return p;
+}
+
+func wterm_exec(line) {
+    byte cmd[20];
+    byte out[28];
+    var p = 0;
+    var i = 0;
+    var e = 0;
+    var rc = 0;
+
+    strcpy(out, "> "); wt_append(out, line);
+    wterm_print(out, COL_WHITE);
+    p = wt_tok(line, cmd, 20);
+    if (r8(cmd) == 0) { return; }
+
+    if (str_eq(cmd, "help")) {
+        wterm_print("PS  SPAWN  KILL  LS", COL_CYAN);
+        wterm_print("DF  BUILD  RUN  ZDB", COL_CYAN);
+        return;
+    }
+    if (str_eq(cmd, "clear")) { wterm_n = 0; return; }
+    if (str_eq(cmd, "ps")) {
+        wterm_print("PID NAME      TICKS", COL_YELLOW);
+        for (i = 0; i < MAX_PROCS; i++) {
+            if (procs[i].state != 0) {
+                int_to_str(i, out);
+                wt_append(out, " ");
+                wt_append(out, procs[i].name);
+                wt_append(out, " ");
+                int_to_str(procs[i].ticks, wterm_num);
+                wt_append(out, wterm_num);
+                wterm_print(out, COL_GREEN);
+            }
+        }
+        return;
+    }
+    if (str_eq(cmd, "ls")) {
+        irq_off();
+        for (i = 0; i < FS_MAX_FILES; i++) {
+            e = fs_entry_ptr(i);
+            if (r32(e + 32) != 0) {
+                strcpy(out, e);
+                wt_append(out, " ");
+                int_to_str(r32(e + 36), wterm_num);
+                wt_append(out, wterm_num);
+                wt_append(out, "B");
+                wterm_print(out, COL_GREEN);
+            }
+        }
+        irq_on();
+        return;
+    }
+    if (str_eq(cmd, "df")) {
+        irq_off();
+        strcpy(out, "ZFS ");
+        int_to_str(fs_used_sectors() / 2, wterm_num);
+        wt_append(out, wterm_num);
+        wt_append(out, "/2048KB ");
+        int_to_str(fs_file_count(), wterm_num);
+        wt_append(out, wterm_num);
+        wt_append(out, "F");
+        irq_on();
+        wterm_print(out, COL_CYAN);
+        return;
+    }
+    if (str_eq(cmd, "spawn")) {
+        p = wt_tok(p, wterm_arg1, 24);
+        if (str_eq(wterm_arg1, "wave")) {
+            spawn_win_task(TASK_WAVE, 140, 72, 132, 84, COL_MAGENTA, "WAVE LAB", "wavelab");
+            wterm_print("SPAWNED WAVELAB", COL_GREEN);
+        } else if (str_eq(wterm_arg1, "bounce")) {
+            spawn_win_task(TASK_BOUNCE, 176, 22, 132, 92, COL_ORANGE, "NEON BOUNCE", "bounce");
+            wterm_print("SPAWNED BOUNCE", COL_GREEN);
+        } else if (str_eq(wterm_arg1, "procmon")) {
+            spawn_win_task(TASK_PROCMON, 52, 20, 166, 108, COL_YELLOW, "PROC MONITOR", "procmon");
+            wterm_print("SPAWNED PROCMON", COL_GREEN);
+        } else {
+            wterm_print("USE:WAVE/BOUNCE/PROCMON", COL_ORANGE);
+        }
+        return;
+    }
+    if (str_eq(cmd, "kill")) {
+        p = wt_tok(p, wterm_arg1, 16);
+        i = r8(wterm_arg1) - '0';
+        if (kill_pid(i) == 0) { wterm_print("KILLED PID", COL_YELLOW); }
+        else { wterm_print("INVALID PID", COL_RED); }
+        return;
+    }
+    if (str_eq(cmd, "build")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        p = wt_tok(p, wterm_arg2, 28);
+        wterm_print("COMPILING ZLANG 2.0...", COL_YELLOW);
+        irq_off();
+        rc = kernel_build_z(wterm_arg1, wterm_arg2);
+        irq_on();
+        if (rc > 0) {
+            strcpy(out, "OK ");
+            int_to_str(rc, wterm_num);
+            wt_append(out, wterm_num);
+            wt_append(out, "B");
+            wterm_print(out, COL_GREEN);
+        } else {
+            wterm_print("BUILD FAILED!", COL_RED);
+        }
+        return;
+    }
+    if (str_eq(cmd, "run")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        strcpy(pending_fs_app, wterm_arg1);
+        wterm_print("LAUNCHING APP...", COL_CYAN);
+        return;
+    }
+    if (str_eq(cmd, "zdb")) {
+        strcpy(pending_fs_app, "zdb.app");
+        return;
+    }
+    wterm_print("UNKNOWN CMD (HELP)", COL_RED);
+}
+
+func task_term() {
+    struct PCB* me = r32(12);
+    struct Win* win = &wins[me->win_slot];
+    var i = 0;
+    var ch = 0;
+    var blink = 0;
+    var spin = 0;
+
+    wterm_n = 0;
+    wterm_in_n = 0;
+    w8(wterm_in, 0);
+    wterm_print("ZEROOS 2.0 SHELL", COL_CYAN);
+    wterm_print("TRY: PS, SPAWN WAVE", COL_GRAY);
+
+    while (1) {
+        blink++;
+        // Drain characters routed to terminal ring buffer
+        while (term_khead != term_ktail) {
+            ch = r8(term_kbuf + term_khead);
+            term_khead = (term_khead + 1) & 63;
+            if (ch == 13) {
+                w8(wterm_in + wterm_in_n, 0);
+                wterm_exec(wterm_in);
+                wterm_in_n = 0;
+                w8(wterm_in, 0);
+            } else if (ch == 8) {
+                if (wterm_in_n > 0) { wterm_in_n--; w8(wterm_in + wterm_in_n, 0); }
+            } else if (ch >= 32 && ch <= 126 && wterm_in_n < 20) {
+                if (ch >= 'A' && ch <= 'Z') { ch += 32; }
+                w8(wterm_in + wterm_in_n, ch);
+                wterm_in_n++;
+                w8(wterm_in + wterm_in_n, 0);
+            }
+        }
+
+        w_clear(win, 0x060C18);
+        for (i = 0; i < wterm_n; i++) {
+            w_text(win, 4, 3 + i * 10, wterm_lines + i * 24, wterm_cols[i]);
+        }
+        w_hline(win, 0, win->h - 13, win->w, 0x183454);
+        w_text(win, 4, win->h - 10, ">", COL_GREEN);
+        w_text(win, 14, win->h - 10, wterm_in, COL_WHITE);
+        if ((blink & 8) == 0) {
+            w_fill_rect(win, 14 + (wterm_in_n << 3), win->h - 10, 6, 8, COL_GREEN);
+        }
+        w_swap(win);
+        for (spin = 0; spin < 2000; spin++) {}
+    }
+}
+
+// =============================================================================
+// Desktop Window Compositor (runs in PID 0!)
+// =============================================================================
+func blit_window(struct Win* win, is_focused) {
+    var wx = win->x;
+    var wy = win->y;
+    var ww = win->w;
+    var wh = win->h;
+    var bar_col = 0x142038;
+    var bd_col  = 0x2E4470;
+    var row = 0;
+    var sx0 = 0;
+    var dx0 = 0;
+    var cw = 0;
+    var sy = 0;
+
+    if (is_focused) {
+        bar_col = 0x1C3258;
+        bd_col  = win->accent;
+    }
+
+    // Drop shadow + window frame + titlebar
+    gfx_fill_rect(wx + 2, wy + 2, ww + 2, wh + WIN_BAR_H + 2, 0x04060E);
+    gfx_fill_rect(wx, wy, ww + 2, WIN_BAR_H, bar_col);
+    gfx_fill_rect(wx + 2, wy + 2, 3, 7, win->accent);
+    gfx_text(wx + 8, wy + 2, win->title, COL_WHITE, 1);
+
+    // [X] Close button
+    gfx_fill_rect(wx + ww - 10, wy + 1, 11, 9, 0x601828);
+    gfx_text(wx + ww - 8, wy + 2, "X", COL_WHITE, 1);
+
+    // Blit offscreen window pixel buffer fast row-by-row (clipped to screen!)
+    for (row = 0; row < wh; row++) {
+        sy = wy + WIN_BAR_H + row;
+        if (sy < 14 || sy >= 186) { continue; }
+        sx0 = 0;
+        dx0 = wx + 1;
+        cw = ww;
+        if (dx0 < 46) { sx0 = 46 - dx0; cw -= sx0; dx0 = 46; }
+        if (dx0 + cw > SCREEN_W) { cw = SCREEN_W - dx0; }
+        if (cw > 0) {
+            fast_memcpy32(
+                BACKBUF_ADDR + ((sy * SCREEN_W + dx0) << 2),
+                win->fb + ((row * ww + sx0) << 2),
+                cw
+            );
+        }
+    }
+    gfx_rect(wx, wy, ww + 2, wh + WIN_BAR_H + 2, bd_col);
+}
+
+func handle_window_mouse() {
+    var i = 0;
+    var hit = -1;
+    var best_z = -1;
+    var wx = 0;
+    var wy = 0;
+    var ww = 0;
+    var wh = 0;
+
+    // Active drag
+    if (drag_win >= 0) {
+        if ((ui_mbtn & 1) != 0) {
+            wins[drag_win].x = clamp(ui_mx - drag_ox, 47, SCREEN_W - 24);
+            wins[drag_win].y = clamp(ui_my - drag_oy, 15, 174);
+            return 1;
+        } else {
+            drag_win = -1;
+        }
+    }
+
+    if (!ui_mclick) { return 0; }
+
+    // Find topmost window under mouse click
+    for (i = 0; i < MAX_WINS; i++) {
+        if (wins[i].active == 0) { continue; }
+        wx = wins[i].x; wy = wins[i].y; ww = wins[i].w; wh = wins[i].h;
+        if (ui_mx >= wx && ui_mx < wx + ww + 2 && ui_my >= wy && ui_my < wy + wh + WIN_BAR_H + 2) {
+            if (wins[i].z > best_z) { best_z = wins[i].z; hit = i; }
+        }
+    }
+
+    if (hit < 0) { return 0; }
+
+    // Bring to front & focus!
+    top_z++;
+    wins[hit].z = top_z;
+    focused_win = hit;
+
+    // Check [X] Close button hit
+    wx = wins[hit].x; wy = wins[hit].y; ww = wins[hit].w;
+    if (ui_mx >= wx + ww - 10 && ui_mx < wx + ww + 1 && ui_my >= wy && ui_my < wy + WIN_BAR_H) {
+        kill_pid(wins[hit].pid);
+        return 1;
+    }
+
+    // Check Titlebar drag start
+    if (ui_my >= wy && ui_my < wy + WIN_BAR_H) {
+        drag_win = hit;
+        drag_ox = ui_mx - wx;
+        drag_oy = ui_my - wy;
+        return 1;
+    }
+    return 1;
+}
+
+func draw_desktop_and_composite() {
+    var i = 0;
+    var j = 0;
+    var cnt = 0;
+    var tmp = 0;
+    var tx = 96;
+    var k = 0;
+
+    // Workspace Wallpaper (x=46..319, y=14..185)
+    gfx_vgrad(46, 14, SCREEN_W - 46, 172, 8, 14, 30, 14, 10, 34);
+    for (i = 64; i < SCREEN_W; i += 32) { gfx_vline(i, 14, 172, 0x111A36); }
+    for (i = 34; i < 186; i += 32) { gfx_hline(46, i, SCREEN_W - 46, 0x111A36); }
+
+    // Left App & Window Dock (x=0..45, y=14..185)
+    gfx_fill_rect(0, 14, 46, 172, 0x0B1224);
+    gfx_vline(45, 14, 172, 0x244278);
+    if (ui_button(3, 17,  40, 15, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("vanguard.app"); return; }
+    if (ui_button(3, 34,  40, 15, "SPR",  0x261848, COL_MAGENTA)) { launch_fullscreen_app("spredit.app"); return; }
+    if (ui_button(3, 51,  40, 15, "CODE", 0x143048, COL_GREEN))   { launch_fullscreen_app("codeedit.app"); return; }
+    if (ui_button(3, 68,  40, 15, "ZDB",  0x382014, COL_YELLOW))  { launch_fullscreen_app("zdb.app"); return; }
+    if (ui_button(3, 85,  40, 15, "DISK", 0x18263C, COL_WHITE))   { launch_fullscreen_app("sysmon.app"); return; }
+
+    gfx_hline(3, 104, 40, 0x284070);
+    gfx_text(7, 107, "WINS", 0x6078A8, 1);
+    if (ui_button(3, 117, 40, 15, "+SHL", 0x103224, COL_GREEN)) {
+        spawn_win_task(TASK_TERM, 52, 80, 192, 84, COL_GREEN, "SHELL", "terminal");
+    }
+    if (ui_button(3, 134, 40, 15, "+MON", 0x2E2810, COL_YELLOW)) {
+        spawn_win_task(TASK_PROCMON, 52, 20, 166, 96, COL_YELLOW, "PROCMON", "procmon");
+    }
+    if (ui_button(3, 151, 40, 15, "+BNC", 0x361C12, COL_ORANGE)) {
+        spawn_win_task(TASK_BOUNCE, 178, 22, 132, 92, COL_ORANGE, "BOUNCE", "bounce");
+    }
+    if (ui_button(3, 168, 40, 15, "+WAV", 0x2C143C, COL_MAGENTA)) {
+        spawn_win_task(TASK_WAVE, 146, 76, 132, 84, COL_MAGENTA, "WAVELAB", "wavelab");
+    }
+
+    // Sort active windows by Z-order ascending (back-to-front painter's algorithm!)
+    for (i = 0; i < MAX_WINS; i++) {
+        if (wins[i].active != 0) { win_order[cnt] = i; cnt++; }
+    }
+    for (i = 0; i < cnt; i++) {
+        for (j = i + 1; j < cnt; j++) {
+            if (wins[win_order[j]].z < wins[win_order[i]].z) {
+                tmp = win_order[i]; win_order[i] = win_order[j]; win_order[j] = tmp;
+            }
+        }
+    }
+    for (i = 0; i < cnt; i++) {
+        blit_window(&wins[win_order[i]], win_order[i] == focused_win);
+    }
+
+    // Top Taskbar (y=0..13)
+    gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0A1024);
+    gfx_hline(0, 13, SCREEN_W, 0x2870D0);
+    gfx_fill_rect(3, 3, 4, 8, COL_CYAN);
+    gfx_text(10, 3, "ZEROOS 2.0", COL_WHITE, 1);
+
+    // Live Taskbar Window Tabs (4-char compact labels, click to bring to front!)
+    tx = 96;
+    for (i = 0; i < MAX_WINS; i++) {
+        if (wins[i].active != 0 && tx < 236) {
+            for (k = 0; k < 4; k++) { w8(tab_lbl + k, r8(procs[wins[i].pid].name + k)); }
+            w8(tab_lbl + 4, 0);
+            if (ui_button(tx, 1, 35, 11, tab_lbl, 0x162644, wins[i].accent)) {
+                top_z++; wins[i].z = top_z; focused_win = i;
+            }
+            tx += 37;
+        }
+    }
+
+    // Live Hardware Timer IRQ Counter on right of Taskbar
+    gfx_text(244, 3, "IRQ:", COL_GRAY, 1);
+    gfx_num(276, 3, total_irqs, COL_GREEN, 1);
+
+    // Bottom Status Strip (y=186..199)
+    gfx_fill_rect(0, 186, SCREEN_W, 14, 0x0A1024);
+    gfx_hline(0, 186, SCREEN_W, 0x203868);
+    if (toast_timer > 0) {
+        toast_timer--;
+        gfx_text(6, 189, toast_msg, COL_YELLOW, 1);
+    } else {
+        gfx_text(6, 189, "PREEMPTIVE IRQ MULTITASKING | DRAG TITLEBARS", 0x6C88B4, 1);
+    }
+}
+
+// =============================================================================
+// ZeroOS 2.0 Kernel Main (PID 0: Desktop & Window Compositor)
+// =============================================================================
+func main() {
+    var ch = 0;
+    var nxt = 0;
+
+    if (fs_mount() == 0) {
+        fs_format();
+        set_toast("ZEROFS FORMATTED (2048 KB)");
+    } else {
+        set_toast("ZEROOS 2.0 PREEMPTIVE KERNEL READY");
+    }
+
+    // Initialize PID 0 (Desktop/Compositor PCB)
+    memset8(&procs[0], 0, sizeof(PCB));
+    procs[0].pid = 0;
+    procs[0].state = 1;
+    procs[0].win_slot = -1;
+    strcpy(procs[0].name, "desktop");
+    cur_pid = 0;
+    w32(12, &procs[0]); // set _cur_pcb_ptr = &procs[0]
+
+    // Spawn 2 initial live showcase windows (PROCMON + BOUNCE, both < 64KB per buffer!)
+    spawn_win_task(TASK_PROCMON, 52, 20, 166, 96, COL_YELLOW, "PROCMON", "procmon");
+    spawn_win_task(TASK_BOUNCE, 180, 74, 132, 92, COL_ORANGE, "BOUNCE",  "bounce");
+
+    // Engage Hardware Preemptive Timer Interrupts!
+    w32(MMIO_IRQ_PERIOD, IRQ_SLICE_CYC);
+    irq_on();
+
+    while (1) {
+        os_tick++;
+        ui_poll_mouse();
+
+        // Check if Terminal queued a fullscreen app launch
+        if (r8(pending_fs_app) != 0) {
+            strcpy(tmp_app_name, pending_fs_app);
+            w8(pending_fs_app, 0);
+            launch_fullscreen_app(tmp_app_name);
+            continue;
+        }
+
+        // Route keyboard characters to focused Terminal window (or desktop hotkeys)
+        ch = sys_char_in();
+        while (ch != 0) {
+            if (focused_win >= 0 && wins[focused_win].active != 0 &&
+                procs[wins[focused_win].pid].task_kind == TASK_TERM) {
+                nxt = (term_ktail + 1) & 63;
+                if (nxt != term_khead) {
+                    w8(term_kbuf + term_ktail, ch);
+                    term_ktail = nxt;
+                }
+            }
+            ch = sys_char_in();
+        }
+
+        handle_window_mouse();
+        draw_desktop_and_composite();
+        ui_draw_cursor();
+        gfx_present();
+    }
+    return 0;
+}

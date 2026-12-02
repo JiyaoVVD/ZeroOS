@@ -1,0 +1,33 @@
+// ZeroOS In-VM Demo: Retro Plasma Wave!
+// Edit & press F5 in Code Studio to compile & run live inside ZeroOS!
+func main() {
+    var t = 0;
+    var x = 0;
+    var y = 0;
+    var v = 0;
+    var r = 0;
+    var g = 0;
+    var b = 0;
+    while (1) {
+        if (sys_char_in() == 27 || (sys_keys() & KEY_ESC) != 0) {
+            return 0;
+        }
+        t += 1;
+        for (y = 0; y < 200; y += 4) {
+            for (x = 0; x < 320; x += 4) {
+                v = sin256((x >> 3) + t) + sin256((y >> 3) + (t >> 1));
+                v += sin256(((x + y) >> 4) - t);
+                r = clamp(128 + (sin256(v >> 4) >> 1), 0, 255);
+                g = clamp(128 + (sin256((v >> 4) + 21) >> 1), 0, 255);
+                b = clamp(128 + (sin256((v >> 4) + 42) >> 1), 0, 255);
+                gfx_fill_rect(x, y, 4, 4, gfx_rgb(r, g, b));
+            }
+        }
+        gfx_fill_rect(44, 78, 232, 44, 0x081024);
+        gfx_rect(44, 78, 232, 44, COL_CYAN);
+        gfx_text_center(86, "COMPILED INSIDE ZEROOS!", COL_YELLOW, 1);
+        gfx_text_center(102, "PRESS ESC TO RETURN", COL_WHITE, 1);
+        gfx_present();
+    }
+    return 0;
+}

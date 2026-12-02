@@ -1,0 +1,15 @@
+# Smoke test for Stage-1 asm0.bin
+# Prints "ASM0 OK\n" to MMIO_SER_OUT (0x003F0024)
+K 1 0x003F0024     # R1 = MMIO_SER_OUT
+L 2 msg            # R2 = &msg
+:loop
+I 29 3 2 0         # LDBU R3, R2, 0
+B 33 3 0 done      # BEQ R3, R0, done
+I 30 3 1 0         # STW R3, R1, 0
+I 16 2 2 1         # ADDI R2, R2, 1
+J 0 loop           # JMP loop
+:done
+R 0 0 0 0          # HALT
+:msg
+D 65 D 83 D 77 D 48 D 32 D 79 D 75 D 10 D 0
+A

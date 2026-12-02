@@ -1,0 +1,431 @@
+// =============================================================================
+// ZeroStack ZLang-Hosted ZS-32 Assembler (03_assembler/zsasm2.z)
+// Full 2-pass ZS-32 assembler written in ZLang!
+// Runs standalone (zsasm2.bin) AND inside ZeroOS (zsasm2.app via RAM-Pipe DMA).
+// Scratch RAM: 0x001C0000..0x0027FFFF (zero collision with ZeroOS / pipes / VRAM)
+// =============================================================================
+
+const SER_IN      = 0x003F0020;
+const SER_OUT     = 0x003F0024;
+const DBG_OUT     = 0x003F0028;
+
+const A2_SRC_BUF  = 0x001C0000;
+const A2_SRC_MAX  = 262140;
+const A2_SYMTAB   = 0x00200000;
+
+var a_src_p  = 0;
+var a_pc     = 0;
+var a_pass   = 0;
+var a_sym_n  = 0;
+var a_err    = 0;
+
+byte a_tok[512];
+byte a_tmp[64];
+
+func a_streq(a, b) {
+    var i = 0;
+    var ca = 0;
+    var cb = 0;
+    while (1) {
+        ca = r8(a + i);
+        cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i += 1;
+    }
+}
+
+func a_streq_ci(a, upper_b) {
+    var i = 0;
+    var ca = 0;
+    var cb = 0;
+    while (1) {
+        ca = r8(a + i);
+        if (ca >= 'a' && ca <= 'z') { ca -= 32; }
+        cb = r8(upper_b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i += 1;
+    }
+}
+
+func a_strcpy(dst, src) {
+    var i = 0;
+    var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i += 1; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+
+func a_dbg(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) { w32(DBG_OUT, c); i += 1; c = r8(s + i); }
+}
+
+func a_fail(msg) {
+    if (a_err == 0) {
+        a_dbg("[zsasm2] ");
+        a_dbg(msg);
+        a_dbg(": ");
+        a_dbg(a_tok);
+        w32(DBG_OUT, 10);
+        a_err = 1;
+    }
+}
+
+func emit_b(b) {
+    if (a_pass != 0) { w32(SER_OUT, b & 255); }
+    a_pc += 1;
+}
+
+func emit_w(w) {
+    if (a_pass != 0) {
+        w32(SER_OUT, w & 255);
+        w32(SER_OUT, (w >>> 8) & 255);
+        w32(SER_OUT, (w >>> 16) & 255);
+        w32(SER_OUT, (w >>> 24) & 255);
+    }
+    a_pc += 4;
+}
+
+func sym_add(name, val) {
+    var e = A2_SYMTAB + a_sym_n * 40;
+    a_strcpy(e, name);
+    w32(e + 36, val);
+    a_sym_n += 1;
+}
+
+func sym_find(name) {
+    var i = 0;
+    var e = A2_SYMTAB;
+    for (i = 0; i < a_sym_n; i += 1) {
+        if (a_streq(e, name)) { return e; }
+        e += 40;
+    }
+    return 0;
+}
+
+func next_tok() {
+    var c = 0;
+    var len = 0;
+    while (1) {
+        c = r8(a_src_p);
+        if (c == 0) { w8(a_tok, 0); return 0; }
+        if (c <= 32 || c == ',') { a_src_p += 1; continue; }
+        if (c == '#' || c == ';') {
+            while (r8(a_src_p) != 0 && r8(a_src_p) != 10) { a_src_p += 1; }
+            continue;
+        }
+        break;
+    }
+    if (c == 39) {
+        // Char literal
+        w8(a_tok, c); len = 1; a_src_p += 1;
+        while (r8(a_src_p) != 0) {
+            c = r8(a_src_p);
+            w8(a_tok + len, c); len += 1; a_src_p += 1;
+            if (c == 92 && r8(a_src_p) != 0) {
+                w8(a_tok + len, r8(a_src_p)); len += 1; a_src_p += 1;
+            } else if (c == 39) {
+                break;
+            }
+        }
+        w8(a_tok + len, 0);
+        return len;
+    }
+    len = 0;
+    while (1) {
+        c = r8(a_src_p);
+        if (c <= 32 || c == ',' || c == '#' || c == ';') { break; }
+        w8(a_tok + len, c);
+        len += 1;
+        a_src_p += 1;
+    }
+    w8(a_tok + len, 0);
+    return len;
+}
+
+func parse_reg() {
+    var c0 = 0;
+    var i = 0;
+    var v = 0;
+    next_tok();
+    c0 = r8(a_tok);
+    if (c0 >= 'a' && c0 <= 'z') { c0 -= 32; }
+    if (c0 == 'F') { return 13; }
+    if (c0 == 'S') { return 14; }
+    if (c0 == 'L') { return 15; }
+    if (c0 == 'R') { i = 1; }
+    while (r8(a_tok + i) != 0) {
+        v = v * 10 + (r8(a_tok + i) - '0');
+        i += 1;
+    }
+    return v & 15;
+}
+
+func parse_val() {
+    var c0 = 0;
+    var c1 = 0;
+    var p = 0;
+    var neg = 0;
+    var val = 0;
+    var d = 0;
+    var e = 0;
+    next_tok();
+    c0 = r8(a_tok);
+    if (c0 == 39) {
+        c1 = r8(a_tok + 1);
+        if (c1 == 92) {
+            c1 = r8(a_tok + 2);
+            if (c1 == 'n') { return 10; }
+            if (c1 == 't') { return 9; }
+            if (c1 == 'r') { return 13; }
+            if (c1 == '0') { return 0; }
+            return c1;
+        }
+        return c1;
+    }
+    if (c0 == '-' || (c0 >= '0' && c0 <= '9')) {
+        p = a_tok;
+        if (c0 == '-') { neg = 1; p += 1; }
+        if (r8(p) == '0' && (r8(p + 1) == 'x' || r8(p + 1) == 'X')) {
+            p += 2;
+            while (r8(p) != 0) {
+                c0 = r8(p);
+                if (c0 >= '0' && c0 <= '9') { d = c0 - '0'; }
+                else if (c0 >= 'A' && c0 <= 'F') { d = c0 - 'A' + 10; }
+                else { d = c0 - 'a' + 10; }
+                val = (val << 4) | d;
+                p += 1;
+            }
+        } else {
+            while (r8(p) != 0) {
+                val = val * 10 + (r8(p) - '0');
+                p += 1;
+            }
+        }
+        if (neg == 1) { val = -val; }
+        return val;
+    }
+    e = sym_find(a_tok);
+    if (e != 0) { return r32(e + 36); }
+    if (a_pass != 0) { a_fail("undef sym"); }
+    return 0;
+}
+
+func emit_li(rd, val) {
+    emit_w((24 << 26) | (rd << 22) | ((val >>> 14) & 0x3FFFF));
+    emit_w((18 << 26) | (rd << 22) | (rd << 18) | (val & 0x3FFF));
+}
+
+func emit_quoted(add_nul) {
+    var c = 0;
+    var c2 = 0;
+    while (r8(a_src_p) != 0) {
+        c = r8(a_src_p);
+        a_src_p += 1;
+        if (c == 34) { break; }
+    }
+    while (r8(a_src_p) != 0) {
+        c = r8(a_src_p);
+        a_src_p += 1;
+        if (c == 34) { break; }
+        if (c == 92 && r8(a_src_p) != 0) {
+            c2 = r8(a_src_p);
+            a_src_p += 1;
+            if (c2 == 'n') { c = 10; }
+            else if (c2 == 't') { c = 9; }
+            else if (c2 == 'r') { c = 13; }
+            else if (c2 == '0') { c = 0; }
+            else { c = c2; }
+        }
+        emit_b(c);
+    }
+    if (add_nul != 0) { emit_b(0); }
+}
+
+func emit_r(opc) {
+    var rd = parse_reg();
+    var rs1 = parse_reg();
+    var rs2 = parse_reg();
+    emit_w((opc << 26) | (rd << 22) | (rs1 << 18) | (rs2 << 14));
+}
+
+func emit_i(opc) {
+    var rd = parse_reg();
+    var rs1 = parse_reg();
+    var imm = parse_val();
+    emit_w((opc << 26) | (rd << 22) | (rs1 << 18) | (imm & 0x3FFF));
+}
+
+func emit_b_br(opc) {
+    var rd = parse_reg();
+    var rs1 = parse_reg();
+    var tgt = parse_val();
+    var off = (tgt - a_pc) >> 2;
+    emit_w((opc << 26) | (rd << 22) | (rs1 << 18) | (off & 0x3FFF));
+}
+
+func run_pass() {
+    var len = 0;
+    var rd = 0;
+    var rs1 = 0;
+    var v = 0;
+    var off = 0;
+    var i = 0;
+
+    while (a_err == 0) {
+        len = next_tok();
+        if (len == 0) { return; }
+        if (r8(a_tok + len - 1) == ':') {
+            w8(a_tok + len - 1, 0);
+            if (a_pass == 0) { sym_add(a_tok, a_pc); }
+            continue;
+        }
+        // R-type
+        if (a_streq_ci(a_tok, "ADD"))  { emit_r(1); continue; }
+        if (a_streq_ci(a_tok, "SUB"))  { emit_r(2); continue; }
+        if (a_streq_ci(a_tok, "MUL"))  { emit_r(3); continue; }
+        if (a_streq_ci(a_tok, "DIV"))  { emit_r(4); continue; }
+        if (a_streq_ci(a_tok, "MOD"))  { emit_r(5); continue; }
+        if (a_streq_ci(a_tok, "AND"))  { emit_r(6); continue; }
+        if (a_streq_ci(a_tok, "OR"))   { emit_r(7); continue; }
+        if (a_streq_ci(a_tok, "XOR"))  { emit_r(8); continue; }
+        if (a_streq_ci(a_tok, "SHL"))  { emit_r(9); continue; }
+        if (a_streq_ci(a_tok, "SHR"))  { emit_r(10); continue; }
+        if (a_streq_ci(a_tok, "SAR"))  { emit_r(11); continue; }
+        if (a_streq_ci(a_tok, "SLT"))  { emit_r(12); continue; }
+        if (a_streq_ci(a_tok, "SLTU")) { emit_r(13); continue; }
+        if (a_streq_ci(a_tok, "SEQ"))  { emit_r(14); continue; }
+        if (a_streq_ci(a_tok, "SNE"))  { emit_r(15); continue; }
+        if (a_streq_ci(a_tok, "UDIV")) { emit_r(41); continue; }
+        if (a_streq_ci(a_tok, "UMOD")) { emit_r(42); continue; }
+        // I-type
+        if (a_streq_ci(a_tok, "ADDI")) { emit_i(16); continue; }
+        if (a_streq_ci(a_tok, "ANDI")) { emit_i(17); continue; }
+        if (a_streq_ci(a_tok, "ORI"))  { emit_i(18); continue; }
+        if (a_streq_ci(a_tok, "XORI")) { emit_i(19); continue; }
+        if (a_streq_ci(a_tok, "SHLI")) { emit_i(20); continue; }
+        if (a_streq_ci(a_tok, "SHRI")) { emit_i(21); continue; }
+        if (a_streq_ci(a_tok, "SARI")) { emit_i(22); continue; }
+        if (a_streq_ci(a_tok, "SLTI")) { emit_i(23); continue; }
+        if (a_streq_ci(a_tok, "LDW"))  { emit_i(25); continue; }
+        if (a_streq_ci(a_tok, "LDH"))  { emit_i(26); continue; }
+        if (a_streq_ci(a_tok, "LDHU")) { emit_i(27); continue; }
+        if (a_streq_ci(a_tok, "LDB"))  { emit_i(28); continue; }
+        if (a_streq_ci(a_tok, "LDBU")) { emit_i(29); continue; }
+        if (a_streq_ci(a_tok, "STW"))  { emit_i(30); continue; }
+        if (a_streq_ci(a_tok, "STH"))  { emit_i(31); continue; }
+        if (a_streq_ci(a_tok, "STB"))  { emit_i(32); continue; }
+        if (a_streq_ci(a_tok, "JALR")) { emit_i(40); continue; }
+        // B-type
+        if (a_streq_ci(a_tok, "BEQ"))  { emit_b_br(33); continue; }
+        if (a_streq_ci(a_tok, "BNE"))  { emit_b_br(34); continue; }
+        if (a_streq_ci(a_tok, "BLT"))  { emit_b_br(35); continue; }
+        if (a_streq_ci(a_tok, "BGE"))  { emit_b_br(36); continue; }
+        if (a_streq_ci(a_tok, "BLTU")) { emit_b_br(37); continue; }
+        if (a_streq_ci(a_tok, "BGEU")) { emit_b_br(38); continue; }
+        // U, J & Special
+        if (a_streq_ci(a_tok, "LUI")) {
+            rd = parse_reg(); v = parse_val();
+            emit_w((24 << 26) | (rd << 22) | (v & 0x3FFFF));
+            continue;
+        }
+        if (a_streq_ci(a_tok, "JAL")) {
+            rd = parse_reg(); v = parse_val();
+            off = ((v - a_pc) >> 2) & 0x3FFFFF;
+            emit_w((39 << 26) | (rd << 22) | off);
+            continue;
+        }
+        if (a_streq_ci(a_tok, "HALT"))  { emit_w(0); continue; }
+        if (a_streq_ci(a_tok, "NOP"))   { emit_w(0x40000000); continue; }
+        if (a_streq_ci(a_tok, "ECALL")) { emit_w(0xAC000000); continue; }
+        if (a_streq_ci(a_tok, "ERET"))  { emit_w(0xB0000000); continue; }
+        if (a_streq_ci(a_tok, "RET"))   { emit_w(0xA03C0000); continue; }
+        if (a_streq_ci(a_tok, "MOV")) {
+            rd = parse_reg(); rs1 = parse_reg();
+            emit_w(0x40000000 | (rd << 22) | (rs1 << 18));
+            continue;
+        }
+        if (a_streq_ci(a_tok, "LI") || a_streq_ci(a_tok, "LA")) {
+            rd = parse_reg(); v = parse_val();
+            emit_li(rd, v);
+            continue;
+        }
+        if (a_streq_ci(a_tok, "JMP")) {
+            v = parse_val();
+            off = ((v - a_pc) >> 2) & 0x3FFFFF;
+            emit_w(0x9C000000 | off);
+            continue;
+        }
+        if (a_streq_ci(a_tok, "CALL")) {
+            v = parse_val();
+            off = ((v - a_pc) >> 2) & 0x3FFFFF;
+            emit_w(0x9FC00000 | off);
+            continue;
+        }
+        if (a_streq_ci(a_tok, "PUSH")) {
+            rd = parse_reg();
+            emit_w(0x43B83FFC);
+            emit_w(0x78380000 | (rd << 22));
+            continue;
+        }
+        if (a_streq_ci(a_tok, "POP")) {
+            rd = parse_reg();
+            emit_w(0x64380000 | (rd << 22));
+            emit_w(0x43B80004);
+            continue;
+        }
+        // Directives
+        if (a_streq_ci(a_tok, ".WORD")) { emit_w(parse_val()); continue; }
+        if (a_streq_ci(a_tok, ".BYTE")) { emit_b(parse_val()); continue; }
+        if (a_streq_ci(a_tok, ".STRZ")) { emit_quoted(1); continue; }
+        if (a_streq_ci(a_tok, ".STR"))  { emit_quoted(0); continue; }
+        if (a_streq_ci(a_tok, ".ZERO")) {
+            v = parse_val();
+            for (i = 0; i < v; i += 1) { emit_b(0); }
+            continue;
+        }
+        if (a_streq_ci(a_tok, ".ALGN")) {
+            while ((a_pc & 3) != 0) { emit_b(0); }
+            continue;
+        }
+        if (a_streq_ci(a_tok, ".ORG")) {
+            a_pc = parse_val();
+            continue;
+        }
+        if (a_streq_ci(a_tok, ".EQU")) {
+            next_tok();
+            a_strcpy(a_tmp, a_tok);
+            v = parse_val();
+            if (a_pass == 0) { sym_add(a_tmp, v); }
+            continue;
+        }
+        a_fail("unknown op");
+        return;
+    }
+}
+
+func main() {
+    var p = A2_SRC_BUF;
+    var c = 0;
+    a_sym_n = 0;
+    a_err = 0;
+
+    while (p < A2_SRC_BUF + A2_SRC_MAX) {
+        c = r32(SER_IN);
+        if (c < 0) { break; }
+        w8(p, c);
+        p += 1;
+    }
+    w8(p, 0);
+
+    a_pass = 0; a_pc = 0; a_src_p = A2_SRC_BUF;
+    run_pass();
+    if (a_err != 0) { return 1; }
+
+    a_pass = 1; a_pc = 0; a_src_p = A2_SRC_BUF;
+    run_pass();
+    if (a_err != 0) { return 1; }
+    return 0;
+}

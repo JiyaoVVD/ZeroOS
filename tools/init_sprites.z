@@ -1,0 +1,84 @@
+// =============================================================================
+// Default ZSPR Sprite Asset Generator (08_apps/init_sprites.z)
+// Runs inside zsvm.exe during build to populate hero.zspr, scout.zspr,
+// cruiser.zspr onto ZeroFS (zeroos.img) in native .zspr binary format!
+// =============================================================================
+
+const ZSPR_MAGIC = 0x5A535052;
+byte out_zspr[1024];
+
+table pal_hero = {
+    0x000000, 0xE8F4FF, 0x7898C0, 0x2878F8,
+    0x40F8FF, 0xFF4050, 0xFFE840, 0xFF7018
+};
+bytes pix_hero = {
+    0,0,0,0,0,1,1,0,0,0,0,0,
+    0,0,0,0,0,1,1,0,0,0,0,0,
+    0,0,0,0,1,4,4,1,0,0,0,0,
+    0,0,0,0,1,4,4,1,0,0,0,0,
+    0,0,0,1,1,4,4,1,1,0,0,0,
+    0,0,3,1,1,1,1,1,1,3,0,0,
+    0,3,3,3,1,2,2,1,3,3,3,0,
+    5,3,3,2,1,2,2,1,2,3,3,5,
+    5,3,2,0,1,2,2,1,0,2,3,5,
+    5,0,0,0,2,1,1,2,0,0,0,5,
+    0,0,0,0,6,0,0,6,0,0,0,0,
+    0,0,0,0,7,0,0,7,0,0,0,0
+};
+
+table pal_sct = {
+    0x000000, 0xFF3048, 0xB01830, 0xFF9028,
+    0xFFF060, 0xFFE0E0, 0x40F8FF, 0x38FF70
+};
+bytes pix_sct = {
+    0,0,2,0,0,0,0,2,0,0,
+    0,2,1,1,0,0,1,1,2,0,
+    2,1,3,1,1,1,1,3,1,2,
+    2,1,1,4,5,5,4,1,1,2,
+    0,2,1,1,4,4,1,1,2,0,
+    0,0,2,1,1,1,1,2,0,0,
+    0,0,0,2,3,3,2,0,0,0,
+    0,0,0,0,1,1,0,0,0,0
+};
+
+table pal_crs = {
+    0x000000, 0xD048FF, 0x7820B8, 0x40F0FF,
+    0xFFE840, 0xFFFFFF, 0xFF4050, 0x38FF70
+};
+bytes pix_crs = {
+    0,0,2,2,0,0,0,0,2,2,0,0,
+    0,2,1,1,2,4,4,2,1,1,2,0,
+    2,1,1,4,1,1,1,1,4,1,1,2,
+    2,1,4,1,1,3,3,1,1,4,1,2,
+    2,2,1,1,3,5,5,3,1,1,2,2,
+    0,2,2,1,1,3,3,1,1,2,2,0,
+    0,0,2,1,1,1,1,1,1,2,0,0,
+    0,0,4,2,1,2,2,1,2,4,0,0,
+    0,0,4,0,2,0,0,2,0,4,0,0,
+    0,0,0,0,3,0,0,3,0,0,0,0
+};
+
+func write_zspr(name, w, h, pal_n, pal_ptr, pix_ptr) {
+    var i = 0;
+    var p_off = 16;
+    var px_off = 16 + (pal_n << 2);
+    var total = px_off + w * h;
+    memset8(out_zspr, 0, total);
+    w32(out_zspr, ZSPR_MAGIC);
+    w8(out_zspr + 4, w);
+    w8(out_zspr + 5, h);
+    w8(out_zspr + 6, pal_n);
+    for (i = 0; i < pal_n; i += 1) {
+        w32(out_zspr + p_off + (i << 2), r32(pal_ptr + (i << 2)));
+    }
+    memcpy8(out_zspr + px_off, pix_ptr, w * h);
+    fs_write(name, out_zspr, total, FS_FLAG_SPRITE);
+}
+
+func main() {
+    if (fs_mount() == 0) { fs_format(); }
+    write_zspr("hero.zspr",    12, 12, 8, pal_hero, pix_hero);
+    write_zspr("scout.zspr",   10, 8,  8, pal_sct,  pix_sct);
+    write_zspr("cruiser.zspr", 12, 10, 8, pal_crs,  pix_crs);
+    return 0;
+}

@@ -1,0 +1,111 @@
+// =============================================================================
+// ZeroOS System & Storage Monitor (08_apps/sysmon.z -> sysmon.app)
+// Visualizes ZS-32 hardware, 4MB RAM layout, live ZeroFS 4096-sector allocation
+// bitmap, and ZeroFS file directory via hardware ECALL syscalls!
+// =============================================================================
+
+byte bm_buf[512];
+byte ent_buf[64];
+var used_sec = 0;
+var file_cnt = 0;
+
+func draw_mem_seg(x, w, col, lbl) {
+    gfx_fill_rect(x, 42, w, 14, col);
+    gfx_rect(x, 42, w, 14, 0x080C18);
+    if (w >= 26) {
+        gfx_text(x + 2, 45, lbl, 0x080C18, 1);
+    }
+}
+
+func main() {
+    var ch = 0;
+    var s = 0;
+    var bx = 0;
+    var by = 0;
+    var used = 0;
+    var col = 0;
+    var i = 0;
+    var shown = 0;
+    var flg = 0;
+
+    os_fs_info(&used_sec, &file_cnt);
+    os_fs_bitmap(bm_buf);
+
+    while (1) {
+        ui_poll_mouse();
+        ch = sys_char_in();
+        if (ch == 27) { return 0; }
+
+        gfx_clear(0x080D1C);
+        if (ui_titlebar("ZEROOS SYSTEM MONITOR (ZS-32)", COL_YELLOW)) {
+            return 0;
+        }
+
+        // Hardware Summary Bar
+        gfx_text(8, 18, "CPU:ZS-32 32B  RAM:4MB  VRAM:320X200", COL_CYAN, 1);
+
+        // 4 MB RAM Map Visualization (304px = 4096KB)
+        gfx_text(8, 31, "4MB MEMORY MAP (0x000000 - 0x3FFFFF):", COL_GRAY, 1);
+        draw_mem_seg(8,   38, 0x3090FF, "OS");    // 512KB Kernel
+        draw_mem_seg(46,  19, 0x38FF70, "A");     // 256KB App
+        draw_mem_seg(65,  19, 0xFFE840, "T");     // 256KB Tool
+        draw_mem_seg(84,  38, 0xFF8820, "PIPE");  // 512KB Pipes
+        draw_mem_seg(122, 19, 0xD048FF, "F");     // 256KB FS Cache
+        draw_mem_seg(141, 76, 0x30F0FF, "HEAP");  // 1MB User Heap
+        draw_mem_seg(217, 19, 0x8090B0, "B");     // 256KB Backbuf
+        draw_mem_seg(236, 38, 0xFF4058, "STK");   // 512KB Stacks
+        draw_mem_seg(274, 38, 0xE8F4FF, "VRAM");  // 512KB VRAM+MMIO
+
+        // ZeroFS 4096-Sector Visual Bitmap (128 cols x 32 rows, 2x1 px each = 256x32)
+        gfx_text(8, 62, "ZEROFS DISK MAP (4096 SEC = 2048 KB):", COL_GRAY, 1);
+        gfx_rect(7, 73, 258, 34, 0x284070);
+        for (s = 0; s < 4096; s += 1) {
+            bx = 8 + (s & 127) * 2;
+            by = 74 + (s >> 7);
+            used = (r8(bm_buf + (s >> 3)) >> (s & 7)) & 1;
+            if (s < 8) { col = COL_CYAN; }
+            else if (used != 0) { col = COL_GREEN; }
+            else { col = 0x141D34; }
+            gfx_pixel(bx, by, col);
+            gfx_pixel(bx + 1, by, col);
+        }
+        // Stats next to bitmap
+        gfx_text(270, 74, "USED:", COL_GRAY, 1);
+        gfx_num(270, 84, used_sec / 2, COL_GREEN, 1);
+        gfx_text(270, 96, "FILE:", COL_GRAY, 1);
+        gfx_num(270, 106, file_cnt, COL_CYAN, 1);
+
+        // File List Panel
+        gfx_text(8, 112, "FILES ON ZEROFS:", COL_YELLOW, 1);
+        gfx_fill_rect(8, 122, 304, 60, 0x0C1328);
+        gfx_rect(8, 122, 304, 60, 0x223860);
+        shown = 0;
+        for (i = 0; i < 48; i += 1) {
+            if (os_fs_entry(i, ent_buf) != 0) {
+                if (shown < 12) {
+                    bx = 12 + (shown / 6) * 150;
+                    by = 125 + (shown % 6) * 9;
+                    flg = r32(ent_buf + 32);
+                    if (flg == FS_FLAG_APP)         { col = COL_CYAN; }
+                    else if (flg == FS_FLAG_SPRITE) { col = COL_MAGENTA; }
+                    else if (flg == FS_FLAG_SRC)    { col = COL_GREEN; }
+                    else                            { col = COL_WHITE; }
+                    gfx_text(bx, by, ent_buf, col, 1);
+                    shown += 1;
+                }
+            }
+        }
+
+        // Bottom Bar
+        gfx_fill_rect(0, 184, SCREEN_W, 16, 0x0A1024);
+        gfx_hline(0, 184, SCREEN_W, 0x203868);
+        gfx_text(8, 188, "UPTIME MS:", COL_GRAY, 1);
+        gfx_num(92, 188, sys_time_ms(), COL_WHITE, 1);
+        gfx_text(184, 188, "FRAMES:", COL_GRAY, 1);
+        gfx_num(244, 188, sys_frames(), COL_CYAN, 1);
+
+        ui_draw_cursor();
+        gfx_present();
+    }
+    return 0;
+}

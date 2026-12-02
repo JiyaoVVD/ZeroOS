@@ -1,0 +1,1111 @@
+// =============================================================================
+// ZeroStack Stage 4: zsc2.z (Self-Hosted ZLang Compiler, written in ZLang!)
+// Compiles ZLang (.z) from MMIO_SER_IN -> ZS-32 Assembly on MMIO_SER_OUT.
+// Fixed-point verified: zsc2 compiles zsc2.z into a bit-identical binary!
+// Also runs inside ZeroOS as zsc2.app via RAM-Pipe DMA!
+//
+// Scratch Memory (0x001C0000..0x002AFFFF - safe both standalone & inside ZeroOS):
+//   0x001C0000 : SRC_BUF  (256 KB source input)
+//   0x00200000 : GSYM     (2048 * 40 B = 80 KB)
+//   0x00220000 : LSYM     (256  * 40 B = 10 KB)
+//   0x00230000 : DATA_BUF (512 KB deferred data section)
+// =============================================================================
+
+const SER_IN       = 0x003F0020;
+const SER_OUT      = 0x003F0024;
+const DBG_OUT      = 0x003F0028;
+
+const Z2_SRC_BUF   = 0x001C0000;
+const Z2_SRC_MAX   = 262140;
+const Z2_GSYM      = 0x00200000;
+const Z2_LSYM      = 0x00220000;
+const Z2_DATA_BUF  = 0x00230000;
+
+const TK_EOF       = 0;
+const TK_NUM       = 1;
+const TK_IDENT     = 2;
+const TK_STR       = 3;
+const TK_EQ        = 128;
+const TK_NE        = 129;
+const TK_LE        = 130;
+const TK_GE        = 131;
+const TK_SHL       = 132;
+const TK_SAR       = 133;
+const TK_SHR       = 134;
+const TK_ANDAND    = 135;
+const TK_OROR      = 136;
+const TK_PLUSEQ    = 137;
+const TK_MINUSEQ   = 138;
+
+const TK_FUNC      = 150;
+const TK_VAR       = 151;
+const TK_CONST     = 152;
+const TK_BYTE      = 153;
+const TK_TABLE     = 154;
+const TK_BYTES     = 155;
+const TK_IF        = 156;
+const TK_ELSE      = 157;
+const TK_WHILE     = 158;
+const TK_FOR       = 159;
+const TK_RETURN    = 160;
+const TK_BREAK     = 161;
+const TK_CONTINUE  = 162;
+
+const GK_CONST     = 1;
+const GK_VAR       = 2;
+const GK_IARR      = 3;
+const GK_BARR      = 4;
+
+var src_p       = 0;
+var cur_tok     = 0;
+var tok_val     = 0;
+var gsym_n      = 0;
+var lsym_n      = 0;
+var loc_off     = -4;
+var lbl_id      = 0;
+var str_id      = 0;
+var data_p      = 0;
+var out_mode    = 0;
+var line_no     = 1;
+var loop_sp     = 0;
+var had_err     = 0;
+
+byte tok_str[512];
+byte param_names[512]; // 16 params * 32 bytes
+byte emit_nb[20];
+byte name_stk[2560];   // 64 nested name slots * 40 bytes
+var name_sp     = 0;
+var loop_brk[32];
+var loop_cnt[32];
+
+func alloc_name() {
+    var p = name_stk + name_sp * 40;
+    name_sp += 1;
+    return p;
+}
+
+func free_name() {
+    name_sp -= 1;
+}
+
+// --- Minimal String & Output Helpers (standalone, zero external file deps!) ---
+func z_streq(a, b) {
+    var i = 0;
+    var ca = 0;
+    var cb = 0;
+    while (1) {
+        ca = r8(a + i);
+        cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i += 1;
+    }
+}
+
+func z_strcpy(dst, src) {
+    var i = 0;
+    var c = r8(src);
+    while (c != 0) {
+        w8(dst + i, c);
+        i += 1;
+        c = r8(src + i);
+    }
+    w8(dst + i, 0);
+}
+
+func emit_ch(c) {
+    if (out_mode == 0) {
+        w32(SER_OUT, c);
+    } else {
+        w8(data_p, c);
+        data_p += 1;
+    }
+}
+
+func emit_s(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) {
+        emit_ch(c);
+        i += 1;
+        c = r8(s + i);
+    }
+}
+
+func emit_nl() { emit_ch(10); }
+
+func emit_num(v) {
+    var i = 0;
+    var j = 0;
+    var neg = 0;
+    if (v == 0) { emit_ch('0'); return; }
+    if (v < 0) {
+        neg = 1;
+        if (v == -2147483647 - 1) {
+            emit_s("-2147483648");
+            return;
+        }
+        v = -v;
+    }
+    while (v > 0) {
+        w8(emit_nb + i, '0' + (v % 10));
+        v = v / 10;
+        i += 1;
+    }
+    if (neg == 1) { emit_ch('-'); }
+    j = i - 1;
+    while (j >= 0) {
+        emit_ch(r8(emit_nb + j));
+        j -= 1;
+    }
+}
+
+func new_lbl() {
+    var id = lbl_id;
+    lbl_id += 1;
+    return id;
+}
+
+func emit_lbl(id) {
+    emit_s("_L");
+    emit_num(id);
+}
+
+func emit_lbl_def(id) {
+    emit_lbl(id);
+    emit_s(":\n");
+}
+
+func dbg_s(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) {
+        w32(DBG_OUT, c);
+        i += 1;
+        c = r8(s + i);
+    }
+}
+
+func dbg_n(v) {
+    if (v >= 10) { dbg_n(v / 10); }
+    w32(DBG_OUT, '0' + (v % 10));
+}
+
+func fatal(msg) {
+    if (had_err == 0) {
+        dbg_s("[zsc2] Error line ");
+        dbg_n(line_no);
+        dbg_s(": ");
+        dbg_s(msg);
+        dbg_s(" near '");
+        dbg_s(tok_str);
+        dbg_s("'\n");
+        had_err = 1;
+    }
+    cur_tok = TK_EOF;
+}
+
+// --- Lexer ---
+func is_alpha(c) {
+    return (c == '_') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+func is_digit(c) {
+    return (c >= '0' && c <= '9');
+}
+
+func next_tok() {
+    var c = 0;
+    var c2 = 0;
+    var len = 0;
+    var val = 0;
+    var d = 0;
+
+    if (had_err != 0) { cur_tok = TK_EOF; return; }
+
+    while (1) {
+        c = r8(src_p);
+        if (c == 0) {
+            cur_tok = TK_EOF;
+            w8(tok_str, 0);
+            return;
+        }
+        if (c <= 32) {
+            if (c == 10) { line_no += 1; }
+            src_p += 1;
+            continue;
+        }
+        if (c == '/' && r8(src_p + 1) == '/') {
+            src_p += 2;
+            while (r8(src_p) != 0 && r8(src_p) != 10) { src_p += 1; }
+            continue;
+        }
+        if (c == '/' && r8(src_p + 1) == '*') {
+            src_p += 2;
+            while (r8(src_p) != 0) {
+                if (r8(src_p) == 10) { line_no += 1; }
+                if (r8(src_p) == '*' && r8(src_p + 1) == '/') {
+                    src_p += 2;
+                    break;
+                }
+                src_p += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    // Identifier or Keyword
+    if (is_alpha(c)) {
+        len = 0;
+        while (is_alpha(r8(src_p)) || is_digit(r8(src_p))) {
+            if (len < 500) { w8(tok_str + len, r8(src_p)); len += 1; }
+            src_p += 1;
+        }
+        w8(tok_str + len, 0);
+        if (z_streq(tok_str, "func"))     { cur_tok = TK_FUNC; return; }
+        if (z_streq(tok_str, "var"))      { cur_tok = TK_VAR; return; }
+        if (z_streq(tok_str, "const"))    { cur_tok = TK_CONST; return; }
+        if (z_streq(tok_str, "byte"))     { cur_tok = TK_BYTE; return; }
+        if (z_streq(tok_str, "table"))    { cur_tok = TK_TABLE; return; }
+        if (z_streq(tok_str, "bytes"))    { cur_tok = TK_BYTES; return; }
+        if (z_streq(tok_str, "if"))       { cur_tok = TK_IF; return; }
+        if (z_streq(tok_str, "else"))     { cur_tok = TK_ELSE; return; }
+        if (z_streq(tok_str, "while"))    { cur_tok = TK_WHILE; return; }
+        if (z_streq(tok_str, "for"))      { cur_tok = TK_FOR; return; }
+        if (z_streq(tok_str, "return"))   { cur_tok = TK_RETURN; return; }
+        if (z_streq(tok_str, "break"))    { cur_tok = TK_BREAK; return; }
+        if (z_streq(tok_str, "continue")) { cur_tok = TK_CONTINUE; return; }
+        cur_tok = TK_IDENT;
+        return;
+    }
+
+    // Number (decimal or 0x hex)
+    if (is_digit(c)) {
+        val = 0;
+        if (c == '0' && (r8(src_p + 1) == 'x' || r8(src_p + 1) == 'X')) {
+            src_p += 2;
+            while (1) {
+                c = r8(src_p);
+                if (c >= '0' && c <= '9') { d = c - '0'; }
+                else if (c >= 'A' && c <= 'F') { d = c - 'A' + 10; }
+                else if (c >= 'a' && c <= 'f') { d = c - 'a' + 10; }
+                else { break; }
+                val = (val << 4) | d;
+                src_p += 1;
+            }
+        } else {
+            while (is_digit(r8(src_p))) {
+                val = val * 10 + (r8(src_p) - '0');
+                src_p += 1;
+            }
+        }
+        cur_tok = TK_NUM;
+        tok_val = val;
+        return;
+    }
+
+    // Char literal
+    if (c == 39) {
+        src_p += 1;
+        val = r8(src_p);
+        src_p += 1;
+        if (val == 92) {
+            c2 = r8(src_p);
+            src_p += 1;
+            if (c2 == 'n') { val = 10; }
+            else if (c2 == 't') { val = 9; }
+            else if (c2 == '0') { val = 0; }
+            else { val = c2; }
+        }
+        if (r8(src_p) == 39) { src_p += 1; }
+        cur_tok = TK_NUM;
+        tok_val = val;
+        return;
+    }
+
+    // String literal
+    if (c == 34) {
+        src_p += 1;
+        len = 0;
+        while (r8(src_p) != 0 && r8(src_p) != 34) {
+            c = r8(src_p);
+            w8(tok_str + len, c);
+            len += 1;
+            src_p += 1;
+            if (c == 92 && r8(src_p) != 0) {
+                w8(tok_str + len, r8(src_p));
+                len += 1;
+                src_p += 1;
+            }
+        }
+        if (r8(src_p) == 34) { src_p += 1; }
+        w8(tok_str + len, 0);
+        cur_tok = TK_STR;
+        return;
+    }
+
+    // Operators
+    w8(tok_str, c);
+    w8(tok_str + 1, 0);
+    c2 = r8(src_p + 1);
+    src_p += 1;
+    if (c == '=' && c2 == '=') { src_p += 1; cur_tok = TK_EQ; return; }
+    if (c == '!' && c2 == '=') { src_p += 1; cur_tok = TK_NE; return; }
+    if (c == '<' && c2 == '=') { src_p += 1; cur_tok = TK_LE; return; }
+    if (c == '<' && c2 == '<') { src_p += 1; cur_tok = TK_SHL; return; }
+    if (c == '>' && c2 == '=') { src_p += 1; cur_tok = TK_GE; return; }
+    if (c == '>' && c2 == '>') {
+        src_p += 1;
+        if (r8(src_p) == '>') { src_p += 1; cur_tok = TK_SHR; return; }
+        cur_tok = TK_SAR;
+        return;
+    }
+    if (c == '&' && c2 == '&') { src_p += 1; cur_tok = TK_ANDAND; return; }
+    if (c == '|' && c2 == '|') { src_p += 1; cur_tok = TK_OROR; return; }
+    if (c == '+' && c2 == '=') { src_p += 1; cur_tok = TK_PLUSEQ; return; }
+    if (c == '-' && c2 == '=') { src_p += 1; cur_tok = TK_MINUSEQ; return; }
+    cur_tok = c;
+}
+
+func expect(tk) {
+    if (cur_tok != tk) {
+        fatal("unexpected token");
+        return;
+    }
+    next_tok();
+}
+
+// --- Symbol Tables ---
+func gsym_add(name, kind, val) {
+    var e = Z2_GSYM + gsym_n * 40;
+    z_strcpy(e, name);
+    w32(e + 32, kind);
+    w32(e + 36, val);
+    gsym_n += 1;
+}
+
+func gsym_find(name) {
+    var i = 0;
+    var e = Z2_GSYM;
+    for (i = 0; i < gsym_n; i += 1) {
+        if (z_streq(e, name)) { return e; }
+        e += 40;
+    }
+    return 0;
+}
+
+func lsym_add(name, off) {
+    var e = Z2_LSYM + lsym_n * 40;
+    z_strcpy(e, name);
+    w32(e + 32, 1);
+    w32(e + 36, off);
+    lsym_n += 1;
+}
+
+func lsym_find(name) {
+    var i = 0;
+    var e = Z2_LSYM;
+    for (i = 0; i < lsym_n; i += 1) {
+        if (z_streq(e, name)) { return e; }
+        e += 40;
+    }
+    return 0;
+}
+
+// --- Constant Expression Parser (supports +/- and const names) ---
+func parse_const_val() {
+    var neg = 0;
+    var val = 0;
+    var e = 0;
+    if (cur_tok == '-') { neg = 1; next_tok(); }
+    if (cur_tok == TK_NUM) {
+        val = tok_val;
+        next_tok();
+    } else if (cur_tok == TK_IDENT) {
+        e = gsym_find(tok_str);
+        if (e == 0 || r32(e + 32) != GK_CONST) {
+            fatal("expected const");
+            return 0;
+        }
+        val = r32(e + 36);
+        next_tok();
+    } else {
+        fatal("expected number");
+        return 0;
+    }
+    if (neg == 1) { val = -val; }
+    return val;
+}
+
+// --- Expressions ---
+func parse_call_after(name) {
+    var argc = 0;
+    if (z_streq(name, "r32")) {
+        next_tok(); parse_expr(); expect(')');
+        emit_s("  LDW R1, R1, 0\n");
+        return;
+    }
+    if (z_streq(name, "r8")) {
+        next_tok(); parse_expr(); expect(')');
+        emit_s("  LDBU R1, R1, 0\n");
+        return;
+    }
+    if (z_streq(name, "w32")) {
+        next_tok(); parse_expr(); emit_s("  PUSH R1\n");
+        expect(','); parse_expr(); expect(')');
+        emit_s("  POP R2\n  STW R1, R2, 0\n");
+        return;
+    }
+    if (z_streq(name, "w8")) {
+        next_tok(); parse_expr(); emit_s("  PUSH R1\n");
+        expect(','); parse_expr(); expect(')');
+        emit_s("  POP R2\n  STB R1, R2, 0\n");
+        return;
+    }
+    next_tok(); // skip '('
+    while (cur_tok != ')' && cur_tok != TK_EOF) {
+        parse_expr();
+        emit_s("  PUSH R1\n");
+        argc += 1;
+        if (cur_tok == ',') { next_tok(); }
+    }
+    expect(')');
+    emit_s("  CALL _F_");
+    emit_s(name);
+    emit_nl();
+    if (argc > 0) {
+        emit_s("  ADDI SP, SP, ");
+        emit_num(argc << 2);
+        emit_nl();
+    }
+}
+
+func parse_primary() {
+    var name = alloc_name();
+    var e = 0;
+    var k = 0;
+    var elem_sz = 4;
+    var sid = 0;
+
+    if (cur_tok == TK_NUM) {
+        emit_s("  LI R1, ");
+        emit_num(tok_val);
+        emit_nl();
+        next_tok();
+    } else if (cur_tok == TK_STR) {
+        sid = str_id;
+        str_id += 1;
+        out_mode = 1;
+        emit_s("_S");
+        emit_num(sid);
+        emit_s(": .strz \"");
+        emit_s(tok_str);
+        emit_s("\"\n");
+        out_mode = 0;
+        emit_s("  LA R1, _S");
+        emit_num(sid);
+        emit_nl();
+        next_tok();
+        elem_sz = 1;
+    } else if (cur_tok == '(') {
+        next_tok();
+        parse_expr();
+        expect(')');
+    } else if (cur_tok == TK_IDENT) {
+        z_strcpy(name, tok_str);
+        next_tok();
+        if (cur_tok == '(') {
+            parse_call_after(name);
+        } else {
+            e = lsym_find(name);
+            if (e != 0) {
+                emit_s("  LDW R1, FP, ");
+                emit_num(r32(e + 36));
+                emit_nl();
+            } else {
+                e = gsym_find(name);
+                if (e == 0) { fatal("undefined var"); free_name(); return; }
+                k = r32(e + 32);
+                if (k == GK_CONST) {
+                    emit_s("  LI R1, ");
+                    emit_num(r32(e + 36));
+                    emit_nl();
+                } else if (k == GK_VAR) {
+                    emit_s("  LA R1, _G_");
+                    emit_s(name);
+                    emit_s("\n  LDW R1, R1, 0\n");
+                } else {
+                    emit_s("  LA R1, _G_");
+                    emit_s(name);
+                    emit_nl();
+                    if (k == GK_BARR) { elem_sz = 1; }
+                }
+            }
+        }
+    } else {
+        fatal("expected expr");
+        free_name();
+        return;
+    }
+
+    while (cur_tok == '[') {
+        emit_s("  PUSH R1\n");
+        next_tok();
+        parse_expr();
+        expect(']');
+        if (elem_sz == 1) {
+            emit_s("  POP R2\n  ADD R1, R2, R1\n  LDBU R1, R1, 0\n");
+        } else {
+            emit_s("  SHLI R1, R1, 2\n  POP R2\n  ADD R1, R2, R1\n  LDW R1, R1, 0\n");
+        }
+        elem_sz = 4;
+    }
+    free_name();
+}
+
+func parse_unary() {
+    var e = 0;
+    if (cur_tok == '-') {
+        next_tok(); parse_unary();
+        emit_s("  SUB R1, R0, R1\n");
+    } else if (cur_tok == '!') {
+        next_tok(); parse_unary();
+        emit_s("  SEQ R1, R1, R0\n");
+    } else if (cur_tok == '~') {
+        next_tok(); parse_unary();
+        emit_s("  LI R2, -1\n  XOR R1, R1, R2\n");
+    } else if (cur_tok == '*') {
+        next_tok(); parse_unary();
+        emit_s("  LDW R1, R1, 0\n");
+    } else if (cur_tok == '&') {
+        next_tok();
+        if (cur_tok != TK_IDENT) { fatal("expected ident"); return; }
+        e = lsym_find(tok_str);
+        if (e != 0) {
+            emit_s("  ADDI R1, FP, ");
+            emit_num(r32(e + 36));
+            emit_nl();
+        } else {
+            emit_s("  LA R1, _G_");
+            emit_s(tok_str);
+            emit_nl();
+        }
+        next_tok();
+    } else {
+        parse_primary();
+    }
+}
+
+func parse_mul() {
+    var op = 0;
+    parse_unary();
+    while (cur_tok == '*' || cur_tok == '/' || cur_tok == '%') {
+        op = cur_tok;
+        next_tok();
+        emit_s("  PUSH R1\n");
+        parse_unary();
+        if (op == '*') { emit_s("  POP R2\n  MUL R1, R2, R1\n"); }
+        else if (op == '/') { emit_s("  POP R2\n  DIV R1, R2, R1\n"); }
+        else { emit_s("  POP R2\n  MOD R1, R2, R1\n"); }
+    }
+}
+
+func parse_add() {
+    var op = 0;
+    parse_mul();
+    while (cur_tok == '+' || cur_tok == '-') {
+        op = cur_tok;
+        next_tok();
+        emit_s("  PUSH R1\n");
+        parse_mul();
+        if (op == '+') { emit_s("  POP R2\n  ADD R1, R2, R1\n"); }
+        else { emit_s("  POP R2\n  SUB R1, R2, R1\n"); }
+    }
+}
+
+func parse_shift() {
+    var op = 0;
+    parse_add();
+    while (cur_tok == TK_SHL || cur_tok == TK_SAR || cur_tok == TK_SHR) {
+        op = cur_tok;
+        next_tok();
+        emit_s("  PUSH R1\n");
+        parse_add();
+        if (op == TK_SHL) { emit_s("  POP R2\n  SHL R1, R2, R1\n"); }
+        else if (op == TK_SAR) { emit_s("  POP R2\n  SAR R1, R2, R1\n"); }
+        else { emit_s("  POP R2\n  SHR R1, R2, R1\n"); }
+    }
+}
+
+func parse_rel() {
+    var op = 0;
+    parse_shift();
+    while (cur_tok == '<' || cur_tok == '>' || cur_tok == TK_LE || cur_tok == TK_GE) {
+        op = cur_tok;
+        next_tok();
+        emit_s("  PUSH R1\n");
+        parse_shift();
+        if (op == '<') { emit_s("  POP R2\n  SLT R1, R2, R1\n"); }
+        else if (op == '>') { emit_s("  POP R2\n  SLT R1, R1, R2\n"); }
+        else if (op == TK_LE) { emit_s("  POP R2\n  SLT R1, R1, R2\n  XORI R1, R1, 1\n"); }
+        else { emit_s("  POP R2\n  SLT R1, R2, R1\n  XORI R1, R1, 1\n"); }
+    }
+}
+
+func parse_eq() {
+    var op = 0;
+    parse_rel();
+    while (cur_tok == TK_EQ || cur_tok == TK_NE) {
+        op = cur_tok;
+        next_tok();
+        emit_s("  PUSH R1\n");
+        parse_rel();
+        if (op == TK_EQ) { emit_s("  POP R2\n  SEQ R1, R2, R1\n"); }
+        else { emit_s("  POP R2\n  SNE R1, R2, R1\n"); }
+    }
+}
+
+func parse_band() {
+    parse_eq();
+    while (cur_tok == '&') {
+        next_tok();
+        emit_s("  PUSH R1\n");
+        parse_eq();
+        emit_s("  POP R2\n  AND R1, R2, R1\n");
+    }
+}
+
+func parse_bxor() {
+    parse_band();
+    while (cur_tok == '^') {
+        next_tok();
+        emit_s("  PUSH R1\n");
+        parse_band();
+        emit_s("  POP R2\n  XOR R1, R2, R1\n");
+    }
+}
+
+func parse_bor() {
+    parse_bxor();
+    while (cur_tok == '|') {
+        next_tok();
+        emit_s("  PUSH R1\n");
+        parse_bxor();
+        emit_s("  POP R2\n  OR R1, R2, R1\n");
+    }
+}
+
+func parse_and() {
+    var lbl = 0;
+    parse_bor();
+    while (cur_tok == TK_ANDAND) {
+        next_tok();
+        lbl = new_lbl();
+        emit_s("  BEQ R1, R0, "); emit_lbl(lbl); emit_nl();
+        parse_bor();
+        emit_lbl_def(lbl);
+        emit_s("  SNE R1, R1, R0\n");
+    }
+}
+
+func parse_expr() {
+    var lbl = 0;
+    parse_and();
+    while (cur_tok == TK_OROR) {
+        next_tok();
+        lbl = new_lbl();
+        emit_s("  BNE R1, R0, "); emit_lbl(lbl); emit_nl();
+        parse_and();
+        emit_lbl_def(lbl);
+        emit_s("  SNE R1, R1, R0\n");
+    }
+}
+
+// --- Statements ---
+func parse_simple_stmt() {
+    var name = alloc_name();
+    var op = 0;
+    var e = 0;
+    var off = 0;
+    var elem_sz = 4;
+    var k = 0;
+
+    if (cur_tok != TK_IDENT) {
+        parse_expr();
+        free_name();
+        return;
+    }
+    z_strcpy(name, tok_str);
+    next_tok();
+
+    if (cur_tok == '(') {
+        parse_call_after(name);
+        free_name();
+        return;
+    }
+
+    if (cur_tok == '[') {
+        e = lsym_find(name);
+        if (e != 0) {
+            emit_s("  LDW R1, FP, "); emit_num(r32(e + 36)); emit_nl();
+        } else {
+            e = gsym_find(name);
+            if (e == 0) { fatal("undefined array"); free_name(); return; }
+            k = r32(e + 32);
+            emit_s("  LA R1, _G_"); emit_s(name); emit_nl();
+            if (k == GK_VAR) { emit_s("  LDW R1, R1, 0\n"); }
+            if (k == GK_BARR) { elem_sz = 1; }
+        }
+        emit_s("  PUSH R1\n");
+        next_tok();
+        parse_expr();
+        expect(']');
+        if (elem_sz == 4) { emit_s("  SHLI R1, R1, 2\n"); }
+        emit_s("  POP R2\n  ADD R1, R2, R1\n  PUSH R1\n");
+        op = cur_tok;
+        if (op != '=' && op != TK_PLUSEQ && op != TK_MINUSEQ) {
+            fatal("expected assign");
+            free_name();
+            return;
+        }
+        next_tok();
+        parse_expr();
+        emit_s("  POP R2\n");
+        if (op != '=') {
+            if (elem_sz == 1) { emit_s("  LDBU R3, R2, 0\n"); }
+            else { emit_s("  LDW R3, R2, 0\n"); }
+            if (op == TK_PLUSEQ) { emit_s("  ADD R1, R3, R1\n"); }
+            else { emit_s("  SUB R1, R3, R1\n"); }
+        }
+        if (elem_sz == 1) { emit_s("  STB R1, R2, 0\n"); }
+        else { emit_s("  STW R1, R2, 0\n"); }
+        free_name();
+        return;
+    }
+
+    op = cur_tok;
+    if (op != '=' && op != TK_PLUSEQ && op != TK_MINUSEQ) {
+        fatal("invalid stmt");
+        free_name();
+        return;
+    }
+    next_tok();
+    parse_expr();
+    e = lsym_find(name);
+    if (e != 0) {
+        off = r32(e + 36);
+        if (op != '=') {
+            emit_s("  LDW R2, FP, "); emit_num(off); emit_nl();
+            if (op == TK_PLUSEQ) { emit_s("  ADD R1, R2, R1\n"); }
+            else { emit_s("  SUB R1, R2, R1\n"); }
+        }
+        emit_s("  STW R1, FP, "); emit_num(off); emit_nl();
+    } else {
+        e = gsym_find(name);
+        if (e == 0) { fatal("undefined var"); free_name(); return; }
+        emit_s("  LA R2, _G_"); emit_s(name); emit_nl();
+        if (op != '=') {
+            emit_s("  LDW R3, R2, 0\n");
+            if (op == TK_PLUSEQ) { emit_s("  ADD R1, R3, R1\n"); }
+            else { emit_s("  SUB R1, R3, R1\n"); }
+        }
+        emit_s("  STW R1, R2, 0\n");
+    }
+    free_name();
+}
+
+func parse_local_var() {
+    var name = alloc_name();
+    next_tok(); // skip 'var'
+    while (1) {
+        if (cur_tok != TK_IDENT) { fatal("expected ident"); free_name(); return; }
+        z_strcpy(name, tok_str);
+        next_tok();
+        lsym_add(name, loc_off);
+        loc_off -= 4;
+        if (cur_tok == '=') {
+            next_tok();
+            parse_expr();
+            emit_s("  PUSH R1\n");
+        } else {
+            emit_s("  PUSH R0\n");
+        }
+        if (cur_tok == ',') { next_tok(); }
+        else { break; }
+    }
+    expect(';');
+    free_name();
+}
+
+func parse_local_byte() {
+    var name = alloc_name();
+    var sz = 0;
+    var aligned = 0;
+    next_tok(); // skip 'byte'
+    if (cur_tok != TK_IDENT) { fatal("expected ident"); free_name(); return; }
+    z_strcpy(name, tok_str);
+    next_tok();
+    expect('[');
+    sz = parse_const_val();
+    expect(']');
+    aligned = (sz + 3) & -4;
+    if (aligned < 4) { aligned = 4; }
+    emit_s("  ADDI SP, SP, "); emit_num(-aligned); emit_nl();
+    emit_s("  MOV R1, SP\n  PUSH R1\n");
+    loc_off -= aligned;
+    lsym_add(name, loc_off);
+    loc_off -= 4;
+    expect(';');
+    free_name();
+}
+
+func parse_block() {
+    expect('{');
+    while (cur_tok != '}' && cur_tok != TK_EOF) {
+        parse_stmt();
+    }
+    expect('}');
+}
+
+func parse_stmt() {
+    var l1 = 0;
+    var l2 = 0;
+    var l3 = 0;
+    var l4 = 0;
+
+    if (cur_tok == '{') { parse_block(); return; }
+    if (cur_tok == ';') { next_tok(); return; }
+    if (cur_tok == TK_VAR) { parse_local_var(); return; }
+    if (cur_tok == TK_BYTE) { parse_local_byte(); return; }
+
+    if (cur_tok == TK_IF) {
+        next_tok(); expect('('); parse_expr(); expect(')');
+        l1 = new_lbl();
+        emit_s("  BEQ R1, R0, "); emit_lbl(l1); emit_nl();
+        parse_stmt();
+        if (cur_tok == TK_ELSE) {
+            next_tok();
+            l2 = new_lbl();
+            emit_s("  JMP "); emit_lbl(l2); emit_nl();
+            emit_lbl_def(l1);
+            parse_stmt();
+            emit_lbl_def(l2);
+        } else {
+            emit_lbl_def(l1);
+        }
+        return;
+    }
+
+    if (cur_tok == TK_WHILE) {
+        next_tok();
+        l1 = new_lbl();
+        l2 = new_lbl();
+        loop_cnt[loop_sp] = l1;
+        loop_brk[loop_sp] = l2;
+        loop_sp += 1;
+        emit_lbl_def(l1);
+        expect('('); parse_expr(); expect(')');
+        emit_s("  BEQ R1, R0, "); emit_lbl(l2); emit_nl();
+        parse_stmt();
+        emit_s("  JMP "); emit_lbl(l1); emit_nl();
+        emit_lbl_def(l2);
+        loop_sp -= 1;
+        return;
+    }
+
+    if (cur_tok == TK_FOR) {
+        next_tok(); expect('(');
+        if (cur_tok != ';') { parse_simple_stmt(); }
+        expect(';');
+        l1 = new_lbl(); l2 = new_lbl(); l3 = new_lbl(); l4 = new_lbl();
+        loop_cnt[loop_sp] = l2;
+        loop_brk[loop_sp] = l4;
+        loop_sp += 1;
+        emit_lbl_def(l1);
+        if (cur_tok != ';') {
+            parse_expr();
+            emit_s("  BEQ R1, R0, "); emit_lbl(l4); emit_nl();
+        }
+        expect(';');
+        emit_s("  JMP "); emit_lbl(l3); emit_nl();
+        emit_lbl_def(l2);
+        if (cur_tok != ')') { parse_simple_stmt(); }
+        expect(')');
+        emit_s("  JMP "); emit_lbl(l1); emit_nl();
+        emit_lbl_def(l3);
+        parse_stmt();
+        emit_s("  JMP "); emit_lbl(l2); emit_nl();
+        emit_lbl_def(l4);
+        loop_sp -= 1;
+        return;
+    }
+
+    if (cur_tok == TK_RETURN) {
+        next_tok();
+        if (cur_tok == ';') {
+            emit_s("  LI R1, 0\n  MOV SP, FP\n  POP FP\n  POP LR\n  RET\n");
+            next_tok();
+        } else {
+            parse_expr();
+            emit_s("  MOV SP, FP\n  POP FP\n  POP LR\n  RET\n");
+            expect(';');
+        }
+        return;
+    }
+
+    if (cur_tok == TK_BREAK) {
+        next_tok();
+        if (loop_sp <= 0) { fatal("break outside loop"); return; }
+        emit_s("  JMP "); emit_lbl(loop_brk[loop_sp - 1]); emit_nl();
+        expect(';');
+        return;
+    }
+
+    if (cur_tok == TK_CONTINUE) {
+        next_tok();
+        if (loop_sp <= 0) { fatal("continue outside loop"); return; }
+        emit_s("  JMP "); emit_lbl(loop_cnt[loop_sp - 1]); emit_nl();
+        expect(';');
+        return;
+    }
+
+    parse_simple_stmt();
+    expect(';');
+}
+
+// --- Top-Level Declarations ---
+func parse_program() {
+    var name = alloc_name();
+    var v = 0;
+    var n = 0;
+    var i = 0;
+    var is_b = 0;
+
+    while (cur_tok != TK_EOF && had_err == 0) {
+        if (cur_tok == TK_CONST) {
+            next_tok();
+            z_strcpy(name, tok_str);
+            next_tok();
+            expect('=');
+            v = parse_const_val();
+            gsym_add(name, GK_CONST, v);
+            expect(';');
+        } else if (cur_tok == TK_VAR) {
+            next_tok();
+            z_strcpy(name, tok_str);
+            next_tok();
+            out_mode = 1;
+            emit_s(".algn\n_G_"); emit_s(name); emit_s(":\n");
+            if (cur_tok == '[') {
+                next_tok(); n = parse_const_val(); expect(']');
+                gsym_add(name, GK_IARR, 0);
+                emit_s("  .zero "); emit_num(n << 2); emit_nl();
+            } else if (cur_tok == '=') {
+                next_tok(); v = parse_const_val();
+                gsym_add(name, GK_VAR, 0);
+                emit_s("  .word "); emit_num(v); emit_nl();
+            } else {
+                gsym_add(name, GK_VAR, 0);
+                emit_s("  .word 0\n");
+            }
+            out_mode = 0;
+            expect(';');
+        } else if (cur_tok == TK_BYTE) {
+            next_tok();
+            z_strcpy(name, tok_str);
+            next_tok();
+            expect('['); n = parse_const_val(); expect(']');
+            gsym_add(name, GK_BARR, 0);
+            out_mode = 1;
+            emit_s("_G_"); emit_s(name); emit_s(":\n  .zero "); emit_num(n); emit_nl();
+            out_mode = 0;
+            expect(';');
+        } else if (cur_tok == TK_TABLE || cur_tok == TK_BYTES) {
+            is_b = (cur_tok == TK_BYTES);
+            next_tok();
+            z_strcpy(name, tok_str);
+            next_tok();
+            expect('='); expect('{');
+            if (is_b) { gsym_add(name, GK_BARR, 0); }
+            else { gsym_add(name, GK_IARR, 0); }
+            out_mode = 1;
+            emit_s(".algn\n_G_"); emit_s(name); emit_s(":\n");
+            while (cur_tok != '}' && cur_tok != TK_EOF) {
+                v = parse_const_val();
+                if (is_b) { emit_s("  .byte "); } else { emit_s("  .word "); }
+                emit_num(v); emit_nl();
+                if (cur_tok == ',') { next_tok(); }
+            }
+            expect('}');
+            out_mode = 0;
+            expect(';');
+        } else if (cur_tok == TK_FUNC) {
+            next_tok();
+            z_strcpy(name, tok_str);
+            next_tok();
+            expect('(');
+            n = 0;
+            while (cur_tok != ')' && cur_tok != TK_EOF) {
+                z_strcpy(param_names + (n << 5), tok_str);
+                n += 1;
+                next_tok();
+                if (cur_tok == ',') { next_tok(); }
+            }
+            expect(')');
+            lsym_n = 0;
+            loc_off = -4;
+            for (i = 0; i < n; i += 1) {
+                lsym_add(param_names + (i << 5), 8 + ((n - 1 - i) << 2));
+            }
+            emit_s("\n_F_"); emit_s(name); emit_s(":\n  PUSH LR\n  PUSH FP\n  MOV FP, SP\n");
+            parse_block();
+            emit_s("  LI R1, 0\n  MOV SP, FP\n  POP FP\n  POP LR\n  RET\n");
+        } else {
+            fatal("expected top-level decl");
+            free_name();
+            return;
+        }
+    }
+    free_name();
+}
+
+func main() {
+    var c = 0;
+    var p = Z2_SRC_BUF;
+    var i = 0;
+
+    gsym_n = 0;
+    lsym_n = 0;
+    lbl_id = 0;
+    str_id = 0;
+    data_p = Z2_DATA_BUF;
+    out_mode = 0;
+    line_no = 1;
+    loop_sp = 0;
+    had_err = 0;
+
+    // Read full source from MMIO_SER_IN
+    while (p < Z2_SRC_BUF + Z2_SRC_MAX) {
+        c = r32(SER_IN);
+        if (c < 0) { break; }
+        w8(p, c);
+        p += 1;
+    }
+    w8(p, 0);
+    src_p = Z2_SRC_BUF;
+
+    emit_s("; Generated by ZeroStack Self-Hosted ZLang Compiler (zsc2)\n");
+    next_tok();
+    parse_program();
+
+    if (had_err != 0) { return 1; }
+
+    // Flush deferred data section
+    out_mode = 0;
+    emit_s("\n; === Data Section ===\n.algn\n");
+    for (i = Z2_DATA_BUF; i < data_p; i += 1) {
+        w32(SER_OUT, r8(i));
+    }
+    return 0;
+}

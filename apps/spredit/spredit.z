@@ -1,0 +1,185 @@
+// =============================================================================
+// ZeroOS Pixel Sprite Editor (08_apps/spredit.z -> spredit.app)
+// Interactive mouse-driven .zspr editor running inside ZeroOS at 0x00080000.
+// Loads & saves .zspr binary sprite assets directly on ZeroFS via ECALL!
+// =============================================================================
+
+const CANVAS_X = 12;
+const CANVAS_Y = 24;
+const CELL_SZ  = 12;
+
+byte zspr_buf[1024];
+byte cur_file[32];
+byte status_msg[40];
+
+var sp_w     = 12;
+var sp_h     = 12;
+var sp_pal_n = 8;
+var sel_col  = 1;
+var cur_slot = 0;
+
+func set_status(s) {
+    strcpy(status_msg, s);
+}
+
+func load_slot(slot) {
+    var sz = 0;
+    var pal = 0;
+    var pix = 0;
+    cur_slot = slot;
+    if (slot == 0) { strcpy(cur_file, "hero.zspr"); }
+    else if (slot == 1) { strcpy(cur_file, "scout.zspr"); }
+    else { strcpy(cur_file, "cruiser.zspr"); }
+
+    sz = os_fs_read(cur_file, zspr_buf, 1024);
+    if (sz >= 20 && zspr_valid(zspr_buf)) {
+        sp_w = zspr_w(zspr_buf);
+        sp_h = zspr_h(zspr_buf);
+        sp_pal_n = zspr_pal_n(zspr_buf);
+        if (sel_col >= sp_pal_n) { sel_col = 1; }
+        set_status("LOADED FROM ZEROFS");
+    } else {
+        // Initialize blank 12x12 sprite with default palette
+        memset8(zspr_buf, 0, 1024);
+        w32(zspr_buf, ZSPR_MAGIC);
+        sp_w = 12; sp_h = 12; sp_pal_n = 8;
+        w8(zspr_buf + 4, sp_w);
+        w8(zspr_buf + 5, sp_h);
+        w8(zspr_buf + 6, sp_pal_n);
+        pal = zspr_pal_ptr(zspr_buf);
+        w32(pal + 0,  0x000000);
+        w32(pal + 4,  0xFFFFFF);
+        w32(pal + 8,  0x7898C0);
+        w32(pal + 12, 0x2878F8);
+        w32(pal + 16, 0x40F8FF);
+        w32(pal + 20, 0xFF4050);
+        w32(pal + 24, 0xFFE840);
+        w32(pal + 28, 0x38FF70);
+        set_status("NEW BLANK SPRITE");
+    }
+}
+
+func save_current() {
+    var total_sz = 16 + (sp_pal_n << 2) + sp_w * sp_h;
+    if (os_fs_write(cur_file, zspr_buf, total_sz, FS_FLAG_SPRITE) >= 0) {
+        set_status("SAVED TO ZEROFS!");
+    } else {
+        set_status("SAVE ERROR!");
+    }
+}
+
+func main() {
+    var ch = 0;
+    var gx = 0;
+    var gy = 0;
+    var idx = 0;
+    var pal = 0;
+    var pix = 0;
+    var col = 0;
+    var px = 0;
+    var py = 0;
+    var i = 0;
+    var sx = 0;
+    var sy = 0;
+
+    load_slot(0);
+
+    while (1) {
+        ui_poll_mouse();
+        ch = sys_char_in();
+        if (ch == 27) { return 0; }
+
+        gfx_clear(0x0B1020);
+        if (ui_titlebar("ZEROOS SPRITE EDITOR (.ZSPR)", COL_MAGENTA)) {
+            return 0;
+        }
+
+        pal = zspr_pal_ptr(zspr_buf);
+        pix = zspr_pix_ptr(zspr_buf);
+
+        // Handle painting on canvas (Left=paint sel_col, Right=erase 0)
+        if (ui_mx >= CANVAS_X && ui_mx < CANVAS_X + sp_w * CELL_SZ &&
+            ui_my >= CANVAS_Y && ui_my < CANVAS_Y + sp_h * CELL_SZ) {
+            gx = (ui_mx - CANVAS_X) / CELL_SZ;
+            gy = (ui_my - CANVAS_Y) / CELL_SZ;
+            if ((ui_mbtn & 1) != 0) {
+                w8(pix + gy * sp_w + gx, sel_col);
+            } else if ((ui_mbtn & 2) != 0) {
+                w8(pix + gy * sp_w + gx, 0);
+            }
+        }
+
+        // Draw Pixel Grid Canvas
+        gfx_rect(CANVAS_X - 2, CANVAS_Y - 2, sp_w * CELL_SZ + 4, sp_h * CELL_SZ + 4, 0x385080);
+        for (gy = 0; gy < sp_h; gy += 1) {
+            for (gx = 0; gx < sp_w; gx += 1) {
+                px = CANVAS_X + gx * CELL_SZ;
+                py = CANVAS_Y + gy * CELL_SZ;
+                idx = r8(pix + gy * sp_w + gx);
+                if (idx == 0) {
+                    if (((gx + gy) & 1) == 0) { col = 0x161E32; }
+                    else { col = 0x1E2842; }
+                } else {
+                    col = r32(pal + (idx << 2));
+                }
+                gfx_fill_rect(px, py, CELL_SZ - 1, CELL_SZ - 1, col);
+            }
+        }
+
+        // Right Panel (x=172..312)
+        gfx_text(172, 22, cur_file, COL_CYAN, 1);
+
+        // File selector buttons
+        if (ui_button(172, 34, 44, 15, "HERO",  0x182648, COL_WHITE)) { load_slot(0); }
+        if (ui_button(220, 34, 46, 15, "SCOUT", 0x182648, COL_WHITE)) { load_slot(1); }
+        if (ui_button(270, 34, 46, 15, "CRUIS", 0x182648, COL_WHITE)) { load_slot(2); }
+
+        // Palette Swatches (2 rows x 4 cols)
+        gfx_text(172, 54, "PALETTE:", COL_GRAY, 1);
+        for (i = 0; i < sp_pal_n; i += 1) {
+            sx = 172 + (i & 3) * 34;
+            sy = 66 + (i >> 2) * 20;
+            if (i == 0) {
+                gfx_fill_rect(sx, sy, 28, 16, 0x161E32);
+                gfx_line(sx, sy, sx + 27, sy + 15, COL_RED);
+            } else {
+                gfx_fill_rect(sx, sy, 28, 16, r32(pal + (i << 2)));
+            }
+            if (i == sel_col) {
+                gfx_rect(sx - 1, sy - 1, 30, 18, COL_YELLOW);
+                gfx_rect(sx - 2, sy - 2, 32, 20, COL_WHITE);
+            } else {
+                gfx_rect(sx, sy, 28, 16, 0x405070);
+            }
+            if (ui_in_rect(sx, sy, 28, 16) && ui_mclick) {
+                sel_col = i;
+            }
+        }
+
+        // Live Preview Box (1x & 2x on space background)
+        gfx_text(172, 110, "PREVIEW (1X / 2X):", COL_GRAY, 1);
+        gfx_fill_rect(172, 122, 140, 34, 0x050818);
+        gfx_rect(172, 122, 140, 34, 0x284070);
+        zspr_draw(186, 132, zspr_buf, 1);
+        zspr_draw(234, 127, zspr_buf, 2);
+
+        // Action Buttons
+        if (ui_button(172, 162, 66, 16, "SAVE",  0x144428, COL_GREEN)) {
+            save_current();
+        }
+        if (ui_button(244, 162, 68, 16, "CLEAR", 0x481828, COL_ORANGE)) {
+            memset8(pix, 0, sp_w * sp_h);
+            set_status("CANVAS CLEARED");
+        }
+
+        // Bottom Status Strip
+        gfx_fill_rect(0, 184, SCREEN_W, 16, 0x091020);
+        gfx_hline(0, 184, SCREEN_W, 0x203860);
+        gfx_text(8, 188, status_msg, COL_YELLOW, 1);
+        gfx_text(204, 188, "L:DRAW R:ERASE", 0x6880A8, 1);
+
+        ui_draw_cursor();
+        gfx_present();
+    }
+    return 0;
+}

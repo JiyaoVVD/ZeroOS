@@ -1,0 +1,87 @@
+// Comprehensive ZLang Compiler (zsc) Verification Test Suite
+const SER_OUT = 0x003F0024;
+const MAGIC   = 42;
+
+var g_arr[16];
+byte g_buf[16];
+table g_tbl = { 10, 20, 30, 40 };
+bytes g_hex = { 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70 };
+
+func putc(c) {
+    w32(SER_OUT, c);
+}
+
+func puts(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) {
+        putc(c);
+        i += 1;
+        c = r8(s + i);
+    }
+}
+
+func print_int(n) {
+    var d = 0;
+    if (n < 0) {
+        putc('-');
+        n = -n;
+    }
+    if (n >= 10) {
+        print_int(n / 10);
+    }
+    d = n % 10;
+    putc('0' + d);
+}
+
+func fib(n) {
+    if (n <= 1) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+func main() {
+    var i = 0;
+    var sum = 0;
+    var ok = 1;
+
+    // 1. Recursion test: fib(10) == 55
+    if (fib(10) != 55) { ok = 0; }
+
+    // 2. For loop + break + continue + array write/read
+    for (i = 0; i < 10; i += 1) {
+        if (i == 3) { continue; }
+        if (i == 8) { break; }
+        g_arr[i] = i * 2;
+        sum += g_arr[i];
+    }
+    // sum = (0+1+2+4+5+6+7)*2 = 50
+    if (sum != 50) { ok = 0; }
+
+    // 3. Tables & byte arrays
+    if (g_tbl[2] != 30) { ok = 0; }
+    if (g_hex[10] != 'A') { ok = 0; }
+    g_buf[5] = 99;
+    if (g_buf[5] != 99) { ok = 0; }
+
+    // 4. Bitwise, shift, relational, short-circuit logic
+    if (((1 << 4) | 3) != 19) { ok = 0; }
+    if ((100 > 50) && (50 >= 50) && !(10 < 5)) {
+        // pass
+    } else {
+        ok = 0;
+    }
+
+    puts("ZSC TEST: fib(10)=");
+    print_int(fib(10));
+    puts(" sum=");
+    print_int(sum);
+    if (ok == 1) {
+        puts(" PASS!\n");
+        return 0;
+    } else {
+        puts(" FAIL!\n");
+        return 1;
+    }
+}

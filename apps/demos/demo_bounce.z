@@ -1,0 +1,36 @@
+// ZeroOS In-VM Demo: Neon Physics Balls!
+// Edit & press F5 in Code Studio to compile & run live inside ZeroOS!
+var bx[6];
+var by[6];
+var vx[6];
+var vy[6];
+table bcol = { 0x30F0FF, 0xFF4060, 0x38FF70, 0xFFE840, 0xD048FF, 0xFF8820 };
+
+func main() {
+    var i = 0;
+    for (i = 0; i < 6; i += 1) {
+        bx[i] = 40 + i * 44;
+        by[i] = 40 + i * 18;
+        vx[i] = 2 + (i & 1);
+        vy[i] = 2 + ((i + 1) & 1);
+    }
+    while (1) {
+        if (sys_char_in() == 27 || (sys_keys() & KEY_ESC) != 0) {
+            return 0;
+        }
+        gfx_clear(0x080C1C);
+        gfx_rect(4, 4, 312, 192, 0x284888);
+        gfx_text_center(12, "NEON BOUNCE (ZEROOS APP)", COL_CYAN, 1);
+        for (i = 0; i < 6; i += 1) {
+            bx[i] += vx[i];
+            by[i] += vy[i];
+            if (bx[i] < 16 || bx[i] > 304) { vx[i] = -vx[i]; }
+            if (by[i] < 28 || by[i] > 180) { vy[i] = -vy[i]; }
+            gfx_fill_circle(bx[i], by[i], 10, bcol[i]);
+            gfx_fill_circle(bx[i] - 3, by[i] - 3, 3, COL_WHITE);
+        }
+        gfx_text_center(186, "PRESS ESC TO RETURN", COL_GRAY, 1);
+        gfx_present();
+    }
+    return 0;
+}

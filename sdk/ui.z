@@ -1,0 +1,78 @@
+// =============================================================================
+// ZeroUI - Lightweight Mouse & Widget Toolkit (05_sdk/ui.z)
+// Shared by ZeroOS Desktop, Sprite Editor, Code Studio, and System Monitor.
+// =============================================================================
+
+var ui_mx        = 160;
+var ui_my        = 100;
+var ui_mbtn      = 0;
+var ui_prev_mbtn = 0;
+var ui_mclick    = 0; // Left button just pressed
+var ui_mrclick   = 0; // Right button just pressed
+
+func ui_poll_mouse() {
+    ui_mx = sys_mouse_x();
+    ui_my = sys_mouse_y();
+    ui_mbtn = sys_mouse_btn();
+    ui_mclick = (ui_mbtn & 1) && ((ui_prev_mbtn & 1) == 0);
+    ui_mrclick = (ui_mbtn & 2) && ((ui_prev_mbtn & 2) == 0);
+    ui_prev_mbtn = ui_mbtn;
+}
+
+func ui_in_rect(x, y, w, h) {
+    return ui_mx >= x && ui_mx < x + w && ui_my >= y && ui_my < y + h;
+}
+
+func ui_button(x, y, w, h, label, bg, fg) {
+    var hover = ui_in_rect(x, y, w, h);
+    var fill = bg;
+    var border = 0x486898;
+    var tx = x + (w - strlen(label) * 8) / 2;
+    var ty = y + (h - 8) / 2;
+    if (hover) {
+        fill = bg + 0x161E2A;
+        border = COL_CYAN;
+    }
+    gfx_fill_rect(x, y, w, h, fill);
+    gfx_rect(x, y, w, h, border);
+    gfx_text(tx, ty, label, fg, 1);
+    return hover && ui_mclick;
+}
+
+// Draws app titlebar (top 14px) with clickable [X] close button. Returns 1 if closed.
+func ui_titlebar(title, accent) {
+    var close_hover = ui_in_rect(SCREEN_W - 14, 1, 13, 12);
+    gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0C142A);
+    gfx_hline(0, 13, SCREEN_W, accent);
+    gfx_fill_rect(3, 3, 4, 8, accent);
+    gfx_text(11, 3, title, COL_WHITE, 1);
+    // Close button [X]
+    if (close_hover) {
+        gfx_fill_rect(SCREEN_W - 14, 1, 13, 11, COL_RED);
+    } else {
+        gfx_fill_rect(SCREEN_W - 14, 1, 13, 11, 0x581828);
+    }
+    gfx_text(SCREEN_W - 11, 3, "X", COL_WHITE, 1);
+    return close_hover && ui_mclick;
+}
+
+// 9x12 crisp OS mouse pointer (0=transparent, 1=black outline, 2=white fill)
+table ui_cur_pal = { 0x000000, 0x080C18, 0xFFFFFF };
+bytes ui_cur_spr = {
+    1,0,0,0,0,0,0,0,0,
+    1,1,0,0,0,0,0,0,0,
+    1,2,1,0,0,0,0,0,0,
+    1,2,2,1,0,0,0,0,0,
+    1,2,2,2,1,0,0,0,0,
+    1,2,2,2,2,1,0,0,0,
+    1,2,2,2,2,2,1,0,0,
+    1,2,2,2,2,2,2,1,0,
+    1,2,2,2,1,1,1,1,1,
+    1,2,1,2,1,0,0,0,0,
+    1,1,0,1,2,1,0,0,0,
+    0,0,0,0,1,1,0,0,0
+};
+
+func ui_draw_cursor() {
+    gfx_sprite(ui_mx, ui_my, ui_cur_spr, 9, 12, ui_cur_pal, 1);
+}

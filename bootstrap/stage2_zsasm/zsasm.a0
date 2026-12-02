@@ -1,0 +1,994 @@
+# =============================================================================
+# ZeroStack Stage 2: zsasm.a0 (Full 2-Pass ZS-32 Assembler)
+# Written in Stage-1 asm0, compiled by build/asm0.bin inside zsvm.exe!
+#
+# Opcode reference for asm0 instructions:
+#   R: 0=HALT 1=ADD 2=SUB 3=MUL 4=DIV 5=MOD 6=AND 7=OR 8=XOR 9=SHL 10=SHR 11=SAR 12=SLT
+#   I: 16=ADDI 17=ANDI 18=ORI 20=SHLI 21=SHRI 22=SARI 25=LDW 29=LDBU 30=STW 32=STB 40=JALR
+#   B: 33=BEQ 34=BNE 35=BLT 36=BGE
+#
+# Memory layout:
+#   0x00100000: Source buffer (up to 512 KB)
+#   0x00180000: TOK_BUF (R13)
+#   0x00200000: SYMTAB (40 bytes/entry: [0..35] name, [36..39] value)
+#
+# Global registers:
+#   R8  = input ptr
+#   R9  = current PC
+#   R10 = pass (0 = pass 1, 1 = pass 2)
+#   R11 = symbol count
+#   R12 = MMIO_SER_OUT (0x003F0024)
+#   R13 = TOK_BUF (0x00180000)
+#   R14 = SP, R15 = LR
+# =============================================================================
+
+# --- Startup & Read Entire Input ---
+K 12 0x003F0024       # R12 = MMIO_SER_OUT
+K 13 0x00180000       # R13 = TOK_BUF
+K 8  0x00100000       # R8 = SRC_BUF
+I 16 11 0 0           # R11 = sym_count = 0
+I 16 10 0 0           # R10 = pass = 0
+
+:read_loop
+I 25 1 12 -4          # LDW R1, SER_IN
+B 35 1 0 read_done    # BLT R1, R0, read_done
+I 32 1 8 0            # STB R1, R8, 0
+I 16 8 8 1            # R8++
+J 0 read_loop
+
+:read_done
+I 32 0 8 0            # NUL-terminate source
+
+:start_pass
+K 8 0x00100000        # rewind input
+I 16 9 0 0            # pc = 0
+J 15 run_pass
+B 34 10 0 all_done    # if pass == 1 -> done
+I 16 10 0 1           # pass = 1
+J 0 start_pass
+
+:all_done
+R 0 0 0 0             # HALT
+
+# =============================================================================
+# Helper: next_tok -> R1 = length (0 on EOF), token stored in TOK_BUF (R13)
+# Skips whitespace (<=32), comma (44), comments (# 35, ; 59 to \n).
+# Handles char literal '...' without splitting on space or comma inside quotes.
+# =============================================================================
+:next_tok
+I 29 2 8 0            # c = *R8
+B 33 2 0 tok_eof      # c == 0 -> EOF
+I 16 3 0 33
+B 35 2 3 tok_ws       # c <= 32 -> ws
+I 16 3 0 44           # ','
+B 33 2 3 tok_ws
+I 16 3 0 35           # '#'
+B 33 2 3 tok_cmt
+I 16 3 0 59           # ';'
+B 33 2 3 tok_cmt
+
+# Check char literal '\'' (39)
+I 16 3 0 39
+B 34 2 3 tok_norm
+I 16 1 0 0            # len = 0
+# Copy opening quote
+R 1 4 13 1
+I 32 2 4 0
+I 16 1 1 1
+I 16 8 8 1
+:tok_chr_loop
+I 29 2 8 0
+B 33 2 0 tok_end
+R 1 4 13 1
+I 32 2 4 0
+I 16 1 1 1
+I 16 8 8 1
+I 16 3 0 92           # '\\' escape -> copy next char unconditionally
+B 34 2 3 tok_chr_chk
+I 29 2 8 0
+B 33 2 0 tok_end
+R 1 4 13 1
+I 32 2 4 0
+I 16 1 1 1
+I 16 8 8 1
+J 0 tok_chr_loop
+:tok_chr_chk
+I 16 3 0 39           # closing '\''
+B 34 2 3 tok_chr_loop
+J 0 tok_end
+
+:tok_norm
+I 16 1 0 0            # len = 0
+:tok_copy
+I 29 2 8 0            # c = *R8
+I 16 3 0 33
+B 35 2 3 tok_end      # <= 32
+I 16 3 0 44           # ','
+B 33 2 3 tok_end
+I 16 3 0 35           # '#'
+B 33 2 3 tok_end
+I 16 3 0 59           # ';'
+B 33 2 3 tok_end
+R 1 4 13 1            # dst = TOK_BUF + len
+I 32 2 4 0
+I 16 1 1 1
+I 16 8 8 1
+J 0 tok_copy
+
+:tok_ws
+I 16 8 8 1
+J 0 next_tok
+
+:tok_cmt
+I 29 2 8 0
+B 33 2 0 tok_eof
+I 16 8 8 1
+I 16 3 0 10           # '\n'
+B 34 2 3 tok_cmt
+J 0 next_tok
+
+:tok_end
+R 1 4 13 1
+I 32 0 4 0            # NUL-terminate
+I 40 0 15 0           # RET
+
+:tok_eof
+I 16 1 0 0
+I 40 0 15 0           # RET
+
+# =============================================================================
+# Helper: emit_byte (R1 = byte)
+# =============================================================================
+:emit_byte
+B 33 10 0 eb_pc       # pass 0 -> skip write
+I 30 1 12 0           # STW R1, MMIO_SER_OUT
+:eb_pc
+I 16 9 9 1            # pc++
+I 40 0 15 0
+
+# =============================================================================
+# Helper: emit_u32 (R1 = word)
+# =============================================================================
+:emit_u32
+B 33 10 0 eu_pc
+I 30 1 12 0
+I 21 2 1 8
+I 30 2 12 0
+I 21 2 1 16
+I 30 2 12 0
+I 21 2 1 24
+I 30 2 12 0
+:eu_pc
+I 16 9 9 4
+I 40 0 15 0
+
+# =============================================================================
+# Helper: dbg_str (R1 = ptr to NUL-terminated string)
+# =============================================================================
+:dbg_str
+I 29 2 1 0
+B 33 2 0 ds_ret
+I 30 2 12 4           # MMIO_DBG_OUT (0x3F0028)
+I 16 1 1 1
+J 0 dbg_str
+:ds_ret
+I 40 0 15 0
+
+# =============================================================================
+# Helper: fatal_tok (R1 = exit code) -> prints TOK_BUF to DBG_OUT and exits
+# =============================================================================
+:fatal_tok
+I 16 6 1 0            # save code in R6
+I 16 1 13 0
+J 15 dbg_str
+I 16 2 0 10           # '\n'
+I 30 2 12 4
+I 30 6 12 44          # MMIO_EXIT
+R 0 0 0 0
+
+# =============================================================================
+# Helper: sym_add (R1 = name ptr, R2 = value)
+# Stores in SYMTAB (0x00200000), stride 40 bytes ([0..35] name, [36] value)
+# =============================================================================
+:sym_add
+K 3 0x00200000
+I 16 4 0 40
+R 3 4 11 4            # sym_count * 40
+R 1 3 3 4             # entry = SYMTAB + sym_count * 40
+I 30 2 3 36           # entry.val = R2
+:sa_cpy
+I 29 5 1 0
+I 32 5 3 0
+B 33 5 0 sa_done
+I 16 1 1 1
+I 16 3 3 1
+J 0 sa_cpy
+:sa_done
+I 16 11 11 1          # sym_count++
+I 40 0 15 0
+
+# =============================================================================
+# Helper: sym_find (R1 = name ptr) -> R1 = val, R2 = 1 if found else 0
+# =============================================================================
+:sym_find
+K 3 0x00200000
+I 16 4 0 0            # i = 0
+:sf_outer
+B 36 4 11 sf_miss     # i >= sym_count -> not found
+I 16 5 3 0            # p1 = entry
+I 16 6 1 0            # p2 = name
+:sf_cmp
+I 29 7 5 0            # c1
+I 29 2 6 0            # c2
+B 34 7 2 sf_next
+B 33 7 0 sf_hit
+I 16 5 5 1
+I 16 6 6 1
+J 0 sf_cmp
+:sf_hit
+I 25 1 3 36           # R1 = entry.val
+I 16 2 0 1            # found = 1
+I 40 0 15 0
+:sf_next
+I 16 3 3 40
+I 16 4 4 1
+J 0 sf_outer
+:sf_miss
+I 16 1 0 0
+I 16 2 0 0
+I 40 0 15 0
+
+# =============================================================================
+# Helper: to_upper (R1 = char) -> R1 = upper
+# =============================================================================
+:to_upper
+I 16 2 0 97           # 'a'
+B 35 1 2 tu_ret
+I 16 2 0 123          # 'z'+1
+B 36 1 2 tu_ret
+I 16 1 1 -32
+:tu_ret
+I 40 0 15 0
+
+# =============================================================================
+# Helper: parse_reg (reads next_tok) -> R1 = 0..15
+# Accepts R0..R15, r0..r15, FP, SP, LR
+# =============================================================================
+:parse_reg
+I 16 14 14 -4
+I 30 15 14 0
+J 15 next_tok
+I 29 1 13 0           # c0 = TOK_BUF[0]
+J 15 to_upper
+# 'F' (70) -> FP = 13
+I 16 2 0 70
+B 34 1 2 pr_chk_s
+I 16 1 0 13
+J 0 pr_done
+:pr_chk_s
+# 'S' (83) -> SP = 14
+I 16 2 0 83
+B 34 1 2 pr_chk_l
+I 16 1 0 14
+J 0 pr_done
+:pr_chk_l
+# 'L' (76) -> LR = 15
+I 16 2 0 76
+B 34 1 2 pr_num
+I 16 1 0 15
+J 0 pr_done
+:pr_num
+# Skip leading 'R' (82)
+I 16 3 13 0
+I 16 2 0 82
+B 34 1 2 pr_dig
+I 16 3 13 1
+:pr_dig
+I 16 1 0 0
+:pr_loop
+I 29 4 3 0
+B 33 4 0 pr_done
+I 16 5 0 10
+R 3 1 1 5
+I 16 4 4 -48
+R 1 1 1 4
+I 16 3 3 1
+J 0 pr_loop
+:pr_done
+I 25 15 14 0
+I 16 14 14 4
+I 40 0 15 0
+
+# =============================================================================
+# Helper: parse_val (reads next_tok) -> R1 = 32-bit value
+# Supports: 'c' char literal, -dec, dec, 0xhex, or symbol lookup!
+# =============================================================================
+:parse_val
+I 16 14 14 -4
+I 30 15 14 0
+J 15 next_tok
+I 29 2 13 0           # c0 = TOK_BUF[0]
+
+# Check char literal '\'' (39)
+I 16 3 0 39
+B 34 2 3 pv_chk_num
+I 29 1 13 1           # TOK_BUF[1]
+I 16 3 0 92           # '\\'
+B 34 1 3 pv_ret
+I 29 2 13 2           # escape char
+I 16 3 0 110          # 'n'
+B 34 2 3 pv_esc_t
+I 16 1 0 10
+J 0 pv_ret
+:pv_esc_t
+I 16 3 0 116          # 't'
+B 34 2 3 pv_esc_r
+I 16 1 0 9
+J 0 pv_ret
+:pv_esc_r
+I 16 3 0 114          # 'r'
+B 34 2 3 pv_esc_0
+I 16 1 0 13
+J 0 pv_ret
+:pv_esc_0
+I 16 3 0 48           # '0'
+B 34 2 3 pv_esc_lit
+I 16 1 0 0
+J 0 pv_ret
+:pv_esc_lit
+I 16 1 2 0
+J 0 pv_ret
+
+:pv_chk_num
+# Is c0 == '-' (45) or '0'..'9' (48..57)?
+I 16 3 0 45
+B 33 2 3 pv_is_num
+I 16 3 0 48
+B 35 2 3 pv_is_sym
+I 16 3 0 58
+B 36 2 3 pv_is_sym
+
+:pv_is_num
+I 16 2 13 0           # p = TOK_BUF
+I 16 1 0 0            # val = 0
+I 16 5 0 0            # neg = 0
+I 29 3 2 0
+I 16 4 0 45           # '-'
+B 34 3 4 pv_chk_hex
+I 16 5 0 1
+I 16 2 2 1
+:pv_chk_hex
+I 29 3 2 0
+I 16 4 0 48           # '0'
+B 34 3 4 pv_dec
+I 29 3 2 1
+I 16 4 0 120          # 'x'
+B 33 3 4 pv_hex_go
+I 16 4 0 88           # 'X'
+B 34 3 4 pv_dec
+:pv_hex_go
+I 16 2 2 2
+:pv_hex_loop
+I 29 3 2 0
+B 33 3 0 pv_sign
+I 20 1 1 4            # val <<= 4
+I 16 4 0 58
+B 36 3 4 pv_hex_a
+I 16 6 3 -48
+J 0 pv_hex_or
+:pv_hex_a
+I 16 4 0 97
+B 36 3 4 pv_hex_lo
+I 16 6 3 -55
+J 0 pv_hex_or
+:pv_hex_lo
+I 16 6 3 -87
+:pv_hex_or
+R 7 1 1 6             # val |= d
+I 16 2 2 1
+J 0 pv_hex_loop
+
+:pv_dec
+I 29 3 2 0
+B 33 3 0 pv_sign
+I 16 4 0 10
+R 3 1 1 4
+I 16 6 3 -48
+R 1 1 1 6
+I 16 2 2 1
+J 0 pv_dec
+
+:pv_sign
+B 33 5 0 pv_ret
+R 2 1 0 1             # val = -val
+J 0 pv_ret
+
+:pv_is_sym
+I 16 1 13 0
+J 15 sym_find
+B 34 2 0 pv_ret       # found -> return R1
+B 33 10 0 pv_pass0    # pass 0 -> forward ref, return 0
+I 16 1 0 98           # pass 1 undefined symbol!
+J 0 fatal_tok
+:pv_pass0
+I 16 1 0 0
+
+:pv_ret
+I 25 15 14 0
+I 16 14 14 4
+I 40 0 15 0
+
+# =============================================================================
+# Helper: emit_li32 (R1 = rd, R2 = val) -> emits LUI + ORI (8 bytes)
+# =============================================================================
+:emit_li32
+I 16 14 14 -12
+I 30 15 14 0
+I 30 1 14 4           # save rd
+I 30 2 14 8           # save val
+I 21 3 2 14           # hi18 = val >> 14
+I 20 4 1 22           # rd << 22
+K 5 0x60000000        # OP_LUI << 26
+R 7 1 5 4
+R 7 1 1 3
+J 15 emit_u32
+I 25 1 14 4           # rd
+I 25 2 14 8           # val
+I 17 3 2 0x3FFF       # lo14
+I 20 4 1 22           # rd << 22
+I 20 5 1 18           # rd << 18
+R 7 4 4 5
+K 5 0x48000000        # OP_ORI << 26
+R 7 1 5 4
+R 7 1 1 3
+J 15 emit_u32
+I 25 15 14 0
+I 16 14 14 12
+I 40 0 15 0
+
+# =============================================================================
+# Helper: lookup_mnem -> searches mnem_table for TOK_BUF (case-insensitive)
+# Returns: R1 = opcode, R2 = fmt (0 if not found)
+# =============================================================================
+:lookup_mnem
+I 16 14 14 -4
+I 30 15 14 0
+# First uppercase TOK_BUF in place? Wait: labels/symbols shouldn't be uppercased,
+# so compare char-by-char uppercasing TOK_BUF char on the fly!
+L 3 mnem_table
+:lm_outer
+I 29 4 3 0            # first char of entry
+B 33 4 0 lm_miss      # 0 = end of table
+I 16 5 3 0            # p1 = table entry
+I 16 6 13 0           # p2 = TOK_BUF
+:lm_cmp
+I 29 7 5 0            # c1 (table, already uppercase)
+I 29 1 6 0            # c2 (TOK_BUF)
+J 15 to_upper         # R1 = upper(c2) (clobbers R2 only)
+B 34 7 1 lm_next
+B 33 7 0 lm_hit
+I 16 5 5 1
+I 16 6 6 1
+J 0 lm_cmp
+:lm_hit
+I 29 1 3 6            # opcode
+I 29 2 3 7            # fmt
+J 0 lm_ret
+:lm_next
+I 16 3 3 8            # next 8-byte entry
+J 0 lm_outer
+:lm_miss
+I 16 1 0 0
+I 16 2 0 0
+:lm_ret
+I 25 15 14 0
+I 16 14 14 4
+I 40 0 15 0
+
+# =============================================================================
+# Helper: emit_quoted_str (R1 = emit_nul: 1 for .asciz, 0 for .ascii)
+# Scans R8 to opening '"', emits decoded bytes until closing '"'
+# =============================================================================
+:emit_quoted_str
+I 16 14 14 -8
+I 30 15 14 0
+I 30 1 14 4           # save emit_nul
+:eqs_find
+I 29 2 8 0
+B 33 2 0 eqs_done
+I 16 8 8 1
+I 16 3 0 34           # '"'
+B 34 2 3 eqs_find
+:eqs_loop
+I 29 1 8 0
+B 33 1 0 eqs_done
+I 16 8 8 1
+I 16 3 0 34           # '"'
+B 33 1 3 eqs_end
+I 16 3 0 92           # '\\'
+B 34 1 3 eqs_put
+I 29 2 8 0
+B 33 2 0 eqs_done
+I 16 8 8 1
+I 16 3 0 110          # 'n'
+B 34 2 3 eqs_t
+I 16 1 0 10
+J 0 eqs_put
+:eqs_t
+I 16 3 0 116          # 't'
+B 34 2 3 eqs_r
+I 16 1 0 9
+J 0 eqs_put
+:eqs_r
+I 16 3 0 114          # 'r'
+B 34 2 3 eqs_0
+I 16 1 0 13
+J 0 eqs_put
+:eqs_0
+I 16 3 0 48           # '0'
+B 34 2 3 eqs_lit
+I 16 1 0 0
+J 0 eqs_put
+:eqs_lit
+I 16 1 2 0
+:eqs_put
+J 15 emit_byte
+J 0 eqs_loop
+:eqs_end
+I 25 1 14 4           # emit_nul?
+B 33 1 0 eqs_done
+I 16 1 0 0
+J 15 emit_byte
+:eqs_done
+I 25 15 14 0
+I 16 14 14 8
+I 40 0 15 0
+
+# =============================================================================
+# Main Pass Loop: run_pass
+# Stack frame: [SP+0]=LR, [SP+4]=opc, [SP+8]=fmt, [SP+12]=acc/tmp1, [SP+16]=tmp2
+# =============================================================================
+:run_pass
+I 16 14 14 -24
+I 30 15 14 0
+
+:rp_loop
+J 15 next_tok
+B 33 1 0 rp_done      # EOF
+
+# Check if token ends with ':' (label definition!)
+I 16 2 1 -1           # len - 1
+R 1 3 13 2            # &TOK_BUF[len-1]
+I 29 4 3 0            # last char
+I 16 5 0 58           # ':'
+B 34 4 5 rp_not_lbl
+I 32 0 3 0            # strip ':'
+B 34 10 0 rp_loop     # only add label in pass 0
+I 16 1 13 0
+I 16 2 9 0            # value = pc
+J 15 sym_add
+J 0 rp_loop
+
+:rp_not_lbl
+J 15 lookup_mnem
+B 34 2 0 rp_dispatch
+I 16 1 0 97           # unknown mnemonic!
+J 0 fatal_tok
+
+:rp_dispatch
+I 30 1 14 4           # save opc
+I 30 2 14 8           # save fmt
+
+# fmt == 1: R-type (rd, rs1, rs2)
+I 16 3 0 1
+B 34 2 3 f_chk2
+I 20 1 1 26
+I 30 1 14 12
+J 15 parse_reg
+I 20 1 1 22
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_reg
+I 20 1 1 18
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_reg
+I 20 1 1 14
+I 25 2 14 12
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 2: I-type (rd, rs1, imm14)
+:f_chk2
+I 16 3 0 2
+B 34 2 3 f_chk3
+I 20 1 1 26
+I 30 1 14 12
+J 15 parse_reg
+I 20 1 1 22
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_reg
+I 20 1 1 18
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_val
+I 17 1 1 0x3FFF
+I 25 2 14 12
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 3: B-type (rd, rs1, label)
+:f_chk3
+I 16 3 0 3
+B 34 2 3 f_chk4
+I 20 1 1 26
+I 30 1 14 12
+J 15 parse_reg
+I 20 1 1 22
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_reg
+I 20 1 1 18
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_val        # R1 = target addr (0 in pass 0)
+R 2 1 1 9             # target - pc
+I 22 1 1 2            # >> 2
+I 17 1 1 0x3FFF
+I 25 2 14 12
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 4: U-type (LUI rd, uimm18)
+:f_chk4
+I 16 3 0 4
+B 34 2 3 f_chk5
+I 20 1 1 26
+I 30 1 14 12
+J 15 parse_reg
+I 20 1 1 22
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_val
+I 20 1 1 14           # mask to 18 bits: (val << 14) >> 14
+I 21 1 1 14
+I 25 2 14 12
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 5: J-type (JAL rd, label)
+:f_chk5
+I 16 3 0 5
+B 34 2 3 f_chk6
+I 20 1 1 26
+I 30 1 14 12
+J 15 parse_reg
+I 20 1 1 22
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_val
+R 2 1 1 9
+I 22 1 1 2
+I 20 1 1 10
+I 21 1 1 10
+I 25 2 14 12
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 6: HALT
+:f_chk6
+I 16 3 0 6
+B 34 2 3 f_chk7
+I 16 1 0 0
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 7: NOP -> ADDI R0, R0, 0 (0x40000000)
+:f_chk7
+I 16 3 0 7
+B 34 2 3 f_chk8
+K 1 0x40000000
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 8: MOV rd, rs -> ADDI rd, rs, 0
+:f_chk8
+I 16 3 0 8
+B 34 2 3 f_chk9
+K 1 0x40000000        # OP_ADDI << 26
+I 30 1 14 12
+J 15 parse_reg
+I 20 1 1 22
+I 25 2 14 12
+R 7 2 2 1
+I 30 2 14 12
+J 15 parse_reg
+I 20 1 1 18
+I 25 2 14 12
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 9: LI / LA rd, val_or_sym -> LUI + ORI (8 bytes)
+:f_chk9
+I 16 3 0 9
+B 34 2 3 f_chk11
+J 15 parse_reg
+I 30 1 14 12          # save rd
+J 15 parse_val        # R1 = val
+I 16 2 1 0            # R2 = val
+I 25 1 14 12          # R1 = rd
+J 15 emit_li32
+J 0 rp_loop
+
+# fmt == 11: JMP label -> JAL R0, label
+:f_chk11
+I 16 3 0 11
+B 34 2 3 f_chk12
+J 15 parse_val
+R 2 1 1 9
+I 22 1 1 2
+I 20 1 1 10
+I 21 1 1 10
+K 2 0x9C000000        # JAL R0
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 12: CALL label -> JAL R15, label
+:f_chk12
+I 16 3 0 12
+B 34 2 3 f_chk13
+J 15 parse_val
+R 2 1 1 9
+I 22 1 1 2
+I 20 1 1 10
+I 21 1 1 10
+K 2 0x9FC00000        # JAL R15 (0x27<<26 | 15<<22)
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 13: RET -> JALR R0, R15, 0 (0x28<<26 | 15<<18 = 0xA03C0000)
+:f_chk13
+I 16 3 0 13
+B 34 2 3 f_chk14
+K 1 0xA03C0000
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 14: PUSH rs -> ADDI R14,R14,-4 + STW rs,R14,0
+:f_chk14
+I 16 3 0 14
+B 34 2 3 f_chk15
+J 15 parse_reg
+I 30 1 14 12          # save rs
+K 1 0x43B83FFC        # ADDI R14, R14, -4 (0x10<<26 | 14<<22 | 14<<18 | 0x3FFC)
+J 15 emit_u32
+I 25 1 14 12          # rs
+I 20 1 1 22
+K 2 0x78380000        # STW R0, R14, 0 (0x1E<<26 | 14<<18)
+R 7 1 2 1
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 15: POP rd -> LDW rd,R14,0 + ADDI R14,R14,4
+:f_chk15
+I 16 3 0 15
+B 34 2 3 f_chk16
+J 15 parse_reg
+I 20 1 1 22
+K 2 0x64380000        # LDW R0, R14, 0 (0x19<<26 | 14<<18)
+R 7 1 2 1
+J 15 emit_u32
+K 1 0x43B80004        # ADDI R14, R14, 4
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 16: .word val_or_sym
+:f_chk16
+I 16 3 0 16
+B 34 2 3 f_chk17
+J 15 parse_val
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 17: .byte val
+:f_chk17
+I 16 3 0 17
+B 34 2 3 f_chk18
+J 15 parse_val
+J 15 emit_byte
+J 0 rp_loop
+
+# fmt == 18: .asciz "..."
+:f_chk18
+I 16 3 0 18
+B 34 2 3 f_chk19
+I 16 1 0 1
+J 15 emit_quoted_str
+J 0 rp_loop
+
+# fmt == 19: .ascii "..."
+:f_chk19
+I 16 3 0 19
+B 34 2 3 f_chk20
+I 16 1 0 0
+J 15 emit_quoted_str
+J 0 rp_loop
+
+# fmt == 20: .space N
+:f_chk20
+I 16 3 0 20
+B 34 2 3 f_chk21
+J 15 parse_val
+I 30 1 14 12          # count
+:sp_loop
+I 25 1 14 12
+B 36 0 1 rp_loop      # if 0 >= count -> done
+I 16 1 1 -1
+I 30 1 14 12
+I 16 1 0 0
+J 15 emit_byte
+J 0 sp_loop
+
+# fmt == 21: .align (aligns to 4-byte boundary; consumes optional numeric arg? No, always 4-byte align!)
+:f_chk21
+I 16 3 0 21
+B 34 2 3 f_chk22
+:al_loop
+I 17 1 9 3
+B 33 1 0 rp_loop
+I 16 1 0 0
+J 15 emit_byte
+J 0 al_loop
+
+# fmt == 22: .equ NAME VAL
+:f_chk22
+I 16 3 0 22
+B 34 2 3 f_chk23
+J 15 next_tok
+# Copy NAME into TOK_BUF + 1024
+I 16 2 13 0
+I 16 3 13 1024
+:eq_cpy
+I 29 4 2 0
+I 32 4 3 0
+B 33 4 0 eq_val
+I 16 2 2 1
+I 16 3 3 1
+J 0 eq_cpy
+:eq_val
+J 15 parse_val        # R1 = val
+B 34 10 0 rp_loop     # only define in pass 0
+I 16 2 1 0            # R2 = val
+I 16 1 13 1024        # R1 = name ptr
+J 15 sym_add
+J 0 rp_loop
+
+# fmt == 23: ECALL (0x2B << 26 = 0xAC000000)
+:f_chk23
+I 16 3 0 23
+B 34 2 3 f_chk24
+K 1 0xAC000000
+J 15 emit_u32
+J 0 rp_loop
+
+# fmt == 24: .org ADDR (sets PC R9 without emitting bytes)
+:f_chk24
+I 16 3 0 24
+B 34 2 3 f_chk25
+J 15 parse_val
+I 16 9 1 0
+J 0 rp_loop
+
+# fmt == 25: ERET (0x2C << 26 = 0xB0000000)
+:f_chk25
+I 16 3 0 25
+B 34 2 3 rp_loop
+K 1 0xB0000000
+J 15 emit_u32
+J 0 rp_loop
+
+:rp_done
+I 25 15 14 0
+I 16 14 14 24
+I 40 0 15 0
+
+# =============================================================================
+# Mnemonic Table: 8 bytes per entry [6-byte NUL-padded UPPERCASE name, opc, fmt]
+# =============================================================================
+A
+:mnem_table
+# R-type (fmt=1)
+D 65 D 68 D 68 D 0  D 0  D 0  D 1  D 1   # ADD
+D 83 D 85 D 66 D 0  D 0  D 0  D 2  D 1   # SUB
+D 77 D 85 D 76 D 0  D 0  D 0  D 3  D 1   # MUL
+D 68 D 73 D 86 D 0  D 0  D 0  D 4  D 1   # DIV
+D 77 D 79 D 68 D 0  D 0  D 0  D 5  D 1   # MOD
+D 65 D 78 D 68 D 0  D 0  D 0  D 6  D 1   # AND
+D 79 D 82 D 0  D 0  D 0  D 0  D 7  D 1   # OR
+D 88 D 79 D 82 D 0  D 0  D 0  D 8  D 1   # XOR
+D 83 D 72 D 76 D 0  D 0  D 0  D 9  D 1   # SHL
+D 83 D 72 D 82 D 0  D 0  D 0  D 10 D 1   # SHR
+D 83 D 65 D 82 D 0  D 0  D 0  D 11 D 1   # SAR
+D 83 D 76 D 84 D 0  D 0  D 0  D 12 D 1   # SLT
+D 83 D 76 D 84 D 85 D 0  D 0  D 13 D 1   # SLTU
+D 83 D 69 D 81 D 0  D 0  D 0  D 14 D 1   # SEQ
+D 83 D 78 D 69 D 0  D 0  D 0  D 15 D 1   # SNE
+D 85 D 68 D 73 D 86 D 0  D 0  D 41 D 1   # UDIV
+D 85 D 77 D 79 D 68 D 0  D 0  D 42 D 1   # UMOD
+# I-type (fmt=2)
+D 65 D 68 D 68 D 73 D 0  D 0  D 16 D 2   # ADDI
+D 65 D 78 D 68 D 73 D 0  D 0  D 17 D 2   # ANDI
+D 79 D 82 D 73 D 0  D 0  D 0  D 18 D 2   # ORI
+D 88 D 79 D 82 D 73 D 0  D 0  D 19 D 2   # XORI
+D 83 D 72 D 76 D 73 D 0  D 0  D 20 D 2   # SHLI
+D 83 D 72 D 82 D 73 D 0  D 0  D 21 D 2   # SHRI
+D 83 D 65 D 82 D 73 D 0  D 0  D 22 D 2   # SARI
+D 83 D 76 D 84 D 73 D 0  D 0  D 23 D 2   # SLTI
+D 76 D 68 D 87 D 0  D 0  D 0  D 25 D 2   # LDW
+D 76 D 68 D 72 D 0  D 0  D 0  D 26 D 2   # LDH
+D 76 D 68 D 72 D 85 D 0  D 0  D 27 D 2   # LDHU
+D 76 D 68 D 66 D 0  D 0  D 0  D 28 D 2   # LDB
+D 76 D 68 D 66 D 85 D 0  D 0  D 29 D 2   # LDBU
+D 83 D 84 D 87 D 0  D 0  D 0  D 30 D 2   # STW
+D 83 D 84 D 72 D 0  D 0  D 0  D 31 D 2   # STH
+D 83 D 84 D 66 D 0  D 0  D 0  D 32 D 2   # STB
+D 74 D 65 D 76 D 82 D 0  D 0  D 40 D 2   # JALR
+# U-type (fmt=4)
+D 76 D 85 D 73 D 0  D 0  D 0  D 24 D 4   # LUI
+# B-type (fmt=3)
+D 66 D 69 D 81 D 0  D 0  D 0  D 33 D 3   # BEQ
+D 66 D 78 D 69 D 0  D 0  D 0  D 34 D 3   # BNE
+D 66 D 76 D 84 D 0  D 0  D 0  D 35 D 3   # BLT
+D 66 D 71 D 69 D 0  D 0  D 0  D 36 D 3   # BGE
+D 66 D 76 D 84 D 85 D 0  D 0  D 37 D 3   # BLTU
+D 66 D 71 D 69 D 85 D 0  D 0  D 38 D 3   # BGEU
+# J-type (fmt=5)
+D 74 D 65 D 76 D 0  D 0  D 0  D 39 D 5   # JAL
+# Special & Pseudo
+D 72 D 65 D 76 D 84 D 0  D 0  D 0  D 6   # HALT
+D 78 D 79 D 80 D 0  D 0  D 0  D 0  D 7   # NOP
+D 77 D 79 D 86 D 0  D 0  D 0  D 0  D 8   # MOV
+D 76 D 73 D 0  D 0  D 0  D 0  D 0  D 9   # LI
+D 76 D 65 D 0  D 0  D 0  D 0  D 0  D 9   # LA
+D 74 D 77 D 80 D 0  D 0  D 0  D 0  D 11  # JMP
+D 67 D 65 D 76 D 76 D 0  D 0  D 0  D 12  # CALL
+D 82 D 69 D 84 D 0  D 0  D 0  D 0  D 13  # RET
+D 80 D 85 D 83 D 72 D 0  D 0  D 0  D 14  # PUSH
+D 80 D 79 D 80 D 0  D 0  D 0  D 0  D 15  # POP
+# Directives (max 6 bytes -> .WORD, .BYTE, .ASCIZ, .ASCII, .SPACE, .ALIGN, .EQU)
+# Note: .ASCIZ is 6 chars so we need 1 NUL -> let's use 8-byte name? WAIT!
+# Good catch! ".ASCIZ" is 6 chars (no room for NUL in 6 bytes)!
+# Let's use .STRZ (5 chars), .STR (4 chars), .WORD (5), .BYTE (5), .ZERO (5), .ALGN (5), .EQU (4)
+# OR bump table entry stride from 8 bytes to 12 bytes (10 bytes name + opc + fmt)!
+# Let's check: bumping stride to 12 bytes is only 3 lines to change? Wait:
+# Even cleaner: let's use .ASCZ? No, 12-byte stride lets us use standard .ASCIZ, .ASCII, .SPACE, .ALIGN!
+# Wait: check lm_hit (offset 6,7) and lm_next (+8) above - let's update those 3 lines right after!
+D 46 D 87 D 79 D 82 D 68 D 0  D 0  D 16  # .WORD
+D 46 D 66 D 89 D 84 D 69 D 0  D 0  D 17  # .BYTE
+D 46 D 83 D 84 D 82 D 90 D 0  D 0  D 18  # .STRZ
+D 46 D 83 D 84 D 82 D 0  D 0  D 0  D 19  # .STR
+D 46 D 90 D 69 D 82 D 79 D 0  D 0  D 20  # .ZERO
+D 46 D 65 D 76 D 71 D 78 D 0  D 0  D 21  # .ALGN
+D 46 D 69 D 81 D 85 D 0  D 0  D 0  D 22  # .EQU
+D 69 D 67 D 65 D 76 D 76 D 0  D 43 D 23  # ECALL
+D 46 D 79 D 82 D 71 D 0  D 0  D 0  D 24  # .ORG
+D 69 D 82 D 69 D 84 D 0  D 0  D 44 D 25  # ERET
+D 0  D 0  D 0  D 0  D 0  D 0  D 0  D 0   # sentinel
+A

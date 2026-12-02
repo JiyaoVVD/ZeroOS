@@ -1,0 +1,11 @@
+# Build artifacts & temporary files
+build/
+*.exe
+*.bin
+*.rom
+*.app
+*.tool
+*.img
+*.bmp
+*.png
+*.tmp

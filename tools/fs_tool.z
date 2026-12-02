@@ -1,0 +1,103 @@
+// =============================================================================
+// ZeroFS In-VM Disk Packer & Verifier (07_os/fs_tool.z)
+// Runs inside zsvm.exe! Reads command stream from MMIO_SER_IN:
+//   'F'              : Format disk as ZeroFS
+//   'W'<name>\0<flg> : Import remaining bytes of SER_IN as file <name> (flags='1'..'4')
+//   'L'              : List files on disk to MMIO_SER_OUT
+// =============================================================================
+
+const IMPORT_BUF = 0x001C0000;
+const MAX_IMPORT = 262144;
+
+byte fname_buf[40];
+byte num_tmp[20];
+
+func putc(c) { w32(MMIO_SER_OUT, c); }
+func puts(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) {
+        putc(c);
+        i += 1;
+        c = r8(s + i);
+    }
+}
+
+func main() {
+    var cmd = r32(MMIO_SER_IN);
+    var c = 0;
+    var i = 0;
+    var flg = 1;
+    var sz = 0;
+    var e = 0;
+
+    if (cmd == 'F') {
+        fs_format();
+        puts("ZeroFS formatted (4096 sectors = 2048 KB)\n");
+        return 0;
+    }
+
+    if (fs_mount() == 0) {
+        puts("ZeroFS not mounted! Formatting...\n");
+        fs_format();
+    }
+
+    if (cmd == 'W') {
+        // Read NUL-terminated filename (or newline-terminated)
+        i = 0;
+        while (i < 31) {
+            c = r32(MMIO_SER_IN);
+            if (c <= 0 || c == 10) { break; }
+            w8(fname_buf + i, c);
+            i += 1;
+        }
+        w8(fname_buf + i, 0);
+        // Read 1-byte flags char ('1'..'4')
+        c = r32(MMIO_SER_IN);
+        if (c >= '1' && c <= '9') { flg = c - '0'; }
+        // Read raw payload until EOF
+        sz = 0;
+        while (sz < MAX_IMPORT) {
+            c = r32(MMIO_SER_IN);
+            if (c < 0) { break; }
+            w8(IMPORT_BUF + sz, c);
+            sz += 1;
+        }
+        if (fs_write(fname_buf, IMPORT_BUF, sz, flg) < 0) {
+            puts("FS_WRITE FAILED\n");
+            return 1;
+        }
+        puts("Imported ");
+        puts(fname_buf);
+        puts(" (");
+        int_to_str(sz, num_tmp);
+        puts(num_tmp);
+        puts(" B)\n");
+        return 0;
+    }
+
+    if (cmd == 'L') {
+        puts("=== ZeroFS Directory ===\n");
+        for (i = 0; i < FS_MAX_FILES; i += 1) {
+            e = fs_entry_ptr(i);
+            if (r32(e + 32) != 0) {
+                puts("  ");
+                puts(e);
+                puts("  (");
+                int_to_str(r32(e + 36), num_tmp);
+                puts(num_tmp);
+                puts(" B, sec ");
+                int_to_str(r32(e + 40), num_tmp);
+                puts(num_tmp);
+                puts(")\n");
+            }
+        }
+        puts("Used sectors: ");
+        int_to_str(fs_used_sectors(), num_tmp);
+        puts(num_tmp);
+        puts(" / 4096\n");
+        return 0;
+    }
+
+    return 0;
+}
