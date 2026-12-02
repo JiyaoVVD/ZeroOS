@@ -77,8 +77,9 @@ func write_zspr(name, w, h, pal_n, pal_ptr, pix_ptr) {
 
 func main() {
     if (fs_mount() == 0) { fs_format(); }
-    write_zspr("hero.zspr",    12, 12, 8, pal_hero, pix_hero);
-    write_zspr("scout.zspr",   10, 8,  8, pal_sct,  pix_sct);
-    write_zspr("cruiser.zspr", 12, 10, 8, pal_crs,  pix_crs);
+    fs_mkdir("/assets");
+    write_zspr("/assets/hero.zspr",    12, 12, 8, pal_hero, pix_hero);
+    write_zspr("/assets/scout.zspr",   10, 8,  8, pal_sct,  pix_sct);
+    write_zspr("/assets/cruiser.zspr", 12, 10, 8, pal_crs,  pix_crs);
     return 0;
 }

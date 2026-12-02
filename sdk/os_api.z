@@ -27,6 +27,7 @@ const FS_FLAG_FILE   = 1;
 const FS_FLAG_APP    = 2;
 const FS_FLAG_SPRITE = 3;
 const FS_FLAG_SRC    = 4;
+const FS_FLAG_DIR    = 5;
 
 const ZSPR_MAGIC     = 0x5A535052; // "ZSPR"
 

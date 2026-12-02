@@ -29,11 +29,11 @@ func ed_load(slot) {
     var sz = 0;
     ed_slot = slot;
     if (slot == 0) {
-        strcpy(ed_src, "demo_plasma.z");
-        strcpy(ed_out, "plasma.app");
+        strcpy(ed_src, "/src/demo_plasma.z");
+        strcpy(ed_out, "/bin/plasma.app");
     } else {
-        strcpy(ed_src, "demo_bounce.z");
-        strcpy(ed_out, "bounce.app");
+        strcpy(ed_src, "/src/demo_bounce.z");
+        strcpy(ed_out, "/bin/bounce.app");
     }
     sz = os_fs_read(ed_src, ed_buf, ED_MAX_BUF - 2);
     if (sz < 0) {

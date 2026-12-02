@@ -1,47 +1,81 @@
 // =============================================================================
-// ZeroFS - Zero-Dependency Contiguous Block Filesystem (05_sdk/fs.z)
-// Disk Geometry: 4096 sectors x 512 bytes = 2,097,152 bytes (2 MB)
-//   Sector 0     : Superblock ("ZFS1", version=1, total_sec=4096, max_files=48)
-//   Sector 1     : 512-byte Allocation Bitmap (1 bit per sector, 4096 bits)
-//   Sectors 2..7 : File Directory Table (48 entries x 64 bytes = 3072 bytes)
-//                    [0..31]  name (NUL-terminated)
-//                    [32]     flags (0=free, 1=file, 2=app, 3=sprite, 4=src)
-//                    [36]     size in bytes
-//                    [40]     start sector
-//                    [44]     allocated sector count
-//   Sectors 8..4095 : Data sectors (4088 sectors = 2,044 KB)
+// ZeroFS 2.0 - Hierarchical Inode + Non-Contiguous Block Filesystem (sdk/fs.z)
+// Disk Geometry: 2048 blocks x 1024 bytes = 2,097,152 bytes (2 MB, 4096 sectors)
+//   Sector 0     (Blk 0 lo) : Superblock ("ZFS2", ver=2, blks=2048, inodes=128)
+//   Sector 1     (Blk 0 hi) : 256-byte Block Allocation Bitmap (2048 bits)
+//   Sectors 2..17 (Blk 1..8): Inode Table (128 inodes x 64 bytes = 8 KB)
+//       [0]     flags (0=free, 1=file, 2=app, 3=sprite, 4=src, 5=dir)
+//       [4]     size in bytes
+//       [8]     parent_ino (0 for root '/')
+//       [12]    nblocks (allocated data blocks)
+//       [16..55] direct[10] (10 x 1KB direct block pointers = 10 KB)
+//       [56]    indirect (1KB single-indirect block -> 256 ptrs = +256 KB!)
+//       [60]    reserved
+//   Blocks 10..2047 (Secs 20..4095) : Non-contiguous 1KB Data/Dir/Indirect Blocks
+//
+// Directory entries (inside DIR inode's data blocks): 32 bytes each (32/block):
+//       [0..27] name (NUL-terminated)
+//       [28]    child inode number (0 = unused/deleted slot)
 // =============================================================================
 
-const FS_MAGIC       = 0x5A465331; // "ZFS1"
+const FS_MAGIC       = 0x5A465332; // "ZFS2"
+const FS_BLK_SZ      = 1024;
+const FS_TOTAL_BLKS  = 2048;
 const FS_TOTAL_SEC   = 4096;
-const FS_DATA_START  = 8;
-const FS_MAX_FILES   = 48;
+const FS_DATA_START  = 10;
+const FS_MAX_INODES  = 128;
+const FS_MAX_FILES   = 128;
+const FS_INODE_SZ    = 64;
+const FS_DENT_SZ     = 32;
 const FS_ENTRY_SZ    = 64;
-const FS_SEC_SZ      = 512;
 
 const FS_FLAG_FREE   = 0;
 const FS_FLAG_FILE   = 1;
 const FS_FLAG_APP    = 2;
 const FS_FLAG_SPRITE = 3;
 const FS_FLAG_SRC    = 4;
+const FS_FLAG_DIR    = 5;
 
-// Kernel-resident ZeroFS metadata cache (fixed RAM at 0x00180000, 4.5 KB total)
-const FS_SB_BUF      = 0x00180000; // 512 B (sector 0)
-const FS_BM_BUF      = 0x00180200; // 512 B (sector 1)
-const FS_DIR_BUF     = 0x00180400; // 3072 B (sectors 2..7)
-const FS_IO_SEC      = 0x00181000; // 512 B scratch sector for partial R/W
+// Kernel-resident ZeroFS 2.0 cache (avoids 0x00182000..0x001820FF TRAP_SAVE!)
+const FS_SB_BUF      = 0x00180000; // 512 B (sec 0)
+const FS_BM_BUF      = 0x00180200; // 512 B (sec 1, 256 B bitmap for 2048 blocks)
+const FS_INODE_BUF   = 0x00183000; // 8192 B (secs 2..17, 128 inodes x 64 B)
+const FS_IO_BLK      = 0x00185000; // 1024 B data block I/O scratch
+const FS_IND_BLK     = 0x00185400; // 1024 B indirect block scratch
+const FS_DIR_BLK     = 0x00185800; // 1024 B directory scan scratch
 
-func fs_bm_get(sec) {
-    var b = r8(FS_BM_BUF + (sec >> 3));
-    return (b >> (sec & 7)) & 1;
+var fs_cwd_ino = 0; // Current working directory inode (0 = root '/')
+
+byte fs_comp_tmp[32];
+byte fs_base_tmp[32];
+byte fs_path_tmp[64];
+byte fs_pwd_segs[256]; // up to 8 path components * 32B
+
+func fs_read_blk(blk, dst) {
+    disk_read(blk << 1, dst);
+    disk_read((blk << 1) + 1, dst + 512);
 }
 
-func fs_bm_set(sec, used) {
-    var addr = FS_BM_BUF + (sec >> 3);
+func fs_write_blk(blk, src) {
+    disk_write(blk << 1, src);
+    disk_write((blk << 1) + 1, src + 512);
+}
+
+func fs_inode_ptr(ino) {
+    return FS_INODE_BUF + (ino << 6);
+}
+
+func fs_bm_get(blk) {
+    var b = r8(FS_BM_BUF + (blk >> 3));
+    return (b >> (blk & 7)) & 1;
+}
+
+func fs_bm_set(blk, used) {
+    var addr = FS_BM_BUF + (blk >> 3);
     var b = r8(addr);
-    var mask = 1 << (sec & 7);
+    var mask = 1 << (blk & 7);
     if (used != 0) { b = b | mask; }
-    else { b = b & (~mask); }
+    else           { b = b & (~mask); }
     w8(addr, b);
 }
 
@@ -49,8 +83,8 @@ func fs_sync_meta() {
     var i = 0;
     disk_write(0, FS_SB_BUF);
     disk_write(1, FS_BM_BUF);
-    for (i = 0; i < 6; i += 1) {
-        disk_write(2 + i, FS_DIR_BUF + i * 512);
+    for (i = 0; i < 16; i++) {
+        disk_write(2 + i, FS_INODE_BUF + (i << 9));
     }
 }
 
@@ -58,193 +92,587 @@ func fs_load_meta() {
     var i = 0;
     disk_read(0, FS_SB_BUF);
     disk_read(1, FS_BM_BUF);
-    for (i = 0; i < 6; i += 1) {
-        disk_read(2 + i, FS_DIR_BUF + i * 512);
+    for (i = 0; i < 16; i++) {
+        disk_read(2 + i, FS_INODE_BUF + (i << 9));
     }
 }
 
 func fs_format() {
     var i = 0;
+    var root = 0;
     memset8(FS_SB_BUF, 0, 512);
     memset8(FS_BM_BUF, 0, 512);
-    memset8(FS_DIR_BUF, 0, 3072);
-    w32(FS_SB_BUF + 0, FS_MAGIC);
-    w32(FS_SB_BUF + 4, 1);
-    w32(FS_SB_BUF + 8, FS_TOTAL_SEC);
-    w32(FS_SB_BUF + 12, FS_MAX_FILES);
+    memset8(FS_INODE_BUF, 0, 8192);
+    w32(FS_SB_BUF + 0,  FS_MAGIC);
+    w32(FS_SB_BUF + 4,  2);
+    w32(FS_SB_BUF + 8,  FS_TOTAL_BLKS);
+    w32(FS_SB_BUF + 12, FS_MAX_INODES);
     w32(FS_SB_BUF + 16, FS_DATA_START);
-    // Reserve sectors 0..7 in bitmap
-    for (i = 0; i < FS_DATA_START; i += 1) {
+    for (i = 0; i < FS_DATA_START; i++) {
         fs_bm_set(i, 1);
     }
+    // Initialize root directory inode 0 ("/")
+    root = fs_inode_ptr(0);
+    w32(root + 0, FS_FLAG_DIR);
+    w32(root + 4, 0);
+    w32(root + 8, 0);
+    w32(root + 12, 0);
+    fs_cwd_ino = 0;
     fs_sync_meta();
 }
 
 func fs_mount() {
     fs_load_meta();
-    if (r32(FS_SB_BUF) == FS_MAGIC) { return 1; }
+    if (r32(FS_SB_BUF) == FS_MAGIC) {
+        fs_cwd_ino = 0;
+        return 1;
+    }
     return 0;
 }
 
-func fs_entry_ptr(idx) {
-    return FS_DIR_BUF + idx * FS_ENTRY_SZ;
-}
-
-func fs_find(name) {
-    var i = 0;
-    var e = 0;
-    for (i = 0; i < FS_MAX_FILES; i += 1) {
-        e = fs_entry_ptr(i);
-        if (r32(e + 32) != 0) {
-            if (str_eq(e, name)) { return i; }
+func fs_alloc_blk() {
+    var b = 0;
+    for (b = FS_DATA_START; b < FS_TOTAL_BLKS; b++) {
+        if (fs_bm_get(b) == 0) {
+            fs_bm_set(b, 1);
+            memset8(FS_IO_BLK, 0, FS_BLK_SZ);
+            fs_write_blk(b, FS_IO_BLK);
+            return b;
         }
     }
     return -1;
 }
 
-func fs_alloc_run(n_sec) {
-    var s = FS_DATA_START;
-    var run = 0;
-    var start = FS_DATA_START;
+func fs_free_blk(blk) {
+    if (blk >= FS_DATA_START && blk < FS_TOTAL_BLKS) {
+        fs_bm_set(blk, 0);
+    }
+}
+
+func fs_alloc_inode() {
     var i = 0;
-    if (n_sec <= 0) { n_sec = 1; }
-    for (s = FS_DATA_START; s < FS_TOTAL_SEC; s += 1) {
-        if (fs_bm_get(s) == 0) {
-            if (run == 0) { start = s; }
-            run += 1;
-            if (run >= n_sec) {
-                for (i = 0; i < n_sec; i += 1) {
-                    fs_bm_set(start + i, 1);
-                }
-                return start;
+    var p = 0;
+    for (i = 1; i < FS_MAX_INODES; i++) {
+        p = fs_inode_ptr(i);
+        if (r32(p) == FS_FLAG_FREE) {
+            memset8(p, 0, FS_INODE_SZ);
+            return i;
+        }
+    }
+    return -1;
+}
+
+func fs_inode_get_blk(ino, bidx) {
+    var p = fs_inode_ptr(ino);
+    var ind = 0;
+    if (bidx < 0 || bidx >= 266) { return 0; }
+    if (bidx < 10) { return r32(p + 16 + (bidx << 2)); }
+    ind = r32(p + 56);
+    if (ind == 0) { return 0; }
+    fs_read_blk(ind, FS_IND_BLK);
+    return r32(FS_IND_BLK + ((bidx - 10) << 2));
+}
+
+func fs_inode_set_blk(ino, bidx, blk) {
+    var p = fs_inode_ptr(ino);
+    var ind = 0;
+    if (bidx < 0 || bidx >= 266) { return -1; }
+    if (bidx < 10) {
+        w32(p + 16 + (bidx << 2), blk);
+        return 0;
+    }
+    ind = r32(p + 56);
+    if (ind == 0) {
+        ind = fs_alloc_blk();
+        if (ind < 0) { return -1; }
+        w32(p + 56, ind);
+    }
+    fs_read_blk(ind, FS_IND_BLK);
+    w32(FS_IND_BLK + ((bidx - 10) << 2), blk);
+    fs_write_blk(ind, FS_IND_BLK);
+    return 0;
+}
+
+func fs_inode_free_blocks(ino) {
+    var p = fs_inode_ptr(ino);
+    var i = 0;
+    var blk = 0;
+    var ind = 0;
+    for (i = 0; i < 10; i++) {
+        blk = r32(p + 16 + (i << 2));
+        if (blk != 0) { fs_free_blk(blk); w32(p + 16 + (i << 2), 0); }
+    }
+    ind = r32(p + 56);
+    if (ind != 0) {
+        fs_read_blk(ind, FS_IND_BLK);
+        for (i = 0; i < 256; i++) {
+            blk = r32(FS_IND_BLK + (i << 2));
+            if (blk != 0) { fs_free_blk(blk); }
+        }
+        fs_free_blk(ind);
+        w32(p + 56, 0);
+    }
+    w32(p + 4, 0);
+    w32(p + 12, 0);
+}
+
+// =============================================================================
+// Directory Operations (32 entries x 32 bytes per 1KB block)
+// =============================================================================
+func fs_dir_lookup(dir_ino, name) {
+    var dp = fs_inode_ptr(dir_ino);
+    var nb = 0;
+    var b = 0;
+    var blk = 0;
+    var i = 0;
+    var ent = 0;
+
+    if (r32(dp) != FS_FLAG_DIR) { return -1; }
+    if (str_eq(name, "."))  { return dir_ino; }
+    if (str_eq(name, "..")) { return r32(dp + 8); }
+
+    nb = r32(dp + 12);
+    for (b = 0; b < nb; b++) {
+        blk = fs_inode_get_blk(dir_ino, b);
+        if (blk == 0) { continue; }
+        fs_read_blk(blk, FS_DIR_BLK);
+        for (i = 0; i < 32; i++) {
+            ent = FS_DIR_BLK + (i << 5);
+            if (r32(ent + 28) != 0 && str_eq(ent, name)) {
+                return r32(ent + 28);
             }
-        } else {
-            run = 0;
         }
     }
     return -1;
 }
 
-func fs_free_run(start, n_sec) {
+func fs_dir_add(dir_ino, name, child_ino) {
+    var dp = fs_inode_ptr(dir_ino);
+    var nb = r32(dp + 12);
+    var b = 0;
+    var blk = 0;
     var i = 0;
-    if (start < FS_DATA_START) { return; }
-    for (i = 0; i < n_sec; i += 1) {
-        fs_bm_set(start + i, 0);
+    var ent = 0;
+
+    for (b = 0; b < nb; b++) {
+        blk = fs_inode_get_blk(dir_ino, b);
+        if (blk == 0) { continue; }
+        fs_read_blk(blk, FS_DIR_BLK);
+        for (i = 0; i < 32; i++) {
+            ent = FS_DIR_BLK + (i << 5);
+            if (r32(ent + 28) == 0) {
+                memset8(ent, 0, FS_DENT_SZ);
+                for (b = 0; b < 27 && r8(name + b) != 0; b++) { w8(ent + b, r8(name + b)); }
+                w32(ent + 28, child_ino);
+                fs_write_blk(blk, FS_DIR_BLK);
+                w32(dp + 4, r32(dp + 4) + FS_DENT_SZ);
+                return 0;
+            }
+        }
     }
+    // Allocate a new directory block!
+    blk = fs_alloc_blk();
+    if (blk < 0) { return -1; }
+    if (fs_inode_set_blk(dir_ino, nb, blk) < 0) { fs_free_blk(blk); return -1; }
+    w32(dp + 12, nb + 1);
+    memset8(FS_DIR_BLK, 0, FS_BLK_SZ);
+    for (i = 0; i < 27 && r8(name + i) != 0; i++) { w8(FS_DIR_BLK + i, r8(name + i)); }
+    w32(FS_DIR_BLK + 28, child_ino);
+    fs_write_blk(blk, FS_DIR_BLK);
+    w32(dp + 4, r32(dp + 4) + FS_DENT_SZ);
+    return 0;
 }
 
-func fs_delete(name) {
-    var idx = fs_find(name);
-    var e = 0;
-    if (idx < 0) { return -1; }
-    e = fs_entry_ptr(idx);
-    fs_free_run(r32(e + 40), r32(e + 44));
-    memset8(e, 0, FS_ENTRY_SZ);
+func fs_dir_remove(dir_ino, name) {
+    var dp = fs_inode_ptr(dir_ino);
+    var nb = r32(dp + 12);
+    var b = 0;
+    var blk = 0;
+    var i = 0;
+    var ent = 0;
+
+    for (b = 0; b < nb; b++) {
+        blk = fs_inode_get_blk(dir_ino, b);
+        if (blk == 0) { continue; }
+        fs_read_blk(blk, FS_DIR_BLK);
+        for (i = 0; i < 32; i++) {
+            ent = FS_DIR_BLK + (i << 5);
+            if (r32(ent + 28) != 0 && str_eq(ent, name)) {
+                memset8(ent, 0, FS_DENT_SZ);
+                fs_write_blk(blk, FS_DIR_BLK);
+                if (r32(dp + 4) >= FS_DENT_SZ) { w32(dp + 4, r32(dp + 4) - FS_DENT_SZ); }
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+func fs_dir_is_empty(dir_ino) {
+    var dp = fs_inode_ptr(dir_ino);
+    var nb = r32(dp + 12);
+    var b = 0;
+    var blk = 0;
+    var i = 0;
+    for (b = 0; b < nb; b++) {
+        blk = fs_inode_get_blk(dir_ino, b);
+        if (blk == 0) { continue; }
+        fs_read_blk(blk, FS_DIR_BLK);
+        for (i = 0; i < 32; i++) {
+            if (r32(FS_DIR_BLK + (i << 5) + 28) != 0) { return 0; }
+        }
+    }
+    return 1;
+}
+
+func fs_dir_find_name_of(dir_ino, child_ino, out_name) {
+    var dp = fs_inode_ptr(dir_ino);
+    var nb = r32(dp + 12);
+    var b = 0;
+    var blk = 0;
+    var i = 0;
+    var ent = 0;
+    for (b = 0; b < nb; b++) {
+        blk = fs_inode_get_blk(dir_ino, b);
+        if (blk == 0) { continue; }
+        fs_read_blk(blk, FS_DIR_BLK);
+        for (i = 0; i < 32; i++) {
+            ent = FS_DIR_BLK + (i << 5);
+            if (r32(ent + 28) == child_ino) {
+                strcpy(out_name, ent);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// =============================================================================
+// Hierarchical Path Resolver (Absolute /a/b/c, Relative a/b, '.', '..')
+// =============================================================================
+func fs_resolve_from(path, start_ino) {
+    var cur = start_ino;
+    var p = path;
+    var k = 0;
+    var c = 0;
+
+    if (r8(p) == 0) { return cur; }
+    if (r8(p) == '/') { cur = 0; p++; }
+
+    while (r8(p) != 0) {
+        while (r8(p) == '/') { p++; }
+        if (r8(p) == 0) { break; }
+        k = 0;
+        while (r8(p) != 0 && r8(p) != '/' && k < 27) {
+            w8(fs_comp_tmp + k, r8(p));
+            k++; p++;
+        }
+        w8(fs_comp_tmp + k, 0);
+        while (r8(p) != 0 && r8(p) != '/') { p++; }
+        cur = fs_dir_lookup(cur, fs_comp_tmp);
+        if (cur < 0) { return -1; }
+    }
+    return cur;
+}
+
+func fs_has_slash(path) {
+    var i = 0;
+    while (r8(path + i) != 0) {
+        if (r8(path + i) == '/') { return 1; }
+        i++;
+    }
+    return 0;
+}
+
+// Resolves path; for bare filenames without '/', also searches /bin, /sys, /assets, /src, /home!
+func fs_resolve_compat(path, start_ino) {
+    var ino = fs_resolve_from(path, start_ino);
+    var d = 0;
+    if (ino >= 0) { return ino; }
+    if (fs_has_slash(path)) { return -1; }
+
+    d = fs_dir_lookup(0, "bin");
+    if (d > 0) { ino = fs_dir_lookup(d, path); if (ino >= 0) { return ino; } }
+    d = fs_dir_lookup(0, "sys");
+    if (d > 0) { ino = fs_dir_lookup(d, path); if (ino >= 0) { return ino; } }
+    d = fs_dir_lookup(0, "assets");
+    if (d > 0) { ino = fs_dir_lookup(d, path); if (ino >= 0) { return ino; } }
+    d = fs_dir_lookup(0, "src");
+    if (d > 0) { ino = fs_dir_lookup(d, path); if (ino >= 0) { return ino; } }
+    d = fs_dir_lookup(0, "home");
+    if (d > 0) { ino = fs_dir_lookup(d, path); if (ino >= 0) { return ino; } }
+    return -1;
+}
+
+func fs_resolve_parent(path, start_ino, out_base) {
+    var last_sl = -1;
+    var i = 0;
+    var c = 0;
+    var len = strlen(path);
+    while (len > 1 && r8(path + len - 1) == '/') { len--; }
+    for (i = 0; i < len; i++) {
+        if (r8(path + i) == '/') { last_sl = i; }
+    }
+    if (last_sl < 0) {
+        for (i = 0; i < len && i < 27; i++) { w8(out_base + i, r8(path + i)); }
+        w8(out_base + i, 0);
+        return start_ino;
+    }
+    for (i = 0; i < len - last_sl - 1 && i < 27; i++) {
+        w8(out_base + i, r8(path + last_sl + 1 + i));
+    }
+    w8(out_base + i, 0);
+    if (last_sl == 0) { return 0; }
+    for (i = 0; i < last_sl && i < 62; i++) { w8(fs_path_tmp + i, r8(path + i)); }
+    w8(fs_path_tmp + i, 0);
+    return fs_resolve_from(fs_path_tmp, start_ino);
+}
+
+func fs_pwd(ino, out_buf) {
+    var cur = ino;
+    var par = 0;
+    var depth = 0;
+    var i = 0;
+    var p = 0;
+    var seg = 0;
+    var k = 0;
+
+    if (cur == 0) { strcpy(out_buf, "/"); return; }
+    while (cur != 0 && depth < 8) {
+        par = r32(fs_inode_ptr(cur) + 8);
+        if (!fs_dir_find_name_of(par, cur, fs_pwd_segs + (depth << 5))) { break; }
+        depth++;
+        cur = par;
+    }
+    p = 0;
+    for (i = depth - 1; i >= 0; i--) {
+        w8(out_buf + p, '/'); p++;
+        seg = fs_pwd_segs + (i << 5);
+        k = 0;
+        while (r8(seg + k) != 0 && p < 60) {
+            w8(out_buf + p, r8(seg + k)); p++; k++;
+        }
+    }
+    if (p == 0) { w8(out_buf, '/'); p = 1; }
+    w8(out_buf + p, 0);
+}
+
+// =============================================================================
+// High-Level File & Directory API
+// =============================================================================
+func fs_mkdir(path) {
+    var parent = fs_resolve_parent(path, fs_cwd_ino, fs_base_tmp);
+    var ino = 0;
+    var p = 0;
+    if (parent < 0 || r8(fs_base_tmp) == 0) { return -1; }
+    if (fs_dir_lookup(parent, fs_base_tmp) >= 0) { return -2; }
+    ino = fs_alloc_inode();
+    if (ino < 0) { return -3; }
+    p = fs_inode_ptr(ino);
+    w32(p + 0, FS_FLAG_DIR);
+    w32(p + 4, 0);
+    w32(p + 8, parent);
+    w32(p + 12, 0);
+    if (fs_dir_add(parent, fs_base_tmp, ino) < 0) {
+        w32(p + 0, FS_FLAG_FREE);
+        return -4;
+    }
+    fs_sync_meta();
+    return ino;
+}
+
+func fs_rmdir(path) {
+    var parent = fs_resolve_parent(path, fs_cwd_ino, fs_base_tmp);
+    var ino = 0;
+    if (parent < 0 || r8(fs_base_tmp) == 0) { return -1; }
+    ino = fs_dir_lookup(parent, fs_base_tmp);
+    if (ino <= 0) { return -1; }
+    if (r32(fs_inode_ptr(ino)) != FS_FLAG_DIR) { return -2; }
+    if (!fs_dir_is_empty(ino)) { return -3; }
+    fs_inode_free_blocks(ino);
+    w32(fs_inode_ptr(ino), FS_FLAG_FREE);
+    fs_dir_remove(parent, fs_base_tmp);
     fs_sync_meta();
     return 0;
 }
 
-func fs_write(name, src_buf, size, flags) {
-    var idx = fs_find(name);
-    var e = 0;
+func fs_delete(path) {
+    var parent = fs_resolve_parent(path, fs_cwd_ino, fs_base_tmp);
+    var ino = 0;
+    if (parent < 0 || r8(fs_base_tmp) == 0) { return -1; }
+    ino = fs_dir_lookup(parent, fs_base_tmp);
+    if (ino <= 0) { return -1; }
+    if (r32(fs_inode_ptr(ino)) == FS_FLAG_DIR) { return fs_rmdir(path); }
+    fs_inode_free_blocks(ino);
+    w32(fs_inode_ptr(ino), FS_FLAG_FREE);
+    fs_dir_remove(parent, fs_base_tmp);
+    fs_sync_meta();
+    return 0;
+}
+
+func fs_write(path, src_buf, size, flags) {
+    var parent = 0;
+    var ino = 0;
+    var p = 0;
+    var n_blks = 0;
     var i = 0;
-    var n_sec = (size + 511) >> 9;
-    var start = 0;
-    var rem = size;
+    var blk = 0;
     var off = 0;
     var chunk = 0;
 
-    if (n_sec < 1) { n_sec = 1; }
-    if (idx >= 0) {
-        // Free old allocation
-        e = fs_entry_ptr(idx);
-        fs_free_run(r32(e + 40), r32(e + 44));
+    if (size < 0 || size > 266 * FS_BLK_SZ) { return -1; }
+    // If bare name already exists in standard dirs, overwrite it in place!
+    if (!fs_has_slash(path)) {
+        ino = fs_resolve_compat(path, fs_cwd_ino);
     } else {
-        // Find empty directory slot
-        for (i = 0; i < FS_MAX_FILES; i += 1) {
-            if (r32(fs_entry_ptr(i) + 32) == 0) {
-                idx = i;
-                break;
-            }
-        }
-        if (idx < 0) { return -1; }
-        e = fs_entry_ptr(idx);
+        ino = fs_resolve_from(path, fs_cwd_ino);
     }
 
-    start = fs_alloc_run(n_sec);
-    if (start < 0) { return -2; }
-
-    // Write file sectors
-    for (i = 0; i < n_sec; i += 1) {
-        if (rem >= 512) {
-            memcpy8(FS_IO_SEC, src_buf + off, 512);
-            rem -= 512;
-            off += 512;
-        } else {
-            memset8(FS_IO_SEC, 0, 512);
-            if (rem > 0) {
-                memcpy8(FS_IO_SEC, src_buf + off, rem);
-                off += rem;
-                rem = 0;
-            }
+    if (ino > 0) {
+        p = fs_inode_ptr(ino);
+        if (r32(p) == FS_FLAG_DIR) { return -1; }
+        fs_inode_free_blocks(ino);
+        w32(p + 0, flags);
+    } else {
+        parent = fs_resolve_parent(path, fs_cwd_ino, fs_base_tmp);
+        if (parent < 0 || r8(fs_base_tmp) == 0) { return -1; }
+        if (r32(fs_inode_ptr(parent)) != FS_FLAG_DIR) { return -1; }
+        ino = fs_alloc_inode();
+        if (ino < 0) { return -2; }
+        p = fs_inode_ptr(ino);
+        w32(p + 0, flags);
+        w32(p + 8, parent);
+        if (fs_dir_add(parent, fs_base_tmp, ino) < 0) {
+            w32(p + 0, FS_FLAG_FREE);
+            return -2;
         }
-        disk_write(start + i, FS_IO_SEC);
     }
 
-    // Update directory entry
-    memset8(e, 0, FS_ENTRY_SZ);
-    strcpy(e, name);
-    w32(e + 32, flags);
-    w32(e + 36, size);
-    w32(e + 40, start);
-    w32(e + 44, n_sec);
+    n_blks = (size + FS_BLK_SZ - 1) >> 10;
+    for (i = 0; i < n_blks; i++) {
+        blk = fs_alloc_blk();
+        if (blk < 0) { fs_sync_meta(); return -3; }
+        if (fs_inode_set_blk(ino, i, blk) < 0) { fs_free_blk(blk); fs_sync_meta(); return -3; }
+        chunk = size - off;
+        if (chunk > FS_BLK_SZ) { chunk = FS_BLK_SZ; }
+        memset8(FS_IO_BLK, 0, FS_BLK_SZ);
+        if (chunk > 0) { memcpy8(FS_IO_BLK, src_buf + off, chunk); }
+        fs_write_blk(blk, FS_IO_BLK);
+        off += chunk;
+    }
+
+    w32(p + 4, size);
+    w32(p + 12, n_blks);
     fs_sync_meta();
     return size;
 }
 
-func fs_read(name, dst_buf, max_bytes) {
-    var idx = fs_find(name);
-    var e = 0;
+func fs_read(path, dst_buf, max_bytes) {
+    var ino = fs_resolve_compat(path, fs_cwd_ino);
+    var p = 0;
     var size = 0;
-    var start = 0;
     var to_read = 0;
+    var bidx = 0;
+    var blk = 0;
     var off = 0;
-    var sec = 0;
     var chunk = 0;
 
-    if (idx < 0) { return -1; }
-    e = fs_entry_ptr(idx);
-    size = r32(e + 36);
-    start = r32(e + 40);
+    if (ino <= 0) { return -1; }
+    p = fs_inode_ptr(ino);
+    if (r32(p) == FS_FLAG_DIR) { return -1; }
+    size = r32(p + 4);
     to_read = size;
     if (to_read > max_bytes) { to_read = max_bytes; }
 
-    sec = start;
     while (off < to_read) {
-        disk_read(sec, FS_IO_SEC);
+        blk = fs_inode_get_blk(ino, bidx);
+        if (blk == 0) { break; }
+        fs_read_blk(blk, FS_IO_BLK);
         chunk = to_read - off;
-        if (chunk > 512) { chunk = 512; }
-        memcpy8(dst_buf + off, FS_IO_SEC, chunk);
+        if (chunk > FS_BLK_SZ) { chunk = FS_BLK_SZ; }
+        memcpy8(dst_buf + off, FS_IO_BLK, chunk);
         off += chunk;
-        sec += 1;
+        bidx++;
     }
-    return to_read;
+    return off;
 }
+
+func fs_used_blocks() {
+    var b = 0;
+    var cnt = 0;
+    for (b = 0; b < FS_TOTAL_BLKS; b++) {
+        if (fs_bm_get(b) != 0) { cnt++; }
+    }
+    return cnt;
+}
+
+func fs_used_sectors() { return fs_used_blocks() << 1; }
 
 func fs_file_count() {
     var i = 0;
     var cnt = 0;
-    for (i = 0; i < FS_MAX_FILES; i += 1) {
-        if (r32(fs_entry_ptr(i) + 32) != 0) { cnt += 1; }
+    for (i = 1; i < FS_MAX_INODES; i++) {
+        if (r32(fs_inode_ptr(i)) != FS_FLAG_FREE) { cnt++; }
     }
     return cnt;
 }
 
-func fs_used_sectors() {
-    var s = 0;
-    var cnt = 0;
-    for (s = 0; s < FS_TOTAL_SEC; s += 1) {
-        if (fs_bm_get(s) != 0) { cnt += 1; }
+// Fill 64-byte entry descriptor for inode `ino` (used by SYS_FS_ENTRY & SysMon)
+func fs_stat_inode(ino, out_64b) {
+    var p = 0;
+    var flg = 0;
+    if (ino <= 0 || ino >= FS_MAX_INODES) { return 0; }
+    p = fs_inode_ptr(ino);
+    flg = r32(p);
+    if (flg == FS_FLAG_FREE) { return 0; }
+    memset8(out_64b, 0, FS_ENTRY_SZ);
+    fs_pwd(ino, fs_path_tmp);
+    // Copy up to 31 chars of canonical path into out_64b[0..31]
+    for (flg = 0; flg < 31 && r8(fs_path_tmp + flg) != 0; flg++) {
+        w8(out_64b + flg, r8(fs_path_tmp + flg));
     }
-    return cnt;
+    w8(out_64b + flg, 0);
+    w32(out_64b + 32, r32(p + 0));  // flags
+    w32(out_64b + 36, r32(p + 4));  // size
+    w32(out_64b + 40, ino);         // inode #
+    w32(out_64b + 44, r32(p + 12)); // nblocks
+    return 1;
+}
+
+// Read idx-th active entry inside directory `dir_ino` (out_64b: name, flags, size, ino, nblocks)
+func fs_dir_entry_at(dir_ino, idx, out_64b) {
+    var dp = fs_inode_ptr(dir_ino);
+    var nb = r32(dp + 12);
+    var b = 0;
+    var blk = 0;
+    var i = 0;
+    var ent = 0;
+    var seen = 0;
+    var cino = 0;
+    var cp = 0;
+
+    if (r32(dp) != FS_FLAG_DIR) { return 0; }
+    for (b = 0; b < nb; b++) {
+        blk = fs_inode_get_blk(dir_ino, b);
+        if (blk == 0) { continue; }
+        fs_read_blk(blk, FS_DIR_BLK);
+        for (i = 0; i < 32; i++) {
+            ent = FS_DIR_BLK + (i << 5);
+            cino = r32(ent + 28);
+            if (cino != 0) {
+                if (seen == idx) {
+                    cp = fs_inode_ptr(cino);
+                    memset8(out_64b, 0, FS_ENTRY_SZ);
+                    strcpy(out_64b, ent);
+                    w32(out_64b + 32, r32(cp + 0));
+                    w32(out_64b + 36, r32(cp + 4));
+                    w32(out_64b + 40, cino);
+                    w32(out_64b + 44, r32(cp + 12));
+                    return 1;
+                }
+                seen++;
+            }
+        }
+    }
+    return 0;
 }

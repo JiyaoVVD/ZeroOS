@@ -1,16 +1,18 @@
 // =============================================================================
-// ZeroFS In-VM Disk Packer & Verifier (07_os/fs_tool.z)
+// ZeroFS 2.0 In-VM Disk Packer & Verifier (tools/fs_tool.z)
 // Runs inside zsvm.exe! Reads command stream from MMIO_SER_IN:
-//   'F'              : Format disk as ZeroFS
-//   'W'<name>\0<flg> : Import remaining bytes of SER_IN as file <name> (flags='1'..'4')
-//   'L'              : List files on disk to MMIO_SER_OUT
+//   'F'              : Format disk as ZeroFS 2.0 (2048 x 1KB blocks, 128 inodes)
+//   'M'<path>\n      : Create directory <path> (e.g. /bin, /sys, /assets, /src, /home)
+//   'W'<path>\n<flg> : Import remaining bytes of SER_IN as file <path> (flags='1'..'4')
+//   'L'              : List entire ZeroFS 2.0 directory tree to MMIO_SER_OUT
 // =============================================================================
 
 const IMPORT_BUF = 0x001C0000;
 const MAX_IMPORT = 262144;
 
-byte fname_buf[40];
+byte fname_buf[64];
 byte num_tmp[20];
+byte stat_buf[64];
 
 func putc(c) { w32(MMIO_SER_OUT, c); }
 func puts(s) {
@@ -18,9 +20,23 @@ func puts(s) {
     var c = r8(s);
     while (c != 0) {
         putc(c);
-        i += 1;
+        i++;
         c = r8(s + i);
     }
+}
+
+func read_line(dst, max_n) {
+    var i = 0;
+    var c = 0;
+    while (i < max_n - 1) {
+        c = r32(MMIO_SER_IN);
+        if (c <= 0 || c == 10) { break; }
+        if (c == 13) { continue; }
+        w8(dst + i, c);
+        i++;
+    }
+    w8(dst + i, 0);
+    return i;
 }
 
 func main() {
@@ -29,42 +45,41 @@ func main() {
     var i = 0;
     var flg = 1;
     var sz = 0;
-    var e = 0;
 
     if (cmd == 'F') {
         fs_format();
-        puts("ZeroFS formatted (4096 sectors = 2048 KB)\n");
+        puts("ZeroFS 2.0 formatted (2048 blocks = 2048 KB, 128 inodes)\n");
         return 0;
     }
 
     if (fs_mount() == 0) {
-        puts("ZeroFS not mounted! Formatting...\n");
+        puts("ZeroFS 2.0 not mounted! Formatting...\n");
         fs_format();
     }
 
-    if (cmd == 'W') {
-        // Read NUL-terminated filename (or newline-terminated)
-        i = 0;
-        while (i < 31) {
-            c = r32(MMIO_SER_IN);
-            if (c <= 0 || c == 10) { break; }
-            w8(fname_buf + i, c);
-            i += 1;
+    if (cmd == 'M') {
+        read_line(fname_buf, 60);
+        if (fs_mkdir(fname_buf) < 0) {
+            puts("MKDIR FAILED: "); puts(fname_buf); putc(10);
+            return 1;
         }
-        w8(fname_buf + i, 0);
-        // Read 1-byte flags char ('1'..'4')
+        puts("Created dir "); puts(fname_buf); putc(10);
+        return 0;
+    }
+
+    if (cmd == 'W') {
+        read_line(fname_buf, 60);
         c = r32(MMIO_SER_IN);
         if (c >= '1' && c <= '9') { flg = c - '0'; }
-        // Read raw payload until EOF
         sz = 0;
         while (sz < MAX_IMPORT) {
             c = r32(MMIO_SER_IN);
             if (c < 0) { break; }
             w8(IMPORT_BUF + sz, c);
-            sz += 1;
+            sz++;
         }
         if (fs_write(fname_buf, IMPORT_BUF, sz, flg) < 0) {
-            puts("FS_WRITE FAILED\n");
+            puts("FS_WRITE FAILED: "); puts(fname_buf); putc(10);
             return 1;
         }
         puts("Imported ");
@@ -77,25 +92,29 @@ func main() {
     }
 
     if (cmd == 'L') {
-        puts("=== ZeroFS Directory ===\n");
-        for (i = 0; i < FS_MAX_FILES; i += 1) {
-            e = fs_entry_ptr(i);
-            if (r32(e + 32) != 0) {
-                puts("  ");
-                puts(e);
-                puts("  (");
-                int_to_str(r32(e + 36), num_tmp);
-                puts(num_tmp);
-                puts(" B, sec ");
-                int_to_str(r32(e + 40), num_tmp);
-                puts(num_tmp);
-                puts(")\n");
+        puts("=== ZeroFS 2.0 Hierarchical Inode Tree ===\n");
+        for (i = 1; i < FS_MAX_INODES; i++) {
+            if (fs_stat_inode(i, stat_buf) != 0) {
+                puts("  #");
+                int_to_str(i, num_tmp); puts(num_tmp);
+                if (r32(stat_buf + 32) == FS_FLAG_DIR) { puts(" [DIR]  "); }
+                else                                   { puts(" [FILE] "); }
+                puts(stat_buf);
+                if (r32(stat_buf + 32) != FS_FLAG_DIR) {
+                    puts("  (");
+                    int_to_str(r32(stat_buf + 36), num_tmp); puts(num_tmp);
+                    puts(" B, ");
+                    int_to_str(r32(stat_buf + 44), num_tmp); puts(num_tmp);
+                    puts(" blk)");
+                }
+                putc(10);
             }
         }
-        puts("Used sectors: ");
-        int_to_str(fs_used_sectors(), num_tmp);
-        puts(num_tmp);
-        puts(" / 4096\n");
+        puts("Used blocks: ");
+        int_to_str(fs_used_blocks(), num_tmp); puts(num_tmp);
+        puts(" / 2048 KB | Inodes: ");
+        int_to_str(fs_file_count() + 1, num_tmp); puts(num_tmp);
+        puts(" / 128\n");
         return 0;
     }
 

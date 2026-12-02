@@ -123,6 +123,8 @@ byte win_kbuf[128]; // 4 slots * 32-byte FIFO
 var  win_khead[4];
 var  win_ktail[4];
 byte ipc_tmp[28];
+byte fs_ent_tmp[64];
+byte fs_cat_tmp[256];
 var  ipc_hdr_tmp[4];
 var  win_ev_tmp[4];
 
@@ -159,10 +161,10 @@ const WTERM_COLS = 23;
 byte wterm_lines[240];
 var  wterm_cols[10];
 var  wterm_n     = 0;
-byte wterm_in[28];
+byte wterm_in[48];
 var  wterm_in_n  = 0;
-byte wterm_arg1[32];
-byte wterm_arg2[32];
+byte wterm_arg1[40];
+byte wterm_arg2[40];
 byte wterm_num[16];
 
 // ProcMon sparkline history & Z-sort scratch
@@ -875,10 +877,9 @@ func kernel_syscall(num, a1, a2, a3, a4) {
         return fs_delete(u_fname);
     }
     if (num == SYS_FS_ENTRY) {
-        if (a1 < 0 || a1 >= FS_MAX_FILES) { return 0; }
-        e = fs_entry_ptr(a1);
-        if (r32(e + 32) == 0) { return 0; }
-        if (copy_to_user(a2, e, FS_ENTRY_SZ) < 0) { return -1; }
+        if (a1 < 0 || a1 >= FS_MAX_INODES - 1) { return 0; }
+        if (fs_stat_inode(a1 + 1, fs_ent_tmp) == 0) { return 0; }
+        if (copy_to_user(a2, fs_ent_tmp, FS_ENTRY_SZ) < 0) { return -1; }
         return 1;
     }
     if (num == SYS_FS_INFO) {
@@ -1058,11 +1059,120 @@ func wterm_exec(line) {
     if (r8(cmd) == 0) { return; }
 
     if (str_eq(cmd, "help")) {
-        wterm_print("PS SPAWN KILL SEND", COL_CYAN);
-        wterm_print("LS DF BUILD RUN ZDB", COL_CYAN);
+        wterm_print("CD PWD LS MKDIR RM CAT", COL_CYAN);
+        wterm_print("CP STAT DF PS SPAWN", COL_CYAN);
+        wterm_print("KILL SEND BUILD RUN ZDB", COL_CYAN);
         return;
     }
     if (str_eq(cmd, "clear")) { wterm_n = 0; return; }
+    if (str_eq(cmd, "pwd")) {
+        irq_off();
+        fs_pwd(fs_cwd_ino, out);
+        irq_on();
+        wterm_print(out, COL_CYAN);
+        return;
+    }
+    if (str_eq(cmd, "cd")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        irq_off();
+        if (r8(wterm_arg1) == 0) {
+            fs_cwd_ino = 0;
+            rc = 0;
+        } else {
+            e = fs_resolve_from(wterm_arg1, fs_cwd_ino);
+            if (e >= 0 && r32(fs_inode_ptr(e)) == FS_FLAG_DIR) {
+                fs_cwd_ino = e;
+                rc = 0;
+            } else {
+                rc = -1;
+            }
+        }
+        fs_pwd(fs_cwd_ino, out);
+        irq_on();
+        if (rc == 0) { wterm_print(out, COL_CYAN); }
+        else         { wterm_print("NO SUCH DIRECTORY", COL_RED); }
+        return;
+    }
+    if (str_eq(cmd, "mkdir")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        irq_off();
+        rc = fs_mkdir(wterm_arg1);
+        irq_on();
+        if (rc > 0) { wterm_print("DIR CREATED", COL_GREEN); }
+        else        { wterm_print("MKDIR FAILED", COL_RED); }
+        return;
+    }
+    if (str_eq(cmd, "rmdir")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        irq_off();
+        rc = fs_rmdir(wterm_arg1);
+        irq_on();
+        if (rc == 0) { wterm_print("DIR REMOVED", COL_YELLOW); }
+        else         { wterm_print("RMDIR FAILED", COL_RED); }
+        return;
+    }
+    if (str_eq(cmd, "rm")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        irq_off();
+        rc = fs_delete(wterm_arg1);
+        irq_on();
+        if (rc == 0) { wterm_print("REMOVED", COL_YELLOW); }
+        else         { wterm_print("NOT FOUND", COL_RED); }
+        return;
+    }
+    if (str_eq(cmd, "cat")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        irq_off();
+        rc = fs_read(wterm_arg1, fs_cat_tmp, 220);
+        irq_on();
+        if (rc < 0) { wterm_print("FILE NOT FOUND", COL_RED); return; }
+        w8(fs_cat_tmp + rc, 0);
+        e = 0;
+        i = 0;
+        while (e < rc && i < 4) {
+            p = 0;
+            while (e < rc && r8(fs_cat_tmp + e) != 10 && p < 22) {
+                if (r8(fs_cat_tmp + e) != 13) { w8(out + p, r8(fs_cat_tmp + e)); p++; }
+                e++;
+            }
+            w8(out + p, 0);
+            if (e < rc && r8(fs_cat_tmp + e) == 10) { e++; }
+            wterm_print(out, COL_WHITE);
+            i++;
+        }
+        return;
+    }
+    if (str_eq(cmd, "cp")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        p = wt_tok(p, wterm_arg2, 28);
+        irq_off();
+        rc = fs_read(wterm_arg1, PIPE_A_ADDR, PIPE_CAP);
+        if (rc >= 0) { rc = fs_write(wterm_arg2, PIPE_A_ADDR, rc, FS_FLAG_FILE); }
+        irq_on();
+        if (rc >= 0) { wterm_print("COPIED OK!", COL_GREEN); }
+        else         { wterm_print("CP FAILED", COL_RED); }
+        return;
+    }
+    if (str_eq(cmd, "stat")) {
+        p = wt_tok(p, wterm_arg1, 28);
+        irq_off();
+        e = fs_resolve_compat(wterm_arg1, fs_cwd_ino);
+        if (e >= 0) {
+            strcpy(out, "INO#");
+            int_to_str(e, wterm_num); wt_append(out, wterm_num);
+            if (r32(fs_inode_ptr(e)) == FS_FLAG_DIR) { wt_append(out, " DIR "); }
+            else                                     { wt_append(out, " FILE "); }
+            int_to_str(r32(fs_inode_ptr(e) + 4), wterm_num); wt_append(out, wterm_num);
+            wt_append(out, "B ");
+            int_to_str(r32(fs_inode_ptr(e) + 12), wterm_num); wt_append(out, wterm_num);
+            wt_append(out, "K");
+            rc = 0;
+        } else { rc = -1; }
+        irq_on();
+        if (rc == 0) { wterm_print(out, COL_YELLOW); }
+        else         { wterm_print("NOT FOUND", COL_RED); }
+        return;
+    }
     if (str_eq(cmd, "ps")) {
         wterm_print("ID NAME    M PTBR", COL_YELLOW);
         for (i = 0; i < MAX_PROCS; i++) {
@@ -1084,30 +1194,44 @@ func wterm_exec(line) {
         return;
     }
     if (str_eq(cmd, "ls")) {
+        p = wt_tok(p, wterm_arg1, 28);
         irq_off();
-        for (i = 0; i < FS_MAX_FILES; i++) {
-            e = fs_entry_ptr(i);
-            if (r32(e + 32) != 0) {
-                strcpy(out, e);
+        if (r8(wterm_arg1) != 0) { e = fs_resolve_from(wterm_arg1, fs_cwd_ino); }
+        else                     { e = fs_cwd_ino; }
+        if (e < 0 || r32(fs_inode_ptr(e)) != FS_FLAG_DIR) {
+            irq_on();
+            wterm_print("DIR NOT FOUND", COL_RED);
+            return;
+        }
+        i = 0;
+        while (fs_dir_entry_at(e, i, fs_ent_tmp) != 0) {
+            if (r32(fs_ent_tmp + 32) == FS_FLAG_DIR) {
+                strcpy(out, "[D] ");
+                wt_append(out, fs_ent_tmp);
+                wterm_print(out, COL_YELLOW);
+            } else {
+                strcpy(out, fs_ent_tmp);
                 wt_append(out, " ");
-                int_to_str(r32(e + 36), wterm_num);
+                int_to_str(r32(fs_ent_tmp + 36), wterm_num);
                 wt_append(out, wterm_num);
                 wt_append(out, "B");
                 wterm_print(out, COL_GREEN);
             }
+            i++;
         }
+        if (i == 0) { wterm_print("(EMPTY)", COL_GRAY); }
         irq_on();
         return;
     }
     if (str_eq(cmd, "df")) {
         irq_off();
-        strcpy(out, "ZFS ");
-        int_to_str(fs_used_sectors() / 2, wterm_num);
+        strcpy(out, "ZFS2 ");
+        int_to_str(fs_used_blocks(), wterm_num);
         wt_append(out, wterm_num);
-        wt_append(out, "/2048KB ");
-        int_to_str(fs_file_count(), wterm_num);
+        wt_append(out, "/2048K ");
+        int_to_str(fs_file_count() + 1, wterm_num);
         wt_append(out, wterm_num);
-        wt_append(out, "F");
+        wt_append(out, "I");
         irq_on();
         wterm_print(out, COL_CYAN);
         return;
@@ -1221,8 +1345,8 @@ func task_term() {
     wterm_n = 0;
     wterm_in_n = 0;
     w8(wterm_in, 0);
-    wterm_print("ZEROOS 3.0 MMU SHELL", COL_CYAN);
-    wterm_print("TRY: PS, SPAWN FAULT", COL_GRAY);
+    wterm_print("ZEROOS 4.0 ZFS2 SHELL", COL_CYAN);
+    wterm_print("TRY: LS, CD /BIN, STAT", COL_GRAY);
 
     while (1) {
         blink++;
@@ -1236,7 +1360,7 @@ func task_term() {
                 w8(wterm_in, 0);
             } else if (ch == 8) {
                 if (wterm_in_n > 0) { wterm_in_n--; w8(wterm_in + wterm_in_n, 0); }
-            } else if (ch >= 32 && ch <= 126 && wterm_in_n < 20) {
+            } else if (ch >= 32 && ch <= 126 && wterm_in_n < 40) {
                 if (ch >= 'A' && ch <= 'Z') { ch += 32; }
                 w8(wterm_in + wterm_in_n, ch);
                 wterm_in_n++;
@@ -1250,9 +1374,12 @@ func task_term() {
         }
         w_hline(win, 0, win->h - 13, win->w, 0x183454);
         w_text(win, 4, win->h - 10, ">", COL_GREEN);
-        w_text(win, 14, win->h - 10, wterm_in, COL_WHITE);
-        if ((blink & 8) == 0) {
-            w_fill_rect(win, 14 + (wterm_in_n << 3), win->h - 10, 6, 8, COL_GREEN);
+        if (wterm_in_n > 20) {
+            w_text(win, 14, win->h - 10, wterm_in + (wterm_in_n - 20), COL_WHITE);
+            if ((blink & 8) == 0) { w_fill_rect(win, 14 + (20 << 3), win->h - 10, 6, 8, COL_GREEN); }
+        } else {
+            w_text(win, 14, win->h - 10, wterm_in, COL_WHITE);
+            if ((blink & 8) == 0) { w_fill_rect(win, 14 + (wterm_in_n << 3), win->h - 10, 6, 8, COL_GREEN); }
         }
         w_swap(win);
         for (spin = 0; spin < 2000; spin++) {}
@@ -1449,7 +1576,7 @@ func draw_desktop_and_composite() {
     gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0A1024);
     gfx_hline(0, 13, SCREEN_W, 0x2870D0);
     gfx_fill_rect(3, 3, 4, 8, COL_YELLOW);
-    gfx_text(10, 3, "ZEROOS 3.5", COL_WHITE, 1);
+    gfx_text(10, 3, "ZEROOS 4.0", COL_WHITE, 1);
 
     tx = 96;
     for (i = 0; i < MAX_WINS; i++) {
@@ -1499,7 +1626,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS FORMATTED (2048 KB)");
     } else {
-        set_toast("ZEROOS 3.5 W^X + IPC READY");
+        set_toast("ZEROOS 4.0 W^X+IPC+ZFS2 READY");
     }
 
     // Initialize PID 0 (Desktop/Compositor PCB, Kernel Mode)

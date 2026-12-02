@@ -27,9 +27,9 @@ func load_slot(slot) {
     var pal = 0;
     var pix = 0;
     cur_slot = slot;
-    if (slot == 0) { strcpy(cur_file, "hero.zspr"); }
-    else if (slot == 1) { strcpy(cur_file, "scout.zspr"); }
-    else { strcpy(cur_file, "cruiser.zspr"); }
+    if (slot == 0) { strcpy(cur_file, "/assets/hero.zspr"); }
+    else if (slot == 1) { strcpy(cur_file, "/assets/scout.zspr"); }
+    else { strcpy(cur_file, "/assets/cruiser.zspr"); }
 
     sz = os_fs_read(cur_file, zspr_buf, 1024);
     if (sz >= 20 && zspr_valid(zspr_buf)) {

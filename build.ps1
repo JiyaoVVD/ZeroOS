@@ -159,7 +159,7 @@ Compile-ZRom "star_vanguard" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\apps\star_vanguard\star_vanguard.z"
 ) "$Root\sdk\crt\crt0.s" "$Build\star_vanguard.rom"
 
-Write-Host "=== [7/7] Formatting & Packing ZeroFS Disk Image (build/zeroos.img) ===" -ForegroundColor Cyan
+Write-Host "=== [7/7] Formatting & Packing ZeroFS 2.0 Hierarchical Disk Image (build/zeroos.img) ===" -ForegroundColor Cyan
 $Disk = "$Build\zeroos.img"
 if (Test-Path $Disk) { Remove-Item $Disk -Force }
 
@@ -167,37 +167,53 @@ $SdkBundle = "$Build\sdk.z"
 $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk\gfx.z" -Raw) + "`n" + (Get-Content "$Root\sdk\os_api.z" -Raw) + "`n" + (Get-Content "$Root\sdk\win_gfx.z" -Raw)
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
+$ReadmeTmp = "$Build\_readme.tmp"
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 4.0 (ZFS2)`nMMU W^X + IPC + ZLD`nDIRS: /BIN /SYS /SRC`nTRY: STAT /BIN/ZDB.APP`n")
+
+function Mkdir-ZeroFS($dirPath) {
+    $cmd = "$Build\_fs_m.tmp"
+    [IO.File]::WriteAllText($cmd, "M$dirPath`n")
+    $out = & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in $cmd
+    if ($LASTEXITCODE -ne 0) { throw "fs_tool mkdir failed for $dirPath : $out" }
+    Write-Host "  $out"
+}
+
 function Import-ZeroFS($fsName, $flagChar, $hostPath) {
     $hdr = "$Build\_fs_hdr.tmp"
     [IO.File]::WriteAllText($hdr, "W$fsName`n$flagChar")
     $out = & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in $hdr --in $hostPath
-    if ($LASTEXITCODE -ne 0) { throw "fs_tool import failed for $fsName" }
+    if ($LASTEXITCODE -ne 0) { throw "fs_tool import failed for $fsName : $out" }
     Write-Host "  $out"
 }
 
 [IO.File]::WriteAllText("$Build\_fs_f.tmp", "F")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_f.tmp" | Out-Null
+Mkdir-ZeroFS "/bin"
+Mkdir-ZeroFS "/sys"
+Mkdir-ZeroFS "/src"
+Mkdir-ZeroFS "/home"
 & $VM --headless "$Build\init_sprites.rom" --disk $Disk
 
-Import-ZeroFS "vanguard.app"   "2" "$Build\vanguard.app"
-Import-ZeroFS "spredit.app"    "2" "$Build\spredit.app"
-Import-ZeroFS "codeedit.app"   "2" "$Build\codeedit.app"
-Import-ZeroFS "zdb.app"        "2" "$Build\zdb.app"
-Import-ZeroFS "sysmon.app"     "2" "$Build\sysmon.app"
-Import-ZeroFS "wbounce.app"    "2" "$Build\wbounce.app"
-Import-ZeroFS "wwave.app"      "2" "$Build\wwave.app"
-Import-ZeroFS "wplasma.app"    "2" "$Build\wplasma.app"
-Import-ZeroFS "wpaint.app"     "2" "$Build\wpaint.app"
-Import-ZeroFS "wipc.app"       "2" "$Build\wipc.app"
-Import-ZeroFS "wfault.app"     "2" "$Build\wfault.app"
-Import-ZeroFS "wwxfault.app"   "2" "$Build\wwxfault.app"
-Import-ZeroFS "zsc3.tool"      "1" "$Build\zsc3.tool"
-Import-ZeroFS "zsasm2.tool"    "1" "$Build\zsasm2.tool"
-Import-ZeroFS "app_crt0.s"     "1" "$Root\sdk\crt\app_crt0.s"
-Import-ZeroFS "sdk.z"          "1" "$SdkBundle"
-Import-ZeroFS "demo_plasma.z"  "4" "$Root\apps\demos\demo_plasma.z"
-Import-ZeroFS "demo_bounce.z"  "4" "$Root\apps\demos\demo_bounce.z"
+Import-ZeroFS "/bin/vanguard.app"   "2" "$Build\vanguard.app"
+Import-ZeroFS "/bin/spredit.app"    "2" "$Build\spredit.app"
+Import-ZeroFS "/bin/codeedit.app"   "2" "$Build\codeedit.app"
+Import-ZeroFS "/bin/zdb.app"        "2" "$Build\zdb.app"
+Import-ZeroFS "/bin/sysmon.app"     "2" "$Build\sysmon.app"
+Import-ZeroFS "/bin/wbounce.app"    "2" "$Build\wbounce.app"
+Import-ZeroFS "/bin/wwave.app"      "2" "$Build\wwave.app"
+Import-ZeroFS "/bin/wplasma.app"    "2" "$Build\wplasma.app"
+Import-ZeroFS "/bin/wpaint.app"     "2" "$Build\wpaint.app"
+Import-ZeroFS "/bin/wipc.app"       "2" "$Build\wipc.app"
+Import-ZeroFS "/bin/wfault.app"     "2" "$Build\wfault.app"
+Import-ZeroFS "/bin/wwxfault.app"   "2" "$Build\wwxfault.app"
+Import-ZeroFS "/sys/zsc3.tool"      "1" "$Build\zsc3.tool"
+Import-ZeroFS "/sys/zsasm2.tool"    "1" "$Build\zsasm2.tool"
+Import-ZeroFS "/sys/app_crt0.s"     "1" "$Root\sdk\crt\app_crt0.s"
+Import-ZeroFS "/sys/sdk.z"          "1" "$SdkBundle"
+Import-ZeroFS "/src/demo_plasma.z"  "4" "$Root\apps\demos\demo_plasma.z"
+Import-ZeroFS "/src/demo_bounce.z"  "4" "$Root\apps\demos\demo_bounce.z"
+Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 4.0 build complete!" -ForegroundColor Yellow

@@ -1,7 +1,7 @@
 // =============================================================================
-// ZeroOS 3.0 System & Storage Monitor (apps/sysmon/sysmon.z -> sysmon.app)
-// Visualizes ZS-32 hardware, 8MB Physical RAM (4MB Kernel + 4x1MB MMU User
-// Arenas), live ZeroFS 4096-sector allocation bitmap, and file directory!
+// ZeroOS 4.0 System & ZeroFS 2.0 Monitor (apps/sysmon/sysmon.z -> sysmon.app)
+// Visualizes ZS-32 MMU 8MB RAM (4MB Kernel + 4x1MB User Arenas), ZeroFS 2.0
+// 2048 x 1KB Block Bitmap, Inode Usage, and Hierarchical Directory Tree!
 // =============================================================================
 
 byte bm_buf[512];
@@ -19,7 +19,7 @@ func draw_mem_seg(x, w, col, lbl) {
 
 func main() {
     var ch = 0;
-    var s = 0;
+    var b = 0;
     var bx = 0;
     var by = 0;
     var used = 0;
@@ -37,61 +37,65 @@ func main() {
         if (ch == 27) { return 0; }
 
         gfx_clear(0x080D1C);
-        if (ui_titlebar("ZEROOS 3.0 SYSTEM MONITOR (ZS-32 MMU)", COL_YELLOW)) {
+        if (ui_titlebar("ZEROOS 4.0 SYSTEM & ZEROFS 2.0", COL_YELLOW)) {
             return 0;
         }
 
         // Hardware Summary Bar
-        gfx_text(8, 18, "CPU:ZS-32 MMU  RAM:8MB  4KB PAGING", COL_CYAN, 1);
+        gfx_text(8, 18, "CPU:ZS-32 W^X  RAM:8MB  FS:ZFS2", COL_CYAN, 1);
 
-        // 8 MB Physical RAM Map Visualization (304px = 8192KB -> 38px per 1MB!)
+        // 8 MB Physical RAM Map Visualization
         gfx_text(8, 31, "8MB RAM: 0-4MB KERN | 4-8MB USER U0-U3", COL_GRAY, 1);
-        draw_mem_seg(8,   28, 0x3090FF, "OS");   // Kernel + App + Tool
-        draw_mem_seg(36,  28, 0xFF8820, "FS");   // Pipes + ZeroFS + 4x4KB Page Tables
-        draw_mem_seg(64,  38, 0x30F0FF, "WFB");  // Heap + Window FBs + Backbuf
-        draw_mem_seg(102, 28, 0xFF4058, "SK");   // Kernel/App Stacks
-        draw_mem_seg(130, 30, 0xE8F4FF, "IO");   // VRAM + MMIO
-        // Upper 4 MB: 4 x 1MB Isolated User Arenas (38px each = 152px)
-        draw_mem_seg(160, 38, 0x38FF70, "U0");   // 0x400000..0x4FFFFF
-        draw_mem_seg(198, 38, 0xFFE840, "U1");   // 0x500000..0x5FFFFF
-        draw_mem_seg(236, 38, 0xD048FF, "U2");   // 0x600000..0x6FFFFF
-        draw_mem_seg(274, 38, 0xFF68A0, "U3");   // 0x700000..0x7FFFFF
+        draw_mem_seg(8,   28, 0x3090FF, "OS");
+        draw_mem_seg(36,  28, 0xFF8820, "FS");
+        draw_mem_seg(64,  38, 0x30F0FF, "WFB");
+        draw_mem_seg(102, 28, 0xFF4058, "SK");
+        draw_mem_seg(130, 30, 0xE8F4FF, "IO");
+        draw_mem_seg(160, 38, 0x38FF70, "U0");
+        draw_mem_seg(198, 38, 0xFFE840, "U1");
+        draw_mem_seg(236, 38, 0xD048FF, "U2");
+        draw_mem_seg(274, 38, 0xFF68A0, "U3");
 
-        // ZeroFS 4096-Sector Visual Bitmap (128 cols x 32 rows, 2x1 px each = 256x32)
-        gfx_text(8, 62, "ZEROFS DISK MAP (4096 SEC = 2048 KB):", COL_GRAY, 1);
+        // ZeroFS 2.0 2048-Block Visual Bitmap (64 cols x 32 rows, 4x1 px each = 256x32)
+        gfx_text(8, 62, "ZEROFS 2.0 (2048X1KB BLKS, 128 INOD):", COL_GRAY, 1);
         gfx_rect(7, 73, 258, 34, 0x284070);
-        for (s = 0; s < 4096; s += 1) {
-            bx = 8 + (s & 127) * 2;
-            by = 74 + (s >> 7);
-            used = (r8(bm_buf + (s >> 3)) >> (s & 7)) & 1;
-            if (s < 8) { col = COL_CYAN; }
-            else if (used != 0) { col = COL_GREEN; }
-            else { col = 0x141D34; }
-            gfx_pixel(bx, by, col);
+        for (b = 0; b < 2048; b++) {
+            bx = 8 + ((b & 63) << 2);
+            by = 74 + (b >> 6);
+            used = (r8(bm_buf + (b >> 3)) >> (b & 7)) & 1;
+            if (b < 10)          { col = COL_CYAN; }
+            else if (used != 0)  { col = COL_GREEN; }
+            else                 { col = 0x141D34; }
+            gfx_pixel(bx,     by, col);
             gfx_pixel(bx + 1, by, col);
+            gfx_pixel(bx + 2, by, col);
+            gfx_pixel(bx + 3, by, col);
         }
         gfx_text(270, 74, "USED:", COL_GRAY, 1);
-        gfx_num(270, 84, used_sec / 2, COL_GREEN, 1);
-        gfx_text(270, 96, "FILE:", COL_GRAY, 1);
-        gfx_num(270, 106, file_cnt, COL_CYAN, 1);
+        gfx_num(270, 84, used_sec >> 1, COL_GREEN, 1);
+        gfx_text(270, 96, "INOD:", COL_GRAY, 1);
+        gfx_num(270, 106, file_cnt + 1, COL_CYAN, 1);
 
-        // File List Panel
-        gfx_text(8, 112, "FILES ON ZEROFS:", COL_YELLOW, 1);
+        // Hierarchical Inode Tree Panel (shows up to 12 paths across 2 columns)
+        gfx_text(8, 112, "ZEROFS 2.0 INODE TREE:", COL_YELLOW, 1);
         gfx_fill_rect(8, 122, 304, 60, 0x0C1328);
         gfx_rect(8, 122, 304, 60, 0x223860);
         shown = 0;
-        for (i = 0; i < 48; i += 1) {
+        for (i = 0; i < 127; i++) {
             if (os_fs_entry(i, ent_buf) != 0) {
                 if (shown < 12) {
                     bx = 12 + (shown / 6) * 150;
                     by = 125 + (shown % 6) * 9;
                     flg = r32(ent_buf + 32);
-                    if (flg == FS_FLAG_APP)         { col = COL_CYAN; }
+                    if (flg == FS_FLAG_DIR)         { col = COL_YELLOW; }
+                    else if (flg == FS_FLAG_APP)    { col = COL_CYAN; }
                     else if (flg == FS_FLAG_SPRITE) { col = COL_MAGENTA; }
                     else if (flg == FS_FLAG_SRC)    { col = COL_GREEN; }
                     else                            { col = COL_WHITE; }
+                    // Truncate display path to 18 chars so columns never overlap
+                    w8(ent_buf + 18, 0);
                     gfx_text(bx, by, ent_buf, col, 1);
-                    shown += 1;
+                    shown++;
                 }
             }
         }
