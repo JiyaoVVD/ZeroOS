@@ -9,7 +9,7 @@ $Build = "$Root\build"
 New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
 Write-Host "=== [1/7] Building ZS-32 Virtual Machine (vm/zsvm.c) ===" -ForegroundColor Cyan
-gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm
+gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile vm/zsvm.c" }
 $VM = "$Build\zsvm.exe"
 
@@ -41,7 +41,11 @@ if ($tmmu.Trim() -ne "HARDWARE MMU + PAGE FAULT ISOLATION PASS!") { throw "MMU t
 & $VM --headless "$Build\zsasm.bin" --in "$Root\tests\test_smp.s" --out "$Build\test_smp.bin"
 $tsmp = & $VM --headless "$Build\test_smp.bin" --max-cycles 2000000
 if ($tsmp.Trim() -ne "DUAL-CORE SMP + SPINLOCK PASS!") { throw "SMP test failed: $tsmp" }
-Write-Host "  [PASS] asm0 + zsasm + IRQ + MMU + Dual-Core SMP ($tsmp)" -ForegroundColor Green
+
+& $VM --headless "$Build\zsasm.bin" --in "$Root\tests\test_net.s" --out "$Build\test_net.bin"
+$tnet = & $VM --headless "$Build\test_net.bin" --max-cycles 2000000
+if ($tnet.Trim() -ne "VIRTUAL NIC LOOPBACK PASS!") { throw "NIC test failed: $tnet" }
+Write-Host "  [PASS] asm0 + zsasm + IRQ + MMU + Dual-Core SMP + Virtual NIC ($tnet)" -ForegroundColor Green
 
 Write-Host "=== [4/7] Self-Hosted ZLang 2.0 Compiler (zsc3) & Assembler (zsasm2) ===" -ForegroundColor Cyan
 & $VM --headless "$Build\zsasm.bin" --in "$Root\bootstrap\stage3_zsc\zsc.s" --out "$Build\zsc.bin"
@@ -98,7 +102,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 5.0 Dual-Core SMP Microkernel & System Tools ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 6.0 Dual-Core SMP + ZeroNet + Zero3D Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -168,6 +172,18 @@ Compile-ZExe "wwxfault" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_wxfault.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wwxfault.app"
 
+Compile-ZExe "wnet" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_net.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wnet.app"
+
+Compile-ZExe "w3d" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\gfx3d.z", "$Root\apps\win_apps\win_3d.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\w3d.app"
+
+Compile-ZExe "zero3d" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\sdk\os_api.z", "$Root\sdk\gfx3d.z", "$Root\apps\zero3d\zero3d.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\zero3d.app"
+
 Compile-ZRom "star_vanguard" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\apps\star_vanguard\star_vanguard.z"
 ) "$Root\sdk\crt\crt0.s" "$Build\star_vanguard.rom"
@@ -177,11 +193,11 @@ $Disk = "$Build\zeroos.img"
 if (Test-Path $Disk) { Remove-Item $Disk -Force }
 
 $SdkBundle = "$Build\sdk.z"
-$sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk\gfx.z" -Raw) + "`n" + (Get-Content "$Root\sdk\os_api.z" -Raw) + "`n" + (Get-Content "$Root\sdk\win_gfx.z" -Raw)
+$sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk\gfx.z" -Raw) + "`n" + (Get-Content "$Root\sdk\os_api.z" -Raw) + "`n" + (Get-Content "$Root\sdk\win_gfx.z" -Raw) + "`n" + (Get-Content "$Root\sdk\gfx3d.z" -Raw)
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 5.0 SMP (2-CORE)`nPURE USR W^X + IPC + ZFS2`nDIRS: /BIN /SYS /SRC`nTRY: BUILD /SRC/DEMO_BOUNCE.Z /BIN/MY.APP`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 6.0 SMP+NET+3D`nZERONET UDP + ZERO3D FPS`nDIRS: /BIN /SYS /SRC`nTRY: PING / NETPUT / 3D`n")
 
 function Mkdir-ZeroFS($dirPath) {
     $cmd = "$Build\_fs_m.tmp"
@@ -221,6 +237,9 @@ Import-ZeroFS "/bin/wpaint.app"     "2" "$Build\wpaint.app"
 Import-ZeroFS "/bin/wipc.app"       "2" "$Build\wipc.app"
 Import-ZeroFS "/bin/wfault.app"     "2" "$Build\wfault.app"
 Import-ZeroFS "/bin/wwxfault.app"   "2" "$Build\wwxfault.app"
+Import-ZeroFS "/bin/wnet.app"       "2" "$Build\wnet.app"
+Import-ZeroFS "/bin/w3d.app"        "2" "$Build\w3d.app"
+Import-ZeroFS "/bin/zero3d.app"     "2" "$Build\zero3d.app"
 Import-ZeroFS "/sys/zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "/sys/zsasm2.tool"    "1" "$Build\zsasm2.tool"
 Import-ZeroFS "/sys/zld.tool"       "1" "$Build\zld.tool"
@@ -232,4 +251,4 @@ Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 5.0 SMP build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 6.0 (SMP + ZeroNet + Zero3D) build complete!" -ForegroundColor Yellow

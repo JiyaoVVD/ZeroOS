@@ -1220,6 +1220,8 @@ func parse_switch_stmt() {
     if (next_test != 0) { emit_lbl_def(next_test); }
     if (fall_lbl != 0)  { emit_lbl_def(fall_lbl); }
     emit_lbl_def(l_end);
+    emit_s("  ADDI SP, SP, 4\n");
+    loc_off += 4;
     loop_sp -= 1;
 }
 

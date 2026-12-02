@@ -26,6 +26,15 @@ const SYS_SYS_STATS  = 19;
 const SYS_SPAWN      = 20;
 const SYS_KILL       = 21;
 const SYS_FS_CMD     = 22;
+const SYS_NET_SEND   = 23;
+const SYS_NET_RECV   = 24;
+const SYS_NET_INFO   = 25;
+
+const ZNET_PING      = 1;
+const ZNET_PONG      = 2;
+const ZNET_CHAT      = 3;
+const ZNET_FILE_PUT  = 4;
+const ZNET_FILE_ACK  = 5;
 
 const FSCMD_PWD      = 1;
 const FSCMD_CD       = 2;
@@ -66,6 +75,9 @@ func os_sys_stats(out_24b)                { return os_syscall(SYS_SYS_STATS, out
 func os_spawn(app_name, title)            { return os_syscall(SYS_SPAWN, app_name, title, 0, 0); }
 func os_kill(pid)                         { return os_syscall(SYS_KILL, pid, 0, 0, 0); }
 func os_fs_cmd(op, a1, a2, out_buf)       { return os_syscall(SYS_FS_CMD, op, a1, a2, out_buf); }
+func os_net_send(type, seq, data, len)    { return os_syscall(SYS_NET_SEND, type, seq, data, len); }
+func os_net_recv(out_hdr, out_data, maxl) { return os_syscall(SYS_NET_RECV, out_hdr, out_data, maxl, 0); }
+func os_net_info(out_16b)                 { return os_syscall(SYS_NET_INFO, out_16b, 0, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }

@@ -33,6 +33,9 @@ byte arg2[40];
 byte num_s[16];
 byte ent_buf[64];
 byte cat_buf[256];
+byte net_pkt[512];
+var  net_st[4];
+var  net_seq = 100;
 
 func s_append(dst, src, max_len) {
     var n = strlen(dst);
@@ -295,6 +298,40 @@ func sh_exec(line) {
         os_exec_next("/bin/zdb.app");
         return;
     }
+    if (str_eq(cmd, "netstat")) {
+        os_net_info(net_st);
+        strcpy(out, "NET P:");
+        int_to_str(net_st[1], num_s); s_append(out, num_s, 24);
+        s_append(out, " TX:", 24);
+        int_to_str(net_st[3] & 65535, num_s); s_append(out, num_s, 24);
+        s_append(out, " RX:", 24);
+        int_to_str((net_st[3] >>> 16) & 65535, num_s); s_append(out, num_s, 24);
+        sh_print(out, COL_CYAN);
+        return;
+    }
+    if (str_eq(cmd, "ping")) {
+        net_seq++;
+        os_net_send(ZNET_PING, net_seq, "PING", 4);
+        sh_print("ZNET PING SENT!", COL_CYAN);
+        return;
+    }
+    if (str_eq(cmd, "netput")) {
+        p = sh_tok(p, arg1, 38);
+        p = sh_tok(p, arg2, 22);
+        if (r8(arg1) == 0) { sh_print("USE: NETPUT <SRC> <DST>", COL_ORANGE); return; }
+        if (r8(arg2) == 0) { strcpy(arg2, "rx_file.txt"); }
+        rc = os_fs_read(arg1, net_pkt + 24, 440);
+        if (rc < 0) { sh_print("SRC FILE NOT FOUND", COL_RED); return; }
+        memset8(net_pkt, 0, 24);
+        strcpy(net_pkt, arg2);
+        net_seq++;
+        os_net_send(ZNET_FILE_PUT, net_seq, net_pkt, 24 + rc);
+        strcpy(out, "NETPUT OK ");
+        int_to_str(rc, num_s); s_append(out, num_s, 24);
+        s_append(out, "B", 24);
+        sh_print(out, COL_GREEN);
+        return;
+    }
     sh_print("UNKNOWN CMD (HELP)", COL_RED);
 }
 
@@ -306,7 +343,7 @@ func main() {
     var spin = 0;
 
     wg_init();
-    sh_print("ZEROOS 5.0 USR SHELL", COL_CYAN);
+    sh_print("ZEROOS 6.0 USR SHELL", COL_CYAN);
     sh_print("PRIV:USR W^X | CORE 1", COL_YELLOW);
 
     while (1) {
@@ -315,7 +352,7 @@ func main() {
         flg = ev_buf[2];
         ch  = ev_buf[3];
         while (ch != 0) {
-            if (ch == 13) {
+            if (ch == 13 || ch == 10) {
                 w8(in_buf + in_n, 0);
                 sh_exec(in_buf);
                 in_n = 0;

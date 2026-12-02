@@ -1,8 +1,8 @@
-# ZeroStack (ZS-32 v5.0) Dual-Core SMP, Hardware MMU W^X, .zexe, IPC & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v6.0) Dual-Core SMP, ZeroNet NIC, Hardware MMU W^X, .zexe, IPC & ZeroFS 2.0 Specification
 
-## 1. Virtual Hardware Architecture (v5.0 Dual-Core SMP)
+## 1. Virtual Hardware Architecture (v6.0 Dual-Core SMP + Virtual NIC)
 
-- **CPU**: Dual-Core **ZS-32 SMP** (`Core 0` BSP + `Core 1` AP), 32-bit little-endian RISC-like, fixed 32-bit instructions, 44 opcodes including hardware `ECALL` and `ERET`. Each core maintains private `R0..R15`, `PC`, `EPC`, `PTBR`, `MMU_EN`, `PRIV_MODE`, `TRAP_VEC`, `IRQ_VEC`, `FAULT_VEC`, and Timer IRQ counters, sharing 8 MB RAM, 2 MB Disk, and 8 Hardware Atomic Spinlocks (`MMIO_LOCK0..7`).
+- **CPU**: Dual-Core **ZS-32 SMP** (`Core 0` BSP + `Core 1` AP), 32-bit little-endian RISC-like, fixed 32-bit instructions, 44 opcodes including hardware `ECALL` and `ERET`. Each core maintains private `R0..R15`, `PC`, `EPC`, `PTBR`, `MMU_EN`, `PRIV_MODE`, `TRAP_VEC`, `IRQ_VEC`, `FAULT_VEC`, and Timer IRQ counters, sharing 8 MB RAM, 2 MB Disk, 8 Hardware Atomic Spinlocks (`MMIO_LOCK0..7`), and a DMA Virtual NIC (`MMIO_NET_*`, Win32 Winsock2 non-blocking UDP or internal loopback).
 - **Registers**: `R0` (hardwired zero), `R1`–`R12` (GPR), `R13` (`FP`), `R14` (`SP`), `R15` (`LR`), `PC`
 - **Privilege Modes**:
   - `PRIV_KERN (0)`: Direct physical memory access (`0x00000000`–`0x007FFFFF`), full MMIO access, interrupt/MMU control.
@@ -76,8 +76,14 @@
 | `0x003F00C8` | `MMIO_CPU1_CYC`    | R      | Core 1 cycle counter low 32 bits |
 | `0x003F00CC` | `MMIO_CPU0_CYC`    | R      | Core 0 cycle counter low 32 bits |
 | `0x003F00D0`–`EC` | `MMIO_LOCK0..7` | R/W  | 8 Hardware Test-And-Set Atomic Spinlocks (R: `1`=acquired/`0`=busy, W:`0`=unlock) |
+| `0x003F0100` | `MMIO_NET_STATUS`  | R      | Virtual NIC status (`bit0`=link up, `bit1`=RX packet ready, `bit2`=UDP active) |
+| `0x003F0104` | `MMIO_NET_ADDR`    | R/W    | Packet DMA RAM physical address |
+| `0x003F0108` | `MMIO_NET_LEN`     | R/W    | Packet length in bytes (max 512 B) |
+| `0x003F010C` | `MMIO_NET_CMD`     | W      | `1`=TX DMA packet (`UDP` or loopback), `2`=RX dequeue into DMA RAM |
+| `0x003F0110` | `MMIO_NET_PORT`    | R      | Bound local UDP port (`0`=internal loopback) |
+| `0x003F0114` | `MMIO_NET_PEER`    | R/W    | Target peer UDP port on `127.0.0.1` |
 
-## 3. ZeroOS 4.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 6.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 
@@ -106,8 +112,15 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `20` | `SYS_SPAWN`    | `(app_or_alias, title)` | Spawn external `.zexe` user app into MMU W^X window on Core 1 |
 | `21` | `SYS_KILL`     | `(pid)` | Terminate active user process `pid` (`1..4`) |
 | `22` | `SYS_FS_CMD`   | `(op, a1, a2, out_buf)` | ZeroFS 2.0 ops for User Shell (`1=pwd, 2=cd, 3=mkdir, 4=rmdir, 5=dir_at, 6=stat, 7=cp`) |
+| `23` | `SYS_NET_SEND` | `(type, seq, data, len)` | Encapsulate `ZNET` header + 16-bit checksum and TX over Virtual NIC |
+| `24` | `SYS_NET_RECV` | `(out_hdr_16b, out_pay, max)` | Non-blocking RX dequeue, verify `ZNET` magic & checksum, copy header + payload |
+| `25` | `SYS_NET_INFO` | `(out_16b)` | Query `{ link_up, local_port, peer_port, (rx_cnt<<16)|tx_cnt }` |
 
-## 4. Binary Formats
+## 4. Binary & Protocol Formats
+
+- **`ZNET` Packet Frame (`kernel/zeroos.z`, max 496 B)**:
+  - 16-byte Header: `magic=0x54454E5A ("ZNET")`, `type` (`1=PING, 2=PONG, 3=CHAT, 4=FILE_PUT, 5=FILE_ACK`), `seq`, `(checksum16 << 16) | payload_len` + verified payload (`0..480 B`).
+  - `FILE_PUT` payload layout: `char filename[24]` (NUL-terminated) + raw file bytes (auto-saved to `/home/<filename>` by `wnet.app`).
 
 - **`.zexe` Executable (`zld.z`)**:
   - 32-byte Header: `magic=0x4558455A ("ZEXE")`, `version=1`, `load_va`, `entry_va`, `text_size`, `data_va` (4 KB aligned), `data_size`, `sym_count`

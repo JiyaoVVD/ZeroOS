@@ -1,0 +1,94 @@
+// =============================================================================
+// Zero3D - Fixed-Point 3D Math, Shading & Triangle Rasterizer (sdk/gfx3d.z)
+// Works cleanly in BOTH Fullscreen (320x200 BACKBUF) & User-Space Window Apps!
+// =============================================================================
+
+// 256-step smooth interpolated sin/cos in fixed-point range [-1024 .. +1024]
+func sin1024(a) {
+    var idx = (a >> 2) & 63;
+    var f   = a & 3;
+    var s0  = sin_lut64[idx];
+    var s1  = sin_lut64[(idx + 1) & 63];
+    return (s0 << 2) + (s1 - s0) * f;
+}
+
+func cos1024(a) {
+    return sin1024(a + 64);
+}
+
+// Scale 0x00RRGGBB color by brightness lum in [0..256]
+func col_shade(col, lum) {
+    var r = (((col >>> 16) & 255) * lum) >> 8;
+    var g = (((col >>> 8)  & 255) * lum) >> 8;
+    var b = ((col & 255) * lum) >> 8;
+    if (r > 255) { r = 255; }
+    if (g > 255) { g = 255; }
+    if (b > 255) { b = 255; }
+    return (r << 16) | (g << 8) | b;
+}
+
+// Generic clipped horizontal span into any 32bpp pixel buffer
+func buf_hline(buf, bw, bh, x0, x1, y, col) {
+    var t = 0;
+    if (y < 0 || y >= bh) { return; }
+    if (x0 > x1) { t = x0; x0 = x1; x1 = t; }
+    if (x0 < 0) { x0 = 0; }
+    if (x1 >= bw) { x1 = bw - 1; }
+    if (x1 < x0) { return; }
+    fast_memset32(buf + ((y * bw + x0) << 2), col, x1 - x0 + 1);
+}
+
+// Generic clipped Bresenham line rasterizer
+func buf_line(buf, bw, bh, x0, y0, x1, y1, col) {
+    var dx = abs(x1 - x0);
+    var dy = -abs(y1 - y0);
+    var sx = 1;
+    var sy = 1;
+    var err = dx + dy;
+    var e2 = 0;
+    if (x0 > x1) { sx = -1; }
+    if (y0 > y1) { sy = -1; }
+    while (1) {
+        if (x0 >= 0 && x0 < bw && y0 >= 0 && y0 < bh) {
+            w32(buf + ((y0 * bw + x0) << 2), col);
+        }
+        if (x0 == x1 && y0 == y1) { break; }
+        e2 = err << 1;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+// Flat-shaded scanline triangle rasterizer for any 32bpp framebuffer
+func buf_fill_tri(buf, bw, bh, x0, y0, x1, y1, x2, y2, col) {
+    var t = 0;
+    var y = 0;
+    var xa = 0;
+    var xb = 0;
+    var dy02 = 0;
+    var dy01 = 0;
+    var dy12 = 0;
+
+    // Sort vertices by y ascending (y0 <= y1 <= y2)
+    if (y0 > y1) { t = y0; y0 = y1; y1 = t; t = x0; x0 = x1; x1 = t; }
+    if (y1 > y2) { t = y1; y1 = y2; y2 = t; t = x1; x1 = x2; x2 = t; }
+    if (y0 > y1) { t = y0; y0 = y1; y1 = t; t = x0; x0 = x1; x1 = t; }
+
+    dy02 = y2 - y0;
+    if (dy02 == 0) { return; }
+    dy01 = y1 - y0;
+    dy12 = y2 - y1;
+
+    for (y = y0; y <= y2; y++) {
+        if (y < 0 || y >= bh) { continue; }
+        xa = x0 + ((x2 - x0) * (y - y0)) / dy02;
+        if (y < y1) {
+            if (dy01 != 0) { xb = x0 + ((x1 - x0) * (y - y0)) / dy01; }
+            else           { xb = x1; }
+        } else {
+            if (dy12 != 0) { xb = x1 + ((x2 - x1) * (y - y1)) / dy12; }
+            else           { xb = x2; }
+        }
+        buf_hline(buf, bw, bh, xa, xb, y, col);
+    }
+}

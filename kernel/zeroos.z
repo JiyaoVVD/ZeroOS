@@ -61,6 +61,12 @@ const SYS_SYS_STATS   = 19;
 const SYS_SPAWN       = 20;
 const SYS_KILL        = 21;
 const SYS_FS_CMD      = 22;
+const SYS_NET_SEND    = 23;
+const SYS_NET_RECV    = 24;
+const SYS_NET_INFO    = 25;
+
+const ZNET_MAGIC      = 0x54454E5A; // "ZNET"
+const NET_DMA_BUF     = 0x00185C00; // 512 B physical NIC DMA buffer
 
 const FSCMD_PWD       = 1;
 const FSCMD_CD        = 2;
@@ -114,6 +120,10 @@ var cur_pid_c1      = 0;
 var total_irqs      = 0;
 var total_faults    = 0;
 var total_ipcs      = 0;
+var net_tx_cnt      = 0;
+var net_rx_cnt      = 0;
+var net_hdr_tmp[4];
+var net_info_tmp[4];
 var top_z           = 1;
 var focused_win     = -1;
 var drag_win        = -1;
@@ -620,6 +630,12 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "shell") || str_eq(arg, "wshell")) {
         return spawn_user_app_locked("/bin/wshell.app", 52, 82, 192, 84, COL_GREEN, "SHELL [USR]", "wshell");
     }
+    if (str_eq(arg, "net") || str_eq(arg, "wnet")) {
+        return spawn_user_app_locked("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet");
+    }
+    if (str_eq(arg, "3d") || str_eq(arg, "w3d")) {
+        return spawn_user_app_locked("/bin/w3d.app", 174, 68, 136, 98, COL_MAGENTA, "ZERO3D [USR]", "w3d");
+    }
     if (r8(custom_title) != 0) {
         return spawn_user_app_locked(arg, 132, 48, 132, 84, COL_CYAN, custom_title, custom_title);
     }
@@ -681,6 +697,17 @@ func kernel_build_z(src_name, out_app) {
 
     if (fs_write(out_app, PIPE_A_ADDR, bin_len, FS_FLAG_APP) < 0) { return -4; }
     return bin_len;
+}
+
+func znet_checksum(buf, len) {
+    var i = 0;
+    var s = 0x5A3C;
+    var b = 0;
+    for (i = 0; i < len; i++) {
+        b = r8(buf + i);
+        s = ((s + b) ^ (b << 5) ^ (i & 255)) & 65535;
+    }
+    return s;
 }
 
 // =============================================================================
@@ -909,6 +936,53 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         }
         return -1;
     }
+
+    // --- ZeroNet (ZNET) Virtual NIC Protocol Stack Syscalls (ZeroOS 6.0) ---
+    if (num == SYS_NET_SEND) {
+        nbytes = a4;
+        if (nbytes < 0) { nbytes = 0; }
+        if (nbytes > 480) { nbytes = 480; }
+        if (nbytes > 0 && copy_from_user(NET_DMA_BUF + 16, a3, nbytes) < 0) { return -1; }
+        val = znet_checksum(NET_DMA_BUF + 16, nbytes);
+        w32(NET_DMA_BUF + 0, ZNET_MAGIC);
+        w32(NET_DMA_BUF + 4, a1); // type
+        w32(NET_DMA_BUF + 8, a2); // seq
+        w32(NET_DMA_BUF + 12, (val << 16) | nbytes);
+        w32(MMIO_NET_ADDR, NET_DMA_BUF);
+        w32(MMIO_NET_LEN, 16 + nbytes);
+        w32(MMIO_NET_CMD, 1);
+        net_tx_cnt++;
+        return 0;
+    }
+    if (num == SYS_NET_RECV) {
+        if ((r32(MMIO_NET_STATUS) & 2) == 0) { return 0; }
+        w32(MMIO_NET_ADDR, NET_DMA_BUF);
+        w32(MMIO_NET_CMD, 2);
+        sz = r32(MMIO_NET_LEN);
+        if (sz < 16 || r32(NET_DMA_BUF) != ZNET_MAGIC) { return 0; }
+        nbytes = r32(NET_DMA_BUF + 12) & 65535;
+        val    = (r32(NET_DMA_BUF + 12) >>> 16) & 65535;
+        if (16 + nbytes > sz || znet_checksum(NET_DMA_BUF + 16, nbytes) != val) { return 0; }
+        net_rx_cnt++;
+        net_hdr_tmp[0] = ZNET_MAGIC;
+        net_hdr_tmp[1] = r32(NET_DMA_BUF + 4); // type
+        net_hdr_tmp[2] = r32(NET_DMA_BUF + 8); // seq
+        net_hdr_tmp[3] = nbytes;               // verified payload len
+        if (a1 != 0 && copy_to_user(a1, net_hdr_tmp, 16) < 0) { return -1; }
+        if (a2 != 0 && nbytes > 0) {
+            if (nbytes > a3) { nbytes = a3; }
+            if (copy_to_user(a2, NET_DMA_BUF + 16, nbytes) < 0) { return -1; }
+        }
+        return 1;
+    }
+    if (num == SYS_NET_INFO) {
+        net_info_tmp[0] = r32(MMIO_NET_STATUS) & 1;
+        net_info_tmp[1] = r32(MMIO_NET_PORT);
+        net_info_tmp[2] = r32(MMIO_NET_PEER);
+        net_info_tmp[3] = ((net_rx_cnt & 65535) << 16) | (net_tx_cnt & 65535);
+        if (copy_to_user(a1, net_info_tmp, 16) < 0) { return -1; }
+        return 0;
+    }
     return -1;
 }
 
@@ -1100,24 +1174,25 @@ func draw_desktop_and_composite() {
     // Left App & Pure User-Space Dock (x=0..45, y=14..185)
     gfx_fill_rect(0, 14, 46, 172, 0x0B1224);
     gfx_vline(45, 14, 172, 0x244278);
-    if (ui_button(3, 17,  40, 15, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("/bin/vanguard.app"); return; }
-    if (ui_button(3, 34,  40, 15, "SPR",  0x261848, COL_MAGENTA)) { launch_fullscreen_app("/bin/spredit.app"); return; }
-    if (ui_button(3, 51,  40, 15, "CODE", 0x143048, COL_GREEN))   { launch_fullscreen_app("/bin/codeedit.app"); return; }
-    if (ui_button(3, 68,  40, 15, "ZDB",  0x382014, COL_YELLOW))  { launch_fullscreen_app("/bin/zdb.app"); return; }
-    if (ui_button(3, 85,  40, 15, "DISK", 0x18263C, COL_WHITE))   { launch_fullscreen_app("/bin/sysmon.app"); return; }
+    if (ui_button(3, 16,  40, 13, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("/bin/vanguard.app"); return; }
+    if (ui_button(3, 30,  40, 13, "3D",   0x361448, COL_MAGENTA)) { launch_fullscreen_app("/bin/zero3d.app"); return; }
+    if (ui_button(3, 44,  40, 13, "SPR",  0x261848, COL_ORANGE))  { launch_fullscreen_app("/bin/spredit.app"); return; }
+    if (ui_button(3, 58,  40, 13, "CODE", 0x143048, COL_GREEN))   { launch_fullscreen_app("/bin/codeedit.app"); return; }
+    if (ui_button(3, 72,  40, 13, "ZDB",  0x382014, COL_YELLOW))  { launch_fullscreen_app("/bin/zdb.app"); return; }
+    if (ui_button(3, 86,  40, 13, "DISK", 0x18263C, COL_WHITE))   { launch_fullscreen_app("/bin/sysmon.app"); return; }
 
-    gfx_hline(3, 104, 40, 0x284070);
-    gfx_text(7, 107, "SMP", COL_YELLOW, 1);
-    if (ui_button(3, 117, 40, 15, "+SHL", 0x103224, COL_GREEN)) {
+    gfx_hline(3, 102, 40, 0x284070);
+    gfx_text(7, 105, "SMP", COL_YELLOW, 1);
+    if (ui_button(3, 116, 40, 15, "+SHL", 0x103224, COL_GREEN)) {
         spawn_user_app("/bin/wshell.app", 52, 82, 192, 84, COL_GREEN, "SHELL [USR]", "wshell");
     }
-    if (ui_button(3, 134, 40, 15, "+PNT", 0x143048, COL_CYAN)) {
-        spawn_user_app("/bin/wpaint.app", 64, 24, 152, 100, COL_CYAN, "PAINT [USR]", "wpaint");
+    if (ui_button(3, 133, 40, 15, "+3D",  0x2E1448, COL_MAGENTA)) {
+        spawn_user_app("/bin/w3d.app", 174, 68, 136, 98, COL_MAGENTA, "ZERO3D [USR]", "w3d");
     }
-    if (ui_button(3, 151, 40, 15, "+IPC", 0x2C143C, COL_MAGENTA)) {
-        spawn_user_app("/bin/wipc.app", 156, 72, 154, 96, COL_MAGENTA, "IPC BUS [USR]", "wipc");
+    if (ui_button(3, 150, 40, 15, "+NET", 0x102C48, COL_CYAN)) {
+        spawn_user_app("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet");
     }
-    if (ui_button(3, 168, 40, 15, "+FLT", 0x481018, COL_RED)) {
+    if (ui_button(3, 167, 40, 15, "+FLT", 0x481018, COL_RED)) {
         spawn_user_app("/bin/wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
     }
 
@@ -1140,7 +1215,7 @@ func draw_desktop_and_composite() {
     gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0A1024);
     gfx_hline(0, 13, SCREEN_W, 0x2870D0);
     gfx_fill_rect(3, 3, 4, 8, COL_GREEN);
-    gfx_text(10, 3, "ZEROOS 5.0", COL_WHITE, 1);
+    gfx_text(10, 3, "ZEROOS 6.0", COL_WHITE, 1);
 
     tx = 96;
     for (i = 0; i < MAX_WINS; i++) {
@@ -1189,7 +1264,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (2048 KB)");
     } else {
-        set_toast("ZEROOS 5.0 DUAL-CORE SMP READY");
+        set_toast("ZEROOS 6.0 SMP+NET+3D READY");
     }
 
     // Initialize PID 0 (Desktop/Compositor on Core 0, Kernel Mode)

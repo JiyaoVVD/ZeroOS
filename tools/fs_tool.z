@@ -91,6 +91,14 @@ func main() {
         return 0;
     }
 
+    if (cmd == 'R') {
+        read_line(fname_buf, 60);
+        sz = fs_read(fname_buf, IMPORT_BUF, MAX_IMPORT);
+        if (sz < 0) { return 1; }
+        for (i = 0; i < sz; i++) { putc(r8(IMPORT_BUF + i)); }
+        return 0;
+    }
+
     if (cmd == 'L') {
         puts("=== ZeroFS 2.0 Hierarchical Inode Tree ===\n");
         for (i = 1; i < FS_MAX_INODES; i++) {

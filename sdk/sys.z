@@ -61,6 +61,12 @@ const MMIO_CPU1_CYC     = 0x003F00C8;
 const MMIO_CPU0_CYC     = 0x003F00CC;
 const MMIO_LOCK0        = 0x003F00D0;
 const MMIO_LOCK1        = 0x003F00D4;
+const MMIO_NET_STATUS   = 0x003F0100;
+const MMIO_NET_ADDR     = 0x003F0104;
+const MMIO_NET_LEN      = 0x003F0108;
+const MMIO_NET_CMD      = 0x003F010C;
+const MMIO_NET_PORT     = 0x003F0110;
+const MMIO_NET_PEER     = 0x003F0114;
 
 const PTE_V             = 1;
 const PTE_W             = 2;

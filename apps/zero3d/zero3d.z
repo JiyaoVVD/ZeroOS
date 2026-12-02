@@ -1,0 +1,480 @@
+// =============================================================================
+// CYBERMAZE 3D (apps/zero3d/zero3d.z -> /bin/zero3d.app)
+// ZeroOS 6.0 Flagship First-Person 3D Textured Raycasting Shooter!
+// Written in pure ZLang 3.0 with Zero Third-Party Libraries:
+//   - 160-column (2px wide = 320px) fixed-point DDA raycaster over 16x16 map
+//   - 4 procedural 16x16 sci-fi wall textures + N/S vs E/W shading + depth fog
+//   - 1D Z-Buffer + 3D perspective-scaled enemy drones loaded from /assets/*.zspr
+//   - First-person Pulse Laser Cannon + hit-scan targeting + chip audio SFX
+//   - Real-time 2D Radar Minimap + HUD (HP / SCORE / DRONES)
+// =============================================================================
+
+const VIEW_H     = 164;
+const MAP_N      = 16;
+const MAX_DRONES = 6;
+
+// 16x16 Cyber-Fortress Map (0=empty, 1=Tech Blue, 2=Neon Purple, 3=Hazard, 4=Reactor)
+bytes maze_map = {
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,0,0,0,0,0,2,0,0,0,0,0,0,0,4,1,
+    1,0,0,0,0,0,2,0,0,3,3,0,0,0,0,1,
+    1,0,0,3,0,0,0,0,0,3,0,0,0,2,0,1,
+    1,0,0,3,0,0,0,0,0,0,0,0,0,2,0,1,
+    1,0,0,0,0,0,2,0,0,0,0,0,0,0,0,1,
+    1,2,2,0,0,2,2,0,0,1,0,0,3,3,0,1,
+    1,0,0,0,0,0,0,0,0,1,0,0,0,0,0,1,
+    1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,
+    1,0,3,3,0,0,1,0,0,0,0,2,2,0,0,1,
+    1,0,3,0,0,0,1,0,0,0,0,0,2,0,0,1,
+    1,0,0,0,0,0,0,0,0,4,0,0,0,0,0,1,
+    1,0,0,2,2,0,0,0,0,4,0,0,1,1,0,1,
+    1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,
+    1,4,0,0,0,0,3,0,0,0,0,0,0,0,4,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+};
+
+struct Drone {
+    x;          // 12-bit fixed point (4096 = 1 tile)
+    y;
+    hp;
+    alive;
+    kind;       // 0=scout, 1=cruiser
+    flash;
+    dist;       // camera-space depth for sorting
+    sx;         // projected screen x
+};
+
+struct Drone drones[MAX_DRONES];
+var drone_ord[MAX_DRONES];
+
+var zbuf[160];       // 1D Z-Buffer (perp wall distance per 2px column)
+var tex_buf[1024];   // 4 textures * 16 * 16 32-bit RGB pixels
+
+byte spr_scout[512];
+byte spr_cruiser[512];
+var has_scout   = 0;
+var has_cruiser = 0;
+
+// Player state (12-bit fixed point: 4096 = 1 tile)
+var pl_x      = 6144;  // (1.5, 1.5)
+var pl_y      = 6144;
+var pl_ang    = 4;     // 0..255 angle (facing down open cyber-corridor straight at Drone #0!)
+var pl_hp     = 100;
+var pl_score  = 0;
+var pl_bob    = 0;
+var fire_cd   = 0;
+var fire_fx   = 0;
+var game_tick = 0;
+var drones_left = 0;
+
+// Generate 4 crisp 16x16 sci-fi wall textures at startup!
+func init_textures() {
+    var tx = 0;
+    var ty = 0;
+    var c = 0;
+    for (ty = 0; ty < 16; ty++) {
+        for (tx = 0; tx < 16; tx++) {
+            // Tex 0 (Tile 1): Cyber Steel Panel + Cyan Neon Light Strip
+            c = 0x263E68;
+            if (tx == 0 || ty == 0 || tx == 15 || ty == 15) { c = 0x101C34; }
+            else if (ty == 7 || ty == 8) { c = 0x38F0FF; }
+            else if ((tx == 3 || tx == 12) && (ty == 3 || ty == 12)) { c = 0x6088B8; }
+            tex_buf[0 * 256 + (ty << 4) + tx] = c;
+
+            // Tex 1 (Tile 2): Neon Purple Circuit Grid
+            c = 0x241448;
+            if ((tx & 3) == 0 || (ty & 3) == 0) { c = 0x542498; }
+            if (tx == 8 || ty == 8) { c = 0xE848FF; }
+            tex_buf[1 * 256 + (ty << 4) + tx] = c;
+
+            // Tex 2 (Tile 3): Industrial Yellow/Black Hazard Bulkhead
+            if (ty < 3 || ty > 12) {
+                if (((tx + ty) & 4) != 0) { c = 0xFFE030; }
+                else                      { c = 0x181C24; }
+            } else {
+                c = 0x4A5468;
+                if (tx == 0 || tx == 15) { c = 0x242A36; }
+                else if (ty == 7)        { c = 0x8090A8; }
+            }
+            tex_buf[2 * 256 + (ty << 4) + tx] = c;
+
+            // Tex 3 (Tile 4): Crimson Reactor Core Bars
+            c = 0x381018;
+            if ((tx & 3) == 1 || (tx & 3) == 2) { c = 0xFF3848; }
+            if (ty == 0 || ty == 15 || ty == 7) { c = 0xFFE840; }
+            tex_buf[3 * 256 + (ty << 4) + tx] = c;
+        }
+    }
+}
+
+func spawn_drones() {
+    var i = 0;
+    // Place 6 enemy drones in open corridors around the maze (first one directly ahead!)
+    drones[0].x = 17200; drones[0].y = 6656;  drones[0].kind = 0; drones[0].hp = 2; // (4.2, 1.6) directly in crosshair!
+    drones[1].x = 22528; drones[1].y = 14336; drones[1].kind = 1; drones[1].hp = 3; // (5.5, 3.5) visible down hall!
+    drones[2].x = 47104; drones[2].y = 14336; drones[2].kind = 0; drones[2].hp = 2; // (11.5, 3.5)
+    drones[3].x = 18432; drones[3].y = 32768; drones[3].kind = 1; drones[3].hp = 3; // (4.5, 8.0)
+    drones[4].x = 43008; drones[4].y = 32768; drones[4].kind = 0; drones[4].hp = 2; // (10.5, 8.0)
+    drones[5].x = 30720; drones[5].y = 53248; drones[5].kind = 1; drones[5].hp = 4; // (7.5, 13.0)
+    for (i = 0; i < MAX_DRONES; i++) {
+        drones[i].alive = 1;
+        drones[i].flash = 0;
+    }
+    drones_left = MAX_DRONES;
+}
+
+func map_at(mx, my) {
+    if (mx < 0 || mx >= MAP_N || my < 0 || my >= MAP_N) { return 1; }
+    return maze_map[(my << 4) + mx];
+}
+
+// Cast all 160 rays using fast fixed-point DDA and render textured walls!
+func render_3d_walls() {
+    var col = 0;
+    var dir_x = cos1024(pl_ang);
+    var dir_y = sin1024(pl_ang);
+    // Camera plane perpendicular to dir (FOV ~66 deg: scale ~0.66)
+    var plane_x = (-dir_y * 680) >> 10;
+    var plane_y = ( dir_x * 680) >> 10;
+    var cam_x = 0;
+    var ray_x = 0; var ray_y = 0;
+    var map_x = 0; var map_y = 0;
+    var step_x = 0; var step_y = 0;
+    var ddx = 0; var ddy = 0;
+    var sdx = 0; var sdy = 0;
+    var hit = 0; var side = 0; var steps = 0;
+    var perp = 0;
+    var line_h = 0;
+    var y0 = 0; var y1 = 0;
+    var y = 0;
+    var wall_hit = 0;
+    var tx = 0; var ty = 0;
+    var tex_id = 0;
+    var lum = 0;
+    var c = 0;
+    var fb = 0;
+    var row_off = 0;
+
+    // 1. Fast Ceiling & Floor Depth Gradients
+    for (y = 0; y < VIEW_H >> 1; y++) {
+        c = gfx_rgb(6 + (y >> 3), 10 + (y >> 2), 24 + (y >> 1));
+        fast_memset32(BACKBUF_ADDR + ((y * SCREEN_W) << 2), c, SCREEN_W);
+    }
+    for (y = VIEW_H >> 1; y < VIEW_H; y++) {
+        lum = y - (VIEW_H >> 1);
+        c = gfx_rgb(16 + (lum >> 2), 20 + (lum >> 2), 34 + (lum >> 1));
+        fast_memset32(BACKBUF_ADDR + ((y * SCREEN_W) << 2), c, SCREEN_W);
+    }
+
+    // 2. DDA Raycasting for 160 columns (each 2 pixels wide)
+    for (col = 0; col < 160; col++) {
+        cam_x = ((col - 80) << 10) / 80; // -1024..+1024
+        ray_x = dir_x + ((plane_x * cam_x) >> 10);
+        ray_y = dir_y + ((plane_y * cam_x) >> 10);
+
+        map_x = pl_x >> 12;
+        map_y = pl_y >> 12;
+
+        if (abs(ray_x) < 16) { ddx = 400000; } else { ddx = abs(4194304 / ray_x); }
+        if (abs(ray_y) < 16) { ddy = 400000; } else { ddy = abs(4194304 / ray_y); }
+
+        if (ray_x < 0) {
+            step_x = -1;
+            sdx = ((pl_x - (map_x << 12)) * ddx) >> 12;
+        } else {
+            step_x = 1;
+            sdx = ((((map_x + 1) << 12) - pl_x) * ddx) >> 12;
+        }
+        if (ray_y < 0) {
+            step_y = -1;
+            sdy = ((pl_y - (map_y << 12)) * ddy) >> 12;
+        } else {
+            step_y = 1;
+            sdy = ((((map_y + 1) << 12) - pl_y) * ddy) >> 12;
+        }
+
+        hit = 0; side = 0; steps = 0;
+        while (hit == 0 && steps < 28) {
+            if (sdx < sdy) {
+                sdx += ddx; map_x += step_x; side = 0;
+            } else {
+                sdy += ddy; map_y += step_y; side = 1;
+            }
+            hit = map_at(map_x, map_y);
+            steps++;
+        }
+
+        if (side == 0) { perp = sdx - ddx; }
+        else           { perp = sdy - ddy; }
+        if (perp < 256) { perp = 256; }
+        zbuf[col] = perp;
+
+        line_h = (VIEW_H << 12) / perp;
+        if (line_h > 480) { line_h = 480; }
+        y0 = (VIEW_H - line_h) >> 1;
+        y1 = y0 + line_h;
+
+        // Texture U coordinate (0..15)
+        if (side == 0) { wall_hit = pl_y + ((perp * ray_y) >> 10); }
+        else           { wall_hit = pl_x + ((perp * ray_x) >> 10); }
+        tx = (wall_hit >> 8) & 15;
+        tex_id = clamp(hit - 1, 0, 3);
+
+        // Distance depth fog + side directional shading
+        lum = clamp(280 - (perp >> 7), 48, 255);
+        if (side == 1) { lum = (lum * 185) >> 8; }
+
+        if (y0 < 0) { y = 0; } else { y = y0; }
+        if (y1 > VIEW_H) { y1 = VIEW_H; }
+        fb = BACKBUF_ADDR + (col << 3); // col * 2 pixels * 4 bytes
+        while (y < y1) {
+            ty = (((y - y0) << 4) / line_h) & 15;
+            c = col_shade(tex_buf[(tex_id << 8) + (ty << 4) + tx], lum);
+            row_off = fb + ((y * SCREEN_W) << 2);
+            w32(row_off, c);
+            w32(row_off + 4, c);
+            y++;
+        }
+    }
+}
+
+// Render 3D perspective-scaled Enemy Drones with true Z-Buffer occlusion!
+func render_3d_drones() {
+    var dir_x = cos1024(pl_ang);
+    var dir_y = sin1024(pl_ang);
+    var plane_x = (-dir_y * 680) >> 10;
+    var plane_y = ( dir_x * 680) >> 10;
+    var det = (plane_x * dir_y - dir_x * plane_y) >> 10;
+    var i = 0; var j = 0; var tmp = 0;
+    var dx = 0; var dy = 0;
+    var tx = 0; var tz = 0;
+    var spr_h = 0; var spr_w = 0;
+    var scx = 0;
+    var x0 = 0; var x1 = 0; var y0 = 0; var y1 = 0;
+    var cx = 0; var cy = 0;
+    var sw = 0; var sh = 0; var pal = 0; var pix = 0;
+    var u = 0; var v = 0; var pi = 0; var col = 0;
+    var lum = 0; var sbuf = 0;
+
+    if (det == 0) { return; }
+
+    for (i = 0; i < MAX_DRONES; i++) {
+        drone_ord[i] = i;
+        if (drones[i].alive == 0) { drones[i].dist = -1; continue; }
+        dx = drones[i].x - pl_x;
+        dy = drones[i].y - pl_y;
+        // Camera-space depth tz (forward) and lateral tx
+        tz = ((plane_x * dy - plane_y * dx) / det);
+        tx = ((dir_y * dx - dir_x * dy) / det);
+        drones[i].dist = tz;
+        if (tz > 400) {
+            drones[i].sx = 80 + (tx * 80) / tz;
+        } else {
+            drones[i].sx = -999;
+        }
+    }
+
+    // Painter's sort far-to-near
+    for (i = 0; i < MAX_DRONES; i++) {
+        for (j = i + 1; j < MAX_DRONES; j++) {
+            if (drones[drone_ord[j]].dist > drones[drone_ord[i]].dist) {
+                tmp = drone_ord[i]; drone_ord[i] = drone_ord[j]; drone_ord[j] = tmp;
+            }
+        }
+    }
+
+    for (i = 0; i < MAX_DRONES; i++) {
+        j = drone_ord[i];
+        tz = drones[j].dist;
+        if (drones[j].alive == 0 || tz < 512 || tz > 45000) { continue; }
+        scx = drones[j].sx;
+        if (scx < -40 || scx > 200) { continue; }
+
+        spr_h = (VIEW_H << 11) / tz;
+        if (spr_h < 6) { continue; }
+        if (spr_h > 140) { spr_h = 140; }
+        spr_w = spr_h >> 1; // in 2px columns
+        x0 = scx - (spr_w >> 1);
+        x1 = x0 + spr_w;
+        y0 = (VIEW_H >> 1) - (spr_h >> 1) + ((sin256(game_tick * 4 + j * 11) * 4) >> 8);
+        y1 = y0 + spr_h;
+
+        if (drones[j].kind == 0 && has_scout) {
+            sbuf = spr_scout;
+        } else if (has_cruiser) {
+            sbuf = spr_cruiser;
+        } else {
+            continue;
+        }
+        sw = zspr_w(sbuf); sh = zspr_h(sbuf);
+        pal = zspr_pal_ptr(sbuf); pix = zspr_pix_ptr(sbuf);
+        lum = clamp(280 - (tz >> 7), 70, 255);
+
+        for (cx = x0; cx < x1; cx++) {
+            if (cx < 0 || cx >= 160) { continue; }
+            if (tz >= zbuf[cx]) { continue; } // True Z-Buffer wall occlusion!
+            u = ((cx - x0) * sw) / spr_w;
+            for (cy = y0; cy < y1; cy++) {
+                if (cy < 0 || cy >= VIEW_H) { continue; }
+                v = ((cy - y0) * sh) / spr_h;
+                pi = r8(pix + v * sw + u);
+                if (pi == 0) { continue; }
+                if (drones[j].flash > 0) { col = COL_WHITE; }
+                else                     { col = col_shade(r32(pal + (pi << 2)), lum); }
+                w32(BACKBUF_ADDR + ((cy * SCREEN_W + (cx << 1)) << 2), col);
+                w32(BACKBUF_ADDR + ((cy * SCREEN_W + (cx << 1) + 1) << 2), col);
+            }
+        }
+    }
+}
+
+func render_weapon_and_hud() {
+    var bob = (sin256(pl_bob) * 3) >> 8;
+    var mx = 0; var my = 0; var i = 0;
+
+    // Crosshair
+    gfx_hline(155, VIEW_H >> 1, 11, COL_CYAN);
+    gfx_vline(160, (VIEW_H >> 1) - 5, 11, COL_CYAN);
+
+    // Laser beam flash when firing!
+    if (fire_fx > 0) {
+        buf_line(BACKBUF_ADDR, SCREEN_W, SCREEN_H, 159, VIEW_H - 18, 160, VIEW_H >> 1, COL_CYAN);
+        buf_line(BACKBUF_ADDR, SCREEN_W, SCREEN_H, 160, VIEW_H - 18, 160, VIEW_H >> 1, COL_WHITE);
+        buf_line(BACKBUF_ADDR, SCREEN_W, SCREEN_H, 161, VIEW_H - 18, 160, VIEW_H >> 1, COL_CYAN);
+        gfx_fill_circle(160, VIEW_H >> 1, 4 + fire_fx, COL_YELLOW);
+    }
+
+    // First-person Pulse Laser Cannon
+    gfx_fill_rect(144, VIEW_H - 26 + bob, 32, 26, 0x28344C);
+    gfx_fill_rect(152, VIEW_H - 34 + bob, 16, 14, 0x3E5278);
+    gfx_fill_rect(157, VIEW_H - 36 + bob, 6, 12, COL_CYAN);
+    gfx_rect(144, VIEW_H - 26 + bob, 32, 26, 0x6080B0);
+
+    // Top-Right 2D Radar Minimap (48x48 at x=266, y=6)
+    gfx_fill_rect(265, 5, 50, 50, 0x060A16);
+    gfx_rect(265, 5, 50, 50, 0x2868A8);
+    for (my = 0; my < MAP_N; my++) {
+        for (mx = 0; mx < MAP_N; mx++) {
+            if (map_at(mx, my) != 0) {
+                gfx_fill_rect(266 + mx * 3, 6 + my * 3, 3, 3, 0x284878);
+            }
+        }
+    }
+    for (i = 0; i < MAX_DRONES; i++) {
+        if (drones[i].alive != 0) {
+            gfx_fill_rect(266 + (drones[i].x >> 12) * 3, 6 + (drones[i].y >> 12) * 3, 2, 2, COL_RED);
+        }
+    }
+    gfx_fill_rect(266 + (pl_x >> 12) * 3, 6 + (pl_y >> 12) * 3, 3, 3, COL_GREEN);
+
+    // Top-left title badge
+    gfx_fill_rect(4, 4, 108, 12, 0x081024);
+    gfx_rect(4, 4, 108, 12, 0x2860A0);
+    gfx_text(8, 6, "CYBERMAZE 3D", COL_CYAN, 1);
+
+    // Bottom Sci-Fi HUD Bar (y=164..199)
+    gfx_fill_rect(0, VIEW_H, SCREEN_W, SCREEN_H - VIEW_H, 0x0A1024);
+    gfx_hline(0, VIEW_H, SCREEN_W, 0x2870D0);
+    gfx_text(8,   170, "HP", COL_GRAY, 1);
+    gfx_num(32,   170, pl_hp, COL_GREEN, 1);
+    gfx_text(84,  170, "SCORE", COL_GRAY, 1);
+    gfx_num(132,  170, pl_score, COL_YELLOW, 1);
+    gfx_text(210, 170, "DRONES", COL_GRAY, 1);
+    gfx_num(268,  170, drones_left, COL_RED, 1);
+    gfx_text(8,   184, "ARROWS:MOVE/TURN  SPACE:FIRE  ESC:OS", 0x6080B0, 1);
+}
+
+func fire_laser() {
+    var i = 0;
+    var best = -1;
+    var best_d = 999999;
+    fire_cd = 10;
+    fire_fx = 4;
+    sfx_shoot();
+
+    // Hitscan check: closest visible drone near screen center (sx in 66..94) & not behind wall!
+    for (i = 0; i < MAX_DRONES; i++) {
+        if (drones[i].alive == 0) { continue; }
+        if (drones[i].dist > 400 && drones[i].dist < best_d &&
+            drones[i].sx >= 64 && drones[i].sx <= 96 &&
+            drones[i].dist < zbuf[clamp(drones[i].sx, 0, 159)]) {
+            best = i;
+            best_d = drones[i].dist;
+        }
+    }
+    if (best >= 0) {
+        drones[best].hp--;
+        drones[best].flash = 6;
+        if (drones[best].hp <= 0) {
+            drones[best].alive = 0;
+            drones_left--;
+            pl_score += 250;
+            sfx_explode();
+        } else {
+            pl_score += 50;
+            sfx_hit();
+        }
+    }
+}
+
+func main() {
+    var keys = 0;
+    var ch = 0;
+    var nx = 0;
+    var ny = 0;
+    var spd = 220;
+    var i = 0;
+
+    init_textures();
+    if (os_fs_read("/assets/scout.zspr", spr_scout, 512) > 0 && zspr_valid(spr_scout)) { has_scout = 1; }
+    if (os_fs_read("/assets/cruiser.zspr", spr_cruiser, 512) > 0 && zspr_valid(spr_cruiser)) { has_cruiser = 1; }
+    spawn_drones();
+
+    while (1) {
+        game_tick++;
+        audio_update();
+        keys = sys_keys();
+        ch   = sys_char_in();
+        if (ch == 27 || (keys & KEY_ESC) != 0) { w32(MMIO_AUD_CTRL, 0); return 0; }
+
+        if ((keys & KEY_LEFT)  != 0) { pl_ang = (pl_ang - 3) & 255; }
+        if ((keys & KEY_RIGHT) != 0) { pl_ang = (pl_ang + 3) & 255; }
+
+        if ((keys & KEY_UP) != 0) {
+            nx = pl_x + ((cos1024(pl_ang) * spd) >> 10);
+            ny = pl_y + ((sin1024(pl_ang) * spd) >> 10);
+            if (map_at(nx >> 12, pl_y >> 12) == 0) { pl_x = nx; }
+            if (map_at(pl_x >> 12, ny >> 12) == 0) { pl_y = ny; }
+            pl_bob += 6;
+        }
+        if ((keys & KEY_DOWN) != 0) {
+            nx = pl_x - ((cos1024(pl_ang) * spd) >> 10);
+            ny = pl_y - ((sin1024(pl_ang) * spd) >> 10);
+            if (map_at(nx >> 12, pl_y >> 12) == 0) { pl_x = nx; }
+            if (map_at(pl_x >> 12, ny >> 12) == 0) { pl_y = ny; }
+            pl_bob += 6;
+        }
+
+        if (fire_cd > 0) { fire_cd--; }
+        if (fire_fx > 0) { fire_fx--; }
+        if ((keys & KEY_FIRE) != 0 && fire_cd == 0) { fire_laser(); }
+
+        for (i = 0; i < MAX_DRONES; i++) {
+            if (drones[i].flash > 0) { drones[i].flash--; }
+        }
+
+        render_3d_walls();
+        render_3d_drones();
+        render_weapon_and_hud();
+
+        if (drones_left == 0) {
+            gfx_fill_rect(72, 62, 176, 36, 0x0A1834);
+            gfx_rect(72, 62, 176, 36, COL_GREEN);
+            gfx_text_center(70, "SECTOR CLEARED!", COL_YELLOW, 1);
+            gfx_text_center(84, "PRESS ESC FOR OS", COL_CYAN, 1);
+        }
+
+        gfx_present();
+    }
+    return 0;
+}

@@ -1,0 +1,203 @@
+// =============================================================================
+// ZeroOS 6.0 Pure User-Space ZeroNet Messenger & File Transfer (wnet.app)
+// Runs 100% in PRIV_USER W^X on Core 1!
+// Speaks ZNET protocol (PING/PONG/CHAT/FILE_PUT/FILE_ACK) via ECALL over
+// Virtual NIC (Winsock2 UDP Dual-VM link OR zero-config internal loopback)!
+// =============================================================================
+
+const LOG_ROWS = 6;
+
+var  ev_buf[4];
+var  net_info[4];
+var  rx_hdr[4];
+byte rx_pay[484];
+byte log_lines[144]; // 6 * 24
+var  log_cols[6];
+var  log_n     = 0;
+var  seq_no    = 0;
+byte in_buf[24];
+var  in_n      = 0;
+byte fmt_buf[36];
+byte num_buf[12];
+byte save_path[48];
+
+func s_cat(dst, src, max_len) {
+    var n = strlen(dst);
+    var i = 0;
+    var c = r8(src);
+    while (c != 0 && n + i < max_len - 1) {
+        w8(dst + n + i, c); i++; c = r8(src + i);
+    }
+    w8(dst + n + i, 0);
+}
+
+func log_push(msg, col) {
+    var i = 0;
+    var dst = 0;
+    var c = 0;
+    if (log_n >= LOG_ROWS) {
+        for (i = 0; i < LOG_ROWS - 1; i++) {
+            memcpy8(log_lines + i * 24, log_lines + (i + 1) * 24, 24);
+            log_cols[i] = log_cols[i + 1];
+        }
+        log_n = LOG_ROWS - 1;
+    }
+    dst = log_lines + log_n * 24;
+    for (i = 0; i < 19; i++) {
+        c = r8(msg + i);
+        if (c == 0) { break; }
+        w8(dst + i, c);
+    }
+    w8(dst + i, 0);
+    log_cols[log_n] = col;
+    log_n++;
+}
+
+func main() {
+    var mx = 0;
+    var my = 0;
+    var flg = 0;
+    var ch = 0;
+    var i = 0;
+    var blink = 0;
+    var spin = 0;
+    var ptype = 0;
+    var pseq = 0;
+    var plen = 0;
+    var fsz = 0;
+
+    wg_init();
+    os_net_info(net_info);
+    if (net_info[1] != 0) {
+        strcpy(fmt_buf, "UDP ");
+        int_to_str(net_info[1], num_buf); s_cat(fmt_buf, num_buf, 22);
+        s_cat(fmt_buf, "->", 22);
+        int_to_str(net_info[2], num_buf); s_cat(fmt_buf, num_buf, 22);
+        log_push(fmt_buf, COL_CYAN);
+    } else {
+        log_push("ZNET LOOPBACK READY", COL_CYAN);
+    }
+    log_push("PING OR TYPE CHAT", COL_GRAY);
+
+    while (1) {
+        blink++;
+
+        // 1. Poll incoming ZNET packets (magic & 16-bit checksum verified by kernel!)
+        while (os_net_recv(rx_hdr, rx_pay, 480) != 0) {
+            ptype = rx_hdr[1];
+            pseq  = rx_hdr[2];
+            plen  = rx_hdr[3];
+            switch (ptype) {
+                case ZNET_PING:
+                    strcpy(fmt_buf, "RX:PING #");
+                    int_to_str(pseq, num_buf); s_cat(fmt_buf, num_buf, 22);
+                    log_push(fmt_buf, COL_CYAN);
+                    os_net_send(ZNET_PONG, pseq, "PONG", 4);
+                    break;
+                case ZNET_PONG:
+                    strcpy(fmt_buf, "RX:PONG #");
+                    int_to_str(pseq, num_buf); s_cat(fmt_buf, num_buf, 22);
+                    s_cat(fmt_buf, " OK!", 22);
+                    log_push(fmt_buf, COL_GREEN);
+                    break;
+                case ZNET_CHAT:
+                    w8(rx_pay + clamp(plen, 0, 15), 0);
+                    strcpy(fmt_buf, "RX:");
+                    s_cat(fmt_buf, rx_pay, 22);
+                    log_push(fmt_buf, COL_YELLOW);
+                    break;
+                case ZNET_FILE_PUT:
+                    if (plen > 24) {
+                        w8(rx_pay + 23, 0);
+                        fsz = plen - 24;
+                        strcpy(save_path, "/home/");
+                        s_cat(save_path, rx_pay, 46);
+                        if (os_fs_write(save_path, rx_pay + 24, fsz, FS_FLAG_FILE) >= 0) {
+                            strcpy(fmt_buf, "SAVED ");
+                            s_cat(fmt_buf, rx_pay, 22);
+                            log_push(fmt_buf, COL_GREEN);
+                            os_net_send(ZNET_FILE_ACK, pseq, rx_pay, strlen(rx_pay));
+                        } else {
+                            log_push("RX FILE SAVE ERR", COL_RED);
+                        }
+                    }
+                    break;
+                case ZNET_FILE_ACK:
+                    strcpy(fmt_buf, "FILE ACK #");
+                    int_to_str(pseq, num_buf); s_cat(fmt_buf, num_buf, 22);
+                    s_cat(fmt_buf, " OK!", 22);
+                    log_push(fmt_buf, COL_GREEN);
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        // 2. Poll window mouse & keyboard events
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        // Click [PING] button (x=114..158, y=1..12)
+        if ((flg & 2) != 0 && mx >= 112 && mx < wg_w - 2 && my >= 0 && my < 13) {
+            seq_no++;
+            os_net_send(ZNET_PING, seq_no, "PING", 4);
+            strcpy(fmt_buf, "TX:PING #");
+            int_to_str(seq_no, num_buf); s_cat(fmt_buf, num_buf, 22);
+            log_push(fmt_buf, COL_ORANGE);
+        }
+
+        while (ch != 0) {
+            if ((ch == 13 || ch == 10) && in_n > 0) {
+                w8(in_buf + in_n, 0);
+                seq_no++;
+                os_net_send(ZNET_CHAT, seq_no, in_buf, in_n);
+                strcpy(fmt_buf, "TX:");
+                s_cat(fmt_buf, in_buf, 22);
+                log_push(fmt_buf, COL_WHITE);
+                in_n = 0;
+                w8(in_buf, 0);
+            } else if (ch == 8 && in_n > 0) {
+                in_n--;
+                w8(in_buf + in_n, 0);
+            } else if (ch >= 32 && ch <= 126 && in_n < 15) {
+                if (ch >= 'a' && ch <= 'z') { ch -= 32; }
+                w8(in_buf + in_n, ch);
+                in_n++;
+                w8(in_buf + in_n, 0);
+            }
+            wg_poll(ev_buf);
+            flg = ev_buf[2];
+            ch  = ev_buf[3];
+        }
+
+        // 3. Render ZeroNet Window
+        os_net_info(net_info);
+        wg_clear(0x06101E);
+        wg_fill_rect(0, 0, wg_w, 13, 0x0E2440);
+        wg_hline(0, 13, wg_w, 0x2868A8);
+        wg_text(3, 3, "T:", COL_GRAY);
+        wg_num(18, 3, net_info[3] & 65535, COL_ORANGE);
+        wg_text(52, 3, "R:", COL_GRAY);
+        wg_num(67, 3, (net_info[3] >>> 16) & 65535, COL_GREEN);
+        wg_fill_rect(116, 1, 42, 11, 0x164468);
+        wg_text(120, 3, "PING", COL_WHITE);
+
+        for (i = 0; i < log_n; i++) {
+            wg_text(4, 17 + i * 10, log_lines + i * 24, log_cols[i]);
+        }
+
+        wg_hline(0, wg_h - 13, wg_w, 0x1E3C64);
+        wg_text(3, wg_h - 10, ">", COL_CYAN);
+        wg_text(13, wg_h - 10, in_buf, COL_WHITE);
+        if ((flg & 8) != 0 && (blink & 8) == 0) {
+            wg_fill_rect(13 + (in_n << 3), wg_h - 10, 6, 8, COL_CYAN);
+        }
+
+        wg_present();
+        for (spin = 0; spin < 1600; spin++) {}
+    }
+    return 0;
+}

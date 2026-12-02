@@ -13,6 +13,7 @@
  */
 
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #include <mmsystem.h>
 #include <stdint.h>
@@ -93,6 +94,15 @@
 #define MMIO_LOCK_END     0x003F00F0u
 #define MAX_CORES         2
 #define MAX_HW_LOCKS      8
+/* Virtual Network Interface Card (NIC) MMIO (v6.0 - Winsock2 UDP / Loopback) */
+#define MMIO_NET_STATUS   0x003F0100u /* R: bit0=link_up, bit1=rx_ready, [15:8]=rx_cnt */
+#define MMIO_NET_ADDR     0x003F0104u /* R/W: DMA RAM physical address (max 512B pkt) */
+#define MMIO_NET_LEN      0x003F0108u /* R/W: TX len (W) / last RX len (R) */
+#define MMIO_NET_CMD      0x003F010Cu /* W: 1=TX send, 2=RX dequeue */
+#define MMIO_NET_PORT     0x003F0110u /* R: Local UDP port (0=loopback) */
+#define MMIO_NET_PEER     0x003F0114u /* R/W: Remote peer UDP port */
+#define NET_MAX_PKT       512
+#define NET_RX_SLOTS      16
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -274,6 +284,19 @@ typedef struct {
     /* Audio */
     AudioState audio;
     int        no_audio;
+
+    /* Virtual NIC (v6.0 - Winsock2 UDP / Internal Loopback) */
+    SOCKET   net_sock;
+    int      net_wsa_ok;
+    uint32_t net_port;
+    uint32_t net_peer;
+    uint32_t net_addr;
+    uint32_t net_len;
+    uint8_t  net_rx_q[NET_RX_SLOTS][NET_MAX_PKT];
+    uint32_t net_rx_len[NET_RX_SLOTS];
+    int      net_rx_head;
+    int      net_rx_tail;
+    uint32_t pace_ms;
 } VM;
 
 static VM g_vm;
@@ -697,6 +720,79 @@ static void update_headless_inputs(VM *vm) {
     }
 }
 
+/* --- Virtual NIC Helpers (Winsock2 Non-Blocking UDP + Internal Loopback) --- */
+static void net_init(VM *vm) {
+    vm->net_sock = INVALID_SOCKET;
+    if (vm->net_port == 0) return; /* Internal loopback mode */
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+    vm->net_wsa_ok = 1;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return;
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons((u_short)vm->net_port);
+    if (bind(s, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+        fprintf(stderr, "[zsvm] Warning: UDP bind 127.0.0.1:%u failed\n", vm->net_port);
+        closesocket(s);
+        return;
+    }
+    vm->net_sock = s;
+}
+
+static void net_shutdown(VM *vm) {
+    if (vm->net_sock != INVALID_SOCKET) {
+        closesocket(vm->net_sock);
+        vm->net_sock = INVALID_SOCKET;
+    }
+    if (vm->net_wsa_ok) {
+        WSACleanup();
+        vm->net_wsa_ok = 0;
+    }
+}
+
+static void net_rx_push(VM *vm, const uint8_t *data, uint32_t len) {
+    int nxt = (vm->net_rx_tail + 1) & (NET_RX_SLOTS - 1);
+    if (nxt == vm->net_rx_head) return; /* RX ring full */
+    if (len > NET_MAX_PKT) len = NET_MAX_PKT;
+    memcpy(vm->net_rx_q[vm->net_rx_tail], data, len);
+    vm->net_rx_len[vm->net_rx_tail] = len;
+    vm->net_rx_tail = nxt;
+}
+
+static void net_poll_rx(VM *vm) {
+    if (vm->net_sock == INVALID_SOCKET) return;
+    uint8_t tmp[NET_MAX_PKT];
+    for (int i = 0; i < 4; i++) {
+        struct sockaddr_in from;
+        int fromlen = sizeof(from);
+        int n = recvfrom(vm->net_sock, (char *)tmp, NET_MAX_PKT, 0,
+                         (struct sockaddr *)&from, &fromlen);
+        if (n <= 0) break;
+        net_rx_push(vm, tmp, (uint32_t)n);
+    }
+}
+
+static void net_tx(VM *vm, const uint8_t *data, uint32_t len) {
+    if (len == 0 || len > NET_MAX_PKT) return;
+    if (vm->net_sock != INVALID_SOCKET && vm->net_peer > 0) {
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons((u_short)vm->net_peer);
+        sendto(vm->net_sock, (const char *)data, (int)len, 0,
+               (struct sockaddr *)&dst, sizeof(dst));
+    } else {
+        /* Internal loopback NIC */
+        net_rx_push(vm, data, len);
+    }
+}
+
 /* --- MMIO Handlers (Per-Core + Shared SMP Hardware Spinlocks) --- */
 static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
@@ -769,6 +865,15 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_PIPE_OUT_ADR: return vm->pipe_out_addr;
         case MMIO_PIPE_OUT_CAP: return vm->pipe_out_cap;
         case MMIO_PIPE_OUT_LEN: return vm->pipe_out_len;
+        case MMIO_NET_STATUS: {
+            net_poll_rx(vm);
+            uint32_t cnt = (uint32_t)((vm->net_rx_tail - vm->net_rx_head) & (NET_RX_SLOTS - 1));
+            return 1u | (cnt ? 2u : 0u) | (cnt << 8);
+        }
+        case MMIO_NET_ADDR:     return vm->net_addr;
+        case MMIO_NET_LEN:      return vm->net_len;
+        case MMIO_NET_PORT:     return vm->net_port;
+        case MMIO_NET_PEER:     return vm->net_peer;
         default: return 0;
     }
 }
@@ -784,6 +889,7 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
             vm->frame_count++;
             if (vm->headless) {
                 vm->sim_timer_ms += 16;
+                if (vm->pace_ms > 0) Sleep(vm->pace_ms);
                 update_headless_inputs(vm);
                 if (vm->max_frames > 0 && vm->frame_count >= vm->max_frames) {
                     vm->halted = 1;
@@ -875,6 +981,31 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_PIPE_OUT_ADR: vm->pipe_out_addr = val; break;
         case MMIO_PIPE_OUT_CAP: vm->pipe_out_cap = val; break;
         case MMIO_PIPE_OUT_LEN: vm->pipe_out_len = val; break;
+        case MMIO_NET_ADDR:     vm->net_addr = val; break;
+        case MMIO_NET_LEN:      vm->net_len = val; break;
+        case MMIO_NET_PEER:     vm->net_peer = val; break;
+        case MMIO_NET_CMD:
+            if (val == 1u) {
+                /* TX packet from DMA RAM */
+                if (vm->net_len > 0 && vm->net_len <= NET_MAX_PKT &&
+                    vm->net_addr + vm->net_len <= RAM_SIZE) {
+                    net_tx(vm, vm->ram + vm->net_addr, vm->net_len);
+                }
+            } else if (val == 2u) {
+                /* RX dequeue next packet into DMA RAM */
+                net_poll_rx(vm);
+                if (vm->net_rx_head != vm->net_rx_tail) {
+                    uint32_t plen = vm->net_rx_len[vm->net_rx_head];
+                    if (vm->net_addr + plen <= RAM_SIZE) {
+                        memcpy(vm->ram + vm->net_addr, vm->net_rx_q[vm->net_rx_head], plen);
+                    }
+                    vm->net_len = plen;
+                    vm->net_rx_head = (vm->net_rx_head + 1) & (NET_RX_SLOTS - 1);
+                } else {
+                    vm->net_len = 0;
+                }
+            }
+            break;
         case MMIO_EXIT:
             vm->exit_code = (int)val;
             vm->halted = 1;
@@ -1312,6 +1443,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--keys") == 0 && i + 1 < argc) parse_key_script(vm, argv[++i]);
         else if (strcmp(argv[i], "--mouse") == 0 && i + 1 < argc) parse_mouse_script(vm, argv[++i]);
         else if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) parse_type_script(vm, argv[++i]);
+        else if (strcmp(argv[i], "--net-port") == 0 && i + 1 < argc) vm->net_port = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--net-peer") == 0 && i + 1 < argc) vm->net_peer = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--pace-ms") == 0 && i + 1 < argc) vm->pace_ms = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (argv[i][0] != '-') rom_path = argv[i];
         else { fprintf(stderr, "[zsvm] Unknown option: %s\n", argv[i]); return 1; }
     }
@@ -1343,6 +1477,7 @@ int main(int argc, char **argv) {
     QueryPerformanceFrequency(&vm->qpc_freq);
     QueryPerformanceCounter(&vm->qpc_start);
     vm->qpc_last_frame = vm->qpc_start;
+    net_init(vm);
 
     if (!vm->headless) {
         if (gui_init(vm) != 0) { fprintf(stderr, "[zsvm] Failed to create GUI window\n"); return 1; }
@@ -1362,6 +1497,7 @@ int main(int argc, char **argv) {
     if (vm->ser_in && vm->ser_in_owns) fclose(vm->ser_in);
     if (vm->ser_out && vm->ser_out_owns) fclose(vm->ser_out);
 
+    net_shutdown(vm);
     if (!vm->headless) {
         audio_shutdown(&vm->audio);
         if (vm->hwnd) { ReleaseDC(vm->hwnd, vm->hdc); DestroyWindow(vm->hwnd); }
