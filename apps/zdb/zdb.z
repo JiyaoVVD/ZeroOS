@@ -1,11 +1,13 @@
 // =============================================================================
-// ZDB - ZeroOS 3.0 Disassembler, Live Process & Hardware MMU Inspector
+// ZDB 3.5 - Symbolic Disassembler, Live Process & Hardware MMU W^X Inspector
 // Written in ZLang 2.0 (apps/zdb/zdb.z -> zdb.app)
 // Features:
-//   - [DISASM] : Full 44-opcode ZS-32 machine-code disassembler
+//   - [DISASM] : Full 44-opcode ZS-32 disassembler with .zexe Symbol Table
+//                resolution (shows <func_name>, CALL target names & enclosing fn!)
 //   - [HEX]    : Live Hex + ASCII memory/binary dump
-//   - [PROCS]  : Live ZeroOS 3.0 Kernel PCB (PRIV, PTBR, PC, 16 Regs) via ECALL
-//   - [MMU]    : Live Hardware 4KB Page Table inspector via SYS_PT_READ ECALL!
+//   - [PROCS]  : Live ZeroOS Kernel PCB (PRIV, PTBR, PC, 16 Regs) via ECALL
+//   - [MMU]    : Live Hardware 4KB Page Table inspector showing W^X [V-U] R-X
+//                .text vs [VWU] RW .data/heap/stack & UNMAPPED [FAULT!] regions!
 // =============================================================================
 
 const VIEW_DISASM = 0;
@@ -15,10 +17,11 @@ const VIEW_MMU    = 3;
 
 const TGT_KERN    = 0;
 const TGT_GAME    = 1;
-const TGT_SELF    = 2;
-const TGT_ARENA   = 3;
+const TGT_USER    = 2;
 
-// Matches ZeroOS 3.0 Kernel struct PCB layout byte-for-byte (116 bytes)!
+const ZEXE_MAGIC  = 0x4558455A; // "ZEXE"
+
+// Matches ZeroOS 3.0/3.5 Kernel struct PCB layout byte-for-byte (116 bytes)!
 struct PCB {
     regs[16];
     pc;
@@ -39,7 +42,8 @@ const MEM_WIN_SZ = 512;
 byte mem_buf[512];
 byte line_buf[48];
 byte tmp_num[16];
-byte target_lbl[28];
+byte target_lbl[32];
+byte cur_sym_lbl[32];
 
 var cur_view    = VIEW_DISASM;
 var cur_target  = TGT_KERN;
@@ -48,8 +52,16 @@ var base_addr   = 0;
 var sel_pid     = 2;
 var file_loaded = 0;
 
-var app_buf     = 0;
-var app_len     = 0;
+// .zexe parsed metadata (for symbolic disassembly!)
+var app_buf      = 0;
+var app_len      = 0;
+var is_zexe      = 0;
+var zexe_load_va = 0x00080000;
+var zexe_text_sz = 0;
+var zexe_data_va = 0x00081000;
+var zexe_data_sz = 0;
+var zexe_sym_cnt = 0;
+var zexe_sym_ptr = 0;
 
 func s_cat(dst, src) {
     var n = strlen(dst);
@@ -83,23 +95,75 @@ func s_reg(dst, r) {
     }
 }
 
+func sym_find_exact(addr) {
+    var i = 0;
+    var p = 0;
+    if (is_zexe == 0 || zexe_sym_cnt <= 0) { return 0; }
+    p = zexe_sym_ptr;
+    for (i = 0; i < zexe_sym_cnt; i++) {
+        if (r32(p) == addr) { return p + 4; }
+        p += 24;
+    }
+    return 0;
+}
+
+func sym_find_enclosing(addr, out_off) {
+    var i = 0;
+    var p = 0;
+    var sa = 0;
+    var best = 0;
+    var best_a = -1;
+    if (is_zexe == 0 || zexe_sym_cnt <= 0) { return 0; }
+    p = zexe_sym_ptr;
+    for (i = 0; i < zexe_sym_cnt; i++) {
+        sa = r32(p);
+        if (sa <= addr && sa > best_a) {
+            best_a = sa;
+            best = p + 4;
+        }
+        p += 24;
+    }
+    if (best != 0 && out_off != 0) { w32(out_off, addr - best_a); }
+    return best;
+}
+
+func load_zexe_file(fname, label) {
+    file_loaded = 0;
+    is_zexe = 0;
+    zexe_sym_cnt = 0;
+    base_addr = 0x00080000;
+    cur_addr  = 0x00080000;
+    app_len = os_fs_read(fname, app_buf, 81920);
+    if (app_len > 0) {
+        file_loaded = 1;
+        if (app_len >= 32 && r32(app_buf) == ZEXE_MAGIC) {
+            is_zexe      = 1;
+            zexe_load_va = r32(app_buf + 8);
+            zexe_text_sz = r32(app_buf + 16);
+            zexe_data_va = r32(app_buf + 20);
+            zexe_data_sz = r32(app_buf + 24);
+            zexe_sym_cnt = r32(app_buf + 28);
+            zexe_sym_ptr = app_buf + 32 + zexe_text_sz + zexe_data_sz;
+            base_addr    = zexe_load_va;
+            cur_addr     = zexe_load_va;
+        }
+    }
+    strcpy(target_lbl, label);
+}
+
 func load_target(t) {
     cur_target = t;
     file_loaded = 0;
+    is_zexe = 0;
+    zexe_sym_cnt = 0;
     if (t == TGT_KERN) {
         base_addr = 0x00000000;
         cur_addr  = 0x00000000;
         strcpy(target_lbl, "KERNEL RAM 0x000000");
     } else if (t == TGT_GAME) {
-        base_addr = 0x00080000;
-        cur_addr  = 0x00080000;
-        app_len = os_fs_read("vanguard.app", app_buf, 81920);
-        if (app_len > 0) { file_loaded = 1; }
-        strcpy(target_lbl, "VANGUARD.APP");
+        load_zexe_file("vanguard.app", "VANGUARD.APP");
     } else {
-        base_addr = 0x00080000;
-        cur_addr  = 0x00080000;
-        strcpy(target_lbl, "ZDB.APP (LIVE SELF)");
+        load_zexe_file("wbounce.app", "WBOUNCE.APP");
     }
 }
 
@@ -107,19 +171,33 @@ func fetch_mem_window() {
     var off = 0;
     var n = 0;
     memset8(mem_buf, 0, MEM_WIN_SZ);
-    if (cur_target == TGT_GAME && file_loaded) {
-        off = cur_addr - base_addr;
-        if (off >= 0 && off < app_len) {
-            n = app_len - off;
-            if (n > MEM_WIN_SZ) { n = MEM_WIN_SZ; }
-            memcpy8(mem_buf, app_buf + off, n);
+    if (cur_target != TGT_KERN && file_loaded) {
+        if (is_zexe != 0) {
+            if (cur_addr >= zexe_load_va && cur_addr < zexe_load_va + zexe_text_sz) {
+                off = cur_addr - zexe_load_va;
+                n = zexe_text_sz - off;
+                if (n > MEM_WIN_SZ) { n = MEM_WIN_SZ; }
+                memcpy8(mem_buf, app_buf + 32 + off, n);
+            } else if (cur_addr >= zexe_data_va && cur_addr < zexe_data_va + zexe_data_sz) {
+                off = cur_addr - zexe_data_va;
+                n = zexe_data_sz - off;
+                if (n > MEM_WIN_SZ) { n = MEM_WIN_SZ; }
+                memcpy8(mem_buf, app_buf + 32 + zexe_text_sz + off, n);
+            }
+        } else {
+            off = cur_addr - base_addr;
+            if (off >= 0 && off < app_len) {
+                n = app_len - off;
+                if (n > MEM_WIN_SZ) { n = MEM_WIN_SZ; }
+                memcpy8(mem_buf, app_buf + off, n);
+            }
         }
     } else {
         os_peek_mem(cur_addr, mem_buf, MEM_WIN_SZ);
     }
 }
 
-func disasm_word(inst, dst) {
+func disasm_word(inst, pc_addr, dst) {
     var op  = (inst >>> 26) & 63;
     var rd  = (inst >>> 22) & 15;
     var rs1 = (inst >>> 18) & 15;
@@ -129,12 +207,25 @@ func disasm_word(inst, dst) {
     var u18 = inst & 0x3FFFF;
     var s22 = (inst << 10) >> 10;
     var fmt = 0;
+    var tgt = 0;
+    var sym = 0;
 
     w8(dst, 0);
     if (inst == 0)     { s_cat(dst, "HALT"); return; }
     else if (op == 0)  { s_cat(dst, "DATA 0x"); s_hex(dst, inst, 8); return; }
     else if (op == 43) { s_cat(dst, "ECALL"); return; }
     else if (op == 44) { s_cat(dst, "ERET"); return; }
+    else if (op == 39) {
+        tgt = pc_addr + (s22 << 2);
+        sym = sym_find_exact(tgt);
+        if (rd == 15) { s_cat(dst, "CALL "); }
+        else if (rd == 0) { s_cat(dst, "JMP  "); }
+        else { s_cat(dst, "JAL  "); s_reg(dst, rd); s_cat(dst, ","); }
+        if (sym != 0) { s_cat(dst, sym); }
+        else          { s_cat(dst, "0x"); s_hex(dst, tgt, 6); }
+        return;
+    }
+    else if (op == 40 && rd == 0 && rs1 == 15 && s14 == 0) { s_cat(dst, "RET"); return; }
     else if (op == 1)  { s_cat(dst, "ADD  "); fmt = 1; }
     else if (op == 2)  { s_cat(dst, "SUB  "); fmt = 1; }
     else if (op == 3)  { s_cat(dst, "MUL  "); fmt = 1; }
@@ -175,7 +266,6 @@ func disasm_word(inst, dst) {
     else if (op == 36) { s_cat(dst, "BGE  "); fmt = 4; }
     else if (op == 37) { s_cat(dst, "BLTU "); fmt = 4; }
     else if (op == 38) { s_cat(dst, "BGEU "); fmt = 4; }
-    else if (op == 39) { s_cat(dst, "JAL  "); fmt = 6; }
     else if (op == 40) { s_cat(dst, "JALR "); fmt = 2; }
     else { s_cat(dst, "DATA 0x"); s_hex(dst, inst, 8); return; }
 
@@ -189,8 +279,6 @@ func disasm_word(inst, dst) {
         s_reg(dst, rd); s_cat(dst, ","); s_reg(dst, rs1); s_cat(dst, ","); s_dec(dst, s14 << 2);
     } else if (fmt == 5) {
         s_reg(dst, rd); s_cat(dst, ",0x"); s_hex(dst, u18, 5);
-    } else if (fmt == 6) {
-        s_reg(dst, rd); s_cat(dst, ","); s_dec(dst, s22 << 2);
     }
 }
 
@@ -198,20 +286,51 @@ func draw_disasm_view() {
     var i = 0;
     var w = 0;
     var y = 0;
+    var a = 0;
+    var sym = 0;
+    var soff = 0;
     byte addr_s[16];
     byte hex_s[12];
+    byte stag[24];
+
     fetch_mem_window();
     gfx_text(6, 36, "ADDR   WORD     INSTRUCTION", COL_GRAY, 1);
+    if (is_zexe != 0) {
+        w8(stag, 0); s_cat(stag, "SYM:"); s_dec(stag, zexe_sym_cnt);
+        gfx_text(252, 36, stag, COL_YELLOW, 1);
+    }
     gfx_hline(4, 45, 312, 0x20345C);
+
     for (i = 0; i < 13; i++) {
         y = 48 + i * 10;
+        a = cur_addr + (i << 2);
         w = r32(mem_buf + (i << 2));
-        w8(addr_s, 0); s_hex(addr_s, cur_addr + (i << 2), 6);
+        w8(addr_s, 0); s_hex(addr_s, a, 6);
         w8(hex_s, 0);  s_hex(hex_s, w, 8);
-        disasm_word(w, line_buf);
-        gfx_text(6,   y, addr_s,   COL_CYAN,  1);
-        gfx_text(60,  y, hex_s,    0x7890B8,  1);
-        gfx_text(132, y, line_buf, COL_WHITE, 1);
+        disasm_word(w, a, line_buf);
+
+        sym = sym_find_exact(a);
+        if (sym != 0) {
+            gfx_fill_rect(4, y - 1, 312, 10, 0x162444);
+            gfx_text(6,   y, addr_s,   COL_YELLOW, 1);
+            gfx_text(60,  y, "<",      COL_GREEN,  1);
+            gfx_text(68,  y, sym,      COL_GREEN,  1);
+            gfx_text(68 + (strlen(sym) << 3), y, ">", COL_GREEN, 1);
+            gfx_text(196, y, line_buf, COL_WHITE,  1);
+        } else {
+            gfx_text(6,   y, addr_s,   COL_CYAN,  1);
+            gfx_text(60,  y, hex_s,    0x7890B8,  1);
+            gfx_text(132, y, line_buf, COL_WHITE, 1);
+        }
+    }
+
+    // Update enclosing function name for bottom status bar
+    w8(cur_sym_lbl, 0);
+    sym = sym_find_enclosing(cur_addr, &soff);
+    if (sym != 0) {
+        s_cat(cur_sym_lbl, sym);
+        s_cat(cur_sym_lbl, "+0x");
+        s_hex(cur_sym_lbl, soff, 3);
     }
 }
 
@@ -275,7 +394,6 @@ func draw_procs_view() {
         return;
     }
 
-    // Header Row 1: Name, Privilege, PTBR, PC
     gfx_text(12, 56, dbg_pcb.name, COL_GREEN, 1);
     if (dbg_pcb.priv == PRIV_USER) {
         gfx_text(86, 56, "USR", COL_YELLOW, 1);
@@ -293,7 +411,6 @@ func draw_procs_view() {
     gfx_num(290, 56, dbg_pcb.ticks, COL_CYAN, 1);
     gfx_hline(10, 67, 300, 0x20345C);
 
-    // 16 CPU Registers in 2 columns x 8 rows!
     for (i = 0; i < 16; i++) {
         rx = 12 + (i >> 3) * 152;
         ry = 72 + (i & 7) * 13;
@@ -309,6 +426,7 @@ func draw_procs_view() {
 func draw_pte_row(y, vpn, tag, col_tag) {
     var pte = os_pt_read(sel_pid, vpn);
     var pa  = pte & 0xFFFFF000;
+    var val_col = COL_GREEN;
     byte buf[44];
     w8(buf, 0);
     s_hex(buf, vpn << 12, 6);
@@ -322,10 +440,10 @@ func draw_pte_row(y, vpn, tag, col_tag) {
         s_hex(buf, pa, 6);
         s_cat(buf, " [");
         if ((pte & PTE_V) != 0) { s_cat(buf, "V"); } else { s_cat(buf, "-"); }
-        if ((pte & PTE_W) != 0) { s_cat(buf, "W"); } else { s_cat(buf, "-"); }
+        if ((pte & PTE_W) != 0) { s_cat(buf, "W"); } else { s_cat(buf, "-"); val_col = COL_CYAN; }
         if ((pte & PTE_U) != 0) { s_cat(buf, "U"); } else { s_cat(buf, "-"); }
         s_cat(buf, "]");
-        gfx_text(118, y, buf, COL_GREEN, 1);
+        gfx_text(118, y, buf, val_col, 1);
     } else {
         gfx_text(118, y, "-> UNMAPPED [FAULT!]", COL_RED, 1);
     }
@@ -333,6 +451,8 @@ func draw_pte_row(y, vpn, tag, col_tag) {
 
 func draw_mmu_view() {
     var active = 0;
+    var data_vpn = 0x82;
+    var v = 0;
     byte hdr[44];
 
     draw_pid_selector();
@@ -350,8 +470,13 @@ func draw_mmu_view() {
         gfx_text(12, 74, "MMU BYPASSED: DIRECT PHYSICAL RAM", COL_WHITE, 1);
         gfx_text(12, 90, "ACCESS: 0x000000 - 0x7FFFFF + MMIO", COL_GREEN, 1);
         gfx_text(12, 110, "TIP: SELECT A USER PID (E.G. P2)", COL_YELLOW, 1);
-        gfx_text(12, 122, "TO INSPECT LIVE 4KB PAGE TABLES!", COL_YELLOW, 1);
+        gfx_text(12, 122, "TO INSPECT W^X 4KB PAGE TABLES!", COL_YELLOW, 1);
         return;
+    }
+
+    // Detect exact RW .data start page dynamically (first page in 0x80..0x9F with PTE_W!)
+    for (v = 0x80; v < 0xA0; v++) {
+        if ((os_pt_read(sel_pid, v) & PTE_W) != 0) { data_vpn = v; break; }
     }
 
     w8(hdr, 0);
@@ -363,22 +488,22 @@ func draw_mmu_view() {
     gfx_text(12, 56, hdr, COL_YELLOW, 1);
     gfx_hline(10, 67, 300, 0x20345C);
 
-    gfx_text(12, 70, "VIRT   REGION   HARDWARE PTE MAPPING", COL_GRAY, 1);
-    draw_pte_row(82,  0x000, "KERN", COL_RED);
-    draw_pte_row(93,  0x080, "CODE", COL_CYAN);
-    draw_pte_row(104, 0x0BF, "CD+ ", COL_CYAN);
-    draw_pte_row(115, 0x1C0, "HEAP", COL_GREEN);
-    draw_pte_row(126, 0x300, "STAK", COL_YELLOW);
-    draw_pte_row(137, 0x33F, "SP+ ", COL_YELLOW);
-    draw_pte_row(148, 0x380, "VRAM", COL_RED);
-    draw_pte_row(159, 0x3F0, "MMIO", COL_RED);
+    gfx_text(12, 70, "VIRT   REGION   HARDWARE PTE (W^X)", COL_GRAY, 1);
+    draw_pte_row(82,  0x000,    "KERN", COL_RED);
+    draw_pte_row(93,  0x080,    "TEXT", COL_CYAN);
+    draw_pte_row(104, data_vpn, "DATA", COL_GREEN);
+    draw_pte_row(115, 0x1C0,    "HEAP", COL_GREEN);
+    draw_pte_row(126, 0x300,    "STAK", COL_YELLOW);
+    draw_pte_row(137, 0x33F,    "SP+ ", COL_YELLOW);
+    draw_pte_row(148, 0x380,    "VRAM", COL_RED);
+    draw_pte_row(159, 0x3F0,    "MMIO", COL_RED);
 }
 
 func main() {
     var ch = 0;
     heap_init();
     app_buf = malloc(81920);
-    load_target(TGT_KERN);
+    load_target(TGT_USER); // Default to WBOUNCE.APP (.zexe) to showcase live symbols!
 
     while (1) {
         ui_poll_mouse();
@@ -388,7 +513,7 @@ func main() {
         if (ch == CH_DOWN) { cur_addr += 16; }
 
         gfx_clear(0x080D1C);
-        if (ui_titlebar("ZDB 3.0 - DISASM, PROCS & MMU", COL_ORANGE)) {
+        if (ui_titlebar("ZDB 3.5 - SYM DISASM, PROCS & MMU", COL_ORANGE)) {
             return 0;
         }
 
@@ -401,10 +526,11 @@ func main() {
         if (ui_button(134, 16, 32, 15, "MMU",    0x341838, COL_MAGENTA)){ cur_view = VIEW_MMU; }
         if (ui_button(170, 16, 36, 15, "KERN",   0x123028, COL_GREEN))  { load_target(TGT_KERN); cur_view = VIEW_DISASM; }
         if (ui_button(208, 16, 36, 15, "GAME",   0x123028, COL_GREEN))  { load_target(TGT_GAME); cur_view = VIEW_DISASM; }
-        if (ui_button(246, 16, 34, 15, "SELF",   0x123028, COL_GREEN))  { load_target(TGT_SELF); cur_view = VIEW_DISASM; }
+        if (ui_button(246, 16, 34, 15, "USER",   0x123028, COL_GREEN))  { load_target(TGT_USER); cur_view = VIEW_DISASM; }
         if (ui_button(282, 16, 16, 15, "^",      0x202A44, COL_WHITE))  { if (cur_addr >= base_addr + 32) { cur_addr -= 32; } }
         if (ui_button(300, 16, 16, 15, "V",      0x202A44, COL_WHITE))  { cur_addr += 32; }
 
+        w8(cur_sym_lbl, 0);
         if (cur_view == VIEW_DISASM)     { draw_disasm_view(); }
         else if (cur_view == VIEW_HEX)   { draw_hex_view(); }
         else if (cur_view == VIEW_PROCS) { draw_procs_view(); }
@@ -413,7 +539,11 @@ func main() {
         gfx_fill_rect(0, 184, SCREEN_W, 16, 0x0A1024);
         gfx_hline(0, 184, SCREEN_W, 0x203868);
         gfx_text(6, 188, target_lbl, COL_YELLOW, 1);
-        gfx_text(206, 188, "ESC:DESKTOP", 0x6880A8, 1);
+        if (r8(cur_sym_lbl) != 0) {
+            gfx_text(132, 188, cur_sym_lbl, COL_GREEN, 1);
+        } else {
+            gfx_text(206, 188, "ESC:DESKTOP", 0x6880A8, 1);
+        }
 
         ui_draw_cursor();
         gfx_present();

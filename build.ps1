@@ -64,9 +64,12 @@ if ((Get-FileHash "$Build\zsc3.bin").Hash -ne (Get-FileHash "$Build\zsc3_chk.bin
 
 & $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\tool_crt0.s" --in "$Build\zsc3_g2.s" --out "$Build\zsc3.tool"
 & $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\tool_crt0.s" --in "$Build\zsasm2.s" --out "$Build\zsasm2.tool"
-Write-Host "  [PASS] zsc3 ($((Get-Item "$Build\zsc3.bin").Length) B fixed-point) + zsasm2 ($((Get-Item "$Build\zsasm2.bin").Length) B bit-exact) + $t3" -ForegroundColor Green
 
-function Compile-ZApp($name, $zfiles, $crt, $outFile) {
+& $VM --headless "$Build\zsc3.bin" --in "$Root\toolchain\linker\zld.z" --out "$Build\zld.s"
+& $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zld.s" --out "$Build\zld.bin"
+Write-Host "  [PASS] zsc3 ($((Get-Item "$Build\zsc3.bin").Length) B fixed-point) + zsasm2 ($((Get-Item "$Build\zsasm2.bin").Length) B bit-exact) + zld ($((Get-Item "$Build\zld.bin").Length) B) + $t3" -ForegroundColor Green
+
+function Compile-ZRom($name, $zfiles, $crt, $outFile) {
     $sFile = "$Build\$name.s"
     $inArgs = @()
     foreach ($f in $zfiles) { $inArgs += "--in"; $inArgs += $f }
@@ -74,60 +77,85 @@ function Compile-ZApp($name, $zfiles, $crt, $outFile) {
     if ($LASTEXITCODE -ne 0) { throw "zsc3 failed on $name" }
     & $VM --headless "$Build\zsasm2.bin" --in $crt --in $sFile --out $outFile
     if ($LASTEXITCODE -ne 0) { throw "zsasm2 failed on $name" }
-    Write-Host "  Built $name -> $((Get-Item $outFile).Length) B"
+    Write-Host "  Built ROM $name -> $((Get-Item $outFile).Length) B"
 }
 
-Write-Host "=== [5/7] Building ZeroOS Kernel & System Tools ===" -ForegroundColor Cyan
-Compile-ZApp "zeroos" @(
+function Compile-ZExe($name, $zfiles, $crt, $outFile) {
+    $sFile = "$Build\$name.s"
+    $inArgs = @()
+    foreach ($f in $zfiles) { $inArgs += "--in"; $inArgs += $f }
+    & $VM --headless "$Build\zsc3.bin" @inArgs --out $sFile
+    if ($LASTEXITCODE -ne 0) { throw "zsc3 failed on $name" }
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    $ldLog = & $VM --headless "$Build\zld.bin" --in $crt --in $sFile --out $outFile 2>&1 | ForEach-Object { "$_" }
+    $rc = $LASTEXITCODE; $ErrorActionPreference = $prevEap
+    if ($rc -ne 0) { throw "zld failed on $name : $ldLog" }
+    Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
+}
+
+Write-Host "=== [5/7] Building ZeroOS 3.5 Microkernel & System Tools ===" -ForegroundColor Cyan
+Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
 
-Compile-ZApp "fs_tool" @(
+Compile-ZRom "fs_tool" @(
     "$Root\sdk\sys.z", "$Root\sdk\fs.z", "$Root\tools\fs_tool.z"
 ) "$Root\sdk\crt\crt0.s" "$Build\fs_tool.rom"
 
-Compile-ZApp "init_sprites" @(
+Compile-ZRom "init_sprites" @(
     "$Root\sdk\sys.z", "$Root\sdk\fs.z", "$Root\tools\init_sprites.z"
 ) "$Root\sdk\crt\crt0.s" "$Build\init_sprites.rom"
 
-Write-Host "=== [6/7] Building Native ZeroOS Applications & Games ===" -ForegroundColor Cyan
-Compile-ZApp "vanguard" @(
+Write-Host "=== [6/7] Building .zexe Applications & Isolated User-Space Window Apps (via zld + DCE) ===" -ForegroundColor Cyan
+Compile-ZExe "vanguard" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\sdk\os_api.z", "$Root\apps\star_vanguard\star_vanguard_os.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\vanguard.app"
 
-Compile-ZApp "spredit" @(
+Compile-ZExe "spredit" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\spredit\spredit.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\spredit.app"
 
-Compile-ZApp "codeedit" @(
+Compile-ZExe "codeedit" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\codeedit\codeedit.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\codeedit.app"
 
-Compile-ZApp "sysmon" @(
+Compile-ZExe "sysmon" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\sysmon\sysmon.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\sysmon.app"
 
-Compile-ZApp "zdb" @(
+Compile-ZExe "zdb" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\zdb\zdb.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zdb.app"
 
-Compile-ZApp "wbounce" @(
+Compile-ZExe "wbounce" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_bounce.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wbounce.app"
 
-Compile-ZApp "wwave" @(
+Compile-ZExe "wwave" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_wave.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wwave.app"
 
-Compile-ZApp "wplasma" @(
+Compile-ZExe "wplasma" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_plasma.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wplasma.app"
 
-Compile-ZApp "wfault" @(
+Compile-ZExe "wpaint" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_paint.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wpaint.app"
+
+Compile-ZExe "wipc" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_ipc.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wipc.app"
+
+Compile-ZExe "wfault" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_fault.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wfault.app"
 
-Compile-ZApp "star_vanguard" @(
+Compile-ZExe "wwxfault" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_wxfault.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wwxfault.app"
+
+Compile-ZRom "star_vanguard" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\apps\star_vanguard\star_vanguard.z"
 ) "$Root\sdk\crt\crt0.s" "$Build\star_vanguard.rom"
 
@@ -159,7 +187,10 @@ Import-ZeroFS "sysmon.app"     "2" "$Build\sysmon.app"
 Import-ZeroFS "wbounce.app"    "2" "$Build\wbounce.app"
 Import-ZeroFS "wwave.app"      "2" "$Build\wwave.app"
 Import-ZeroFS "wplasma.app"    "2" "$Build\wplasma.app"
+Import-ZeroFS "wpaint.app"     "2" "$Build\wpaint.app"
+Import-ZeroFS "wipc.app"       "2" "$Build\wipc.app"
 Import-ZeroFS "wfault.app"     "2" "$Build\wfault.app"
+Import-ZeroFS "wwxfault.app"   "2" "$Build\wwxfault.app"
 Import-ZeroFS "zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "zsasm2.tool"    "1" "$Build\zsasm2.tool"
 Import-ZeroFS "app_crt0.s"     "1" "$Root\sdk\crt\app_crt0.s"

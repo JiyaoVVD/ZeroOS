@@ -1,0 +1,138 @@
+// =============================================================================
+// ZeroOS 3.5 Interactive User-Space IPC Bus Messenger & Monitor (wipc.app)
+// Runs 100% in PRIV_USER with Hardware W^X Read-Only .text protection!
+// Demonstrates cross-process Microkernel IPC (SYS_IPC_SEND / SYS_IPC_RECV) +
+// interactive mouse button & keyboard input (SYS_WIN_POLL)!
+// =============================================================================
+
+const LOG_ROWS = 6;
+
+var  ev_buf[4];
+var  rx_hdr[4];
+byte rx_data[28];
+byte log_lines[144]; // 6 * 24
+var  log_cols[6];
+var  log_n     = 0;
+var  rx_cnt    = 0;
+var  tx_cnt    = 0;
+byte in_buf[20];
+var  in_n      = 0;
+byte fmt_buf[28];
+byte num_buf[12];
+
+func log_push(msg, col) {
+    var i = 0;
+    var dst = 0;
+    var c = 0;
+    if (log_n >= LOG_ROWS) {
+        for (i = 0; i < LOG_ROWS - 1; i++) {
+            memcpy8(log_lines + i * 24, log_lines + (i + 1) * 24, 24);
+            log_cols[i] = log_cols[i + 1];
+        }
+        log_n = LOG_ROWS - 1;
+    }
+    dst = log_lines + log_n * 24;
+    for (i = 0; i < 18; i++) {
+        c = r8(msg + i);
+        if (c == 0) { break; }
+        w8(dst + i, c);
+    }
+    w8(dst + i, 0);
+    log_cols[log_n] = col;
+    log_n++;
+}
+
+func main() {
+    var mx = 0;
+    var my = 0;
+    var flg = 0;
+    var ch = 0;
+    var i = 0;
+    var blink = 0;
+    var spin = 0;
+    var n = 0;
+
+    wg_init();
+    log_push("IPC MAILBOX READY", COL_CYAN);
+    log_push("CLICK PING OR TYPE", COL_GRAY);
+
+    while (1) {
+        blink++;
+
+        // 1. Drain incoming IPC messages from Microkernel mailbox!
+        while (os_ipc_recv(rx_hdr, rx_data) != 0) {
+            rx_cnt++;
+            w8(rx_data + clamp(rx_hdr[2], 0, 14), 0);
+            w8(fmt_buf, 'P');
+            w8(fmt_buf + 1, '0' + (rx_hdr[0] & 7));
+            w8(fmt_buf + 2, ':');
+            strcpy(fmt_buf + 3, rx_data);
+            if (rx_hdr[1] == 1)      { log_push(fmt_buf, COL_CYAN); }
+            else if (rx_hdr[1] == 2) { log_push(fmt_buf, COL_GREEN); }
+            else                     { log_push(fmt_buf, COL_YELLOW); }
+        }
+
+        // 2. Poll window-local mouse & keyboard events!
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        // [PING] button click (x=108..150, y=1..12)
+        if ((flg & 2) != 0 && mx >= 106 && mx < wg_w - 2 && my >= 0 && my < 13) {
+            tx_cnt++;
+            strcpy(fmt_buf, "PING #");
+            int_to_str(tx_cnt, num_buf);
+            strcpy(fmt_buf + 6, num_buf);
+            os_ipc_send(-1, 3, fmt_buf, strlen(fmt_buf));
+            log_push("TX: PING SENT!", COL_MAGENTA);
+        }
+
+        // Keyboard typing -> Enter broadcasts IPC message!
+        if (ch == 13 && in_n > 0) {
+            w8(in_buf + in_n, 0);
+            tx_cnt++;
+            os_ipc_send(-1, 3, in_buf, in_n);
+            strcpy(fmt_buf, "TX:");
+            strcpy(fmt_buf + 3, in_buf);
+            log_push(fmt_buf, COL_MAGENTA);
+            in_n = 0;
+            w8(in_buf, 0);
+        } else if (ch == 8 && in_n > 0) {
+            in_n--;
+            w8(in_buf + in_n, 0);
+        } else if (ch >= 32 && ch <= 126 && in_n < 14) {
+            if (ch >= 'a' && ch <= 'z') { ch -= 32; }
+            w8(in_buf + in_n, ch);
+            in_n++;
+            w8(in_buf + in_n, 0);
+        }
+
+        // 3. Render IPC Messenger Window
+        wg_clear(0x090A1C);
+        wg_fill_rect(0, 0, wg_w, 13, 0x1A1234);
+        wg_hline(0, 13, wg_w, 0x582888);
+        wg_text(3, 3, "RX:", COL_GRAY);
+        wg_num(28, 3, rx_cnt, COL_GREEN);
+        wg_text(54, 3, "TX:", COL_GRAY);
+        wg_num(79, 3, tx_cnt, COL_YELLOW);
+        wg_fill_rect(108, 1, 42, 11, 0x481C68);
+        wg_text(112, 3, "PING", COL_WHITE);
+
+        for (i = 0; i < log_n; i++) {
+            wg_text(4, 17 + i * 10, log_lines + i * 24, log_cols[i]);
+        }
+
+        wg_hline(0, wg_h - 13, wg_w, 0x2C2454);
+        wg_text(3, wg_h - 10, ">", COL_MAGENTA);
+        wg_text(13, wg_h - 10, in_buf, COL_WHITE);
+        if ((flg & 8) != 0 && (blink & 8) == 0) {
+            wg_fill_rect(13 + (in_n << 3), wg_h - 10, 6, 8, COL_MAGENTA);
+        }
+
+        wg_present();
+        for (spin = 0; spin < 1800; spin++) {}
+    }
+    return 0;
+}

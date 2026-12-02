@@ -1,0 +1,165 @@
+// =============================================================================
+// ZeroOS 3.5 Interactive User-Space Paint App + IPC Telemetry Sender
+// Runs 100% in PRIV_USER with Hardware W^X Read-Only .text protection!
+// Receives window-local mouse events via ECALL SYS_WIN_POLL, draws into private
+// MMU-mapped heap canvas, and broadcasts IPC events via ECALL SYS_IPC_SEND!
+// =============================================================================
+
+const ART_BUF = 0x001D0000; // Persistent artwork buffer in private User Heap!
+
+table pal_cols = {
+    0x30F0FF, // 0: Cyan
+    0xFF3848, // 1: Red
+    0x38FF70, // 2: Green
+    0xFFE840, // 3: Yellow
+    0xF048FF, // 4: Magenta
+    0xFFFFFF  // 5: White
+};
+
+var ev_buf[4];
+byte ipc_out[24];
+byte num_tmp[12];
+var cur_ci   = 0;
+var strokes  = 0;
+var prev_x   = -1;
+var prev_y   = -1;
+
+func art_clear() {
+    var x = 0;
+    var y = 0;
+    fast_memset32(ART_BUF, 0x080E1E, wg_w * wg_h);
+    for (y = 16; y < wg_h; y += 16) {
+        for (x = 0; x < wg_w; x += 2) {
+            w32(ART_BUF + ((y * wg_w + x) << 2), 0x121E38);
+        }
+    }
+    for (x = 16; x < wg_w; x += 16) {
+        for (y = 16; y < wg_h; y += 2) {
+            w32(ART_BUF + ((y * wg_w + x) << 2), 0x121E38);
+        }
+    }
+}
+
+func art_dot(cx, cy, col) {
+    var dx = 0;
+    var dy = 0;
+    var px = 0;
+    var py = 0;
+    for (dy = -1; dy <= 1; dy++) {
+        for (dx = -1; dx <= 1; dx++) {
+            px = cx + dx;
+            py = cy + dy;
+            if (px >= 1 && px < wg_w - 1 && py >= 15 && py < wg_h - 1) {
+                w32(ART_BUF + ((py * wg_w + px) << 2), col);
+            }
+        }
+    }
+}
+
+func art_line(x0, y0, x1, y1, col) {
+    var dx = abs(x1 - x0);
+    var dy = abs(y1 - y0);
+    var steps = dx;
+    var i = 0;
+    var px = 0;
+    var py = 0;
+    if (dy > steps) { steps = dy; }
+    if (steps == 0) { art_dot(x0, y0, col); return; }
+    for (i = 0; i <= steps; i++) {
+        px = x0 + ((x1 - x0) * i) / steps;
+        py = y0 + ((y1 - y0) * i) / steps;
+        art_dot(px, py, col);
+    }
+}
+
+func send_paint_ipc(prefix, val) {
+    var n = 0;
+    strcpy(ipc_out, prefix);
+    n = strlen(ipc_out);
+    int_to_str(val, num_tmp);
+    strcpy(ipc_out + n, num_tmp);
+    os_ipc_send(-1, 1, ipc_out, strlen(ipc_out));
+}
+
+func main() {
+    var mx = 0;
+    var my = 0;
+    var flg = 0;
+    var ch = 0;
+    var i = 0;
+    var spin = 0;
+
+    wg_init();
+    art_clear();
+
+    while (1) {
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        // Keyboard shortcuts: 'c' clears, '1'..'6' selects color
+        if (ch == 'c' || ch == 'C') {
+            art_clear();
+            strokes = 0;
+            os_ipc_send(-1, 1, "PAINT: CLEAR!", 13);
+        } else if (ch >= '1' && ch <= '6') {
+            cur_ci = ch - '1';
+            send_paint_ipc("PAINT COL=", cur_ci);
+        }
+
+        // Toolbar clicks (y = 0..13)
+        if ((flg & 2) != 0 && my >= 0 && my < 14) {
+            for (i = 0; i < 6; i++) {
+                if (mx >= 3 + i * 16 && mx < 17 + i * 16) {
+                    cur_ci = i;
+                    send_paint_ipc("PAINT COL=", cur_ci);
+                }
+            }
+            if (mx >= 112 && mx < wg_w - 2) {
+                art_clear();
+                strokes = 0;
+                os_ipc_send(-1, 1, "PAINT: CLEAR!", 13);
+            }
+        }
+
+        // Canvas brush painting (left mouse held in y >= 15)
+        if ((flg & 1) != 0 && mx >= 0 && mx < wg_w && my >= 15 && my < wg_h) {
+            if (prev_x >= 0) { art_line(prev_x, prev_y, mx, my, pal_cols[cur_ci]); }
+            else             { art_dot(mx, my, pal_cols[cur_ci]); }
+            prev_x = mx;
+            prev_y = my;
+            strokes++;
+            if ((strokes & 7) == 1) {
+                send_paint_ipc("STROKE #", strokes);
+            }
+        } else {
+            prev_x = -1;
+            prev_y = -1;
+        }
+
+        // Composite persistent artwork + top toolbar into WIN_CANVAS
+        fast_memcpy32(WIN_CANVAS, ART_BUF, wg_w * wg_h);
+        wg_fill_rect(0, 0, wg_w, 14, 0x101A34);
+        wg_hline(0, 14, wg_w, 0x284880);
+        for (i = 0; i < 6; i++) {
+            wg_fill_rect(4 + i * 16, 2, 12, 10, pal_cols[i]);
+            if (i == cur_ci) {
+                wg_hline(3 + i * 16, 1, 14, COL_WHITE);
+                wg_hline(3 + i * 16, 12, 14, COL_WHITE);
+            }
+        }
+        wg_fill_rect(112, 2, 34, 10, 0x481828);
+        wg_text(116, 3, "CLR", COL_WHITE);
+
+        // Live brush crosshair preview
+        if (mx >= 1 && mx < wg_w - 1 && my >= 15 && my < wg_h - 1) {
+            wg_pixel(mx, my, COL_WHITE);
+        }
+
+        wg_present();
+        for (spin = 0; spin < 1400; spin++) {}
+    }
+    return 0;
+}

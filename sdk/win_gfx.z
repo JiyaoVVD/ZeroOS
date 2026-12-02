@@ -24,6 +24,10 @@ func wg_present() {
     os_win_blit(WIN_CANVAS);
 }
 
+func wg_poll(out_ev_16b) {
+    return os_win_poll(out_ev_16b);
+}
+
 func wg_pixel(x, y, col) {
     if (x < 0 || x >= wg_w || y < 0 || y >= wg_h) { return; }
     w32(WIN_CANVAS + ((y * wg_w + x) << 2), col);

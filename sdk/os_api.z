@@ -19,6 +19,9 @@ const SYS_WIN_BLIT   = 12;
 const SYS_TIME_MS    = 13;
 const SYS_RAND       = 14;
 const SYS_PT_READ    = 15;
+const SYS_WIN_POLL   = 16;
+const SYS_IPC_SEND   = 17;
+const SYS_IPC_RECV   = 18;
 
 const FS_FLAG_FILE   = 1;
 const FS_FLAG_APP    = 2;
@@ -43,6 +46,9 @@ func os_win_blit(user_buf_va)             { return os_syscall(SYS_WIN_BLIT, user
 func os_time_ms()                         { return os_syscall(SYS_TIME_MS, 0, 0, 0, 0); }
 func os_rand()                            { return os_syscall(SYS_RAND, 0, 0, 0, 0); }
 func os_pt_read(pid, vpn)                 { return os_syscall(SYS_PT_READ, pid, vpn, 0, 0); }
+func os_win_poll(out_ev_16b)              { return os_syscall(SYS_WIN_POLL, out_ev_16b, 0, 0, 0); }
+func os_ipc_send(dst_pid, tag, data, len) { return os_syscall(SYS_IPC_SEND, dst_pid, tag, data, len); }
+func os_ipc_recv(out_hdr_12b, out_data)   { return os_syscall(SYS_IPC_RECV, out_hdr_12b, out_data, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }
