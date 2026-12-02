@@ -1,21 +1,16 @@
 // =============================================================================
-// ZeroOS 3.0 Microkernel: Hardware 4KB Paging MMU + Kernel/User Privilege
-// Isolation + Preemptive Multitasking + Multi-Window Compositor
-// Written in ZLang 2.0 (self-hosted by zsc3 + zsasm2).
+// ZeroOS 5.0 Dual-Core SMP Pure User-Space Microkernel (kernel/zeroos.z)
+// Written in ZLang 3.0!
 //
-// Physical Memory Map (8 MB RAM):
-//   0x00000000..0x0007FFFF : ZeroOS 3.0 Kernel (PRIV_KERN direct physical)
-//   0x00080000..0x000BFFFF : Fullscreen legacy app slot
-//   0x000C0000..0x000FFFFF : In-OS Toolchain slot (zsc3.tool / zsasm2.tool)
-//   0x00100000..0x0017FFFF : Compiler RAM-Pipe Buffers A & B
-//   0x00180000..0x0018FFFF : ZeroFS cache & Trap/Context save
-//   0x00190000..0x00193FFF : 4 x 4KB Hardware Page Tables (PT[0..3])
-//   0x00240000..0x002BFFFF : 4 x 128KB Double-Buffered Window Framebuffers
-//   0x002C0000..0x002FE7FF : Desktop 320x200x32bpp Backbuffer
-//   0x00300000..0x0033FFFF : Kernel thread stacks & Fullscreen app stack
-//   0x00380000..0x003BE7FF : VRAM
-//   0x003F0000..0x003FFFFF : MMIO (Kernel-only under MMU!)
-//   0x00400000..0x007FFFFF : 4 x 1MB Isolated User Process Physical Arenas!
+// Architecture:
+//   - Core 0 (BSP): PID 0 Desktop & Multi-Window Compositor + Fullscreen Launcher
+//   - Core 1 (AP) : Preemptive Round-Robin User-Space Worker Core (PID 1..4)
+//   - Hardware Synchronization: Atomic Test-And-Set Spinlock (MMIO_LOCK0)
+//   - 100% Pure User-Space Desktop Windows: EVERY window (PROCMON, SHELL, PAINT,
+//     IPC, BOUNCE, WAVE, PLASMA, FAULT, W^X) runs in PRIV_USER with 4KB W^X
+//     Page Tables (Read-Only .text PTE_W=0, isolated 1MB Physical Arenas)!
+//   - In-OS Self-Hosted .zexe Pipeline: /sys/zsc3.tool -> /sys/zld.tool (DCE+W^X)
+//   - ZeroFS 2.0 Hierarchical Inode Filesystem (/bin, /sys, /src, /assets, /home)
 // =============================================================================
 
 const USER_LOAD_ADDR  = 0x00080000;
@@ -33,17 +28,14 @@ const ARENA_STRIDE    = 0x00100000; // 1 MB Physical Arena per User Process
 
 const WIN_FB_BASE     = 0x00240000;
 const WIN_FB_STRIDE   = 0x00020000; // 128 KB per window (64KB front + 64KB back)
-const PROC_STK_BASE   = 0x00300000;
-const PROC_STK_STRIDE = 0x00008000; // 32 KB stack per kernel thread
 
-const MAX_PROCS       = 5; // PID 0 = Desktop/Compositor, PID 1..4 = Windowed Processes
+const MAX_PROCS       = 5; // PID 0 = Desktop (Core 0), PID 1..4 = User Apps (Core 1)
 const MAX_WINS        = 4;
 const WIN_BAR_H       = 11;
-const IRQ_SLICE_CYC   = 25000;
 
-const TASK_TERM       = 1;
-const TASK_PROCMON    = 2;
 const TASK_USER_APP   = 5;
+const ZEXE_MAGIC      = 0x4558455A; // "ZEXE"
+const IPC_SLOTS       = 8;
 
 // Syscall IDs (must match sdk/os_api.z)
 const SYS_EXIT        = 0;
@@ -65,23 +57,31 @@ const SYS_PT_READ     = 15;
 const SYS_WIN_POLL    = 16;
 const SYS_IPC_SEND    = 17;
 const SYS_IPC_RECV    = 18;
+const SYS_SYS_STATS   = 19;
+const SYS_SPAWN       = 20;
+const SYS_KILL        = 21;
+const SYS_FS_CMD      = 22;
 
-const ZEXE_MAGIC      = 0x4558455A; // "ZEXE"
-const IPC_SLOTS       = 8;          // 8 queued IPC messages per PID
+const FSCMD_PWD       = 1;
+const FSCMD_CD        = 2;
+const FSCMD_MKDIR     = 3;
+const FSCMD_RMDIR     = 4;
+const FSCMD_DIR_AT    = 5;
+const FSCMD_STAT      = 6;
+const FSCMD_CP        = 7;
 
-// --- Kernel Data Structures (ZLang 2.0 structs!) ---
-// MUST match kernel/boot.s offsets: regs[0..15]=0..63, pc=64, ptbr=68, priv=72!
+// --- Kernel Data Structures (MUST match kernel/boot.s & ZDB: 116 bytes!) ---
 struct PCB {
     regs[16];
     pc;
-    ptbr;           // +68: 4KB Hardware Page Table physical addr (0 = Kernel direct)
+    ptbr;           // +68: 4KB Hardware Page Table physical addr (0 = Kernel)
     priv;           // +72: 0=PRIV_KERN, 1=PRIV_USER
     pid;            // +76
     state;          // +80: 0=FREE, 1=RUNNABLE
-    ticks;          // +84: Total hardware Timer IRQ ticks received
-    win_slot;       // +88: -1 for desktop, 0..3 for windowed processes
-    task_kind;      // +92: 0=desktop, 1=term, 2=procmon, 5=external user app
-    arena_phys;     // +96: Physical 1MB arena base for PRIV_USER (0 for Kernel)
+    ticks;          // +84: Timer IRQ ticks (Core 1) or frames (Core 0)
+    win_slot;       // +88: -1 for desktop, 0..3 for user windows
+    task_kind;      // +92: 0=desktop (Core 0), 5=user app (Core 1)
+    arena_phys;     // +96: Physical 1MB arena base
     byte name[16];  // +100..115
 };
 
@@ -91,8 +91,8 @@ struct Win {
     y;
     w;
     h;
-    fb;         // Front buffer (read by Compositor PID 0)
-    back_fb;    // Back buffer  (written by owning PID or SYS_WIN_BLIT, flipped via w_swap)
+    fb;
+    back_fb;
     pid;
     accent;
     z;
@@ -108,75 +108,69 @@ struct IpcMsg {
 
 struct PCB procs[MAX_PROCS];
 struct Win wins[MAX_WINS];
-struct IpcMsg ipc_q[40]; // MAX_PROCS(5) * IPC_SLOTS(8)
+struct IpcMsg ipc_q[40];
+
+var cur_pid_c1      = 0;
+var total_irqs      = 0;
+var total_faults    = 0;
+var total_ipcs      = 0;
+var top_z           = 1;
+var focused_win     = -1;
+var drag_win        = -1;
+var drag_ox         = 0;
+var drag_oy         = 0;
+var toast_timer     = 0;
+var toast_is_err    = 0;
 
 var ipc_head[5];
 var ipc_tail[5];
-var total_ipcs      = 0;
 
 // Per-window interactive mouse & keyboard routing for PRIV_USER apps
 var  win_ev_mx[4];
 var  win_ev_my[4];
 var  win_ev_btn[4];
 var  win_ev_click[4];
-byte win_kbuf[128]; // 4 slots * 32-byte FIFO
+byte win_kbuf[256]; // 4 slots * 64-byte FIFO
 var  win_khead[4];
 var  win_ktail[4];
-byte ipc_tmp[28];
-byte fs_ent_tmp[64];
-byte fs_cat_tmp[256];
-var  ipc_hdr_tmp[4];
-var  win_ev_tmp[4];
-
-var cur_pid         = 0;
-var total_irqs      = 0;
-var total_faults    = 0;
-var last_fault_pid  = -1;
-var last_fault_addr = 0;
-var top_z           = 1;
-var focused_win     = -1;
-var drag_win        = -1;
-var drag_ox         = 0;
-var drag_oy         = 0;
-var os_tick         = 0;
-var toast_timer     = 0;
-var toast_is_err    = 0;
 
 byte toast_msg[48];
 byte pending_exec[40];
 byte pending_fs_app[40];
 byte tmp_app_name[40];
-byte u_fname[40];
+byte u_arg1[64];
+byte u_arg2[64];
 byte u_num_tmp[16];
 byte flt_hex[8];
-
-// Focused window keyboard ring buffer (written by PID 0, read by terminal task)
-byte term_kbuf[64];
-var  term_khead = 0;
-var  term_ktail = 0;
-
-// Windowed Terminal state (7 rows x 23 cols)
-const WTERM_ROWS = 7;
-const WTERM_COLS = 23;
-byte wterm_lines[240];
-var  wterm_cols[10];
-var  wterm_n     = 0;
-byte wterm_in[48];
-var  wterm_in_n  = 0;
-byte wterm_arg1[40];
-byte wterm_arg2[40];
-byte wterm_num[16];
-
-// ProcMon sparkline history & Z-sort scratch
-var pm_hist[32];
-var pm_last_irqs = 0;
-var win_order[4];
+byte ipc_tmp[28];
+byte fs_ent_tmp[64];
+var  ipc_hdr_tmp[4];
+var  win_ev_tmp[4];
+var  sys_stats_tmp[6];
+var  win_order[4];
 byte tab_lbl[6];
-byte pm_name[8];
 
-// --- Critical Section IRQ Helpers ---
-func irq_off() { w32(MMIO_IRQ_EN, 0); }
-func irq_on()  { w32(MMIO_IRQ_EN, 1); }
+// =============================================================================
+// Hardware Atomic Spinlock & SMP Core 1 Lifecycle Helpers
+// =============================================================================
+func spin_lock() {
+    while (r32(MMIO_LOCK0) == 0) {}
+}
+
+func spin_unlock() {
+    w32(MMIO_LOCK0, 0);
+}
+
+func smp_pause_cpu1() {
+    // Acquire spinlock FIRST so Core 1 is guaranteed NOT mid-critical-section!
+    spin_lock();
+    w32(MMIO_CPU1_START, 0);
+    spin_unlock();
+}
+
+func smp_resume_cpu1() {
+    w32(MMIO_CPU1_START, 2);
+}
 
 func set_toast(s) {
     strcpy(toast_msg, s);
@@ -196,7 +190,7 @@ func fmt_hex6(val, dst) {
     for (i = 0; i < 6; i++) {
         d = (val >>> ((5 - i) << 2)) & 15;
         if (d < 10) { w8(dst + i, '0' + d); }
-        else { w8(dst + i, 'A' + d - 10); }
+        else        { w8(dst + i, 'A' + d - 10); }
     }
     w8(dst + 6, 0);
 }
@@ -213,14 +207,15 @@ func str_append(dst, src, max_len) {
     w8(dst + n + i, 0);
 }
 
-// Hardware MMU Page Table Builder (with Hardware W^X: .text Read-Only PTE_W=0!)
+// =============================================================================
+// Hardware MMU W^X Page Table Builder & Safe Cross-Privilege User Memory Copy
+// =============================================================================
 func mmu_build_user_pt_wx(pt_phys, arena_phys, ro_text_pages) {
     var p = 0;
-    var flg_rw = PTE_V | PTE_W | PTE_U; // 7 (Read + Write + User)
-    var flg_ro = PTE_V | PTE_U;         // 5 (Read-Only + User: W^X Code!)
+    var flg_rw = PTE_V | PTE_W | PTE_U; // 7 (RW User)
+    var flg_ro = PTE_V | PTE_U;         // 5 (RO User: W^X Code!)
     fast_memset32(pt_phys, 0, 1024);    // Unmap Kernel + VRAM + MMIO!
 
-    // 1. Code (.text RO) + Data (.data RW): VA 0x00080000..0x000BFFFF (64 pages = 256 KB)
     for (p = 0; p < 64; p++) {
         if (p < ro_text_pages) {
             w32(pt_phys + ((0x80 + p) << 2), (arena_phys + (p << 12)) | flg_ro);
@@ -228,17 +223,14 @@ func mmu_build_user_pt_wx(pt_phys, arena_phys, ro_text_pages) {
             w32(pt_phys + ((0x80 + p) << 2), (arena_phys + (p << 12)) | flg_rw);
         }
     }
-    // 2. Private User Heap/Canvas: VA 0x001C0000..0x0023FFFF (128 pages = 512 KB)
     for (p = 0; p < 128; p++) {
         w32(pt_phys + ((0x1C0 + p) << 2), (arena_phys + 0x40000 + (p << 12)) | flg_rw);
     }
-    // 3. Private User Stack: VA 0x00300000..0x0033FFFF (64 pages = 256 KB)
     for (p = 0; p < 64; p++) {
         w32(pt_phys + ((0x300 + p) << 2), (arena_phys + 0xC0000 + (p << 12)) | flg_rw);
     }
 }
 
-// Loads a .zexe (separating RO .text & RW .data) or legacy flat .app into dst_phys.
 func load_zexe_or_raw(filename, dst_phys, out_ro_pages) {
     var sz = fs_read(filename, PIPE_A_ADDR, USER_MAX_SZ);
     var text_sz = 0;
@@ -267,28 +259,6 @@ func load_zexe_or_raw(filename, dst_phys, out_ro_pages) {
     return sz;
 }
 
-// Enqueue one IPC message into dst_pid's mailbox (safe with IRQs OFF)
-func ipc_push_noirq(src, dst, tag, src_pa, len) {
-    var tail = 0;
-    var nxt = 0;
-    var qidx = 0;
-    if (dst <= 0 || dst >= MAX_PROCS || procs[dst].state == 0) { return -1; }
-    if (len < 0) { len = 0; }
-    if (len > 24) { len = 24; }
-    tail = ipc_tail[dst];
-    nxt  = (tail + 1) & 7;
-    if (nxt == ipc_head[dst]) { return -1; } // Mailbox full
-    qidx = dst * IPC_SLOTS + tail;
-    ipc_q[qidx].src_pid = src;
-    ipc_q[qidx].tag     = tag;
-    ipc_q[qidx].len     = len;
-    memset8(ipc_q[qidx].data, 0, 24);
-    if (len > 0) { memcpy8(ipc_q[qidx].data, src_pa, len); }
-    ipc_tail[dst] = nxt;
-    total_ipcs++;
-    return 0;
-}
-
 func mmu_xlat_cur(va) {
     w32(MMIO_XLAT_VA, va);
     return r32(MMIO_XLAT_VA);
@@ -310,7 +280,6 @@ func copy_from_user(dst_pa, src_va, len) {
         }
         return len;
     }
-
     while (done < len) {
         va = src_va + done;
         pa = mmu_xlat_cur(va);
@@ -344,7 +313,6 @@ func copy_to_user(dst_va, src_pa, len) {
         }
         return len;
     }
-
     while (done < len) {
         va = dst_va + done;
         pa = mmu_xlat_cur(va);
@@ -366,6 +334,7 @@ func copy_str_from_user(dst_pa, src_va, max_len) {
     var i = 0;
     var pa = 0;
     var c = 0;
+    if (src_va == 0) { w8(dst_pa, 0); return 0; }
     if (r32(MMIO_PREV_PRIV) == PRIV_KERN) {
         while (i < max_len - 1) {
             c = r8(src_va + i);
@@ -389,62 +358,71 @@ func copy_str_from_user(dst_pa, src_va, max_len) {
 }
 
 // =============================================================================
-// Hardware Preemptive Round-Robin Scheduler, Fault Isolation & User Exit
+// Core 1 Preemptive Round-Robin User Scheduler, Fault Isolation & IPC
 // =============================================================================
-func kernel_schedule() {
+func pick_next_c1_locked() {
     var i = 0;
     var nxt = 0;
-    total_irqs++;
-    if (procs[cur_pid].state == 1) {
-        procs[cur_pid].ticks++;
-    }
-
-    for (i = 1; i <= MAX_PROCS; i++) {
-        nxt = (cur_pid + i) % MAX_PROCS;
+    var base = cur_pid_c1;
+    if (base < 1 || base >= MAX_PROCS) { base = 1; }
+    for (i = 1; i <= MAX_PROCS - 1; i++) {
+        nxt = ((base - 1 + i) % (MAX_PROCS - 1)) + 1;
         if (procs[nxt].state == 1) {
-            cur_pid = nxt;
-            w32(12, &procs[cur_pid]);
+            cur_pid_c1 = nxt;
+            w32(12, &procs[nxt]);
             return;
         }
     }
-    cur_pid = 0;
-    w32(12, &procs[0]);
+    cur_pid_c1 = 0;
+    w32(12, 0);
 }
 
-func kill_pid_noirq(pid) {
+func kernel_schedule_c1() {
+    spin_lock();
+    total_irqs++;
+    if (cur_pid_c1 >= 1 && cur_pid_c1 < MAX_PROCS && procs[cur_pid_c1].state == 1) {
+        procs[cur_pid_c1].ticks++;
+    }
+    pick_next_c1_locked();
+    spin_unlock();
+}
+
+func kill_pid_locked(pid) {
     var slot = 0;
     if (pid <= 0 || pid >= MAX_PROCS) { return -1; }
     if (procs[pid].state == 0) { return -1; }
     slot = procs[pid].win_slot;
-    procs[pid].state = 0;
-    procs[pid].ptbr = 0;
-    procs[pid].priv = PRIV_KERN;
+    procs[pid].state      = 0;
+    procs[pid].ptbr       = 0;
+    procs[pid].priv       = PRIV_KERN;
     procs[pid].arena_phys = 0;
     if (slot >= 0 && slot < MAX_WINS) {
         wins[slot].active = 0;
         if (focused_win == slot) { focused_win = -1; }
-        if (drag_win == slot) { drag_win = -1; }
+        if (drag_win == slot)    { drag_win = -1; }
+    }
+    if (cur_pid_c1 == pid) {
+        cur_pid_c1 = 0;
+        w32(12, 0);
     }
     return 0;
 }
 
 func kill_pid(pid) {
     var rc = 0;
-    irq_off();
-    rc = kill_pid_noirq(pid);
-    irq_on();
+    spin_lock();
+    rc = kill_pid_locked(pid);
+    spin_unlock();
     return rc;
 }
 
-// Called from _fault_handler (IRQs OFF) when a User Process triggers a hardware
-// Page Fault or Privilege Violation! Kills ONLY the offending PID!
 func kernel_on_fault(fault_addr, cause, epc) {
-    var bad_pid = cur_pid;
+    var bad_pid = 0;
     byte msg[48];
 
+    spin_lock();
+    bad_pid = cur_pid_c1;
     total_faults++;
-    last_fault_pid = bad_pid;
-    last_fault_addr = fault_addr;
 
     strcpy(msg, "FAULT PID ");
     int_to_str(bad_pid, u_num_tmp);
@@ -455,108 +433,48 @@ func kernel_on_fault(fault_addr, cause, epc) {
     str_append(msg, " KILLED!", 48);
     set_err_toast(msg);
 
-    dbg_puts("[ZeroOS 3.0] MMU ISOLATION: ");
+    dbg_puts("[ZeroOS 5.0 SMP] MMU ISOLATION: ");
     dbg_puts(msg);
     dbg_puts(" (EPC=0x");
     fmt_hex6(epc, flt_hex);
     dbg_puts(flt_hex);
     dbg_puts(")\n");
 
-    kill_pid_noirq(bad_pid);
-    kernel_schedule();
+    kill_pid_locked(bad_pid);
+    pick_next_c1_locked();
+    spin_unlock();
 }
 
-// Called from _handle_sys_exit (IRQs OFF) when a User Process exits cleanly.
 func kernel_user_exit(code) {
-    kill_pid_noirq(cur_pid);
-    kernel_schedule();
+    spin_lock();
+    kill_pid_locked(cur_pid_c1);
+    pick_next_c1_locked();
+    spin_unlock();
+}
+
+func ipc_push_locked(src, dst, tag, src_pa, len) {
+    var tail = 0;
+    var nxt = 0;
+    var qidx = 0;
+    if (dst <= 0 || dst >= MAX_PROCS || procs[dst].state == 0) { return -1; }
+    if (len < 0) { len = 0; }
+    if (len > 24) { len = 24; }
+    tail = ipc_tail[dst];
+    nxt  = (tail + 1) & 7;
+    if (nxt == ipc_head[dst]) { return -1; }
+    qidx = dst * IPC_SLOTS + tail;
+    ipc_q[qidx].src_pid = src;
+    ipc_q[qidx].tag     = tag;
+    ipc_q[qidx].len     = len;
+    memset8(ipc_q[qidx].data, 0, 24);
+    if (len > 0) { memcpy8(ipc_q[qidx].data, src_pa, len); }
+    ipc_tail[dst] = nxt;
+    total_ipcs++;
+    return 0;
 }
 
 // =============================================================================
-// Lock-Free Double-Buffered Per-Window Graphics
-// =============================================================================
-func w_clear(struct Win* win, col) {
-    fast_memset32(win->back_fb, col, win->w * win->h);
-}
-
-func w_swap_noirq(struct Win* win) {
-    var tmp = win->fb;
-    win->fb = win->back_fb;
-    win->back_fb = tmp;
-}
-
-func w_swap(struct Win* win) {
-    irq_off();
-    w_swap_noirq(win);
-    irq_on();
-}
-
-func w_pixel(struct Win* win, x, y, col) {
-    if (x < 0 || x >= win->w || y < 0 || y >= win->h) { return; }
-    w32(win->back_fb + ((y * win->w + x) << 2), col);
-}
-
-func w_hline(struct Win* win, x, y, rw, col) {
-    var x0 = x;
-    var x1 = x + rw;
-    if (y < 0 || y >= win->h || rw <= 0) { return; }
-    if (x0 < 0) { x0 = 0; }
-    if (x1 > win->w) { x1 = win->w; }
-    if (x1 <= x0) { return; }
-    fast_memset32(win->back_fb + ((y * win->w + x0) << 2), col, x1 - x0);
-}
-
-func w_fill_rect(struct Win* win, x, y, rw, rh, col) {
-    var r = 0;
-    for (r = 0; r < rh; r++) {
-        w_hline(win, x, y + r, rw, col);
-    }
-}
-
-func w_char(struct Win* win, x, y, ch, col) {
-    var row = 0;
-    var bit = 0;
-    var bits = 0;
-    var base = 0;
-    if (ch >= 'a' && ch <= 'z') { ch -= 32; }
-    else if (ch >= 123 && ch <= 126) { ch = ch - 123 + 96; }
-    if (ch < 32 || ch > 99) { return; }
-    base = (ch - 32) << 3;
-    for (row = 0; row < 8; row++) {
-        bits = font8x8[base + row];
-        if (bits == 0) { continue; }
-        for (bit = 0; bit < 8; bit++) {
-            if ((bits & (128 >> bit)) != 0) {
-                w_pixel(win, x + bit, y + row, col);
-            }
-        }
-    }
-}
-
-func w_text(struct Win* win, x, y, s, col) {
-    var i = 0;
-    var c = r8(s);
-    while (c != 0) {
-        w_char(win, x + (i << 3), y, c, col);
-        i++;
-        c = r8(s + i);
-    }
-}
-
-func w_num(struct Win* win, x, y, val, col) {
-    byte nb[16];
-    int_to_str(val, nb);
-    w_text(win, x, y, nb, col);
-}
-
-func w_hex6(struct Win* win, x, y, val, col) {
-    byte hb[8];
-    fmt_hex6(val, hb);
-    w_text(win, x, y, hb, col);
-}
-
-// =============================================================================
-// Kernel Thread Spawner & Isolated User-Space MMU Process Spawner!
+// User-Space W^X MMU Process Spawner (All windows run in PRIV_USER on Core 1!)
 // =============================================================================
 func find_free_pid_and_slot(out_pid, out_slot) {
     var i = 0;
@@ -598,70 +516,7 @@ func adjust_overlap_xy(px, py, w, h) {
     w32(py, y);
 }
 
-func init_window_slot(slot, pid, x, y, w, h, accent, title) {
-    wins[slot].active  = 1;
-    wins[slot].x       = x;
-    wins[slot].y       = y;
-    wins[slot].w       = w;
-    wins[slot].h       = h;
-    wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
-    wins[slot].back_fb = WIN_FB_BASE + slot * WIN_FB_STRIDE + 0x10000;
-    wins[slot].pid     = pid;
-    wins[slot].accent  = accent;
-    top_z++;
-    wins[slot].z       = top_z;
-    strcpy(wins[slot].title, title);
-    focused_win = slot;
-    win_ev_mx[slot] = -1;
-    win_ev_my[slot] = -1;
-    win_ev_btn[slot] = 0;
-    win_ev_click[slot] = 0;
-    win_khead[slot] = 0;
-    win_ktail[slot] = 0;
-    ipc_head[pid] = 0;
-    ipc_tail[pid] = 0;
-    fast_memset32(wins[slot].fb, 0x0A1020, w * h);
-    fast_memset32(wins[slot].back_fb, 0x0A1020, w * h);
-}
-
-func spawn_win_task(kind, x, y, w, h, accent, title, pname) {
-    var pid = -1;
-    var slot = -1;
-    var sp_top = 0;
-    var wx = x;
-    var wy = y;
-
-    irq_off();
-    if (!find_free_pid_and_slot(&pid, &slot)) {
-        irq_on();
-        set_toast("MAX 4 CONCURRENT WINDOWS!");
-        return -1;
-    }
-    adjust_overlap_xy(&wx, &wy, w, h);
-    init_window_slot(slot, pid, wx, wy, w, h, accent, title);
-
-    memset8(&procs[pid], 0, sizeof(PCB));
-    sp_top = PROC_STK_BASE + pid * PROC_STK_STRIDE - 16;
-    procs[pid].regs[14]  = sp_top;
-    procs[pid].regs[13]  = sp_top;
-    procs[pid].pc        = get_task_entry(kind);
-    procs[pid].ptbr      = 0;
-    procs[pid].priv      = PRIV_KERN;
-    procs[pid].pid       = pid;
-    procs[pid].state     = 1;
-    procs[pid].ticks     = 0;
-    procs[pid].win_slot  = slot;
-    procs[pid].task_kind = kind;
-    procs[pid].arena_phys= 0;
-    strcpy(procs[pid].name, pname);
-    irq_on();
-    return pid;
-}
-
-// Loads an external .app binary from ZeroFS into its own 1MB Physical Arena
-// (0x00400000..0x007FFFFF), builds its 4KB Hardware Page Table mapping VA
-// 0x00080000 -> Arena, and schedules it in Hardware User Mode (PRIV_USER)!
-func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
+func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
     var pid = -1;
     var slot = -1;
     var arena = 0;
@@ -671,9 +526,7 @@ func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
     var wx = x;
     var wy = y;
 
-    irq_off();
     if (!find_free_pid_and_slot(&pid, &slot)) {
-        irq_on();
         set_toast("MAX 4 CONCURRENT WINDOWS!");
         return -1;
     }
@@ -681,26 +534,46 @@ func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
     arena = ARENA_BASE + slot * ARENA_STRIDE;
     pt    = PT_BASE + slot * PT_STRIDE;
 
-    // Load .zexe (or legacy raw .app) into isolated 1MB physical arena!
     sz = load_zexe_or_raw(filename, arena, &ro_pages);
     if (sz <= 0) {
-        irq_on();
         set_err_toast("USER APP NOT FOUND ON ZEROFS!");
         return -1;
     }
 
-    // Build 4KB hardware page table with W^X Read-Only .text protection!
     mmu_build_user_pt_wx(pt, arena, ro_pages);
     adjust_overlap_xy(&wx, &wy, w, h);
-    init_window_slot(slot, pid, wx, wy, w, h, accent, title);
+
+    wins[slot].active  = 1;
+    wins[slot].x       = wx;
+    wins[slot].y       = wy;
+    wins[slot].w       = w;
+    wins[slot].h       = h;
+    wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
+    wins[slot].back_fb = WIN_FB_BASE + slot * WIN_FB_STRIDE + 0x10000;
+    wins[slot].pid     = pid;
+    wins[slot].accent  = accent;
+    top_z++;
+    wins[slot].z       = top_z;
+    strcpy(wins[slot].title, title);
+    focused_win        = slot;
+    win_ev_mx[slot]    = -1;
+    win_ev_my[slot]    = -1;
+    win_ev_btn[slot]   = 0;
+    win_ev_click[slot] = 0;
+    win_khead[slot]    = 0;
+    win_ktail[slot]    = 0;
+    ipc_head[pid]      = 0;
+    ipc_tail[pid]      = 0;
+    fast_memset32(wins[slot].fb, 0x0A1020, w * h);
+    fast_memset32(wins[slot].back_fb, 0x0A1020, w * h);
 
     memset8(&procs[pid], 0, sizeof(PCB));
-    procs[pid].regs[14]   = 0x0033FFF0;       // Virtual User SP!
-    procs[pid].regs[13]   = 0x0033FFF0;       // Virtual User FP!
-    procs[pid].regs[15]   = 0;                // LR=0 -> app_crt0 invokes SYS_EXIT on return
-    procs[pid].pc         = USER_LOAD_ADDR;   // Virtual Entry 0x00080000!
-    procs[pid].ptbr       = pt;               // 4KB Page Table Physical Address
-    procs[pid].priv       = PRIV_USER;        // Hardware User Privilege Mode!
+    procs[pid].regs[14]   = 0x0033FFF0;
+    procs[pid].regs[13]   = 0x0033FFF0;
+    procs[pid].regs[15]   = 0;
+    procs[pid].pc         = USER_LOAD_ADDR;
+    procs[pid].ptbr       = pt;
+    procs[pid].priv       = PRIV_USER;
     procs[pid].pid        = pid;
     procs[pid].state      = 1;
     procs[pid].ticks      = 0;
@@ -708,12 +581,54 @@ func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
     procs[pid].task_kind  = TASK_USER_APP;
     procs[pid].arena_phys = arena;
     strcpy(procs[pid].name, pname);
-    irq_on();
     return pid;
 }
 
+func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
+    var rc = 0;
+    spin_lock();
+    rc = spawn_user_app_locked(filename, x, y, w, h, accent, title, pname);
+    spin_unlock();
+    return rc;
+}
+
+func spawn_by_alias_locked(arg, custom_title) {
+    if (str_eq(arg, "bounce") || str_eq(arg, "wbounce")) {
+        return spawn_user_app_locked("/bin/wbounce.app", 176, 22, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
+    }
+    if (str_eq(arg, "wave") || str_eq(arg, "wwave")) {
+        return spawn_user_app_locked("/bin/wwave.app", 140, 72, 132, 84, COL_MAGENTA, "WAVE [USR]", "wwave");
+    }
+    if (str_eq(arg, "plasma") || str_eq(arg, "wplasma")) {
+        return spawn_user_app_locked("/bin/wplasma.app", 110, 42, 128, 84, COL_CYAN, "PLASMA [USR]", "wplasma");
+    }
+    if (str_eq(arg, "paint") || str_eq(arg, "wpaint")) {
+        return spawn_user_app_locked("/bin/wpaint.app", 64, 24, 152, 100, COL_CYAN, "PAINT [USR]", "wpaint");
+    }
+    if (str_eq(arg, "ipc") || str_eq(arg, "wipc")) {
+        return spawn_user_app_locked("/bin/wipc.app", 156, 72, 154, 96, COL_MAGENTA, "IPC BUS [USR]", "wipc");
+    }
+    if (str_eq(arg, "fault") || str_eq(arg, "wfault")) {
+        return spawn_user_app_locked("/bin/wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
+    }
+    if (str_eq(arg, "wx") || str_eq(arg, "wwxfault")) {
+        return spawn_user_app_locked("/bin/wwxfault.app", 96, 48, 160, 68, COL_RED, "W^X TEST [USR]", "wwxfault");
+    }
+    if (str_eq(arg, "procmon") || str_eq(arg, "wprocmon")) {
+        return spawn_user_app_locked("/bin/wprocmon.app", 52, 20, 166, 98, COL_YELLOW, "PROCMON [USR]", "wprocmon");
+    }
+    if (str_eq(arg, "shell") || str_eq(arg, "wshell")) {
+        return spawn_user_app_locked("/bin/wshell.app", 52, 82, 192, 84, COL_GREEN, "SHELL [USR]", "wshell");
+    }
+    if (r8(custom_title) != 0) {
+        return spawn_user_app_locked(arg, 132, 48, 132, 84, COL_CYAN, custom_title, custom_title);
+    }
+    return spawn_user_app_locked(arg, 132, 48, 132, 84, COL_CYAN, arg, arg);
+}
+
 // =============================================================================
-// In-OS Self-Hosted Build Pipeline (uses zsc3.tool + zsasm2.tool on ZeroFS!)
+// In-OS Self-Hosted .zexe Build Pipeline (/sys/zsc3.tool -> /sys/zld.tool!)
+// Produces real W^X .zexe executables with Call-Graph DCE & Symbol Tables!
 // =============================================================================
 func kernel_build_z(src_name, out_app) {
     var sdk_len = 0;
@@ -723,18 +638,18 @@ func kernel_build_z(src_name, out_app) {
     var bin_len = 0;
     var rc = 0;
 
-    sdk_len = fs_read("sdk.z", PIPE_A_ADDR, PIPE_CAP - 4096);
+    sdk_len = fs_read("/sys/sdk.z", PIPE_A_ADDR, PIPE_CAP - 4096);
     if (sdk_len < 0) { sdk_len = 0; }
     w8(PIPE_A_ADDR + sdk_len, 10); sdk_len++;
     src_len = fs_read(src_name, PIPE_A_ADDR + sdk_len, PIPE_CAP - sdk_len - 16);
     if (src_len < 0) { return -1; }
     w8(PIPE_A_ADDR + sdk_len + src_len, 10); src_len++;
 
-    crt_len = fs_read("app_crt0.s", PIPE_B_ADDR, 16384);
+    crt_len = fs_read("/sys/app_crt0.s", PIPE_B_ADDR, 16384);
     if (crt_len < 0) { return -3; }
     w8(PIPE_B_ADDR + crt_len, 10); crt_len++;
 
-    if (fs_read("zsc3.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -2; }
+    if (fs_read("/sys/zsc3.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -2; }
     w32(MMIO_PIPE_IN_ADDR, PIPE_A_ADDR);
     w32(MMIO_PIPE_IN_LEN, sdk_len + src_len);
     w32(MMIO_PIPE_IN_POS, 0);
@@ -747,7 +662,10 @@ func kernel_build_z(src_name, out_app) {
     if (rc != 0) { return -2; }
     asm_len = r32(MMIO_PIPE_OUT_LEN);
 
-    if (fs_read("zsasm2.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -3; }
+    // Link with /sys/zld.tool (DCE + 4KB W^X .zexe + Symbol Table!)
+    if (fs_read("/sys/zld.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) {
+        if (fs_read("/sys/zsasm2.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -3; }
+    }
     w32(MMIO_PIPE_IN_ADDR, PIPE_B_ADDR);
     w32(MMIO_PIPE_IN_LEN, crt_len + asm_len);
     w32(MMIO_PIPE_IN_POS, 0);
@@ -766,38 +684,104 @@ func kernel_build_z(src_name, out_app) {
 }
 
 // =============================================================================
-// Kernel Hardware ECALL Syscall Dispatcher (Safe for both PRIV_USER & PRIV_KERN)
-// Runs with IRQs OFF — MUST NOT call irq_on()!
+// Microkernel ECALL Syscall Dispatcher (Spinlock-Protected, Dual-Core Safe!)
 // =============================================================================
-func kernel_syscall(num, a1, a2, a3, a4) {
-    var e = 0;
+func kernel_syscall_locked(num, a1, a2, a3, a4) {
+    var caller = 0;
     var slot = 0;
     var nbytes = 0;
     var sz = 0;
     var val = 0;
+    var e = 0;
 
-    // --- Windowed User-Space Graphics & Timing Syscalls (ZeroOS 3.0) ---
+    if (r32(MMIO_CORE_ID) == 1) { caller = cur_pid_c1; }
+
+    // --- Windowed User-Space Graphics & Event Syscalls ---
     if (num == SYS_WIN_INFO) {
-        slot = procs[cur_pid].win_slot;
+        slot = procs[caller].win_slot;
         if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
-        if (a1 != 0) {
-            val = wins[slot].w;
-            if (copy_to_user(a1, &val, 4) < 0) { return -1; }
-        }
-        if (a2 != 0) {
-            val = wins[slot].h;
-            if (copy_to_user(a2, &val, 4) < 0) { return -1; }
-        }
+        if (a1 != 0) { val = wins[slot].w; if (copy_to_user(a1, &val, 4) < 0) { return -1; } }
+        if (a2 != 0) { val = wins[slot].h; if (copy_to_user(a2, &val, 4) < 0) { return -1; } }
         return slot;
     }
     if (num == SYS_WIN_BLIT) {
-        slot = procs[cur_pid].win_slot;
+        slot = procs[caller].win_slot;
         if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
         nbytes = (wins[slot].w * wins[slot].h) << 2;
         if (nbytes > 65536) { nbytes = 65536; }
         if (copy_from_user(wins[slot].back_fb, a1, nbytes) < 0) { return -1; }
-        w_swap_noirq(&wins[slot]);
+        val = wins[slot].fb;
+        wins[slot].fb = wins[slot].back_fb;
+        wins[slot].back_fb = val;
         return 0;
+    }
+    if (num == SYS_WIN_POLL) {
+        slot = procs[caller].win_slot;
+        if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
+        win_ev_tmp[0] = win_ev_mx[slot];
+        win_ev_tmp[1] = win_ev_my[slot];
+        val = win_ev_btn[slot];
+        if (win_ev_click[slot] != 0) { val |= 2; win_ev_click[slot] = 0; }
+        if (focused_win == slot)     { val |= 8; }
+        win_ev_tmp[2] = val;
+        if (win_khead[slot] != win_ktail[slot]) {
+            win_ev_tmp[3] = r8(win_kbuf + (slot << 6) + win_khead[slot]);
+            win_khead[slot] = (win_khead[slot] + 1) & 63;
+        } else {
+            win_ev_tmp[3] = 0;
+        }
+        if (copy_to_user(a1, win_ev_tmp, 16) < 0) { return -1; }
+        return 0;
+    }
+
+    // --- Microkernel IPC Message Passing ---
+    if (num == SYS_IPC_SEND) {
+        nbytes = a4;
+        if (nbytes < 0) { nbytes = 0; }
+        if (nbytes > 24) { nbytes = 24; }
+        if (nbytes > 0 && copy_from_user(ipc_tmp, a3, nbytes) < 0) { return -1; }
+        if (a1 == -1) {
+            sz = 0;
+            for (e = 1; e < MAX_PROCS; e++) {
+                if (e != caller && procs[e].state != 0) {
+                    if (ipc_push_locked(caller, e, a2, ipc_tmp, nbytes) == 0) { sz++; }
+                }
+            }
+            return sz;
+        }
+        return ipc_push_locked(caller, a1, a2, ipc_tmp, nbytes);
+    }
+    if (num == SYS_IPC_RECV) {
+        if (ipc_head[caller] == ipc_tail[caller]) { return 0; }
+        e = caller * IPC_SLOTS + ipc_head[caller];
+        ipc_hdr_tmp[0] = ipc_q[e].src_pid;
+        ipc_hdr_tmp[1] = ipc_q[e].tag;
+        ipc_hdr_tmp[2] = ipc_q[e].len;
+        if (a1 != 0 && copy_to_user(a1, ipc_hdr_tmp, 12) < 0) { return -1; }
+        if (a2 != 0 && copy_to_user(a2, ipc_q[e].data, 24) < 0) { return -1; }
+        ipc_head[caller] = (ipc_head[caller] + 1) & 7;
+        return 1;
+    }
+
+    // --- Dual-Core SMP Telemetry & Process Control (for User-Space PROCMON/SHELL) ---
+    if (num == SYS_SYS_STATS) {
+        sys_stats_tmp[0] = total_irqs;
+        sys_stats_tmp[1] = total_faults;
+        sys_stats_tmp[2] = total_ipcs;
+        sys_stats_tmp[3] = r32(MMIO_CPU0_CYC);
+        sys_stats_tmp[4] = r32(MMIO_CPU1_CYC);
+        sys_stats_tmp[5] = r32(MMIO_CPU1_START);
+        if (copy_to_user(a1, sys_stats_tmp, 24) < 0) { return -1; }
+        return 0;
+    }
+    if (num == SYS_SPAWN) {
+        if (copy_str_from_user(u_arg1, a1, 48) < 0) { return -1; }
+        if (copy_str_from_user(u_arg2, a2, 24) < 0) { w8(u_arg2, 0); }
+        return spawn_by_alias_locked(u_arg1, u_arg2);
+    }
+    if (num == SYS_KILL) {
+        if (a1 <= 0 || a1 >= MAX_PROCS || a1 == caller) { return -1; }
+        return kill_pid_locked(a1);
     }
     if (num == SYS_TIME_MS) { return sys_time_ms(); }
     if (num == SYS_RAND)    { return sys_rand(); }
@@ -807,74 +791,84 @@ func kernel_syscall(num, a1, a2, a3, a4) {
         return r32(procs[a1].ptbr + (a2 << 2));
     }
 
-    // --- Interactive User-Space Window Events (ZeroOS 3.5) ---
-    if (num == SYS_WIN_POLL) {
-        slot = procs[cur_pid].win_slot;
-        if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
-        win_ev_tmp[0] = win_ev_mx[slot];
-        win_ev_tmp[1] = win_ev_my[slot];
-        val = win_ev_btn[slot];
-        if (win_ev_click[slot] != 0) { val |= 2; win_ev_click[slot] = 0; }
-        if (focused_win == slot)     { val |= 8; }
-        win_ev_tmp[2] = val;
-        if (win_khead[slot] != win_ktail[slot]) {
-            win_ev_tmp[3] = r8(win_kbuf + (slot << 5) + win_khead[slot]);
-            win_khead[slot] = (win_khead[slot] + 1) & 31;
-        } else {
-            win_ev_tmp[3] = 0;
-        }
-        if (copy_to_user(a1, win_ev_tmp, 16) < 0) { return -1; }
-        return 0;
-    }
-
-    // --- Microkernel IPC Message Passing (ZeroOS 3.5) ---
-    if (num == SYS_IPC_SEND) {
-        nbytes = a4;
-        if (nbytes < 0) { nbytes = 0; }
-        if (nbytes > 24) { nbytes = 24; }
-        if (nbytes > 0 && copy_from_user(ipc_tmp, a3, nbytes) < 0) { return -1; }
-        if (a1 == -1) {
-            sz = 0;
-            for (e = 1; e < MAX_PROCS; e++) {
-                if (e != cur_pid && procs[e].state != 0) {
-                    if (ipc_push_noirq(cur_pid, e, a2, ipc_tmp, nbytes) == 0) { sz++; }
+    // --- Hierarchical ZeroFS 2.0 Commands for User-Space Shell ---
+    if (num == SYS_FS_CMD) {
+        switch (a1) {
+            case FSCMD_PWD:
+                fs_pwd(fs_cwd_ino, u_arg1);
+                if (copy_to_user(a4, u_arg1, strlen(u_arg1) + 1) < 0) { return -1; }
+                return 0;
+            case FSCMD_CD:
+                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
+                if (r8(u_arg1) == 0) { fs_cwd_ino = 0; }
+                else {
+                    e = fs_resolve_from(u_arg1, fs_cwd_ino);
+                    if (e < 0 || r32(fs_inode_ptr(e)) != FS_FLAG_DIR) { return -1; }
+                    fs_cwd_ino = e;
                 }
-            }
-            return sz;
+                fs_pwd(fs_cwd_ino, u_arg2);
+                if (a4 != 0) { copy_to_user(a4, u_arg2, strlen(u_arg2) + 1); }
+                return 0;
+            case FSCMD_MKDIR:
+                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
+                return fs_mkdir(u_arg1);
+            case FSCMD_RMDIR:
+                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
+                return fs_rmdir(u_arg1);
+            case FSCMD_DIR_AT:
+                if (a3 != 0) {
+                    if (copy_str_from_user(u_arg1, a3, 60) < 0) { return -1; }
+                    if (r8(u_arg1) != 0) { e = fs_resolve_from(u_arg1, fs_cwd_ino); }
+                    else                 { e = fs_cwd_ino; }
+                } else { e = fs_cwd_ino; }
+                if (e < 0 || r32(fs_inode_ptr(e)) != FS_FLAG_DIR) { return -1; }
+                if (fs_dir_entry_at(e, a2, fs_ent_tmp) == 0) { return 0; }
+                if (copy_to_user(a4, fs_ent_tmp, FS_ENTRY_SZ) < 0) { return -1; }
+                return 1;
+            case FSCMD_STAT:
+                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
+                e = fs_resolve_compat(u_arg1, fs_cwd_ino);
+                if (e < 0) { return -1; }
+                if (e == 0) {
+                    memset8(fs_ent_tmp, 0, FS_ENTRY_SZ);
+                    strcpy(fs_ent_tmp, "/");
+                    w32(fs_ent_tmp + 32, FS_FLAG_DIR);
+                    w32(fs_ent_tmp + 40, 0);
+                } else {
+                    fs_stat_inode(e, fs_ent_tmp);
+                }
+                if (copy_to_user(a4, fs_ent_tmp, FS_ENTRY_SZ) < 0) { return -1; }
+                return 0;
+            case FSCMD_CP:
+                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
+                if (copy_str_from_user(u_arg2, a3, 60) < 0) { return -1; }
+                sz = fs_read(u_arg1, PIPE_A_ADDR, PIPE_CAP);
+                if (sz < 0) { return -1; }
+                return fs_write(u_arg2, PIPE_A_ADDR, sz, FS_FLAG_FILE);
+            default:
+                return -1;
         }
-        return ipc_push_noirq(cur_pid, a1, a2, ipc_tmp, nbytes);
-    }
-    if (num == SYS_IPC_RECV) {
-        if (ipc_head[cur_pid] == ipc_tail[cur_pid]) { return 0; }
-        e = cur_pid * IPC_SLOTS + ipc_head[cur_pid];
-        ipc_hdr_tmp[0] = ipc_q[e].src_pid;
-        ipc_hdr_tmp[1] = ipc_q[e].tag;
-        ipc_hdr_tmp[2] = ipc_q[e].len;
-        if (a1 != 0 && copy_to_user(a1, ipc_hdr_tmp, 12) < 0) { return -1; }
-        if (a2 != 0 && copy_to_user(a2, ipc_q[e].data, 24) < 0) { return -1; }
-        ipc_head[cur_pid] = (ipc_head[cur_pid] + 1) & 7;
-        return 1;
     }
 
-    // --- ZeroFS & Process Introspection Syscalls ---
+    // --- Standard ZeroFS & Introspection Syscalls ---
     if (num == SYS_FS_READ) {
         if (r32(MMIO_PREV_PRIV) == PRIV_KERN) { return fs_read(a1, a2, a3); }
-        if (copy_str_from_user(u_fname, a1, 36) < 0) { return -1; }
+        if (copy_str_from_user(u_arg1, a1, 60) < 0) { return -1; }
         if (a3 > PIPE_CAP) { a3 = PIPE_CAP; }
-        sz = fs_read(u_fname, PIPE_A_ADDR, a3);
+        sz = fs_read(u_arg1, PIPE_A_ADDR, a3);
         if (sz > 0 && copy_to_user(a2, PIPE_A_ADDR, sz) < 0) { return -1; }
         return sz;
     }
     if (num == SYS_FS_WRITE) {
         if (r32(MMIO_PREV_PRIV) == PRIV_KERN) { return fs_write(a1, a2, a3, a4); }
-        if (copy_str_from_user(u_fname, a1, 36) < 0) { return -1; }
+        if (copy_str_from_user(u_arg1, a1, 60) < 0) { return -1; }
         if (a3 > PIPE_CAP) { return -1; }
         if (copy_from_user(PIPE_A_ADDR, a2, a3) < 0) { return -1; }
-        return fs_write(u_fname, PIPE_A_ADDR, a3, a4);
+        return fs_write(u_arg1, PIPE_A_ADDR, a3, a4);
     }
     if (num == SYS_FS_DELETE) {
-        if (copy_str_from_user(u_fname, a1, 36) < 0) { return -1; }
-        return fs_delete(u_fname);
+        if (copy_str_from_user(u_arg1, a1, 60) < 0) { return -1; }
+        return fs_delete(u_arg1);
     }
     if (num == SYS_FS_ENTRY) {
         if (a1 < 0 || a1 >= FS_MAX_INODES - 1) { return 0; }
@@ -891,8 +885,17 @@ func kernel_syscall(num, a1, a2, a3, a4) {
         if (copy_to_user(a1, FS_BM_BUF, 512) < 0) { return -1; }
         return 512;
     }
-    if (num == SYS_BUILD)     { return kernel_build_z(a1, a2); }
-    if (num == SYS_EXEC_NEXT) { strcpy(pending_exec, a1); return 0; }
+    if (num == SYS_BUILD) {
+        if (copy_str_from_user(u_arg1, a1, 60) < 0) { return -1; }
+        if (copy_str_from_user(u_arg2, a2, 60) < 0) { return -1; }
+        return kernel_build_z(u_arg1, u_arg2);
+    }
+    if (num == SYS_EXEC_NEXT) {
+        if (copy_str_from_user(u_arg1, a1, 38) < 0) { return -1; }
+        if (r32(MMIO_CORE_ID) == 1) { strcpy(pending_fs_app, u_arg1); }
+        else                        { strcpy(pending_exec, u_arg1); }
+        return 0;
+    }
     if (num == SYS_PROC_INFO) {
         if (a1 < 0 || a1 >= MAX_PROCS) { return 0; }
         if (copy_to_user(a2, &procs[a1], sizeof(PCB)) < 0) { return -1; }
@@ -909,20 +912,28 @@ func kernel_syscall(num, a1, a2, a3, a4) {
     return -1;
 }
 
+func kernel_syscall(num, a1, a2, a3, a4) {
+    var rc = 0;
+    spin_lock();
+    rc = kernel_syscall_locked(num, a1, a2, a3, a4);
+    spin_unlock();
+    return rc;
+}
+
 // =============================================================================
-// Fullscreen App Launcher (pauses preemptive window IRQs cleanly, then resumes!)
+// Fullscreen App Launcher (pauses Core 1 cleanly on Core 0, then resumes!)
 // =============================================================================
 func launch_fullscreen_app(name) {
     var sz = 0;
     var rc = 0;
-    irq_off();
+    smp_pause_cpu1();
     strcpy(tmp_app_name, name);
     while (r8(tmp_app_name) != 0) {
         w8(pending_exec, 0);
         sz = load_zexe_or_raw(tmp_app_name, USER_LOAD_ADDR, 0);
         if (sz <= 0) {
             set_err_toast("APP NOT FOUND ON ZEROFS");
-            irq_on();
+            smp_resume_cpu1();
             return -1;
         }
         w32(MMIO_AUD_FREQ, 0);
@@ -935,465 +946,19 @@ func launch_fullscreen_app(name) {
         if (r8(pending_exec) != 0) { strcpy(tmp_app_name, pending_exec); }
         else { w8(tmp_app_name, 0); }
     }
-    irq_on();
+    smp_resume_cpu1();
     return rc;
 }
 
 // =============================================================================
-// KERNEL WINDOWED TASK 1: Live Process, MMU & Fault Monitor (PROCMON)
-// =============================================================================
-func task_procmon() {
-    struct PCB* me = r32(12);
-    struct Win* win = &wins[me->win_slot];
-    var i = 0;
-    var k = 0;
-    var y = 0;
-    var delta = 0;
-    var bar = 0;
-    var spin = 0;
-
-    while (1) {
-        w_clear(win, 0x091022);
-        delta = total_irqs - pm_last_irqs;
-        pm_last_irqs = total_irqs;
-        for (i = 0; i < 31; i++) { pm_hist[i] = pm_hist[i + 1]; }
-        pm_hist[31] = clamp(delta * 2, 2, 20);
-
-        w_text(win, 3, 2, "IRQ:", COL_YELLOW);
-        w_num(win, 36, 2, total_irqs, COL_CYAN);
-        w_text(win, 102, 2, "FLT:", COL_GRAY);
-        if (total_faults > 0) { w_num(win, 136, 2, total_faults, COL_RED); }
-        else { w_num(win, 136, 2, 0, COL_GREEN); }
-
-        w_fill_rect(win, 3, 12, 160, 22, 0x050914);
-        for (i = 0; i < 32; i++) {
-            bar = pm_hist[i];
-            w_fill_rect(win, 5 + i * 5, 33 - bar, 3, bar, COL_GREEN);
-        }
-
-        // Live PCB + Privilege + Page Table Base table
-        w_text(win, 3, 37, "ID NAME   M TK  PTBR", COL_GRAY);
-        w_hline(win, 3, 46, 160, 0x243864);
-        y = 48;
-        for (i = 0; i < MAX_PROCS; i++) {
-            if (procs[i].state != 0) {
-                w_num(win, 3, y, i, COL_YELLOW);
-                for (k = 0; k < 6; k++) {
-                    w8(pm_name + k, r8(procs[i].name + k));
-                    if (r8(procs[i].name + k) == 0) { break; }
-                }
-                w8(pm_name + 6, 0);
-                w_text(win, 15, y, pm_name, COL_WHITE);
-                if (procs[i].priv == PRIV_USER) {
-                    w_text(win, 67, y, "U", COL_YELLOW);
-                    w_num(win, 79, y, procs[i].ticks, COL_GREEN);
-                    w_hex6(win, 114, y, procs[i].ptbr, COL_ORANGE);
-                } else {
-                    w_text(win, 67, y, "K", COL_CYAN);
-                    w_num(win, 79, y, procs[i].ticks, COL_GREEN);
-                    w_text(win, 114, y, "DIRECT", 0x5078A8);
-                }
-                y += 9;
-            }
-        }
-        w_swap(win);
-        for (spin = 0; spin < 2500; spin++) {}
-    }
-}
-
-// =============================================================================
-// KERNEL WINDOWED TASK 2: Interactive Multitasking & MMU Shell (SHELL)
-// =============================================================================
-func wterm_print(msg, col) {
-    var i = 0;
-    var dst = 0;
-    var c = 0;
-    if (wterm_n >= WTERM_ROWS) {
-        for (i = 0; i < WTERM_ROWS - 1; i++) {
-            memcpy8(wterm_lines + i * 24, wterm_lines + (i + 1) * 24, 24);
-            wterm_cols[i] = wterm_cols[i + 1];
-        }
-        wterm_n = WTERM_ROWS - 1;
-    }
-    dst = wterm_lines + wterm_n * 24;
-    for (i = 0; i < WTERM_COLS; i++) {
-        c = r8(msg + i);
-        if (c == 0) { break; }
-        w8(dst + i, c);
-    }
-    w8(dst + i, 0);
-    wterm_cols[wterm_n] = col;
-    wterm_n++;
-}
-
-func wt_append(dst, src) {
-    str_append(dst, src, 24);
-}
-
-func wt_tok(src, dst, max_n) {
-    var p = src;
-    var i = 0;
-    var c = 0;
-    while (r8(p) == ' ') { p++; }
-    while (i < max_n - 1) {
-        c = r8(p);
-        if (c == 0 || c == ' ') { break; }
-        w8(dst + i, c); i++; p++;
-    }
-    w8(dst + i, 0);
-    return p;
-}
-
-func wterm_exec(line) {
-    byte cmd[20];
-    byte out[28];
-    byte hx[8];
-    var p = 0;
-    var i = 0;
-    var e = 0;
-    var rc = 0;
-
-    strcpy(out, "> "); wt_append(out, line);
-    wterm_print(out, COL_WHITE);
-    p = wt_tok(line, cmd, 20);
-    if (r8(cmd) == 0) { return; }
-
-    if (str_eq(cmd, "help")) {
-        wterm_print("CD PWD LS MKDIR RM CAT", COL_CYAN);
-        wterm_print("CP STAT DF PS SPAWN", COL_CYAN);
-        wterm_print("KILL SEND BUILD RUN ZDB", COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "clear")) { wterm_n = 0; return; }
-    if (str_eq(cmd, "pwd")) {
-        irq_off();
-        fs_pwd(fs_cwd_ino, out);
-        irq_on();
-        wterm_print(out, COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "cd")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        irq_off();
-        if (r8(wterm_arg1) == 0) {
-            fs_cwd_ino = 0;
-            rc = 0;
-        } else {
-            e = fs_resolve_from(wterm_arg1, fs_cwd_ino);
-            if (e >= 0 && r32(fs_inode_ptr(e)) == FS_FLAG_DIR) {
-                fs_cwd_ino = e;
-                rc = 0;
-            } else {
-                rc = -1;
-            }
-        }
-        fs_pwd(fs_cwd_ino, out);
-        irq_on();
-        if (rc == 0) { wterm_print(out, COL_CYAN); }
-        else         { wterm_print("NO SUCH DIRECTORY", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "mkdir")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        irq_off();
-        rc = fs_mkdir(wterm_arg1);
-        irq_on();
-        if (rc > 0) { wterm_print("DIR CREATED", COL_GREEN); }
-        else        { wterm_print("MKDIR FAILED", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "rmdir")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        irq_off();
-        rc = fs_rmdir(wterm_arg1);
-        irq_on();
-        if (rc == 0) { wterm_print("DIR REMOVED", COL_YELLOW); }
-        else         { wterm_print("RMDIR FAILED", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "rm")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        irq_off();
-        rc = fs_delete(wterm_arg1);
-        irq_on();
-        if (rc == 0) { wterm_print("REMOVED", COL_YELLOW); }
-        else         { wterm_print("NOT FOUND", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "cat")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        irq_off();
-        rc = fs_read(wterm_arg1, fs_cat_tmp, 220);
-        irq_on();
-        if (rc < 0) { wterm_print("FILE NOT FOUND", COL_RED); return; }
-        w8(fs_cat_tmp + rc, 0);
-        e = 0;
-        i = 0;
-        while (e < rc && i < 4) {
-            p = 0;
-            while (e < rc && r8(fs_cat_tmp + e) != 10 && p < 22) {
-                if (r8(fs_cat_tmp + e) != 13) { w8(out + p, r8(fs_cat_tmp + e)); p++; }
-                e++;
-            }
-            w8(out + p, 0);
-            if (e < rc && r8(fs_cat_tmp + e) == 10) { e++; }
-            wterm_print(out, COL_WHITE);
-            i++;
-        }
-        return;
-    }
-    if (str_eq(cmd, "cp")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        p = wt_tok(p, wterm_arg2, 28);
-        irq_off();
-        rc = fs_read(wterm_arg1, PIPE_A_ADDR, PIPE_CAP);
-        if (rc >= 0) { rc = fs_write(wterm_arg2, PIPE_A_ADDR, rc, FS_FLAG_FILE); }
-        irq_on();
-        if (rc >= 0) { wterm_print("COPIED OK!", COL_GREEN); }
-        else         { wterm_print("CP FAILED", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "stat")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        irq_off();
-        e = fs_resolve_compat(wterm_arg1, fs_cwd_ino);
-        if (e >= 0) {
-            strcpy(out, "INO#");
-            int_to_str(e, wterm_num); wt_append(out, wterm_num);
-            if (r32(fs_inode_ptr(e)) == FS_FLAG_DIR) { wt_append(out, " DIR "); }
-            else                                     { wt_append(out, " FILE "); }
-            int_to_str(r32(fs_inode_ptr(e) + 4), wterm_num); wt_append(out, wterm_num);
-            wt_append(out, "B ");
-            int_to_str(r32(fs_inode_ptr(e) + 12), wterm_num); wt_append(out, wterm_num);
-            wt_append(out, "K");
-            rc = 0;
-        } else { rc = -1; }
-        irq_on();
-        if (rc == 0) { wterm_print(out, COL_YELLOW); }
-        else         { wterm_print("NOT FOUND", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "ps")) {
-        wterm_print("ID NAME    M PTBR", COL_YELLOW);
-        for (i = 0; i < MAX_PROCS; i++) {
-            if (procs[i].state != 0) {
-                int_to_str(i, out);
-                wt_append(out, " ");
-                wt_append(out, procs[i].name);
-                if (procs[i].priv == PRIV_USER) {
-                    wt_append(out, " U ");
-                    fmt_hex6(procs[i].ptbr, hx);
-                    wt_append(out, hx);
-                    wterm_print(out, COL_YELLOW);
-                } else {
-                    wt_append(out, " K DIR");
-                    wterm_print(out, COL_CYAN);
-                }
-            }
-        }
-        return;
-    }
-    if (str_eq(cmd, "ls")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        irq_off();
-        if (r8(wterm_arg1) != 0) { e = fs_resolve_from(wterm_arg1, fs_cwd_ino); }
-        else                     { e = fs_cwd_ino; }
-        if (e < 0 || r32(fs_inode_ptr(e)) != FS_FLAG_DIR) {
-            irq_on();
-            wterm_print("DIR NOT FOUND", COL_RED);
-            return;
-        }
-        i = 0;
-        while (fs_dir_entry_at(e, i, fs_ent_tmp) != 0) {
-            if (r32(fs_ent_tmp + 32) == FS_FLAG_DIR) {
-                strcpy(out, "[D] ");
-                wt_append(out, fs_ent_tmp);
-                wterm_print(out, COL_YELLOW);
-            } else {
-                strcpy(out, fs_ent_tmp);
-                wt_append(out, " ");
-                int_to_str(r32(fs_ent_tmp + 36), wterm_num);
-                wt_append(out, wterm_num);
-                wt_append(out, "B");
-                wterm_print(out, COL_GREEN);
-            }
-            i++;
-        }
-        if (i == 0) { wterm_print("(EMPTY)", COL_GRAY); }
-        irq_on();
-        return;
-    }
-    if (str_eq(cmd, "df")) {
-        irq_off();
-        strcpy(out, "ZFS2 ");
-        int_to_str(fs_used_blocks(), wterm_num);
-        wt_append(out, wterm_num);
-        wt_append(out, "/2048K ");
-        int_to_str(fs_file_count() + 1, wterm_num);
-        wt_append(out, wterm_num);
-        wt_append(out, "I");
-        irq_on();
-        wterm_print(out, COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "spawn")) {
-        p = wt_tok(p, wterm_arg1, 24);
-        if (str_eq(wterm_arg1, "bounce") || str_eq(wterm_arg1, "wbounce")) {
-            rc = spawn_user_app("wbounce.app", 176, 22, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
-            if (rc > 0) { wterm_print("SPAWNED USR WBOUNCE", COL_YELLOW); }
-        } else if (str_eq(wterm_arg1, "wave") || str_eq(wterm_arg1, "wwave")) {
-            rc = spawn_user_app("wwave.app", 140, 72, 132, 84, COL_MAGENTA, "WAVE [USR]", "wwave");
-            if (rc > 0) { wterm_print("SPAWNED USR WWAVE", COL_YELLOW); }
-        } else if (str_eq(wterm_arg1, "plasma") || str_eq(wterm_arg1, "wplasma")) {
-            rc = spawn_user_app("wplasma.app", 110, 42, 128, 84, COL_CYAN, "PLASMA [USR]", "wplasma");
-            if (rc > 0) { wterm_print("SPAWNED USR WPLASMA", COL_YELLOW); }
-        } else if (str_eq(wterm_arg1, "paint") || str_eq(wterm_arg1, "wpaint")) {
-            rc = spawn_user_app("wpaint.app", 64, 24, 152, 100, COL_CYAN, "PAINT [USR]", "wpaint");
-            if (rc > 0) { wterm_print("SPAWNED USR WPAINT", COL_YELLOW); }
-        } else if (str_eq(wterm_arg1, "ipc") || str_eq(wterm_arg1, "wipc")) {
-            rc = spawn_user_app("wipc.app", 156, 72, 154, 96, COL_MAGENTA, "IPC BUS [USR]", "wipc");
-            if (rc > 0) { wterm_print("SPAWNED USR WIPC", COL_YELLOW); }
-        } else if (str_eq(wterm_arg1, "fault") || str_eq(wterm_arg1, "wfault")) {
-            rc = spawn_user_app("wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
-            if (rc > 0) { wterm_print("SPAWNED USR WFAULT!", COL_RED); }
-        } else if (str_eq(wterm_arg1, "wx") || str_eq(wterm_arg1, "wwxfault")) {
-            rc = spawn_user_app("wwxfault.app", 96, 48, 160, 68, COL_RED, "W^X TEST [USR]", "wwxfault");
-            if (rc > 0) { wterm_print("SPAWNED USR W^X TEST!", COL_RED); }
-        } else if (str_eq(wterm_arg1, "procmon")) {
-            rc = spawn_win_task(TASK_PROCMON, 52, 20, 166, 98, COL_YELLOW, "PROCMON [KRN]", "procmon");
-            if (rc > 0) { wterm_print("SPAWNED KRN PROCMON", COL_CYAN); }
-        } else if (r8(wterm_arg1) != 0) {
-            rc = spawn_user_app(wterm_arg1, 132, 48, 132, 84, COL_CYAN, wterm_arg1, wterm_arg1);
-            if (rc > 0) { wterm_print("SPAWNED USER APP!", COL_YELLOW); }
-            else { wterm_print("NOT FOUND ON ZEROFS", COL_RED); }
-        } else {
-            wterm_print("PAINT/IPC/BOUNCE/WX/FLT", COL_ORANGE);
-        }
-        return;
-    }
-    if (str_eq(cmd, "send")) {
-        p = wt_tok(p, wterm_arg1, 16);
-        while (r8(p) == ' ') { p++; }
-        if (r8(wterm_arg1) == 0 || r8(p) == 0) {
-            wterm_print("USE: SEND <PID|*> <MSG>", COL_ORANGE);
-            return;
-        }
-        irq_off();
-        if (r8(wterm_arg1) == '*') {
-            rc = 0;
-            for (i = 1; i < MAX_PROCS; i++) {
-                if (i != cur_pid && procs[i].state != 0) {
-                    if (ipc_push_noirq(cur_pid, i, 2, p, strlen(p)) == 0) { rc++; }
-                }
-            }
-        } else {
-            i = r8(wterm_arg1) - '0';
-            if (ipc_push_noirq(cur_pid, i, 2, p, strlen(p)) == 0) { rc = 1; }
-            else { rc = 0; }
-        }
-        irq_on();
-        if (rc > 0) { wterm_print("IPC SENT OK!", COL_GREEN); }
-        else        { wterm_print("IPC SEND FAILED", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "kill")) {
-        p = wt_tok(p, wterm_arg1, 16);
-        i = r8(wterm_arg1) - '0';
-        if (kill_pid(i) == 0) { wterm_print("KILLED PID", COL_YELLOW); }
-        else { wterm_print("INVALID PID", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "build")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        p = wt_tok(p, wterm_arg2, 28);
-        wterm_print("COMPILING ZLANG 2.0...", COL_YELLOW);
-        irq_off();
-        rc = kernel_build_z(wterm_arg1, wterm_arg2);
-        irq_on();
-        if (rc > 0) {
-            strcpy(out, "OK ");
-            int_to_str(rc, wterm_num);
-            wt_append(out, wterm_num);
-            wt_append(out, "B");
-            wterm_print(out, COL_GREEN);
-        } else {
-            wterm_print("BUILD FAILED!", COL_RED);
-        }
-        return;
-    }
-    if (str_eq(cmd, "run")) {
-        p = wt_tok(p, wterm_arg1, 28);
-        strcpy(pending_fs_app, wterm_arg1);
-        wterm_print("LAUNCHING APP...", COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "zdb")) {
-        strcpy(pending_fs_app, "zdb.app");
-        return;
-    }
-    wterm_print("UNKNOWN CMD (HELP)", COL_RED);
-}
-
-func task_term() {
-    struct PCB* me = r32(12);
-    struct Win* win = &wins[me->win_slot];
-    var i = 0;
-    var ch = 0;
-    var blink = 0;
-    var spin = 0;
-
-    wterm_n = 0;
-    wterm_in_n = 0;
-    w8(wterm_in, 0);
-    wterm_print("ZEROOS 4.0 ZFS2 SHELL", COL_CYAN);
-    wterm_print("TRY: LS, CD /BIN, STAT", COL_GRAY);
-
-    while (1) {
-        blink++;
-        while (term_khead != term_ktail) {
-            ch = r8(term_kbuf + term_khead);
-            term_khead = (term_khead + 1) & 63;
-            if (ch == 13) {
-                w8(wterm_in + wterm_in_n, 0);
-                wterm_exec(wterm_in);
-                wterm_in_n = 0;
-                w8(wterm_in, 0);
-            } else if (ch == 8) {
-                if (wterm_in_n > 0) { wterm_in_n--; w8(wterm_in + wterm_in_n, 0); }
-            } else if (ch >= 32 && ch <= 126 && wterm_in_n < 40) {
-                if (ch >= 'A' && ch <= 'Z') { ch += 32; }
-                w8(wterm_in + wterm_in_n, ch);
-                wterm_in_n++;
-                w8(wterm_in + wterm_in_n, 0);
-            }
-        }
-
-        w_clear(win, 0x060C18);
-        for (i = 0; i < wterm_n; i++) {
-            w_text(win, 4, 3 + i * 10, wterm_lines + i * 24, wterm_cols[i]);
-        }
-        w_hline(win, 0, win->h - 13, win->w, 0x183454);
-        w_text(win, 4, win->h - 10, ">", COL_GREEN);
-        if (wterm_in_n > 20) {
-            w_text(win, 14, win->h - 10, wterm_in + (wterm_in_n - 20), COL_WHITE);
-            if ((blink & 8) == 0) { w_fill_rect(win, 14 + (20 << 3), win->h - 10, 6, 8, COL_GREEN); }
-        } else {
-            w_text(win, 14, win->h - 10, wterm_in, COL_WHITE);
-            if ((blink & 8) == 0) { w_fill_rect(win, 14 + (wterm_in_n << 3), win->h - 10, 6, 8, COL_GREEN); }
-        }
-        w_swap(win);
-        for (spin = 0; spin < 2000; spin++) {}
-    }
-}
-
-// =============================================================================
-// Desktop Window Compositor (runs in PID 0!)
+// Desktop Window Compositor (Runs exclusively on Core 0 at 60 FPS!)
 // =============================================================================
 func blit_window(struct Win* win, is_focused) {
     var wx = win->x;
     var wy = win->y;
     var ww = win->w;
     var wh = win->h;
+    var fb_ptr = win->fb;
     var bar_col = 0x142038;
     var bd_col  = 0x2E4470;
     var row = 0;
@@ -1426,7 +991,7 @@ func blit_window(struct Win* win, is_focused) {
         if (cw > 0) {
             fast_memcpy32(
                 BACKBUF_ADDR + ((sy * SCREEN_W + dx0) << 2),
-                win->fb + ((row * ww + sx0) << 2),
+                fb_ptr + ((row * ww + sx0) << 2),
                 cw
             );
         }
@@ -1482,7 +1047,6 @@ func handle_window_mouse() {
         return 1;
     }
 
-    // Client area click -> latch click event for interactive User-Space window!
     if (ui_mx >= wx + 1 && ui_mx < wx + 1 + ww && ui_my >= wy + WIN_BAR_H && ui_my < wy + WIN_BAR_H + wins[hit].h) {
         win_ev_mx[hit] = ui_mx - (wx + 1);
         win_ev_my[hit] = ui_my - (wy + WIN_BAR_H);
@@ -1533,31 +1097,31 @@ func draw_desktop_and_composite() {
     for (i = 64; i < SCREEN_W; i += 32) { gfx_vline(i, 14, 172, 0x111A36); }
     for (i = 34; i < 186; i += 32) { gfx_hline(46, i, SCREEN_W - 46, 0x111A36); }
 
-    // Left App & MMU Process Dock (x=0..45, y=14..185)
+    // Left App & Pure User-Space Dock (x=0..45, y=14..185)
     gfx_fill_rect(0, 14, 46, 172, 0x0B1224);
     gfx_vline(45, 14, 172, 0x244278);
-    if (ui_button(3, 17,  40, 15, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("vanguard.app"); return; }
-    if (ui_button(3, 34,  40, 15, "SPR",  0x261848, COL_MAGENTA)) { launch_fullscreen_app("spredit.app"); return; }
-    if (ui_button(3, 51,  40, 15, "CODE", 0x143048, COL_GREEN))   { launch_fullscreen_app("codeedit.app"); return; }
-    if (ui_button(3, 68,  40, 15, "ZDB",  0x382014, COL_YELLOW))  { launch_fullscreen_app("zdb.app"); return; }
-    if (ui_button(3, 85,  40, 15, "DISK", 0x18263C, COL_WHITE))   { launch_fullscreen_app("sysmon.app"); return; }
+    if (ui_button(3, 17,  40, 15, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("/bin/vanguard.app"); return; }
+    if (ui_button(3, 34,  40, 15, "SPR",  0x261848, COL_MAGENTA)) { launch_fullscreen_app("/bin/spredit.app"); return; }
+    if (ui_button(3, 51,  40, 15, "CODE", 0x143048, COL_GREEN))   { launch_fullscreen_app("/bin/codeedit.app"); return; }
+    if (ui_button(3, 68,  40, 15, "ZDB",  0x382014, COL_YELLOW))  { launch_fullscreen_app("/bin/zdb.app"); return; }
+    if (ui_button(3, 85,  40, 15, "DISK", 0x18263C, COL_WHITE))   { launch_fullscreen_app("/bin/sysmon.app"); return; }
 
     gfx_hline(3, 104, 40, 0x284070);
-    gfx_text(7, 107, "MMU", COL_YELLOW, 1);
+    gfx_text(7, 107, "SMP", COL_YELLOW, 1);
     if (ui_button(3, 117, 40, 15, "+SHL", 0x103224, COL_GREEN)) {
-        spawn_win_task(TASK_TERM, 52, 82, 192, 84, COL_GREEN, "SHELL [KRN]", "terminal");
+        spawn_user_app("/bin/wshell.app", 52, 82, 192, 84, COL_GREEN, "SHELL [USR]", "wshell");
     }
     if (ui_button(3, 134, 40, 15, "+PNT", 0x143048, COL_CYAN)) {
-        spawn_user_app("wpaint.app", 64, 24, 152, 100, COL_CYAN, "PAINT [USR]", "wpaint");
+        spawn_user_app("/bin/wpaint.app", 64, 24, 152, 100, COL_CYAN, "PAINT [USR]", "wpaint");
     }
     if (ui_button(3, 151, 40, 15, "+IPC", 0x2C143C, COL_MAGENTA)) {
-        spawn_user_app("wipc.app", 156, 72, 154, 96, COL_MAGENTA, "IPC BUS [USR]", "wipc");
+        spawn_user_app("/bin/wipc.app", 156, 72, 154, 96, COL_MAGENTA, "IPC BUS [USR]", "wipc");
     }
     if (ui_button(3, 168, 40, 15, "+FLT", 0x481018, COL_RED)) {
-        spawn_user_app("wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
+        spawn_user_app("/bin/wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
     }
 
-    // Painter's algorithm Z-order window compositing
+    // Painter's algorithm Z-order compositing (all windows owned by Core 1 User Processes!)
     for (i = 0; i < MAX_WINS; i++) {
         if (wins[i].active != 0) { win_order[cnt] = i; cnt++; }
     }
@@ -1575,8 +1139,8 @@ func draw_desktop_and_composite() {
     // Top Taskbar (y=0..13)
     gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0A1024);
     gfx_hline(0, 13, SCREEN_W, 0x2870D0);
-    gfx_fill_rect(3, 3, 4, 8, COL_YELLOW);
-    gfx_text(10, 3, "ZEROOS 4.0", COL_WHITE, 1);
+    gfx_fill_rect(3, 3, 4, 8, COL_GREEN);
+    gfx_text(10, 3, "ZEROOS 5.0", COL_WHITE, 1);
 
     tx = 96;
     for (i = 0; i < MAX_WINS; i++) {
@@ -1590,8 +1154,9 @@ func draw_desktop_and_composite() {
         }
     }
 
-    gfx_text(244, 3, "IRQ:", COL_GRAY, 1);
-    gfx_num(276, 3, total_irqs, COL_GREEN, 1);
+    gfx_text(244, 3, "2C", COL_YELLOW, 1);
+    gfx_text(262, 3, "Q:", COL_GRAY, 1);
+    gfx_num(278, 3, total_irqs, COL_GREEN, 1);
 
     // Bottom Status Strip (y=186..199)
     if (toast_timer > 0 && toast_is_err != 0) {
@@ -1606,17 +1171,15 @@ func draw_desktop_and_composite() {
             toast_timer--;
             gfx_text(6, 189, toast_msg, COL_YELLOW, 1);
         } else {
-            gfx_text(6, 189, "MMU W^X | IPC:", 0x6C88B4, 1);
-            gfx_num(122, 189, total_ipcs, COL_CYAN, 1);
-            gfx_text(182, 189, "| FLT:", 0x6C88B4, 1);
-            if (total_faults > 0) { gfx_num(236, 189, total_faults, COL_RED, 1); }
-            else { gfx_num(236, 189, 0, COL_GREEN, 1); }
+            gfx_text(6, 189, "SMP 2-CORE | PURE USR W^X | FLT:", 0x6C88B4, 1);
+            if (total_faults > 0) { gfx_num(266, 189, total_faults, COL_RED, 1); }
+            else                  { gfx_num(266, 189, 0, COL_GREEN, 1); }
         }
     }
 }
 
 // =============================================================================
-// ZeroOS 3.0 Microkernel Main (PID 0: Desktop & Window Compositor)
+// ZeroOS 5.0 Core 0 (BSP) Main — Pure Microkernel Compositor!
 // =============================================================================
 func main() {
     var ch = 0;
@@ -1624,12 +1187,12 @@ func main() {
 
     if (fs_mount() == 0) {
         fs_format();
-        set_toast("ZEROFS FORMATTED (2048 KB)");
+        set_toast("ZEROFS 2.0 FORMATTED (2048 KB)");
     } else {
-        set_toast("ZEROOS 4.0 W^X+IPC+ZFS2 READY");
+        set_toast("ZEROOS 5.0 DUAL-CORE SMP READY");
     }
 
-    // Initialize PID 0 (Desktop/Compositor PCB, Kernel Mode)
+    // Initialize PID 0 (Desktop/Compositor on Core 0, Kernel Mode)
     memset8(&procs[0], 0, sizeof(PCB));
     procs[0].pid      = 0;
     procs[0].state    = 1;
@@ -1637,47 +1200,39 @@ func main() {
     procs[0].ptbr     = 0;
     procs[0].win_slot = -1;
     strcpy(procs[0].name, "desktop");
-    cur_pid = 0;
-    w32(12, &procs[0]);
 
-    // Enable Hardware 4KB Paging MMU! (Kernel Mode bypasses, User Mode translates via PTBR!)
-    w32(MMIO_MMU_EN, 1);
+    // Spawn 2 Pure User-Space W^X Windows (PROCMON + BOUNCE — BOTH PRIV_USER on Core 1!)
+    spawn_user_app("/bin/wprocmon.app", 52, 20, 166, 98, COL_YELLOW, "PROCMON [USR]", "wprocmon");
+    spawn_user_app("/bin/wbounce.app", 180, 74, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
 
-    // Boot Showcase: Kernel PROCMON + External MMU-Isolated User-Space WBOUNCE.APP!
-    spawn_win_task(TASK_PROCMON, 52, 20, 166, 98, COL_YELLOW, "PROCMON [KRN]", "procmon");
-    spawn_user_app("wbounce.app", 180, 74, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
-
-    // Engage Hardware Preemptive Timer Interrupts!
-    w32(MMIO_IRQ_PERIOD, IRQ_SLICE_CYC);
-    irq_on();
+    // Cold-Boot Core 1 (AP) to run Preemptive User-Space MMU Processes in parallel!
+    smp_boot_cpu1();
 
     while (1) {
-        os_tick++;
+        procs[0].ticks++;
         ui_poll_mouse();
 
+        // Check if User-Space Shell queued a fullscreen app launch via SYS_EXEC_NEXT!
         if (r8(pending_fs_app) != 0) {
+            spin_lock();
             strcpy(tmp_app_name, pending_fs_app);
             w8(pending_fs_app, 0);
+            spin_unlock();
             launch_fullscreen_app(tmp_app_name);
             continue;
         }
 
+        // Route ALL keyboard characters to focused User-Space Window FIFO!
         ch = sys_char_in();
         while (ch != 0) {
             if (focused_win >= 0 && wins[focused_win].active != 0) {
-                if (procs[wins[focused_win].pid].task_kind == TASK_TERM) {
-                    nxt = (term_ktail + 1) & 63;
-                    if (nxt != term_khead) {
-                        w8(term_kbuf + term_ktail, ch);
-                        term_ktail = nxt;
-                    }
-                } else {
-                    nxt = (win_ktail[focused_win] + 1) & 31;
-                    if (nxt != win_khead[focused_win]) {
-                        w8(win_kbuf + (focused_win << 5) + win_ktail[focused_win], ch);
-                        win_ktail[focused_win] = nxt;
-                    }
+                spin_lock();
+                nxt = (win_ktail[focused_win] + 1) & 63;
+                if (nxt != win_khead[focused_win]) {
+                    w8(win_kbuf + (focused_win << 6) + win_ktail[focused_win], ch);
+                    win_ktail[focused_win] = nxt;
                 }
+                spin_unlock();
             }
             ch = sys_char_in();
         }

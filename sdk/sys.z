@@ -53,6 +53,14 @@ const MMIO_FAULT_ADDR   = 0x003F00A8;
 const MMIO_CUR_PRIV     = 0x003F00AC;
 const MMIO_PREV_PRIV    = 0x003F00B0;
 const MMIO_XLAT_VA      = 0x003F00B4;
+const MMIO_CORE_ID      = 0x003F00B8;
+const MMIO_CPU1_ENTRY   = 0x003F00BC;
+const MMIO_CPU1_SP      = 0x003F00C0;
+const MMIO_CPU1_START   = 0x003F00C4;
+const MMIO_CPU1_CYC     = 0x003F00C8;
+const MMIO_CPU0_CYC     = 0x003F00CC;
+const MMIO_LOCK0        = 0x003F00D0;
+const MMIO_LOCK1        = 0x003F00D4;
 
 const PTE_V             = 1;
 const PTE_W             = 2;

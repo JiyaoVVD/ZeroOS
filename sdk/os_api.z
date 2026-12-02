@@ -22,6 +22,18 @@ const SYS_PT_READ    = 15;
 const SYS_WIN_POLL   = 16;
 const SYS_IPC_SEND   = 17;
 const SYS_IPC_RECV   = 18;
+const SYS_SYS_STATS  = 19;
+const SYS_SPAWN      = 20;
+const SYS_KILL       = 21;
+const SYS_FS_CMD     = 22;
+
+const FSCMD_PWD      = 1;
+const FSCMD_CD       = 2;
+const FSCMD_MKDIR    = 3;
+const FSCMD_RMDIR    = 4;
+const FSCMD_DIR_AT   = 5;
+const FSCMD_STAT     = 6;
+const FSCMD_CP       = 7;
 
 const FS_FLAG_FILE   = 1;
 const FS_FLAG_APP    = 2;
@@ -50,6 +62,10 @@ func os_pt_read(pid, vpn)                 { return os_syscall(SYS_PT_READ, pid, 
 func os_win_poll(out_ev_16b)              { return os_syscall(SYS_WIN_POLL, out_ev_16b, 0, 0, 0); }
 func os_ipc_send(dst_pid, tag, data, len) { return os_syscall(SYS_IPC_SEND, dst_pid, tag, data, len); }
 func os_ipc_recv(out_hdr_12b, out_data)   { return os_syscall(SYS_IPC_RECV, out_hdr_12b, out_data, 0, 0); }
+func os_sys_stats(out_24b)                { return os_syscall(SYS_SYS_STATS, out_24b, 0, 0, 0); }
+func os_spawn(app_name, title)            { return os_syscall(SYS_SPAWN, app_name, title, 0, 0); }
+func os_kill(pid)                         { return os_syscall(SYS_KILL, pid, 0, 0, 0); }
+func os_fs_cmd(op, a1, a2, out_buf)       { return os_syscall(SYS_FS_CMD, op, a1, a2, out_buf); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }

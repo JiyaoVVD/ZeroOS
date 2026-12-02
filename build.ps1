@@ -37,7 +37,11 @@ if ($tirq.Trim() -ne "PREEMPTIVE IRQ+ERET PASS!") { throw "IRQ test failed: $tir
 & $VM --headless "$Build\zsasm.bin" --in "$Root\tests\test_mmu.s" --out "$Build\test_mmu.bin"
 $tmmu = & $VM --headless "$Build\test_mmu.bin" --max-cycles 200000
 if ($tmmu.Trim() -ne "HARDWARE MMU + PAGE FAULT ISOLATION PASS!") { throw "MMU test failed: $tmmu" }
-Write-Host "  [PASS] asm0 + zsasm + Timer IRQ + Hardware MMU ($tmmu)" -ForegroundColor Green
+
+& $VM --headless "$Build\zsasm.bin" --in "$Root\tests\test_smp.s" --out "$Build\test_smp.bin"
+$tsmp = & $VM --headless "$Build\test_smp.bin" --max-cycles 2000000
+if ($tsmp.Trim() -ne "DUAL-CORE SMP + SPINLOCK PASS!") { throw "SMP test failed: $tsmp" }
+Write-Host "  [PASS] asm0 + zsasm + IRQ + MMU + Dual-Core SMP ($tsmp)" -ForegroundColor Green
 
 Write-Host "=== [4/7] Self-Hosted ZLang 2.0 Compiler (zsc3) & Assembler (zsasm2) ===" -ForegroundColor Cyan
 & $VM --headless "$Build\zsasm.bin" --in "$Root\bootstrap\stage3_zsc\zsc.s" --out "$Build\zsc.bin"
@@ -67,6 +71,7 @@ if ((Get-FileHash "$Build\zsc3.bin").Hash -ne (Get-FileHash "$Build\zsc3_chk.bin
 
 & $VM --headless "$Build\zsc3.bin" --in "$Root\toolchain\linker\zld.z" --out "$Build\zld.s"
 & $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zld.s" --out "$Build\zld.bin"
+& $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\tool_crt0.s" --in "$Build\zld.s" --out "$Build\zld.tool"
 Write-Host "  [PASS] zsc3 ($((Get-Item "$Build\zsc3.bin").Length) B fixed-point) + zsasm2 ($((Get-Item "$Build\zsasm2.bin").Length) B bit-exact) + zld ($((Get-Item "$Build\zld.bin").Length) B) + $t3" -ForegroundColor Green
 
 function Compile-ZRom($name, $zfiles, $crt, $outFile) {
@@ -93,7 +98,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 3.5 Microkernel & System Tools ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 5.0 Dual-Core SMP Microkernel & System Tools ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -126,6 +131,14 @@ Compile-ZExe "sysmon" @(
 Compile-ZExe "zdb" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\ui.z", "$Root\apps\zdb\zdb.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zdb.app"
+
+Compile-ZExe "wprocmon" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_procmon.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wprocmon.app"
+
+Compile-ZExe "wshell" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_shell.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wshell.app"
 
 Compile-ZExe "wbounce" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_bounce.z"
@@ -168,7 +181,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 4.0 (ZFS2)`nMMU W^X + IPC + ZLD`nDIRS: /BIN /SYS /SRC`nTRY: STAT /BIN/ZDB.APP`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 5.0 SMP (2-CORE)`nPURE USR W^X + IPC + ZFS2`nDIRS: /BIN /SYS /SRC`nTRY: BUILD /SRC/DEMO_BOUNCE.Z /BIN/MY.APP`n")
 
 function Mkdir-ZeroFS($dirPath) {
     $cmd = "$Build\_fs_m.tmp"
@@ -199,6 +212,8 @@ Import-ZeroFS "/bin/spredit.app"    "2" "$Build\spredit.app"
 Import-ZeroFS "/bin/codeedit.app"   "2" "$Build\codeedit.app"
 Import-ZeroFS "/bin/zdb.app"        "2" "$Build\zdb.app"
 Import-ZeroFS "/bin/sysmon.app"     "2" "$Build\sysmon.app"
+Import-ZeroFS "/bin/wprocmon.app"   "2" "$Build\wprocmon.app"
+Import-ZeroFS "/bin/wshell.app"     "2" "$Build\wshell.app"
 Import-ZeroFS "/bin/wbounce.app"    "2" "$Build\wbounce.app"
 Import-ZeroFS "/bin/wwave.app"      "2" "$Build\wwave.app"
 Import-ZeroFS "/bin/wplasma.app"    "2" "$Build\wplasma.app"
@@ -208,6 +223,7 @@ Import-ZeroFS "/bin/wfault.app"     "2" "$Build\wfault.app"
 Import-ZeroFS "/bin/wwxfault.app"   "2" "$Build\wwxfault.app"
 Import-ZeroFS "/sys/zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "/sys/zsasm2.tool"    "1" "$Build\zsasm2.tool"
+Import-ZeroFS "/sys/zld.tool"       "1" "$Build\zld.tool"
 Import-ZeroFS "/sys/app_crt0.s"     "1" "$Root\sdk\crt\app_crt0.s"
 Import-ZeroFS "/sys/sdk.z"          "1" "$SdkBundle"
 Import-ZeroFS "/src/demo_plasma.z"  "4" "$Root\apps\demos\demo_plasma.z"
@@ -216,4 +232,4 @@ Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 4.0 build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 5.0 SMP build complete!" -ForegroundColor Yellow

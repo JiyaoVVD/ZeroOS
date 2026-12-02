@@ -82,6 +82,17 @@
 #define MMIO_CUR_PRIV     0x003F00ACu /* Current privilege (0=Kern, 1=User) */
 #define MMIO_PREV_PRIV    0x003F00B0u /* Saved privilege prior to last trap/IRQ/fault */
 #define MMIO_XLAT_VA      0x003F00B4u /* W: VA to translate via PTBR, R: PA (or 0xFFFFFFFF) */
+/* Dual-Core SMP & Hardware Atomic Spinlock Registers (v5.0) */
+#define MMIO_CORE_ID      0x003F00B8u /* R: 0 on Core 0 (BSP), 1 on Core 1 (AP) */
+#define MMIO_CPU1_ENTRY   0x003F00BCu /* R/W: Core 1 initial PC */
+#define MMIO_CPU1_SP      0x003F00C0u /* R/W: Core 1 initial SP */
+#define MMIO_CPU1_START   0x003F00C4u /* W: 1=cold boot Core 1, 0=pause, 2=resume; R: active */
+#define MMIO_CPU1_CYC     0x003F00C8u /* R: Core 1 cycle counter low 32 bits */
+#define MMIO_CPU0_CYC     0x003F00CCu /* R: Core 0 cycle counter low 32 bits */
+#define MMIO_LOCK_BASE    0x003F00D0u /* 8 Hardware Test-And-Set Spinlocks (0xD0..0xEC) */
+#define MMIO_LOCK_END     0x003F00F0u
+#define MAX_CORES         2
+#define MAX_HW_LOCKS      8
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -163,9 +174,10 @@ typedef struct {
     uint32_t ctrl;
 } AudioState;
 
-/* Virtual Machine State */
+/* Per-Core CPU + MMU State (ZS-32 v5.0 Dual-Core SMP) */
 typedef struct {
-    uint8_t  ram[RAM_SIZE];
+    uint32_t id;
+    int      active;
     uint32_t r[16];
     uint32_t pc;
     uint32_t trap_vec;
@@ -176,7 +188,6 @@ typedef struct {
     uint32_t irq_period;
     uint32_t irq_counter;
     uint32_t irq_cause;
-    /* Hardware MMU & Privilege State (v4.0) */
     uint32_t ptbr;
     uint32_t mmu_en;
     uint32_t priv_mode;
@@ -186,9 +197,19 @@ typedef struct {
     uint32_t fault_addr;
     uint32_t xlat_res;
     int      trapped_inst;
+    uint64_t cycles;
+} Core;
+
+/* Virtual Machine State (Shared RAM, Disk, Devices, Spinlocks + 2 SMP Cores) */
+typedef struct {
+    uint8_t  ram[RAM_SIZE];
+    Core     cores[MAX_CORES];
+    uint32_t cpu1_entry;
+    uint32_t cpu1_sp;
+    uint32_t hw_locks[MAX_HW_LOCKS];
     int      halted;
     int      exit_code;
-    uint64_t cycles;
+    uint64_t total_cycles;
     uint64_t max_cycles;
     int      trace;
 
@@ -676,8 +697,16 @@ static void update_headless_inputs(VM *vm) {
     }
 }
 
-/* --- MMIO Handlers --- */
-static uint32_t mmio_read(VM *vm, uint32_t addr) {
+/* --- MMIO Handlers (Per-Core + Shared SMP Hardware Spinlocks) --- */
+static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
+    if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
+        uint32_t idx = (addr - MMIO_LOCK_BASE) >> 2;
+        if (idx < MAX_HW_LOCKS && vm->hw_locks[idx] == 0) {
+            vm->hw_locks[idx] = 1u;
+            return 1u; /* Acquired! */
+        }
+        return 0u; /* Busy */
+    }
     switch (addr) {
         case MMIO_KEY_STATE: return vm->key_state;
         case MMIO_KEY_EVENT: {
@@ -711,22 +740,28 @@ static uint32_t mmio_read(VM *vm, uint32_t addr) {
         case MMIO_SER_IN:       return (uint32_t)ser_in_read(vm);
         case MMIO_DISK_SEC:     return vm->disk_sec;
         case MMIO_DISK_ADDR:    return vm->disk_addr;
-        case MMIO_TRAP_VEC:     return vm->trap_vec;
-        case MMIO_EPC:          return vm->epc;
-        case MMIO_IRQ_VEC:      return vm->irq_vec;
-        case MMIO_IRQ_EN:       return vm->irq_enable;
-        case MMIO_IRQ_PERIOD:   return vm->irq_period;
-        case MMIO_IRQ_CAUSE:    return vm->irq_cause;
-        case MMIO_CYCLES_LO:    return (uint32_t)(vm->cycles & 0xFFFFFFFFu);
-        case MMIO_PREV_IRQ_EN:  return vm->prev_irq_en;
-        case MMIO_PTBR:         return vm->ptbr;
-        case MMIO_MMU_EN:       return vm->mmu_en;
-        case MMIO_NEXT_PRIV:    return vm->next_priv;
-        case MMIO_FAULT_VEC:    return vm->fault_vec;
-        case MMIO_FAULT_ADDR:   return vm->fault_addr;
-        case MMIO_CUR_PRIV:     return vm->priv_mode;
-        case MMIO_PREV_PRIV:    return vm->prev_priv;
-        case MMIO_XLAT_VA:      return vm->xlat_res;
+        case MMIO_TRAP_VEC:     return cpu->trap_vec;
+        case MMIO_EPC:          return cpu->epc;
+        case MMIO_IRQ_VEC:      return cpu->irq_vec;
+        case MMIO_IRQ_EN:       return cpu->irq_enable;
+        case MMIO_IRQ_PERIOD:   return cpu->irq_period;
+        case MMIO_IRQ_CAUSE:    return cpu->irq_cause;
+        case MMIO_CYCLES_LO:    return (uint32_t)(cpu->cycles & 0xFFFFFFFFu);
+        case MMIO_PREV_IRQ_EN:  return cpu->prev_irq_en;
+        case MMIO_PTBR:         return cpu->ptbr;
+        case MMIO_MMU_EN:       return cpu->mmu_en;
+        case MMIO_NEXT_PRIV:    return cpu->next_priv;
+        case MMIO_FAULT_VEC:    return cpu->fault_vec;
+        case MMIO_FAULT_ADDR:   return cpu->fault_addr;
+        case MMIO_CUR_PRIV:     return cpu->priv_mode;
+        case MMIO_PREV_PRIV:    return cpu->prev_priv;
+        case MMIO_XLAT_VA:      return cpu->xlat_res;
+        case MMIO_CORE_ID:      return cpu->id;
+        case MMIO_CPU1_ENTRY:   return vm->cpu1_entry;
+        case MMIO_CPU1_SP:      return vm->cpu1_sp;
+        case MMIO_CPU1_START:   return (uint32_t)vm->cores[1].active;
+        case MMIO_CPU1_CYC:     return (uint32_t)(vm->cores[1].cycles & 0xFFFFFFFFu);
+        case MMIO_CPU0_CYC:     return (uint32_t)(vm->cores[0].cycles & 0xFFFFFFFFu);
         case MMIO_PIPE_MODE:    return vm->pipe_mode;
         case MMIO_PIPE_IN_ADDR: return vm->pipe_in_addr;
         case MMIO_PIPE_IN_LEN:  return vm->pipe_in_len;
@@ -738,7 +773,12 @@ static uint32_t mmio_read(VM *vm, uint32_t addr) {
     }
 }
 
-static void mmio_write(VM *vm, uint32_t addr, uint32_t val) {
+static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
+    if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
+        uint32_t idx = (addr - MMIO_LOCK_BASE) >> 2;
+        if (idx < MAX_HW_LOCKS) vm->hw_locks[idx] = val ? 1u : 0u;
+        return;
+    }
     switch (addr) {
         case MMIO_VSYNC:
             vm->frame_count++;
@@ -785,29 +825,49 @@ static void mmio_write(VM *vm, uint32_t addr, uint32_t val) {
             break;
         case MMIO_AUD_FREQ:     vm->audio.freq = val; break;
         case MMIO_AUD_CTRL:     vm->audio.ctrl = val; break;
-        case MMIO_TRAP_VEC:     vm->trap_vec = val; break;
-        case MMIO_EPC:          vm->epc = val; break;
-        case MMIO_IRQ_VEC:      vm->irq_vec = val; break;
-        case MMIO_IRQ_EN:       vm->irq_enable = val ? 1u : 0u; break;
-        case MMIO_IRQ_PERIOD:   vm->irq_period = val; vm->irq_counter = 0; break;
-        case MMIO_PTBR:         vm->ptbr = val & 0xFFFFF000u; break;
-        case MMIO_MMU_EN:       vm->mmu_en = val ? 1u : 0u; break;
-        case MMIO_NEXT_PRIV:    vm->next_priv = val ? PRIV_USER : PRIV_KERN; break;
-        case MMIO_FAULT_VEC:    vm->fault_vec = val; break;
+        case MMIO_TRAP_VEC:     cpu->trap_vec = val; break;
+        case MMIO_EPC:          cpu->epc = val; break;
+        case MMIO_IRQ_VEC:      cpu->irq_vec = val; break;
+        case MMIO_IRQ_EN:       cpu->irq_enable = val ? 1u : 0u; break;
+        case MMIO_IRQ_PERIOD:   cpu->irq_period = val; cpu->irq_counter = 0; break;
+        case MMIO_PTBR:         cpu->ptbr = val & 0xFFFFF000u; break;
+        case MMIO_MMU_EN:       cpu->mmu_en = val ? 1u : 0u; break;
+        case MMIO_NEXT_PRIV:    cpu->next_priv = val ? PRIV_USER : PRIV_KERN; break;
+        case MMIO_FAULT_VEC:    cpu->fault_vec = val; break;
         case MMIO_XLAT_VA: {
-            if (val < USER_VA_LIMIT && vm->ptbr + 4096u <= RAM_SIZE) {
-                uint32_t pte = read_u32_le(vm->ram + vm->ptbr + ((val >> 12) << 2));
+            if (val < USER_VA_LIMIT && cpu->ptbr + 4096u <= RAM_SIZE) {
+                uint32_t pte = read_u32_le(vm->ram + cpu->ptbr + ((val >> 12) << 2));
                 if ((pte & PTE_V) && (pte & PTE_U)) {
                     uint32_t pa = (pte & 0xFFFFF000u) | (val & 0xFFFu);
-                    vm->xlat_res = (pa < RAM_SIZE) ? pa : 0xFFFFFFFFu;
+                    cpu->xlat_res = (pa < RAM_SIZE) ? pa : 0xFFFFFFFFu;
                 } else {
-                    vm->xlat_res = 0xFFFFFFFFu;
+                    cpu->xlat_res = 0xFFFFFFFFu;
                 }
             } else {
-                vm->xlat_res = 0xFFFFFFFFu;
+                cpu->xlat_res = 0xFFFFFFFFu;
             }
             break;
         }
+        case MMIO_CPU1_ENTRY:   vm->cpu1_entry = val; break;
+        case MMIO_CPU1_SP:      vm->cpu1_sp = val; break;
+        case MMIO_CPU1_START:
+            if (val == 1u) {
+                /* Cold-boot Core 1 at cpu1_entry / cpu1_sp */
+                Core *c1 = &vm->cores[1];
+                memset(c1, 0, sizeof(*c1));
+                c1->id = 1;
+                c1->active = 1;
+                c1->pc = vm->cpu1_entry;
+                c1->r[14] = vm->cpu1_sp;
+                c1->priv_mode = PRIV_KERN;
+            } else if (val == 2u) {
+                /* Resume Core 1 in place */
+                vm->cores[1].active = 1;
+            } else {
+                /* Pause Core 1 cleanly in place */
+                vm->cores[1].active = 0;
+            }
+            break;
         case MMIO_PIPE_MODE:    vm->pipe_mode = val; break;
         case MMIO_PIPE_IN_ADDR: vm->pipe_in_addr = val; break;
         case MMIO_PIPE_IN_LEN:  vm->pipe_in_len = val; break;
@@ -824,63 +884,63 @@ static void mmio_write(VM *vm, uint32_t addr, uint32_t val) {
 }
 
 /* --- Fault Diagnostics --- */
-static void vm_fault(VM *vm, const char *reason, uint32_t addr) {
-    fprintf(stderr, "\n[zsvm] CPU FAULT: %s at addr=0x%08X (PC=0x%08X, cycles=%I64u)\n",
-            reason, addr, vm->pc, (unsigned long long)vm->cycles);
+static void vm_fault(VM *vm, Core *cpu, const char *reason, uint32_t addr) {
+    fprintf(stderr, "\n[zsvm] CPU%u FAULT: %s at addr=0x%08X (PC=0x%08X, cycles=%I64u)\n",
+            cpu->id, reason, addr, cpu->pc, (unsigned long long)cpu->cycles);
     for (int i = 0; i < 16; i++) {
-        fprintf(stderr, "  R%-2d=0x%08X%s", i, vm->r[i], ((i & 3) == 3) ? "\n" : "");
+        fprintf(stderr, "  R%-2d=0x%08X%s", i, cpu->r[i], ((i & 3) == 3) ? "\n" : "");
     }
     vm->halted = 1;
     vm->exit_code = 2;
 }
 
 /* --- Hardware MMU Translation & Fault Dispatch --- */
-static int raise_user_fault(VM *vm, uint32_t cause, uint32_t bad_addr) {
-    if (vm->priv_mode == PRIV_USER && vm->fault_vec != 0 && !(vm->fault_vec & 3u) && vm->fault_vec < RAM_SIZE) {
-        vm->prev_priv = vm->priv_mode;
-        vm->priv_mode = PRIV_KERN;
-        vm->irq_enable = 0;
-        vm->epc = vm->pc;
-        vm->fault_addr = bad_addr;
-        vm->irq_cause = cause;
-        vm->pc = vm->fault_vec;
-        vm->trapped_inst = 1;
+static int raise_user_fault(Core *cpu, uint32_t cause, uint32_t bad_addr) {
+    if (cpu->priv_mode == PRIV_USER && cpu->fault_vec != 0 && !(cpu->fault_vec & 3u) && cpu->fault_vec < RAM_SIZE) {
+        cpu->prev_priv = cpu->priv_mode;
+        cpu->priv_mode = PRIV_KERN;
+        cpu->irq_enable = 0;
+        cpu->epc = cpu->pc;
+        cpu->fault_addr = bad_addr;
+        cpu->irq_cause = cause;
+        cpu->pc = cpu->fault_vec;
+        cpu->trapped_inst = 1;
         return 1;
     }
     return 0;
 }
 
-static int mmu_translate(VM *vm, uint32_t vaddr, int is_write, uint32_t *out_pa) {
-    if (!vm->mmu_en || vm->priv_mode == PRIV_KERN) {
+static int mmu_translate(VM *vm, Core *cpu, uint32_t vaddr, int is_write, uint32_t *out_pa) {
+    if (!cpu->mmu_en || cpu->priv_mode == PRIV_KERN) {
         *out_pa = vaddr;
         return 1;
     }
-    if (vaddr >= USER_VA_LIMIT || vm->ptbr + 4096u > RAM_SIZE) {
-        if (!raise_user_fault(vm, 3u, vaddr)) vm_fault(vm, "User VA out of bounds", vaddr);
+    if (vaddr >= USER_VA_LIMIT || cpu->ptbr + 4096u > RAM_SIZE) {
+        if (!raise_user_fault(cpu, 3u, vaddr)) vm_fault(vm, cpu, "User VA out of bounds", vaddr);
         return 0;
     }
-    uint32_t pte = read_u32_le(vm->ram + vm->ptbr + ((vaddr >> 12) << 2));
+    uint32_t pte = read_u32_le(vm->ram + cpu->ptbr + ((vaddr >> 12) << 2));
     if (!(pte & PTE_V) || !(pte & PTE_U) || (is_write && !(pte & PTE_W))) {
-        if (!raise_user_fault(vm, 3u, vaddr)) vm_fault(vm, "Page fault", vaddr);
+        if (!raise_user_fault(cpu, 3u, vaddr)) vm_fault(vm, cpu, "Page fault", vaddr);
         return 0;
     }
     uint32_t pa = (pte & 0xFFFFF000u) | (vaddr & 0xFFFu);
     if (pa >= RAM_SIZE) {
-        if (!raise_user_fault(vm, 3u, vaddr)) vm_fault(vm, "Translated PA out of bounds", pa);
+        if (!raise_user_fault(cpu, 3u, vaddr)) vm_fault(vm, cpu, "Translated PA out of bounds", pa);
         return 0;
     }
     *out_pa = pa;
     return 1;
 }
 
-static uint32_t mem_load(VM *vm, uint32_t addr, int width, int is_signed) {
-    if ((!vm->mmu_en || vm->priv_mode == PRIV_KERN) && addr >= MMIO_BASE && addr < MMIO_END) {
-        return mmio_read(vm, addr);
+static uint32_t mem_load(VM *vm, Core *cpu, uint32_t addr, int width, int is_signed) {
+    if ((!cpu->mmu_en || cpu->priv_mode == PRIV_KERN) && addr >= MMIO_BASE && addr < MMIO_END) {
+        return mmio_read(vm, cpu, addr);
     }
     uint32_t pa = 0;
-    if (!mmu_translate(vm, addr, 0, &pa)) return 0;
+    if (!mmu_translate(vm, cpu, addr, 0, &pa)) return 0;
     if (pa + (uint32_t)width > RAM_SIZE) {
-        vm_fault(vm, "Load out of bounds", pa);
+        vm_fault(vm, cpu, "Load out of bounds", pa);
         return 0;
     }
     const uint8_t *p = vm->ram + pa;
@@ -893,15 +953,15 @@ static uint32_t mem_load(VM *vm, uint32_t addr, int width, int is_signed) {
     return is_signed ? (uint32_t)(int32_t)(int8_t)v : (uint32_t)v;
 }
 
-static void mem_store(VM *vm, uint32_t addr, uint32_t val, int width) {
-    if ((!vm->mmu_en || vm->priv_mode == PRIV_KERN) && addr >= MMIO_BASE && addr < MMIO_END) {
-        mmio_write(vm, addr, val);
+static void mem_store(VM *vm, Core *cpu, uint32_t addr, uint32_t val, int width) {
+    if ((!cpu->mmu_en || cpu->priv_mode == PRIV_KERN) && addr >= MMIO_BASE && addr < MMIO_END) {
+        mmio_write(vm, cpu, addr, val);
         return;
     }
     uint32_t pa = 0;
-    if (!mmu_translate(vm, addr, 1, &pa)) return;
+    if (!mmu_translate(vm, cpu, addr, 1, &pa)) return;
     if (pa + (uint32_t)width > RAM_SIZE) {
-        vm_fault(vm, "Store out of bounds", pa);
+        vm_fault(vm, cpu, "Store out of bounds", pa);
         return;
     }
     uint8_t *p = vm->ram + pa;
@@ -915,42 +975,43 @@ static void mem_store(VM *vm, uint32_t addr, uint32_t val, int width) {
     }
 }
 
-/* --- Main CPU Execution Loop --- */
-static void vm_run(VM *vm) {
-    while (!vm->halted) {
-        if (vm->max_cycles > 0 && vm->cycles >= vm->max_cycles) {
-            fprintf(stderr, "[zsvm] Watchdog: exceeded %I64u cycles at PC=0x%08X\n",
-                    (unsigned long long)vm->max_cycles, vm->pc);
+/* --- Single-Core Instruction Step --- */
+static void step_core(VM *vm, Core *cpu, int max_steps) {
+    for (int s = 0; s < max_steps && !vm->halted && cpu->active; s++) {
+        if (vm->max_cycles > 0 && vm->total_cycles >= vm->max_cycles) {
+            fprintf(stderr, "[zsvm] Watchdog: exceeded %I64u cycles (CPU%u PC=0x%08X)\n",
+                    (unsigned long long)vm->max_cycles, cpu->id, cpu->pc);
             vm->exit_code = 3;
-            break;
+            vm->halted = 1;
+            return;
         }
         /* Hardware Preemptive Timer Interrupt check */
-        if (vm->irq_enable && vm->irq_period > 0 && vm->irq_vec != 0) {
-            vm->irq_counter++;
-            if (vm->irq_counter >= vm->irq_period) {
-                vm->irq_counter = 0;
-                vm->irq_enable = 0;
-                vm->prev_priv = vm->priv_mode;
-                vm->priv_mode = PRIV_KERN;
-                vm->epc = vm->pc;
-                vm->irq_cause = 1;
-                vm->pc = vm->irq_vec;
+        if (cpu->irq_enable && cpu->irq_period > 0 && cpu->irq_vec != 0) {
+            cpu->irq_counter++;
+            if (cpu->irq_counter >= cpu->irq_period) {
+                cpu->irq_counter = 0;
+                cpu->irq_enable = 0;
+                cpu->prev_priv = cpu->priv_mode;
+                cpu->priv_mode = PRIV_KERN;
+                cpu->epc = cpu->pc;
+                cpu->irq_cause = 1;
+                cpu->pc = cpu->irq_vec;
             }
         }
 
-        if (vm->pc & 3u) {
-            if (!raise_user_fault(vm, 3u, vm->pc)) vm_fault(vm, "Unaligned PC", vm->pc);
+        if (cpu->pc & 3u) {
+            if (!raise_user_fault(cpu, 3u, cpu->pc)) vm_fault(vm, cpu, "Unaligned PC", cpu->pc);
             continue;
         }
         uint32_t pc_pa = 0;
-        vm->trapped_inst = 0;
-        if (!mmu_translate(vm, vm->pc, 0, &pc_pa)) {
-            if (vm->trapped_inst) continue;
-            break;
+        cpu->trapped_inst = 0;
+        if (!mmu_translate(vm, cpu, cpu->pc, 0, &pc_pa)) {
+            if (cpu->trapped_inst) continue;
+            return;
         }
         if (pc_pa + 4 > RAM_SIZE) {
-            vm_fault(vm, "Invalid PC", pc_pa);
-            break;
+            vm_fault(vm, cpu, "Invalid PC", pc_pa);
+            return;
         }
 
         uint32_t inst = read_u32_le(vm->ram + pc_pa);
@@ -962,144 +1023,164 @@ static void vm_run(VM *vm) {
         int32_t  s14  = sext14(u14);
 
         if (vm->trace) {
-            fprintf(stderr, "PC=%06X INST=%08X op=%02X rd=%u rs1=%u(%08X) rs2=%u(%08X) s14=%d\n",
-                    vm->pc, inst, op, rd, rs1, vm->r[rs1], rs2, vm->r[rs2], s14);
+            fprintf(stderr, "C%u PC=%06X INST=%08X op=%02X rd=%u rs1=%u(%08X) rs2=%u(%08X) s14=%d\n",
+                    cpu->id, cpu->pc, inst, op, rd, rs1, cpu->r[rs1], rs2, cpu->r[rs2], s14);
         }
 
-        uint32_t next_pc = vm->pc + 4;
+        uint32_t next_pc = cpu->pc + 4;
         uint32_t res = 0;
         int write_rd = 0;
 
         switch (op) {
             case OP_HALT:
-                if (!raise_user_fault(vm, 4u, vm->pc)) vm->halted = 1;
+                if (!raise_user_fault(cpu, 4u, cpu->pc)) {
+                    if (cpu->id == 0) vm->halted = 1;
+                    else cpu->active = 0;
+                }
                 break;
 
             /* R-type ALU */
-            case OP_ADD:  res = vm->r[rs1] + vm->r[rs2]; write_rd = 1; break;
-            case OP_SUB:  res = vm->r[rs1] - vm->r[rs2]; write_rd = 1; break;
-            case OP_MUL:  res = (uint32_t)((int32_t)vm->r[rs1] * (int32_t)vm->r[rs2]); write_rd = 1; break;
+            case OP_ADD:  res = cpu->r[rs1] + cpu->r[rs2]; write_rd = 1; break;
+            case OP_SUB:  res = cpu->r[rs1] - cpu->r[rs2]; write_rd = 1; break;
+            case OP_MUL:  res = (uint32_t)((int32_t)cpu->r[rs1] * (int32_t)cpu->r[rs2]); write_rd = 1; break;
             case OP_DIV: {
-                int32_t a = (int32_t)vm->r[rs1], b = (int32_t)vm->r[rs2];
+                int32_t a = (int32_t)cpu->r[rs1], b = (int32_t)cpu->r[rs2];
                 res = (b == 0) ? 0u : (a == INT32_MIN && b == -1) ? (uint32_t)INT32_MIN : (uint32_t)(a / b);
                 write_rd = 1; break;
             }
             case OP_MOD: {
-                int32_t a = (int32_t)vm->r[rs1], b = (int32_t)vm->r[rs2];
+                int32_t a = (int32_t)cpu->r[rs1], b = (int32_t)cpu->r[rs2];
                 res = (b == 0) ? 0u : (a == INT32_MIN && b == -1) ? 0u : (uint32_t)(a % b);
                 write_rd = 1; break;
             }
             case OP_UDIV: {
-                uint32_t a = vm->r[rs1], b = vm->r[rs2];
+                uint32_t a = cpu->r[rs1], b = cpu->r[rs2];
                 res = (b == 0) ? 0u : (a / b);
                 write_rd = 1; break;
             }
             case OP_UMOD: {
-                uint32_t a = vm->r[rs1], b = vm->r[rs2];
+                uint32_t a = cpu->r[rs1], b = cpu->r[rs2];
                 res = (b == 0) ? 0u : (a % b);
                 write_rd = 1; break;
             }
-            case OP_AND:  res = vm->r[rs1] & vm->r[rs2]; write_rd = 1; break;
-            case OP_OR:   res = vm->r[rs1] | vm->r[rs2]; write_rd = 1; break;
-            case OP_XOR:  res = vm->r[rs1] ^ vm->r[rs2]; write_rd = 1; break;
-            case OP_SHL:  res = vm->r[rs1] << (vm->r[rs2] & 31u); write_rd = 1; break;
-            case OP_SHR:  res = vm->r[rs1] >> (vm->r[rs2] & 31u); write_rd = 1; break;
-            case OP_SAR:  res = (uint32_t)((int32_t)vm->r[rs1] >> (vm->r[rs2] & 31u)); write_rd = 1; break;
-            case OP_SLT:  res = ((int32_t)vm->r[rs1] < (int32_t)vm->r[rs2]) ? 1u : 0u; write_rd = 1; break;
-            case OP_SLTU: res = (vm->r[rs1] < vm->r[rs2]) ? 1u : 0u; write_rd = 1; break;
-            case OP_SEQ:  res = (vm->r[rs1] == vm->r[rs2]) ? 1u : 0u; write_rd = 1; break;
-            case OP_SNE:  res = (vm->r[rs1] != vm->r[rs2]) ? 1u : 0u; write_rd = 1; break;
+            case OP_AND:  res = cpu->r[rs1] & cpu->r[rs2]; write_rd = 1; break;
+            case OP_OR:   res = cpu->r[rs1] | cpu->r[rs2]; write_rd = 1; break;
+            case OP_XOR:  res = cpu->r[rs1] ^ cpu->r[rs2]; write_rd = 1; break;
+            case OP_SHL:  res = cpu->r[rs1] << (cpu->r[rs2] & 31u); write_rd = 1; break;
+            case OP_SHR:  res = cpu->r[rs1] >> (cpu->r[rs2] & 31u); write_rd = 1; break;
+            case OP_SAR:  res = (uint32_t)((int32_t)cpu->r[rs1] >> (cpu->r[rs2] & 31u)); write_rd = 1; break;
+            case OP_SLT:  res = ((int32_t)cpu->r[rs1] < (int32_t)cpu->r[rs2]) ? 1u : 0u; write_rd = 1; break;
+            case OP_SLTU: res = (cpu->r[rs1] < cpu->r[rs2]) ? 1u : 0u; write_rd = 1; break;
+            case OP_SEQ:  res = (cpu->r[rs1] == cpu->r[rs2]) ? 1u : 0u; write_rd = 1; break;
+            case OP_SNE:  res = (cpu->r[rs1] != cpu->r[rs2]) ? 1u : 0u; write_rd = 1; break;
 
             /* I-type ALU */
-            case OP_ADDI: res = (uint32_t)((int32_t)vm->r[rs1] + s14); write_rd = 1; break;
-            case OP_ANDI: res = vm->r[rs1] & u14; write_rd = 1; break;
-            case OP_ORI:  res = vm->r[rs1] | u14; write_rd = 1; break;
-            case OP_XORI: res = vm->r[rs1] ^ u14; write_rd = 1; break;
-            case OP_SHLI: res = vm->r[rs1] << (u14 & 31u); write_rd = 1; break;
-            case OP_SHRI: res = vm->r[rs1] >> (u14 & 31u); write_rd = 1; break;
-            case OP_SARI: res = (uint32_t)((int32_t)vm->r[rs1] >> (u14 & 31u)); write_rd = 1; break;
-            case OP_SLTI: res = ((int32_t)vm->r[rs1] < s14) ? 1u : 0u; write_rd = 1; break;
+            case OP_ADDI: res = (uint32_t)((int32_t)cpu->r[rs1] + s14); write_rd = 1; break;
+            case OP_ANDI: res = cpu->r[rs1] & u14; write_rd = 1; break;
+            case OP_ORI:  res = cpu->r[rs1] | u14; write_rd = 1; break;
+            case OP_XORI: res = cpu->r[rs1] ^ u14; write_rd = 1; break;
+            case OP_SHLI: res = cpu->r[rs1] << (u14 & 31u); write_rd = 1; break;
+            case OP_SHRI: res = cpu->r[rs1] >> (u14 & 31u); write_rd = 1; break;
+            case OP_SARI: res = (uint32_t)((int32_t)cpu->r[rs1] >> (u14 & 31u)); write_rd = 1; break;
+            case OP_SLTI: res = ((int32_t)cpu->r[rs1] < s14) ? 1u : 0u; write_rd = 1; break;
 
             /* U-type */
             case OP_LUI:  res = (inst & 0x3FFFFu) << 14; write_rd = 1; break;
 
             /* Loads */
-            case OP_LDW:  res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 4, 0); write_rd = 1; break;
-            case OP_LDH:  res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 2, 1); write_rd = 1; break;
-            case OP_LDHU: res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 2, 0); write_rd = 1; break;
-            case OP_LDB:  res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 1, 1); write_rd = 1; break;
-            case OP_LDBU: res = mem_load(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), 1, 0); write_rd = 1; break;
+            case OP_LDW:  res = mem_load(vm, cpu, (uint32_t)((int32_t)cpu->r[rs1] + s14), 4, 0); write_rd = 1; break;
+            case OP_LDH:  res = mem_load(vm, cpu, (uint32_t)((int32_t)cpu->r[rs1] + s14), 2, 1); write_rd = 1; break;
+            case OP_LDHU: res = mem_load(vm, cpu, (uint32_t)((int32_t)cpu->r[rs1] + s14), 2, 0); write_rd = 1; break;
+            case OP_LDB:  res = mem_load(vm, cpu, (uint32_t)((int32_t)cpu->r[rs1] + s14), 1, 1); write_rd = 1; break;
+            case OP_LDBU: res = mem_load(vm, cpu, (uint32_t)((int32_t)cpu->r[rs1] + s14), 1, 0); write_rd = 1; break;
 
             /* Stores */
-            case OP_STW:  mem_store(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), vm->r[rd], 4); break;
-            case OP_STH:  mem_store(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), vm->r[rd], 2); break;
-            case OP_STB:  mem_store(vm, (uint32_t)((int32_t)vm->r[rs1] + s14), vm->r[rd], 1); break;
+            case OP_STW:  mem_store(vm, cpu, (uint32_t)((int32_t)cpu->r[rs1] + s14), cpu->r[rd], 4); break;
+            case OP_STH:  mem_store(vm, cpu, (uint32_t)((int32_t)cpu->r[rs1] + s14), cpu->r[rd], 2); break;
+            case OP_STB:  mem_store(vm, cpu, (uint32_t)((int32_t)cpu->r[rs1] + s14), cpu->r[rd], 1); break;
 
             /* Branches */
-            case OP_BEQ:  if (vm->r[rd] == vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
-            case OP_BNE:  if (vm->r[rd] != vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
-            case OP_BLT:  if ((int32_t)vm->r[rd] <  (int32_t)vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
-            case OP_BGE:  if ((int32_t)vm->r[rd] >= (int32_t)vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
-            case OP_BLTU: if (vm->r[rd] <  vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
-            case OP_BGEU: if (vm->r[rd] >= vm->r[rs1]) next_pc = (uint32_t)((int32_t)vm->pc + (s14 << 2)); break;
+            case OP_BEQ:  if (cpu->r[rd] == cpu->r[rs1]) next_pc = (uint32_t)((int32_t)cpu->pc + (s14 << 2)); break;
+            case OP_BNE:  if (cpu->r[rd] != cpu->r[rs1]) next_pc = (uint32_t)((int32_t)cpu->pc + (s14 << 2)); break;
+            case OP_BLT:  if ((int32_t)cpu->r[rd] <  (int32_t)cpu->r[rs1]) next_pc = (uint32_t)((int32_t)cpu->pc + (s14 << 2)); break;
+            case OP_BGE:  if ((int32_t)cpu->r[rd] >= (int32_t)cpu->r[rs1]) next_pc = (uint32_t)((int32_t)cpu->pc + (s14 << 2)); break;
+            case OP_BLTU: if (cpu->r[rd] <  cpu->r[rs1]) next_pc = (uint32_t)((int32_t)cpu->pc + (s14 << 2)); break;
+            case OP_BGEU: if (cpu->r[rd] >= cpu->r[rs1]) next_pc = (uint32_t)((int32_t)cpu->pc + (s14 << 2)); break;
 
             /* Jumps */
             case OP_JAL: {
                 int32_t s22 = sext22(inst & 0x3FFFFFu);
                 res = next_pc;
                 write_rd = 1;
-                next_pc = (uint32_t)((int32_t)vm->pc + (s22 << 2));
+                next_pc = (uint32_t)((int32_t)cpu->pc + (s22 << 2));
                 break;
             }
             case OP_JALR: {
-                uint32_t target = (uint32_t)((int32_t)vm->r[rs1] + s14) & ~3u;
+                uint32_t target = (uint32_t)((int32_t)cpu->r[rs1] + s14) & ~3u;
                 res = next_pc;
                 write_rd = 1;
                 next_pc = target;
                 break;
             }
 
-            /* Hardware System Call Trap: switches to Kernel Mode, masks IRQ, jumps to MMIO_TRAP_VEC */
+            /* Hardware System Call Trap */
             case OP_ECALL: {
-                if (vm->trap_vec == 0 || (vm->trap_vec & 3u) || vm->trap_vec >= RAM_SIZE) {
-                    vm_fault(vm, "ECALL with unset trap vector", vm->trap_vec);
+                if (cpu->trap_vec == 0 || (cpu->trap_vec & 3u) || cpu->trap_vec >= RAM_SIZE) {
+                    vm_fault(vm, cpu, "ECALL with unset trap vector", cpu->trap_vec);
                 } else {
-                    vm->prev_irq_en = vm->irq_enable;
-                    vm->prev_priv = vm->priv_mode;
-                    vm->priv_mode = PRIV_KERN;
-                    vm->irq_enable = 0;
-                    vm->irq_cause = 2;
-                    vm->r[15] = next_pc;
-                    next_pc = vm->trap_vec;
+                    cpu->prev_irq_en = cpu->irq_enable;
+                    cpu->prev_priv = cpu->priv_mode;
+                    cpu->priv_mode = PRIV_KERN;
+                    cpu->irq_enable = 0;
+                    cpu->irq_cause = 2;
+                    cpu->r[15] = next_pc;
+                    next_pc = cpu->trap_vec;
                 }
                 break;
             }
 
-            /* Hardware Interrupt / Privilege Return: Kernel-only; atomically sets priv, enables IRQ, jumps to EPC */
+            /* Hardware Interrupt / Privilege Return */
             case OP_ERET: {
-                if (vm->priv_mode == PRIV_USER) {
-                    raise_user_fault(vm, 4u, vm->pc);
+                if (cpu->priv_mode == PRIV_USER) {
+                    raise_user_fault(cpu, 4u, cpu->pc);
                 } else {
-                    vm->priv_mode = vm->next_priv;
-                    vm->irq_enable = 1;
-                    next_pc = vm->epc;
+                    cpu->priv_mode = cpu->next_priv;
+                    cpu->irq_enable = 1;
+                    next_pc = cpu->epc;
                 }
                 break;
             }
 
             default:
-                if (!raise_user_fault(vm, 4u, op)) vm_fault(vm, "Illegal opcode", op);
+                if (!raise_user_fault(cpu, 4u, op)) vm_fault(vm, cpu, "Illegal opcode", op);
                 break;
         }
 
-        if (!vm->trapped_inst) {
-            if (write_rd && rd != 0) vm->r[rd] = res;
-            vm->r[0] = 0;
-            vm->pc = next_pc;
+        if (!cpu->trapped_inst) {
+            if (write_rd && rd != 0) cpu->r[rd] = res;
+            cpu->r[0] = 0;
+            cpu->pc = next_pc;
         }
-        vm->cycles++;
+        cpu->cycles++;
+        vm->total_cycles++;
+    }
+}
 
-        if (!vm->headless && (vm->cycles & 0x3FFFFu) == 0) {
+/* --- Dual-Core Interleaved SMP Execution Loop --- */
+static void vm_run(VM *vm) {
+    while (!vm->halted) {
+        if (vm->cores[1].active) {
+            /* Interleave Core 0 and Core 1 in fine-grained 64-cycle SMP quanta! */
+            step_core(vm, &vm->cores[0], 64);
+            if (!vm->halted && vm->cores[1].active) {
+                step_core(vm, &vm->cores[1], 64);
+            }
+        } else {
+            /* Single-core fast path (legacy tools/ROMs run at full speed) */
+            step_core(vm, &vm->cores[0], 4096);
+        }
+
+        if (!vm->headless && (vm->total_cycles & 0x3FFFFu) < 4096u) {
             MSG msg;
             while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&msg);
@@ -1199,7 +1280,11 @@ int main(int argc, char **argv) {
     VM *vm = &g_vm;
     memset(vm, 0, sizeof(*vm));
     vm->scale = 3;
-    vm->r[14] = INITIAL_SP;
+    vm->cores[0].id = 0;
+    vm->cores[0].active = 1;
+    vm->cores[0].r[14] = INITIAL_SP;
+    vm->cores[1].id = 1;
+    vm->cores[1].active = 0;
     vm->prng = 0x2468ACE1u;
     vm->mouse_x = 160;
     vm->mouse_y = 100;

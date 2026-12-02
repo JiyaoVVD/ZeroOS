@@ -1,8 +1,8 @@
-# ZeroStack (ZS-32 v4.0) Architecture, Hardware MMU W^X, .zexe, IPC & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v5.0) Dual-Core SMP, Hardware MMU W^X, .zexe, IPC & ZeroFS 2.0 Specification
 
-## 1. Virtual Hardware Architecture (v4.0)
+## 1. Virtual Hardware Architecture (v5.0 Dual-Core SMP)
 
-- **CPU**: ZS-32 (32-bit little-endian RISC-like, fixed 32-bit instructions, 44 opcodes including hardware `ECALL` and `ERET`)
+- **CPU**: Dual-Core **ZS-32 SMP** (`Core 0` BSP + `Core 1` AP), 32-bit little-endian RISC-like, fixed 32-bit instructions, 44 opcodes including hardware `ECALL` and `ERET`. Each core maintains private `R0..R15`, `PC`, `EPC`, `PTBR`, `MMU_EN`, `PRIV_MODE`, `TRAP_VEC`, `IRQ_VEC`, `FAULT_VEC`, and Timer IRQ counters, sharing 8 MB RAM, 2 MB Disk, and 8 Hardware Atomic Spinlocks (`MMIO_LOCK0..7`).
 - **Registers**: `R0` (hardwired zero), `R1`–`R12` (GPR), `R13` (`FP`), `R14` (`SP`), `R15` (`LR`), `PC`
 - **Privilege Modes**:
   - `PRIV_KERN (0)`: Direct physical memory access (`0x00000000`–`0x007FFFFF`), full MMIO access, interrupt/MMU control.
@@ -68,7 +68,14 @@
 | `0x003F00A8` | `MMIO_FAULT_ADDR`  | R      | Faulting Virtual Address |
 | `0x003F00AC` | `MMIO_CUR_PRIV`    | R      | Current CPU privilege (`0`=Kern, `1`=User) |
 | `0x003F00B0` | `MMIO_PREV_PRIV`   | R      | Privilege level prior to last trap/IRQ/fault |
-| `0x003F00B4` | `MMIO_XLAT_VA`     | R/W    | Hardware VA→PA lookup via `MMIO_PTBR` (`-1` if unmapped/non-user) |
+| `0x003F00B4` | `MMIO_XLAT_VA`     | R/W    | Hardware VA→PA lookup via per-core `MMIO_PTBR` (`-1` if unmapped/non-user) |
+| `0x003F00B8` | `MMIO_CORE_ID`     | R      | Hardware core ID (`0` on Core 0 BSP, `1` on Core 1 AP) |
+| `0x003F00BC` | `MMIO_CPU1_ENTRY`  | R/W    | Core 1 cold-boot entry PC |
+| `0x003F00C0` | `MMIO_CPU1_SP`     | R/W    | Core 1 cold-boot initial SP |
+| `0x003F00C4` | `MMIO_CPU1_START`  | R/W    | W: `1`=cold-boot Core 1, `0`=pause in place, `2`=resume; R: active state |
+| `0x003F00C8` | `MMIO_CPU1_CYC`    | R      | Core 1 cycle counter low 32 bits |
+| `0x003F00CC` | `MMIO_CPU0_CYC`    | R      | Core 0 cycle counter low 32 bits |
+| `0x003F00D0`–`EC` | `MMIO_LOCK0..7` | R/W  | 8 Hardware Test-And-Set Atomic Spinlocks (R: `1`=acquired/`0`=busy, W:`0`=unlock) |
 
 ## 3. ZeroOS 4.0 Syscall ABI (`ECALL`)
 
@@ -95,6 +102,10 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `16` | `SYS_WIN_POLL` | `(out_ev_16b)` | Poll window-local mouse `{ mx, my, mbtn_flags, key_ch }` |
 | `17` | `SYS_IPC_SEND` | `(dst_pid, tag, data, len)` | Send up to 24 B IPC message (`dst_pid=-1` broadcasts to all active processes) |
 | `18` | `SYS_IPC_RECV` | `(out_hdr_12b, out_data_24b)` | Non-blocking dequeue `{ src_pid, tag, len }` + payload from process mailbox |
+| `19` | `SYS_SYS_STATS`| `(out_24b)` | Query `{ total_irqs, total_faults, total_ipcs, cpu0_cyc, cpu1_cyc, cpu1_active }` |
+| `20` | `SYS_SPAWN`    | `(app_or_alias, title)` | Spawn external `.zexe` user app into MMU W^X window on Core 1 |
+| `21` | `SYS_KILL`     | `(pid)` | Terminate active user process `pid` (`1..4`) |
+| `22` | `SYS_FS_CMD`   | `(op, a1, a2, out_buf)` | ZeroFS 2.0 ops for User Shell (`1=pwd, 2=cd, 3=mkdir, 4=rmdir, 5=dir_at, 6=stat, 7=cp`) |
 
 ## 4. Binary Formats
 

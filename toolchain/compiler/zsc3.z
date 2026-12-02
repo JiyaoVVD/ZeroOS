@@ -89,6 +89,9 @@ const TK_BREAK     = 161;
 const TK_CONTINUE  = 162;
 const TK_STRUCT    = 163;
 const TK_SIZEOF    = 164;
+const TK_SWITCH    = 165;
+const TK_CASE      = 166;
+const TK_DEFAULT   = 167;
 
 const GK_CONST     = 1;
 const GK_VAR       = 2;
@@ -287,6 +290,9 @@ func next_tok() {
         if (z_streq(tok_str, "continue")) { cur_tok = TK_CONTINUE; return; }
         if (z_streq(tok_str, "struct"))   { cur_tok = TK_STRUCT; return; }
         if (z_streq(tok_str, "sizeof"))   { cur_tok = TK_SIZEOF; return; }
+        if (z_streq(tok_str, "switch"))   { cur_tok = TK_SWITCH; return; }
+        if (z_streq(tok_str, "case"))     { cur_tok = TK_CASE; return; }
+        if (z_streq(tok_str, "default"))  { cur_tok = TK_DEFAULT; return; }
         cur_tok = TK_IDENT;
         return;
     }
@@ -599,7 +605,15 @@ func parse_call_after(name) {
         if (cur_tok == ',') { next_tok(); }
     }
     expect(')');
-    emit_s("  CALL _F_"); emit_s(name); emit_nl();
+    // Support indirect calls through local/global function pointer variables!
+    if (lsym_find(name) != 0) {
+        emit_s("  LDW R2, FP, "); emit_num(r32(lsym_find(name) + 36)); emit_nl();
+        emit_s("  JALR LR, R2, 0\n");
+    } else if (gsym_find(name) != 0 && r32(gsym_find(name) + 32) == GK_VAR) {
+        emit_s("  LA R2, _G_"); emit_s(name); emit_s("\n  LDW R2, R2, 0\n  JALR LR, R2, 0\n");
+    } else {
+        emit_s("  CALL _F_"); emit_s(name); emit_nl();
+    }
     if (argc > 0) {
         emit_s("  ADDI SP, SP, "); emit_num(argc << 2); emit_nl();
     }
@@ -741,18 +755,23 @@ func parse_unary() {
             emit_s("  ADDI R1, FP, "); emit_num(r32(e + 36)); emit_nl();
         } else {
             e = gsym_find(name);
-            emit_s("  LA R1, _G_"); emit_s(name); emit_nl();
-            if (e != 0 && cur_tok == '[') {
-                k = r32(e + 32);
-                sid = r32(e + 40) & 255;
-                emit_s("  PUSH R1\n");
-                next_tok(); parse_expr(); expect(']');
-                if (k == GK_SARR && sid > 0) {
-                    emit_li_r1_mul_add(struct_size(sid));
-                } else if (k == GK_BARR) {
-                    emit_s("  POP R2\n  ADD R1, R2, R1\n");
-                } else {
-                    emit_s("  SHLI R1, R1, 2\n  POP R2\n  ADD R1, R2, R1\n");
+            if (e == 0) {
+                // Address of a function (&my_func) -> function pointer!
+                emit_s("  LA R1, _F_"); emit_s(name); emit_nl();
+            } else {
+                emit_s("  LA R1, _G_"); emit_s(name); emit_nl();
+                if (cur_tok == '[') {
+                    k = r32(e + 32);
+                    sid = r32(e + 40) & 255;
+                    emit_s("  PUSH R1\n");
+                    next_tok(); parse_expr(); expect(']');
+                    if (k == GK_SARR && sid > 0) {
+                        emit_li_r1_mul_add(struct_size(sid));
+                    } else if (k == GK_BARR) {
+                        emit_s("  POP R2\n  ADD R1, R2, R1\n");
+                    } else {
+                        emit_s("  SHLI R1, R1, 2\n  POP R2\n  ADD R1, R2, R1\n");
+                    }
                 }
             }
         }
@@ -1140,6 +1159,70 @@ func parse_block() {
     expect('}');
 }
 
+func parse_switch_stmt() {
+    var sw_off = 0;
+    var l_end = 0;
+    var next_test = 0;
+    var fall_lbl = 0;
+    var has_case = 0;
+    var val = 0;
+
+    next_tok();
+    expect('(');
+    parse_expr();
+    expect(')');
+    sw_off = loc_off;
+    loc_off -= 4;
+    emit_s("  PUSH R1\n");
+
+    l_end = new_lbl();
+    if (loop_sp > 0) { loop_cnt[loop_sp] = loop_cnt[loop_sp - 1]; }
+    else             { loop_cnt[loop_sp] = l_end; }
+    loop_brk[loop_sp] = l_end;
+    loop_sp += 1;
+
+    expect('{');
+    while (cur_tok != '}' && cur_tok != TK_EOF) {
+        if (cur_tok == TK_CASE) {
+            next_tok();
+            val = parse_const_val();
+            expect(':');
+            if (has_case != 0) {
+                if (fall_lbl == 0) { fall_lbl = new_lbl(); }
+                emit_s("  JMP "); emit_lbl(fall_lbl); emit_nl();
+            }
+            if (next_test != 0) { emit_lbl_def(next_test); }
+            next_test = new_lbl();
+            emit_s("  LDW R1, FP, "); emit_num(sw_off); emit_nl();
+            if (val >= -8192 && val <= 8191) {
+                emit_s("  ADDI R2, R0, "); emit_num(val); emit_nl();
+            } else {
+                emit_s("  LI R2, "); emit_num(val); emit_nl();
+            }
+            emit_s("  BNE R1, R2, "); emit_lbl(next_test); emit_nl();
+            if (fall_lbl != 0) { emit_lbl_def(fall_lbl); fall_lbl = 0; }
+            has_case = 1;
+        } else if (cur_tok == TK_DEFAULT) {
+            next_tok();
+            expect(':');
+            if (has_case != 0) {
+                if (fall_lbl == 0) { fall_lbl = new_lbl(); }
+                emit_s("  JMP "); emit_lbl(fall_lbl); emit_nl();
+            }
+            if (next_test != 0) { emit_lbl_def(next_test); next_test = 0; }
+            if (fall_lbl != 0) { emit_lbl_def(fall_lbl); fall_lbl = 0; }
+            has_case = 0;
+        } else {
+            parse_stmt();
+        }
+    }
+    expect('}');
+    if (next_test != 0) { emit_lbl_def(next_test); }
+    if (fall_lbl != 0)  { emit_lbl_def(fall_lbl); }
+    emit_lbl_def(l_end);
+    loop_sp -= 1;
+}
+
 func parse_stmt() {
     var l1 = 0;
     var l2 = 0;
@@ -1201,6 +1284,11 @@ func parse_stmt() {
         emit_s("  JMP "); emit_lbl(l2); emit_nl();
         emit_lbl_def(l4);
         loop_sp -= 1;
+        return;
+    }
+
+    if (cur_tok == TK_SWITCH) {
+        parse_switch_stmt();
         return;
     }
 
