@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v9.0 / ZeroOS 13.0) Dual-Core SMP, IEEE-754 FPU, ZeroVNC, POSIX SHM, LZ77 & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v9.0 / ZeroOS 14.0) Dual-Core SMP, IEEE-754 FPU, ZLang 4.0, ZeroVNC, POSIX SHM, LZ77 & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v9.0 Dual-Core SMP + IEEE-754 FPU + Virtual NIC)
 
@@ -6,7 +6,7 @@
 - **Hardware IEEE-754 FPU Instructions (`0x2D..0x34`, R-type `rd, rs1, rs2`)**:
   - `0x2D (45) FADD` (`rd = f2u(u2f(rs1) + u2f(rs2))`), `0x2E (46) FSUB`, `0x2F (47) FMUL`, `0x30 (48) FDIV` (0 on div-by-zero)
   - `0x31 (49) FSQRT` (`rd = sqrtf(rs1)`, 0 for `<= 0`), `0x32 (50) ITOF` (`int32 -> float32`), `0x33 (51) FTOI` (`float32 -> int32`), `0x34 (52) FLT` (`rs1 < rs2 ? 1 : 0`)
-  - Exposed in `zsc3` as single-instruction zero-overhead intrinsics: `fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `itof`, `ftoi`, `flt`, `fneg`.
+  - Exposed in **ZLang 4.0 (`zsc3.z`)** as single-instruction zero-overhead intrinsics (`fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `itof`, `ftoi`, `flt`, `fneg`), native compile-time IEEE-754 float literals (`3.141593f`, `-0.5f`, `0.001f`), and 4-line sliding-window peephole stack-fusion & constant folding.
 - **Registers**: `R0` (hardwired zero), `R1`–`R12` (GPR), `R13` (`FP`), `R14` (`SP`), `R15` (`LR`), `PC`
 - **Privilege Modes**:
   - `PRIV_KERN (0)`: Direct physical memory access (`0x00000000`–`0x007FFFFF`), full MMIO access, interrupt/MMU control.
@@ -97,7 +97,7 @@
 | `0x003F0140`–`54` | `MMIO_AUD1..3_*` | R/W  | Audio Channels 1–3 (`FREQ`/`CTRL` pairs, mixed into 4-voice polyphonic PCM) |
 | `0x003F0158` | `MMIO_AUD_WAVE_IDX`| R/W    | W: select mixed oscilloscope sample index `0..63`; R: 8-bit unsigned PCM (`128`=0) |
 
-## 3. ZeroOS 13.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 14.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 

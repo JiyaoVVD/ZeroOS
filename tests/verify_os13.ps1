@@ -26,7 +26,7 @@ function Convert-BmpToPng($bmpPath, $pngPath) {
 
 Write-Host "=== [Test 1/3] ZS-32 v9.0 IEEE-754 Hardware FPU Self-Test ===" -ForegroundColor Cyan
 $fpuOut = & $VM --headless "$Build\test_fpu.rom"
-if ($LASTEXITCODE -ne 0 -or $fpuOut.Trim() -ne "IEEE-754 HARDWARE FPU PASS!") {
+if ($LASTEXITCODE -ne 0 -or $fpuOut.Trim() -notmatch "IEEE-754 HARDWARE FPU.*PASS!") {
     throw "FAIL: test_fpu.rom failed (rc=$LASTEXITCODE): $fpuOut"
 }
 Write-Host "  [PASS] Hardware FADD/FSUB/FMUL/FDIV/FSQRT/ITOF/FTOI/FLT/FNEG verified bit-accurately!" -ForegroundColor Green

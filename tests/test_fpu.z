@@ -6,6 +6,9 @@
 
 const SER_OUT = 0x003F0024;
 const EXIT_MM = 0x003F0050;
+const F_PI    = 3.141593f;
+const F_NHALF = -0.5f;
+const F_TINY  = 0.001f;
 
 func putc(c) { w32(SER_OUT, c); }
 func puts(s) {
@@ -47,7 +50,13 @@ func main() {
     c = fsqrt(itof(2));
     if (ftoi(fmul(c, itof(10000))) != 14142) { fail(8); }
 
-    puts("IEEE-754 HARDWARE FPU PASS!\n");
+    // 6. ZLang 4.0 Native Float Literals (3.141593f, -0.5f, 0.001f, -1.25f) bit-exact!
+    if (F_PI != 0x40490FDC)                  { fail(9); }
+    if (F_NHALF != 0xBF000000)               { fail(9); }
+    if (F_TINY != 0x3A83126F)                { fail(9); }
+    if (ftoi(fmul(fadd(2.5f, -1.25f), 8.0f)) != 10) { fail(9); }
+
+    puts("IEEE-754 HARDWARE FPU + ZLANG 4.0 FLOAT PASS!\n");
     w32(EXIT_MM, 0);
     return 0;
 }
