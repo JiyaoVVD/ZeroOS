@@ -196,6 +196,7 @@ func serve_index() {
     r_puts(" | <b>COW:</b> "); r_putn(cow_st[1]);
     r_puts(" | <b>Reqs:</b> "); r_putn(req_cnt);
     r_puts("</div><div class='box'><b>Remote Spawn:</b> ");
+    r_puts("<a href='/api/spawn?app=ray'>[+Ray3D]</a>");
     r_puts("<a href='/api/spawn?app=shm'>[+SHM]</a>");
     r_puts("<a href='/api/spawn?app=synth'>[+Synth]</a>");
     r_puts("<a href='/api/spawn?app=shell'>[+Shell]</a>");

@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #define RAM_SIZE          (8 * 1024 * 1024)
 #define USER_VA_LIMIT     (4 * 1024 * 1024)
@@ -158,7 +159,10 @@ enum {
     OP_BLTU  = 0x25, OP_BGEU = 0x26,
     OP_JAL   = 0x27, OP_JALR = 0x28,
     OP_UDIV  = 0x29, OP_UMOD = 0x2A,
-    OP_ECALL = 0x2B, OP_ERET = 0x2C
+    OP_ECALL = 0x2B, OP_ERET = 0x2C,
+    /* ZS-32 v9.0 IEEE-754 Single-Precision Hardware FPU (Zfinx-style GPR) */
+    OP_FADD  = 0x2D, OP_FSUB = 0x2E, OP_FMUL = 0x2F, OP_FDIV = 0x30,
+    OP_FSQRT = 0x31, OP_ITOF = 0x32, OP_FTOI = 0x33, OP_FLT  = 0x34
 };
 
 #define DISK_SECTORS 4096
@@ -339,6 +343,18 @@ static inline int32_t sext22(uint32_t x) {
 
 static inline uint32_t read_u32_le(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline float u2f(uint32_t u) {
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint32_t f2u(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
 }
 
 static inline void write_u32_le(uint8_t *p, uint32_t v) {
@@ -659,7 +675,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 / ZeroOS 12.0 (320x200 @ 60Hz)",
+                               "ZeroStack ZS-32 v9.0 / ZeroOS 13.0 (320x200 @ 60Hz)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -1499,6 +1515,36 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
                 }
                 break;
             }
+
+            /* ZS-32 v9.0 Hardware IEEE-754 Single-Precision FPU (Zfinx GPR) */
+            case OP_FADD:
+                res = f2u(u2f(cpu->r[rs1]) + u2f(cpu->r[rs2]));
+                write_rd = 1; break;
+            case OP_FSUB:
+                res = f2u(u2f(cpu->r[rs1]) - u2f(cpu->r[rs2]));
+                write_rd = 1; break;
+            case OP_FMUL:
+                res = f2u(u2f(cpu->r[rs1]) * u2f(cpu->r[rs2]));
+                write_rd = 1; break;
+            case OP_FDIV: {
+                float b = u2f(cpu->r[rs2]);
+                res = (b == 0.0f) ? 0u : f2u(u2f(cpu->r[rs1]) / b);
+                write_rd = 1; break;
+            }
+            case OP_FSQRT: {
+                float a = u2f(cpu->r[rs1]);
+                res = (a <= 0.0f) ? 0u : f2u(sqrtf(a));
+                write_rd = 1; break;
+            }
+            case OP_ITOF:
+                res = f2u((float)(int32_t)cpu->r[rs1]);
+                write_rd = 1; break;
+            case OP_FTOI:
+                res = (uint32_t)(int32_t)u2f(cpu->r[rs1]);
+                write_rd = 1; break;
+            case OP_FLT:
+                res = (u2f(cpu->r[rs1]) < u2f(cpu->r[rs2])) ? 1u : 0u;
+                write_rd = 1; break;
 
             default:
                 if (!raise_user_fault(cpu, 4u, op)) vm_fault(vm, cpu, "Illegal opcode", op);

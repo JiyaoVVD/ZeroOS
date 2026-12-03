@@ -579,8 +579,17 @@ func assemble_unit(u) {
         if (a_streq_ci(a_tok, "SLTU")) { emit_r(13); continue; }
         if (a_streq_ci(a_tok, "SEQ"))  { emit_r(14); continue; }
         if (a_streq_ci(a_tok, "SNE"))  { emit_r(15); continue; }
-        if (a_streq_ci(a_tok, "UDIV")) { emit_r(41); continue; }
-        if (a_streq_ci(a_tok, "UMOD")) { emit_r(42); continue; }
+        if (a_streq_ci(a_tok, "UDIV"))  { emit_r(41); continue; }
+        if (a_streq_ci(a_tok, "UMOD"))  { emit_r(42); continue; }
+        // ZS-32 v9.0 IEEE-754 Single-Precision Hardware FPU
+        if (a_streq_ci(a_tok, "FADD"))  { emit_r(45); continue; }
+        if (a_streq_ci(a_tok, "FSUB"))  { emit_r(46); continue; }
+        if (a_streq_ci(a_tok, "FMUL"))  { emit_r(47); continue; }
+        if (a_streq_ci(a_tok, "FDIV"))  { emit_r(48); continue; }
+        if (a_streq_ci(a_tok, "FSQRT")) { emit_r(49); continue; }
+        if (a_streq_ci(a_tok, "ITOF"))  { emit_r(50); continue; }
+        if (a_streq_ci(a_tok, "FTOI"))  { emit_r(51); continue; }
+        if (a_streq_ci(a_tok, "FLT"))   { emit_r(52); continue; }
 
         if (a_streq_ci(a_tok, "ADDI")) { emit_i(16); continue; }
         if (a_streq_ci(a_tok, "ANDI")) { emit_i(17); continue; }

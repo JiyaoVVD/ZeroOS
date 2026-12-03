@@ -1055,6 +1055,9 @@ func spawn_by_alias_locked(arg, custom_title) {
         }
         return spawn_user_app_locked("/bin/wshm.app", 52, 38, 128, 94, COL_CYAN, "SHM WR [USR]", "wshm");
     }
+    if (str_eq(arg, "ray") || str_eq(arg, "zray") || str_eq(arg, "fpu") || str_eq(arg, "fractal")) {
+        return spawn_user_app_locked("/bin/zray.app", 136, 20, 174, 92, COL_ORANGE, "FPU RAY3D [USR]", "zray");
+    }
     if (r8(custom_title) != 0) {
         return spawn_user_app_locked(arg, 132, 48, 132, 84, COL_CYAN, custom_title, custom_title);
     }
@@ -2070,7 +2073,7 @@ func handle_window_mouse() {
     if (!ui_mclick) { return 0; }
 
     // If Start Menu popup is open and click is inside it, let menu handle click!
-    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 154) {
+    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 166) {
         return 0;
     }
     if (start_menu_open != 0 && ui_my >= 14) { start_menu_open = 0; }
@@ -2197,11 +2200,11 @@ func draw_desktop_and_composite() {
         blit_window(&wins[win_order[i]], win_order[i] == focused_win);
     }
 
-    // Floating Start Launcher Menu (toggled via [OS12] taskbar button!)
+    // Floating Start Launcher Menu (toggled via [OS13] taskbar button!)
     if (start_menu_open != 0) {
-        gfx_fill_rect(48, 16, 94, 138, 0x040812);
-        gfx_fill_rect(46, 14, 94, 138, 0x0C1830);
-        gfx_rect(46, 14, 94, 138, COL_CYAN);
+        gfx_fill_rect(48, 16, 94, 150, 0x040812);
+        gfx_fill_rect(46, 14, 94, 150, 0x0C1830);
+        gfx_rect(46, 14, 94, 150, COL_CYAN);
         if (ui_button(49, 17,  88, 11, "HTTPD WEB",  0x103828, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/zhttpd.app", 142, 22, 168, 94, COL_GREEN, "HTTPD [USR]", "zhttp"); }
         if (ui_button(49, 29,  88, 11, "FILES EXP",  0x102C48, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile"); }
         if (ui_button(49, 41,  88, 11, "ZEROSCRIPT", 0x2A1448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr"); }
@@ -2213,12 +2216,13 @@ func draw_desktop_and_composite() {
         if (ui_button(49, 113, 88, 11, "SHELL USR",  0x103224, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/wshell.app", 52, 82, 192, 84, COL_GREEN, "SHELL [USR]", "wshell"); }
         if (ui_button(49, 125, 88, 11, "SYNTH 4CH",  0x361448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zsynth.app", 138, 22, 172, 94, COL_MAGENTA, "SYNTH [USR]", "zsyn"); }
         if (ui_button(49, 137, 88, 11, "SHM 0-COPY", 0x103048, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/wshm.app", 52, 38, 128, 94, COL_CYAN, "SHM WR [USR]", "wshm"); }
+        if (ui_button(49, 149, 88, 11, "FPU RAY3D",  0x402210, COL_ORANGE))  { start_menu_open = 0; spawn_user_app("/bin/zray.app", 136, 20, 174, 92, COL_ORANGE, "FPU RAY3D [USR]", "zray"); }
     }
 
-    // Top Taskbar (y=0..13): [OS12] Start Button + up to 8 Minimize/Restore Window Tabs!
+    // Top Taskbar (y=0..13): [OS13] Start Button + up to 8 Minimize/Restore Window Tabs!
     gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0A1024);
     gfx_hline(0, 13, SCREEN_W, 0x2870D0);
-    if (ui_button(2, 1, 44, 11, "OS12", 0x143860, COL_YELLOW)) {
+    if (ui_button(2, 1, 44, 11, "OS13", 0x143860, COL_YELLOW)) {
         start_menu_open ^= 1;
     }
 
@@ -2286,7 +2290,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (2048 KB)");
     } else {
-        set_toast("ZEROOS 12.0 ZEROVNC+SHM+LZ77");
+        set_toast("ZEROOS 13.0 IEEE754 FPU+RAY3D");
     }
 
     // Initialize PID 0 (Desktop/Compositor on Core 0, Kernel Mode)

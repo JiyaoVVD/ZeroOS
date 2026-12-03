@@ -8,8 +8,8 @@ $Root  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Build = "$Root\build"
 New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
-Write-Host "=== [1/7] Building ZS-32 Virtual Machine (vm/zsvm.c) ===" -ForegroundColor Cyan
-gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm -lws2_32
+Write-Host "=== [1/7] Building ZS-32 v9.0 Virtual Machine + IEEE-754 Hardware FPU (vm/zsvm.c) ===" -ForegroundColor Cyan
+gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm -lws2_32 -lm
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile vm/zsvm.c" }
 $VM = "$Build\zsvm.exe"
 
@@ -76,7 +76,12 @@ if ((Get-FileHash "$Build\zsc3.bin").Hash -ne (Get-FileHash "$Build\zsc3_chk.bin
 & $VM --headless "$Build\zsc3.bin" --in "$Root\toolchain\linker\zld.z" --out "$Build\zld.s"
 & $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zld.s" --out "$Build\zld.bin"
 & $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\tool_crt0.s" --in "$Build\zld.s" --out "$Build\zld.tool"
-Write-Host "  [PASS] zsc3 ($((Get-Item "$Build\zsc3.bin").Length) B fixed-point) + zsasm2 ($((Get-Item "$Build\zsasm2.bin").Length) B bit-exact) + zld ($((Get-Item "$Build\zld.bin").Length) B) + $t3" -ForegroundColor Green
+
+& $VM --headless "$Build\zsc3.bin" --in "$Root\tests\test_fpu.z" --out "$Build\test_fpu.s"
+& $VM --headless "$Build\zsasm2.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\test_fpu.s" --out "$Build\test_fpu.rom"
+$tfpu = & $VM --headless "$Build\test_fpu.rom"
+if ($LASTEXITCODE -ne 0 -or $tfpu.Trim() -ne "IEEE-754 HARDWARE FPU PASS!") { throw "test_fpu failed: $tfpu" }
+Write-Host "  [PASS] zsc3 ($((Get-Item "$Build\zsc3.bin").Length) B fixed-point) + zsasm2 ($((Get-Item "$Build\zsasm2.bin").Length) B bit-exact) + zld ($((Get-Item "$Build\zld.bin").Length) B) + $t3 + $tfpu" -ForegroundColor Green
 
 function Compile-ZRom($name, $zfiles, $crt, $outFile) {
     $sFile = "$Build\$name.s"
@@ -102,7 +107,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 12.0 ZeroVNC + POSIX SHM + LZ77 Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 13.0 IEEE-754 Hardware FPU + 3D Raytracer Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -216,6 +221,10 @@ Compile-ZExe "wshm" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_shm.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wshm.app"
 
+Compile-ZExe "zray" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_ray.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\zray.app"
+
 Compile-ZExe "zero3d" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\sdk\os_api.z", "$Root\sdk\gfx3d.z", "$Root\apps\zero3d\zero3d.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zero3d.app"
@@ -233,7 +242,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 12.0 ZEROVNC+SHM`nHTTP://127.0.0.1:8080`nPOSIX SHM + LZ77 ZIP`nCLICK [OS12] START MENU`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 13.0 IEEE754 FPU`nHTTP://127.0.0.1:8080`nRAY3D + MANDELBROT FPU`nCLICK [OS13] START MENU`n")
 
 function Mkdir-ZeroFS($dirPath) {
     $cmd = "$Build\_fs_m.tmp"
@@ -284,6 +293,7 @@ Import-ZeroFS "/bin/zfiles.app"      "2" "$Build\zfiles.app"
 Import-ZeroFS "/bin/zhttpd.app"      "2" "$Build\zhttpd.app"
 Import-ZeroFS "/bin/zsynth.app"      "2" "$Build\zsynth.app"
 Import-ZeroFS "/bin/wshm.app"        "2" "$Build\wshm.app"
+Import-ZeroFS "/bin/zray.app"        "2" "$Build\zray.app"
 Import-ZeroFS "/bin/zero3d.app"      "2" "$Build\zero3d.app"
 Import-ZeroFS "/sys/zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "/sys/zsasm2.tool"    "1" "$Build\zsasm2.tool"
@@ -299,4 +309,4 @@ Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 12.0 (ZeroVNC Interactive Remote Desktop + POSIX SHM + LZ77 Compression) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 13.0 (ZS-32 v9.0 IEEE-754 Hardware FPU + 3D Raytracer & Mandelbrot Explorer) build complete!" -ForegroundColor Yellow

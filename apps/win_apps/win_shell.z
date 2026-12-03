@@ -504,8 +504,8 @@ func main() {
     var spin = 0;
 
     wg_init();
-    sh_print("ZEROOS 12.0 USR SHELL", COL_CYAN);
-    sh_print("VNC+SHM+LZ77 | CORE 1", COL_YELLOW);
+    sh_print("ZEROOS 13.0 USR SHELL", COL_CYAN);
+    sh_print("FPU+RAY3D+VNC | CORE 1", COL_YELLOW);
 
     while (1) {
         blink++;
