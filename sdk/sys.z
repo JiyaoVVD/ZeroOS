@@ -71,6 +71,7 @@ const MMIO_NET_PEER     = 0x003F0114;
 const PTE_V             = 1;
 const PTE_W             = 2;
 const PTE_U             = 4;
+const PTE_COW           = 8;
 const PRIV_KERN         = 0;
 const PRIV_USER         = 1;
 

@@ -1,0 +1,168 @@
+// =============================================================================
+// ZeroOS 8.0 Pure User-Space Hardware Copy-on-Write fork() Demo (wfork.app)
+// Runs 100% in PRIV_USER W^X on Core 1!
+// Demonstrates:
+//   1. Parent fills 64 KB (16 pages) at VA 0x1E0000..0x1EFFFF with 0xAA0000xx
+//   2. Click [FORK] or press 'f' -> os_fork() clones process with ZERO RAM copy!
+//      Parent & Child windows appear side-by-side showing IDENTICAL physical PA
+//      for VA 0x1E0000 with hardware [COW] PTE flag!
+//   3. Click [WR64] or press 'w' -> mutates all 16 pages, triggering 16 real
+//      Hardware Copy-on-Write faults! Child splits to brand-new physical PA [RW]
+//      while Parent continuously verifies its 16 pages remain untouched (ISO:OK)!
+// =============================================================================
+
+#define COW_BUF_VA  0x001E0000
+#define COW_BUF_VPN 0x1E0
+#define COW_PAGES   16
+
+var  ev_buf[4];
+var  cow_st[4];  // { total_forks, total_cow_faults, shared_frames, pmm_used }
+var  my_pid     = 0;
+var  is_child   = 0;
+var  fork_rc    = -1;
+var  expected_tag = 0xAA000000;
+var  mutated    = 0;
+byte hex_pa[8];
+
+func fmt_hex6(val, dst) {
+    var i = 0;
+    var d = 0;
+    for (i = 0; i < 6; i++) {
+        d = (val >>> ((5 - i) << 2)) & 15;
+        if (d < 10) { w8(dst + i, '0' + d); }
+        else        { w8(dst + i, 'A' + d - 10); }
+    }
+    w8(dst + 6, 0);
+}
+
+func fill_buf(tag) {
+    var i = 0;
+    var va = 0;
+    for (i = 0; i < COW_PAGES; i++) {
+        va = COW_BUF_VA + (i << 12);
+        w32(va, tag | (i * 17 + 5));
+        w32(va + 4092, (tag ^ 0x00550000) | i);
+    }
+    expected_tag = tag;
+}
+
+func verify_buf() {
+    var i = 0;
+    var va = 0;
+    for (i = 0; i < COW_PAGES; i++) {
+        va = COW_BUF_VA + (i << 12);
+        if (r32(va) != (expected_tag | (i * 17 + 5))) { return 0; }
+        if (r32(va + 4092) != ((expected_tag ^ 0x00550000) | i)) { return 0; }
+    }
+    return 1;
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var pte = 0; var pa = 0; var i = 0; var col = 0;
+    var iso = 1; var spin = 0; var rc = 0;
+
+    wg_init();
+    my_pid = os_getpid();
+    fill_buf(0xAA000000); // Fault-in 16 Heap pages (64 KB) via Demand Paging!
+
+    while (1) {
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        // Parent: [FORK] button (x=82..124, y=0..12) or 'f'/'F'
+        if (is_child == 0 && fork_rc <= 0 &&
+            (ch == 'f' || ch == 'F' || ((flg & 2) != 0 && mx >= 80 && my >= 0 && my < 13))) {
+            rc = os_fork();
+            if (rc == 0) {
+                // === WE ARE NOW THE FORKED CHILD PROCESS! ===
+                is_child = 1;
+                my_pid   = os_getpid();
+                fork_rc  = 0;
+                // Re-query window dimensions cleanly (same size, new slot!)
+                wg_init();
+            } else if (rc > 0) {
+                fork_rc = rc;
+            }
+        }
+
+        // Write 64 KB (triggers 16 real Hardware COW splits!): [WR64] button or 'w'/'W'
+        if ((is_child != 0 || fork_rc > 0) &&
+            (ch == 'w' || ch == 'W' || ((flg & 2) != 0 && mx >= 80 && my >= 0 && my < 13))) {
+            if (is_child != 0) { fill_buf(0xCC000000); }
+            else               { fill_buf(0xBB000000); }
+            mutated = 1;
+        }
+
+        iso = verify_buf();
+        os_cow_stats(cow_st);
+        pte = os_pt_read(my_pid, COW_BUF_VPN);
+        pa  = pte & -4096;
+        fmt_hex6(pa, hex_pa);
+
+        wg_clear(0x060E1C);
+
+        // Top Header Bar
+        if (is_child != 0) {
+            wg_fill_rect(0, 0, wg_w, 12, 0x0C2E20);
+            wg_text(3, 2, "CHD P", COL_GREEN);
+        } else {
+            wg_fill_rect(0, 0, wg_w, 12, 0x0E2240);
+            wg_text(3, 2, "PAR P", COL_CYAN);
+        }
+        wg_num(43, 2, my_pid, COL_WHITE);
+
+        if (is_child == 0 && fork_rc <= 0) {
+            wg_fill_rect(82, 1, 42, 10, 0x164468);
+            wg_text(87, 2, "FORK", COL_YELLOW);
+        } else {
+            wg_fill_rect(82, 1, 42, 10, 0x381C58);
+            wg_text(87, 2, "WR64", COL_YELLOW);
+        }
+        wg_hline(0, 12, wg_w, 0x2868A8);
+
+        // Live Hardware PTE Physical Address & COW/RW Flag for VA 0x1E0000!
+        wg_text(3, 16, "VA:1E0000", COL_GRAY);
+        if (iso != 0) { wg_text(82, 16, "ISO:OK", COL_GREEN); }
+        else          { wg_text(82, 16, "CORRUPT", COL_RED); }
+
+        wg_text(3, 27, "PA:", COL_GRAY);
+        wg_text(27, 27, hex_pa, COL_WHITE);
+        if ((pte & PTE_COW) != 0) { wg_text(82, 27, "[COW]", COL_YELLOW); }
+        else                      { wg_text(82, 27, "[RW] ", COL_GREEN); }
+
+        // 16-Page (64 KB) COW Visual Strip!
+        wg_text(3, 39, "64K (16x4K PAGES):", 0x6088B8);
+        wg_fill_rect(3, 49, 120, 14, 0x040812);
+        for (i = 0; i < COW_PAGES; i++) {
+            pte = os_pt_read(my_pid, COW_BUF_VPN + i);
+            if ((pte & PTE_COW) != 0) {
+                col = COL_YELLOW; // Shared COW (Read-Only)
+            } else if (is_child != 0) {
+                col = COL_GREEN;  // Child privately split RW
+            } else {
+                col = COL_CYAN;   // Parent privately RW
+            }
+            wg_fill_rect(5 + i * 7, 51, 5, 10, col);
+        }
+
+        // Data Signature & Global COW Telemetry
+        wg_text(3, 67, "TAG:", COL_GRAY);
+        if (expected_tag == 0xAA000000)      { wg_text(35, 67, "0XAA (ORIG)", COL_CYAN); }
+        else if (expected_tag == 0xCC000000) { wg_text(35, 67, "0XCC (CHLD)", COL_GREEN); }
+        else                                 { wg_text(35, 67, "0XBB (PAR) ", COL_ORANGE); }
+
+        wg_hline(0, 79, wg_w, 0x1C3458);
+        wg_text(3, 82, "SH:", COL_GRAY);
+        wg_num(27, 82, cow_st[2], COL_YELLOW);
+        wg_text(62, 82, "CW:", COL_GRAY);
+        wg_num(86, 82, cow_st[1], COL_CYAN);
+
+        wg_present();
+        for (spin = 0; spin < 1600; spin++) {}
+    }
+    return 0;
+}

@@ -102,7 +102,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 7.0 SMP + PMM + Hardware Demand Paging Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 8.0 SMP + PMM + Demand Paging + COW fork() Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -184,6 +184,10 @@ Compile-ZExe "wvmm" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_vmm.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wvmm.app"
 
+Compile-ZExe "wfork" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_fork.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wfork.app"
+
 Compile-ZExe "zero3d" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\sdk\os_api.z", "$Root\sdk\gfx3d.z", "$Root\apps\zero3d\zero3d.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zero3d.app"
@@ -201,7 +205,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 7.0 PMM+DP+OPT`nZLANG 3.5 + DEMAND PAGE`nDIRS: /BIN /SYS /SRC`nTRY: PMM / SPAWN VMM`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 8.0 COW FORK`nPMM REFCOUNT + DEMAND PG`nDIRS: /BIN /SYS /SRC`nTRY: SPAWN FORK / PMM`n")
 
 function Mkdir-ZeroFS($dirPath) {
     $cmd = "$Build\_fs_m.tmp"
@@ -244,6 +248,7 @@ Import-ZeroFS "/bin/wwxfault.app"   "2" "$Build\wwxfault.app"
 Import-ZeroFS "/bin/wnet.app"       "2" "$Build\wnet.app"
 Import-ZeroFS "/bin/w3d.app"        "2" "$Build\w3d.app"
 Import-ZeroFS "/bin/wvmm.app"       "2" "$Build\wvmm.app"
+Import-ZeroFS "/bin/wfork.app"      "2" "$Build\wfork.app"
 Import-ZeroFS "/bin/zero3d.app"     "2" "$Build\zero3d.app"
 Import-ZeroFS "/sys/zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "/sys/zsasm2.tool"    "1" "$Build\zsasm2.tool"
@@ -258,4 +263,4 @@ Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 7.0 (ZLang 3.5 Optimizer + PMM + Hardware Demand Paging) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 8.0 (COW fork() + PMM RefCount + Demand Paging + ZLang 3.5) build complete!" -ForegroundColor Yellow

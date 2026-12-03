@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v6.0 / ZeroOS 7.0) Dual-Core SMP, Dynamic PMM & Demand Paging, ZeroNet NIC, W^X & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v6.0 / ZeroOS 8.0) Dual-Core SMP, Hardware COW fork(), PMM Demand Paging, ZeroNet NIC & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v6.0 Dual-Core SMP + Virtual NIC)
 
@@ -9,9 +9,9 @@
   - `PRIV_USER (1)`: All instruction fetches and data loads/stores translate through the 4 KB hardware MMU page table pointed to by `MMIO_PTBR`. Access to unmapped pages, kernel RAM, VRAM, MMIO, or writes to Read-Only (`PTE_W=0`) `.text` pages raise a hardware Page/Protection Fault (`cause = 3`) jumping to `MMIO_FAULT_VEC` in `PRIV_KERN`.
 - **Hardware 4 KB Single-Level Paging MMU (with W^X)**:
   - Covers the 4 MB user virtual address space (`VA 0x00000000`–`0x003FFFFF`) via a 4 KB aligned page table of 1024 × 32-bit PTEs (`VPN = VA >> 12`).
-  - **PTE format**: `PA_base[31:12] | reserved[11:3] | U[2] | W[1] | V[0]`
-    - `.text` pages (`0x080000 .. data_va - 4096`): `PTE_V | PTE_U` (`5`, Read-Only W^X!)
-    - `.data` / Private Heap (`0x1C0000..0x23FFFF`) / Private Stack (`0x300000..0x33FFFF`): `PTE_V | PTE_W | PTE_U` (`7`, Read-Write)
+  - **PTE format**: `PA_base[31:12] | reserved[11:4] | COW[3] | U[2] | W[1] | V[0]`
+    - `.text` pages (`0x080000 .. data_va - 4096`): `PTE_V | PTE_U` (`5`, Read-Only W^X, shared across `fork()` via `pmm_refcnt`)
+    - `.data` / Demand-Paged Heap (`0x1C0000..0x23FFFF`) / Lazy Stack (`0x300000..0x33FFFF`): `PTE_V | PTE_W | PTE_U` (`7`, Read-Write), or `PTE_V | PTE_U | PTE_COW` (`13`) when shared Copy-on-Write after `SYS_FORK`
     - Kernel (`0x000000..0x07FFFF`), VRAM (`0x380000..`), MMIO (`0x3F0000..`): `0` (Unmapped → Hardware Fault!)
 - **Physical RAM**: 8 MB byte-addressable (`0x00000000`–`0x007FFFFF`)
   - `0x00000000`–`0x0007FFFF` (512 KB): ZeroOS 4.0 Microkernel + Preemptive MMU Scheduler + Compositor
@@ -119,6 +119,9 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `24` | `SYS_NET_RECV` | `(out_hdr_16b, out_pay, max)` | Non-blocking RX dequeue, verify `ZNET` magic & checksum, copy header + payload |
 | `25` | `SYS_NET_INFO` | `(out_16b)` | Query `{ link_up, local_port, peer_port, (rx_cnt<<16)|tx_cnt }` |
 | `26` | `SYS_PMM_INFO` | `(out_16b, opt_bm_128b)` | Query `{ total_frames(1024), free_frames, used_frames, total_dp_faults }` + optional live 1024-bit PMM bitmap |
+| `27` | `SYS_FORK`     | `()` | Hardware Copy-on-Write process clone (`child_pid` in parent, `0` in child); shares all pages via `pmm_refcnt` & `PTE_COW` |
+| `28` | `SYS_GETPID`   | `()` | Return caller's active PID (`1..4`) |
+| `29` | `SYS_COW_STATS`| `(out_16b)` | Query `{ total_forks, total_cow_faults, shared_frames_now, pmm_used }` |
 
 ## 4. Binary & Protocol Formats
 

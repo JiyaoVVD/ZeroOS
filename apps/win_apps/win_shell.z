@@ -305,10 +305,14 @@ func sh_exec(line) {
         s_append(out, "/1024 DP:", 24);
         int_to_str(net_st[3], num_s); s_append(out, num_s, 24);
         sh_print(out, COL_CYAN);
-        strcpy(out, "FREE ");
-        int_to_str(net_st[1] << 2, num_s); s_append(out, num_s, 24);
-        s_append(out, "KB / 4096KB", 24);
-        sh_print(out, COL_GREEN);
+        os_cow_stats(net_st);
+        strcpy(out, "SH:");
+        int_to_str(net_st[2], num_s); s_append(out, num_s, 24);
+        s_append(out, " COW:", 24);
+        int_to_str(net_st[1], num_s); s_append(out, num_s, 24);
+        s_append(out, " FK:", 24);
+        int_to_str(net_st[0], num_s); s_append(out, num_s, 24);
+        sh_print(out, COL_YELLOW);
         return;
     }
     if (str_eq(cmd, "netstat")) {
@@ -356,8 +360,8 @@ func main() {
     var spin = 0;
 
     wg_init();
-    sh_print("ZEROOS 7.0 USR SHELL", COL_CYAN);
-    sh_print("PMM+DP+OPT | CORE 1", COL_YELLOW);
+    sh_print("ZEROOS 8.0 USR SHELL", COL_CYAN);
+    sh_print("COW FORK+PMM | CORE 1", COL_YELLOW);
 
     while (1) {
         blink++;
