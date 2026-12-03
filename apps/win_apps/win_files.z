@@ -1,0 +1,239 @@
+// =============================================================================
+// ZeroOS 9.0 Graphical Tree File Explorer (zfiles.app)
+// Runs 100% in PRIV_USER W^X on Core 1!
+// Features:
+//   - Clickable directory tabs: /bin, /src, /assets, /home, /sys (or keys 1..5)
+//   - Scrollable color-coded file list with byte sizes
+//   - Live right-pane inspector: renders .zspr pixel art sprites directly,
+//     previews .txt/.z/.zs text files, and one-click [RUN] launches .app!
+// =============================================================================
+
+#define FM_MAX_ENT 24
+#define FM_VIS     6
+
+var  ev_buf[4];
+byte ent_tmp[64];
+byte names[576];    // 24 * 24
+var  sizes[24];
+var  flags[24];
+var  ent_n     = 0;
+var  cur_dir   = 0; // 0=/bin, 1=/src, 2=/assets, 3=/home, 4=/sys
+var  sel_idx   = 0;
+var  scroll_y  = 0;
+byte full_path[64];
+byte prev_buf[512];
+var  prev_sz   = 0;
+var  prev_kind = 0; // 0=none, 1=text, 2=sprite, 3=app
+byte num_s[16];
+byte fmt_s[32];
+byte line_p[12];
+
+func dir_path(d) {
+    if (d == 0) { return "/bin"; }
+    if (d == 1) { return "/src"; }
+    if (d == 2) { return "/assets"; }
+    if (d == 3) { return "/home"; }
+    return "/sys";
+}
+
+func s_cat(dst, src, mx) {
+    var n = strlen(dst); var i = 0; var c = r8(src);
+    while (c != 0 && n + i < mx - 1) { w8(dst + n + i, c); i++; c = r8(src + i); }
+    w8(dst + n + i, 0);
+}
+
+func load_preview() {
+    var f = 0;
+    prev_sz = 0;
+    prev_kind = 0;
+    if (sel_idx < 0 || sel_idx >= ent_n) { return; }
+    strcpy(full_path, dir_path(cur_dir));
+    s_cat(full_path, "/", 60);
+    s_cat(full_path, names + sel_idx * 24, 60);
+
+    f = flags[sel_idx];
+    if (f == FS_FLAG_APP) {
+        prev_kind = 3;
+        return;
+    }
+    prev_sz = os_fs_read(full_path, prev_buf, 480);
+    if (prev_sz <= 0) { return; }
+    if (prev_sz >= 16 && zspr_valid(prev_buf)) {
+        prev_kind = 2;
+    } else {
+        w8(prev_buf + prev_sz, 0);
+        prev_kind = 1;
+    }
+}
+
+func load_dir(d) {
+    var i = 0; var rc = 0; var dp = dir_path(d);
+    cur_dir = d;
+    ent_n = 0;
+    sel_idx = 0;
+    scroll_y = 0;
+    while (ent_n < FM_MAX_ENT) {
+        rc = os_fs_cmd(FSCMD_DIR_AT, i, dp, ent_tmp);
+        if (rc <= 0) { break; }
+        strcpy(names + ent_n * 24, ent_tmp);
+        flags[ent_n] = r32(ent_tmp + 32);
+        sizes[ent_n] = r32(ent_tmp + 36);
+        ent_n++;
+        i++;
+    }
+    load_preview();
+}
+
+func launch_selected() {
+    var nm = 0;
+    if (sel_idx < 0 || sel_idx >= ent_n) { return; }
+    if (flags[sel_idx] != FS_FLAG_APP) { return; }
+    nm = names + sel_idx * 24;
+    if (str_eq(nm, "vanguard.app") || str_eq(nm, "zero3d.app") ||
+        str_eq(nm, "spredit.app")  || str_eq(nm, "codeedit.app") ||
+        str_eq(nm, "zdb.app")      || str_eq(nm, "sysmon.app")) {
+        os_exec_next(full_path);
+    } else {
+        os_spawn(full_path, nm);
+    }
+}
+
+func draw_zspr_preview(x0, y0) {
+    var sw = zspr_w(prev_buf);
+    var sh = zspr_h(prev_buf);
+    var pal = zspr_pal_ptr(prev_buf);
+    var pix = zspr_pix_ptr(prev_buf);
+    var px = 0; var py = 0; var pi = 0; var col = 0;
+    var sc = 2;
+    if (sw <= 12 && sh <= 12) { sc = 3; }
+    for (py = 0; py < sh; py++) {
+        for (px = 0; px < sw; px++) {
+            pi = r8(pix + py * sw + px);
+            if (pi == 0) { continue; }
+            col = r32(pal + (pi << 2));
+            wg_fill_rect(x0 + px * sc, y0 + py * sc, sc, sc, col);
+        }
+    }
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var i = 0; var idx = 0; var col = 0; var tab = 0;
+    var p = 0; var row = 0; var k = 0; var c = 0; var spin = 0;
+
+    wg_init();
+    load_dir(2); // Start in /assets so sprite preview shines right away!
+
+    while (1) {
+        wg_poll(ev_buf);
+        mx = ev_buf[0]; my = ev_buf[1]; flg = ev_buf[2]; ch = ev_buf[3];
+
+        // Keyboard navigation: 1..5 switch dirs, j/k or arrows select, Enter runs
+        if (ch >= '1' && ch <= '5') { load_dir(ch - '1'); }
+        if ((ch == 'j' || ch == 'J' || ch == CH_DOWN) && sel_idx + 1 < ent_n) {
+            sel_idx++;
+            if (sel_idx >= scroll_y + FM_VIS) { scroll_y = sel_idx - FM_VIS + 1; }
+            load_preview();
+        }
+        if ((ch == 'k' || ch == 'K' || ch == CH_UP) && sel_idx > 0) {
+            sel_idx--;
+            if (sel_idx < scroll_y) { scroll_y = sel_idx; }
+            load_preview();
+        }
+        if (ch == 13 || ch == 10) { launch_selected(); }
+
+        if ((flg & 2) != 0) {
+            // Top directory tabs (5 tabs * 34px each, y=0..12)
+            if (my >= 0 && my < 13) {
+                tab = mx / 34;
+                if (tab >= 0 && tab < 5) { load_dir(tab); }
+            } else if (mx >= 2 && mx < 108 && my >= 15 && my < 75) {
+                // Click file row
+                idx = scroll_y + ((my - 15) / 10);
+                if (idx >= 0 && idx < ent_n) {
+                    sel_idx = idx;
+                    load_preview();
+                }
+            } else if (prev_kind == 3 && mx >= 114 && mx < 170 && my >= 58 && my < 74) {
+                launch_selected();
+            }
+        }
+
+        // Render File Explorer
+        wg_clear(0x060E1C);
+
+        // Top 5 Directory Tabs
+        for (i = 0; i < 5; i++) {
+            if (i == cur_dir) { wg_fill_rect(1 + i * 34, 1, 33, 11, 0x1A4870); col = COL_YELLOW; }
+            else              { wg_fill_rect(1 + i * 34, 1, 33, 11, 0x0C1C34); col = COL_GRAY; }
+            if (i == 0)      { wg_text(5 + i * 34, 3, "BIN", col); }
+            else if (i == 1) { wg_text(5 + i * 34, 3, "SRC", col); }
+            else if (i == 2) { wg_text(5 + i * 34, 3, "AST", col); }
+            else if (i == 3) { wg_text(5 + i * 34, 3, "HOM", col); }
+            else             { wg_text(5 + i * 34, 3, "SYS", col); }
+        }
+        wg_hline(0, 13, wg_w, 0x2868A8);
+
+        // Left File List (6 visible rows)
+        for (i = 0; i < FM_VIS; i++) {
+            idx = scroll_y + i;
+            if (idx >= ent_n) { break; }
+            if (idx == sel_idx) {
+                wg_fill_rect(2, 15 + i * 10, 105, 10, 0x16385C);
+            }
+            if (flags[idx] == FS_FLAG_APP)         { col = COL_GREEN; }
+            else if (flags[idx] == FS_FLAG_SPRITE) { col = COL_MAGENTA; }
+            else if (flags[idx] == FS_FLAG_SRC)    { col = COL_CYAN; }
+            else                                   { col = COL_WHITE; }
+            strcpy(fmt_s, names + idx * 24);
+            w8(fmt_s + 13, 0);
+            wg_text(4, 16 + i * 10, fmt_s, col);
+        }
+
+        // Right Preview & Action Pane (x=110..172, y=15..77)
+        wg_fill_rect(110, 15, 62, 62, 0x040814);
+        wg_hline(110, 15, 62, 0x204068);
+        wg_hline(110, 76, 62, 0x204068);
+        if (sel_idx >= 0 && sel_idx < ent_n) {
+            int_to_str(sizes[sel_idx], fmt_s); s_cat(fmt_s, "B", 16);
+            wg_text(114, 18, fmt_s, COL_YELLOW);
+
+            if (prev_kind == 2) {
+                wg_text(114, 28, "ZSPR", COL_MAGENTA);
+                draw_zspr_preview(120, 38);
+            } else if (prev_kind == 3) {
+                wg_text(114, 30, ".ZEXE", COL_GREEN);
+                wg_text(114, 42, "W^X", COL_CYAN);
+                wg_fill_rect(115, 58, 52, 13, 0x145034);
+                wg_text(128, 61, "RUN", COL_YELLOW);
+            } else if (prev_kind == 1) {
+                p = 0; row = 0;
+                while (p < prev_sz && row < 4) {
+                    k = 0;
+                    while (p < prev_sz && r8(prev_buf + p) != 10 && k < 7) {
+                        c = r8(prev_buf + p);
+                        if (c != 13) { w8(line_p + k, c); k++; }
+                        p++;
+                    }
+                    w8(line_p + k, 0);
+                    while (p < prev_sz && r8(prev_buf + p) != 10) { p++; }
+                    if (p < prev_sz && r8(prev_buf + p) == 10) { p++; }
+                    wg_text(113, 30 + row * 10, line_p, COL_WHITE);
+                    row++;
+                }
+            }
+        }
+
+        // Bottom Status Bar
+        wg_hline(0, wg_h - 13, wg_w, 0x204068);
+        strcpy(fmt_s, dir_path(cur_dir));
+        s_cat(fmt_s, " (", 22);
+        int_to_str(ent_n, num_s); s_cat(fmt_s, num_s, 22);
+        s_cat(fmt_s, " FILES)", 22);
+        wg_text(4, wg_h - 10, fmt_s, COL_CYAN);
+
+        wg_present();
+        for (spin = 0; spin < 1600; spin++) {}
+    }
+    return 0;
+}

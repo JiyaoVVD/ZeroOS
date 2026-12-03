@@ -68,7 +68,16 @@ const SYS_PMM_INFO    = 26;
 const SYS_FORK        = 27;
 const SYS_GETPID      = 28;
 const SYS_COW_STATS   = 29;
+const SYS_EXEC        = 30;
+const SYS_WAITPID     = 31;
+const SYS_PIPE        = 32;
+const SYS_PIPE_WRITE  = 33;
+const SYS_PIPE_READ   = 34;
+const SYS_PIPE_CLOSE  = 35;
+const SYS_GETARG      = 36;
 const TRAP_SAVE_C1    = 0x00182100;
+const MAX_PIPES       = 4;
+const KPIPE_SZ        = 512;
 
 const ZNET_MAGIC      = 0x54454E5A; // "ZNET"
 const NET_DMA_BUF     = 0x00185C00; // 512 B physical NIC DMA buffer
@@ -133,6 +142,22 @@ var pmm_bm[32];          // 1024-bit Physical Page Frame Manager bitmap
 byte pmm_refcnt[1024];   // Per-frame physical page reference counts (for COW fork!)
 var pmm_info_tmp[4];
 var cow_info_tmp[4];
+
+// UNIX Process Parent/Zombie/Exec Metadata (kept separate to preserve 116B PCB ABI!)
+var proc_ppid[5];
+var proc_exit_code[5];
+var proc_exec_arg[5];
+var total_execs     = 0;
+
+// 4 Kernel Anonymous Pipes (512 B ring buffer each = 2 KB total)
+var  kp_open[4];
+var  kp_writers[4];
+var  kp_readers[4];
+var  kp_head[4];
+var  kp_tail[4];
+var  kp_cnt[4];
+byte kp_buf[2048];
+byte kp_io_tmp[128];
 var net_tx_cnt      = 0;
 var net_rx_cnt      = 0;
 var net_hdr_tmp[4];
@@ -654,6 +679,7 @@ func kernel_schedule_c1() {
 
 func kill_pid_locked(pid) {
     var slot = 0;
+    var i = 0;
     if (pid <= 0 || pid >= MAX_PROCS) { return -1; }
     if (procs[pid].state == 0) { return -1; }
     slot = procs[pid].win_slot;
@@ -664,10 +690,19 @@ func kill_pid_locked(pid) {
     procs[pid].ptbr       = 0;
     procs[pid].priv       = PRIV_KERN;
     procs[pid].arena_phys = 0;
+    proc_ppid[pid]        = 0;
+    proc_exec_arg[pid]    = 0;
     if (slot >= 0 && slot < MAX_WINS) {
         wins[slot].active = 0;
         if (focused_win == slot) { focused_win = -1; }
         if (drag_win == slot)    { drag_win = -1; }
+    }
+    // Auto-reap any Zombie children & detach living children of dying parent
+    for (i = 1; i < MAX_PROCS; i++) {
+        if (proc_ppid[i] == pid) {
+            proc_ppid[i] = 0;
+            if (procs[i].state == 2) { procs[i].state = 0; }
+        }
     }
     if (cur_pid_c1 == pid) {
         cur_pid_c1 = 0;
@@ -729,8 +764,40 @@ func kernel_on_fault(fault_addr, cause, epc) {
 }
 
 func kernel_user_exit(code) {
+    var pid = 0;
+    var pp = 0;
+    var slot = 0;
+    var i = 0;
     spin_lock();
-    kill_pid_locked(cur_pid_c1);
+    pid = cur_pid_c1;
+    if (pid > 0 && pid < MAX_PROCS && procs[pid].state == 1) {
+        pp = proc_ppid[pid];
+        if (pp > 0 && pp < MAX_PROCS && procs[pp].state == 1) {
+            // UNIX ZOMBIE state: immediately free PMM RAM & window, keep exit_code for waitpid!
+            slot = procs[pid].win_slot;
+            if (procs[pid].ptbr != 0) { pmm_free_pt(procs[pid].ptbr); }
+            procs[pid].ptbr       = 0;
+            procs[pid].priv       = PRIV_KERN;
+            procs[pid].arena_phys = 0;
+            procs[pid].state      = 2; // ZOMBIE
+            proc_exit_code[pid]   = code;
+            if (slot >= 0 && slot < MAX_WINS) {
+                wins[slot].active = 0;
+                if (focused_win == slot) { focused_win = -1; }
+                if (drag_win == slot)    { drag_win = -1; }
+            }
+            for (i = 1; i < MAX_PROCS; i++) {
+                if (proc_ppid[i] == pid) {
+                    proc_ppid[i] = 0;
+                    if (procs[i].state == 2) { procs[i].state = 0; }
+                }
+            }
+            cur_pid_c1 = 0;
+            w32(12, 0);
+        } else {
+            kill_pid_locked(pid);
+        }
+    }
     pick_next_c1_locked();
     spin_unlock();
 }
@@ -861,6 +928,9 @@ func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
     procs[pid].win_slot   = slot;
     procs[pid].task_kind  = TASK_USER_APP;
     procs[pid].arena_phys = arena;
+    proc_ppid[pid]        = 0;
+    proc_exit_code[pid]   = 0;
+    proc_exec_arg[pid]    = 0;
     strcpy(procs[pid].name, pname);
     return pid;
 }
@@ -912,6 +982,15 @@ func spawn_by_alias_locked(arg, custom_title) {
     }
     if (str_eq(arg, "fork") || str_eq(arg, "wfork") || str_eq(arg, "cow")) {
         return spawn_user_app_locked("/bin/wfork.app", 54, 22, 126, 94, COL_CYAN, "COW PARENT", "wfork");
+    }
+    if (str_eq(arg, "pipe") || str_eq(arg, "wpipe") || str_eq(arg, "unix")) {
+        return spawn_user_app_locked("/bin/wpipe.app", 136, 20, 174, 92, COL_YELLOW, "UNIX PIPE [USR]", "wpipe");
+    }
+    if (str_eq(arg, "script") || str_eq(arg, "zscript") || str_eq(arg, "repl")) {
+        return spawn_user_app_locked("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr");
+    }
+    if (str_eq(arg, "files") || str_eq(arg, "zfiles") || str_eq(arg, "fm")) {
+        return spawn_user_app_locked("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile");
     }
     if (r8(custom_title) != 0) {
         return spawn_user_app_locked(arg, 132, 48, 132, 84, COL_CYAN, custom_title, custom_title);
@@ -1168,10 +1247,174 @@ func kernel_fork_locked(parent_pid) {
     procs[child_pid].win_slot = slot;
     procs[child_pid].task_kind = TASK_USER_APP;
     procs[child_pid].arena_phys = procs[parent_pid].arena_phys;
+    proc_ppid[child_pid]        = parent_pid;
+    proc_exit_code[child_pid]   = 0;
+    proc_exec_arg[child_pid]    = proc_exec_arg[parent_pid];
     strcpy(procs[child_pid].name, "child");
 
     total_forks++;
     return child_pid;
+}
+
+// =============================================================================
+// UNIX In-Place SYS_EXEC, SYS_WAITPID & Kernel Anonymous Pipes (ZeroOS 9.0)
+// =============================================================================
+func kernel_exec_locked(caller, app_path, arg0) {
+    var pt = 0;
+    var sz = 0;
+    var first_pa = 0;
+    var slot = 0;
+    var i = 0;
+    var base_p = 0;
+
+    if (caller <= 0 || caller >= MAX_PROCS || procs[caller].state != 1) { return -1; }
+    pt = procs[caller].ptbr;
+    if (pt == 0) { return -1; }
+
+    // Pre-check file exists BEFORE destroying caller's existing address space!
+    sz = fs_read(app_path, PIPE_A_ADDR, USER_MAX_SZ);
+    if (sz <= 0) { return -1; }
+
+    // Release old address space (decrements COW/shared refcnts cleanly!) & load new .zexe
+    pmm_free_pt(pt);
+    sz = load_zexe_pmm_locked(app_path, pt, &first_pa);
+    if (sz <= 0) { return -1; }
+
+    procs[caller].arena_phys = first_pa;
+    proc_exec_arg[caller]    = arg0;
+
+    // Extract short basename for process & window title
+    base_p = app_path;
+    i = 0;
+    while (r8(app_path + i) != 0) {
+        if (r8(app_path + i) == '/') { base_p = app_path + i + 1; }
+        i++;
+    }
+    for (i = 0; i < 12 && r8(base_p + i) != 0; i++) { w8(procs[caller].name + i, r8(base_p + i)); }
+    w8(procs[caller].name + i, 0);
+    slot = procs[caller].win_slot;
+    if (slot >= 0 && slot < MAX_WINS && wins[slot].active != 0) {
+        strcpy(wins[slot].title, procs[caller].name);
+    }
+
+    // Rewrite TRAP_SAVE_C1 so boot.s ERETs directly into _app_start (0x00080000)
+    // with LR=0 (so returning from main() triggers SYS_EXIT!) and fresh User SP!
+    w32(TRAP_SAVE_C1 + 0,  0x0033FFF0); // SP
+    w32(TRAP_SAVE_C1 + 4,  0x0033FFF0); // FP
+    w32(TRAP_SAVE_C1 + 8,  0);          // LR = 0 -> _app_do_exit on main() return!
+    w32(TRAP_SAVE_C1 + 12, 0);
+    w32(TRAP_SAVE_C1 + 16, 0);
+    w32(TRAP_SAVE_C1 + 20, 0);
+    w32(TRAP_SAVE_C1 + 24, 0);
+    w32(TRAP_SAVE_C1 + 28, 0);
+    w32(TRAP_SAVE_C1 + 32, 0);
+    w32(TRAP_SAVE_C1 + 36, USER_LOAD_ADDR); // ERET EPC = 0x00080000!
+    w32(TRAP_SAVE_C1 + 44, 0);
+
+    total_execs++;
+    return 0;
+}
+
+func kernel_waitpid_locked(caller, target_pid, out_status_va) {
+    var i = 0;
+    var has_alive = 0;
+    var st = 0;
+
+    if (target_pid == -1) {
+        for (i = 1; i < MAX_PROCS; i++) {
+            if (proc_ppid[i] == caller) {
+                if (procs[i].state == 2) {
+                    st = proc_exit_code[i];
+                    if (out_status_va != 0) { copy_to_user(out_status_va, &st, 4); }
+                    procs[i].state = 0;
+                    proc_ppid[i]   = 0;
+                    return i;
+                }
+                if (procs[i].state == 1) { has_alive = 1; }
+            }
+        }
+        if (has_alive != 0) { return 0; }
+        return -1;
+    }
+
+    if (target_pid <= 0 || target_pid >= MAX_PROCS) { return -1; }
+    if (proc_ppid[target_pid] != caller) { return -1; }
+    if (procs[target_pid].state == 2) {
+        st = proc_exit_code[target_pid];
+        if (out_status_va != 0) { copy_to_user(out_status_va, &st, 4); }
+        procs[target_pid].state = 0;
+        proc_ppid[target_pid]   = 0;
+        return target_pid;
+    }
+    if (procs[target_pid].state == 1) { return 0; }
+    return -1;
+}
+
+func kpipe_alloc_locked() {
+    var i = 0;
+    for (i = 0; i < MAX_PIPES; i++) {
+        if (kp_open[i] == 0) {
+            kp_open[i]    = 1;
+            kp_writers[i] = 1;
+            kp_readers[i] = 1;
+            kp_head[i]    = 0;
+            kp_tail[i]    = 0;
+            kp_cnt[i]     = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+func kpipe_write_locked(id, src_va, len) {
+    var i = 0;
+    var n = len;
+    var base = 0;
+    if (id < 0 || id >= MAX_PIPES || kp_open[id] == 0) { return -1; }
+    if (n <= 0) { return 0; }
+    if (n > 120) { n = 120; }
+    if (n > KPIPE_SZ - kp_cnt[id]) { n = KPIPE_SZ - kp_cnt[id]; }
+    if (n <= 0) { return 0; }
+    if (copy_from_user(kp_io_tmp, src_va, n) < 0) { return -1; }
+    base = kp_buf + (id << 9);
+    for (i = 0; i < n; i++) {
+        w8(base + kp_tail[id], r8(kp_io_tmp + i));
+        kp_tail[id] = (kp_tail[id] + 1) & 511;
+        kp_cnt[id]++;
+    }
+    return n;
+}
+
+func kpipe_read_locked(id, dst_va, max_len) {
+    var i = 0;
+    var n = max_len;
+    var base = 0;
+    if (id < 0 || id >= MAX_PIPES || kp_open[id] == 0) { return -1; }
+    if (kp_cnt[id] == 0) {
+        if (kp_writers[id] <= 0) { return -1; } // EOF!
+        return 0; // Would block (writer still alive)
+    }
+    if (n > 120) { n = 120; }
+    if (n > kp_cnt[id]) { n = kp_cnt[id]; }
+    base = kp_buf + (id << 9);
+    for (i = 0; i < n; i++) {
+        w8(kp_io_tmp + i, r8(base + kp_head[id]));
+        kp_head[id] = (kp_head[id] + 1) & 511;
+        kp_cnt[id]--;
+    }
+    if (copy_to_user(dst_va, kp_io_tmp, n) < 0) { return -1; }
+    return n;
+}
+
+func kpipe_close_locked(id, is_write) {
+    if (id < 0 || id >= MAX_PIPES || kp_open[id] == 0) { return -1; }
+    if (is_write != 0) { if (kp_writers[id] > 0) { kp_writers[id]--; } }
+    else               { if (kp_readers[id] > 0) { kp_readers[id]--; } }
+    if (kp_writers[id] <= 0 && kp_readers[id] <= 0) {
+        kp_open[id] = 0;
+        kp_cnt[id]  = 0;
+    }
+    return 0;
 }
 
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
@@ -1468,6 +1711,30 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         if (a1 != 0 && copy_to_user(a1, cow_info_tmp, 16) < 0) { return -1; }
         return 0;
     }
+    if (num == SYS_EXEC) {
+        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        if (copy_str_from_user(u_arg1, a1, 48) < 0) { return -1; }
+        return kernel_exec_locked(caller, u_arg1, a2);
+    }
+    if (num == SYS_WAITPID) {
+        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        return kernel_waitpid_locked(caller, a1, a2);
+    }
+    if (num == SYS_PIPE) {
+        return kpipe_alloc_locked();
+    }
+    if (num == SYS_PIPE_WRITE) {
+        return kpipe_write_locked(a1, a2, a3);
+    }
+    if (num == SYS_PIPE_READ) {
+        return kpipe_read_locked(a1, a2, a3);
+    }
+    if (num == SYS_PIPE_CLOSE) {
+        return kpipe_close_locked(a1, a2);
+    }
+    if (num == SYS_GETARG) {
+        return proc_exec_arg[caller];
+    }
     return -1;
 }
 
@@ -1700,7 +1967,7 @@ func draw_desktop_and_composite() {
     gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0A1024);
     gfx_hline(0, 13, SCREEN_W, 0x2870D0);
     gfx_fill_rect(3, 3, 4, 8, COL_GREEN);
-    gfx_text(10, 3, "ZEROOS 8.0", COL_WHITE, 1);
+    gfx_text(10, 3, "ZEROOS 9.0", COL_WHITE, 1);
 
     tx = 96;
     for (i = 0; i < MAX_WINS; i++) {
@@ -1755,7 +2022,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (2048 KB)");
     } else {
-        set_toast("ZEROOS 8.0 COW FORK+PMM READY");
+        set_toast("ZEROOS 9.0 UNIX+SCRIPT+FM READY");
     }
 
     // Initialize PID 0 (Desktop/Compositor on Core 0, Kernel Mode)

@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v6.0 / ZeroOS 8.0) Dual-Core SMP, Hardware COW fork(), PMM Demand Paging, ZeroNet NIC & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v6.0 / ZeroOS 9.0) Dual-Core SMP, UNIX Process/Pipe ABI, Hardware COW fork(), PMM Demand Paging & ZeroNet Specification
 
 ## 1. Virtual Hardware Architecture (v6.0 Dual-Core SMP + Virtual NIC)
 
@@ -122,6 +122,13 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `27` | `SYS_FORK`     | `()` | Hardware Copy-on-Write process clone (`child_pid` in parent, `0` in child); shares all pages via `pmm_refcnt` & `PTE_COW` |
 | `28` | `SYS_GETPID`   | `()` | Return caller's active PID (`1..4`) |
 | `29` | `SYS_COW_STATS`| `(out_16b)` | Query `{ total_forks, total_cow_faults, shared_frames_now, pmm_used }` |
+| `30` | `SYS_EXEC`     | `(app_path, arg0)` | Replace current user process image in-place with new `.zexe` (frees old PMM/COW pages, sets `EPC=0x00080000`, `LR=0`, `SP=0x0033FFF0`) |
+| `31` | `SYS_WAITPID`  | `(pid_or_neg1, out_status)` | Reap `ZOMBIE (state=2)` child process & copy exit code (`>0`=reaped PID, `0`=still running, `-1`=no child) |
+| `32` | `SYS_PIPE`     | `()` | Allocate kernel 512 B anonymous ring-buffer pipe (`0..3`) |
+| `33` | `SYS_PIPE_WRITE`| `(id, src, len)` | Write bytes into kernel pipe ring buffer |
+| `34` | `SYS_PIPE_READ`| `(id, dst, max)` | Read bytes from kernel pipe (`>0`=bytes, `0`=empty/open, `-1`=EOF) |
+| `35` | `SYS_PIPE_CLOSE`| `(id, is_write)` | Close write (`1`) or read (`0`) end of kernel pipe |
+| `36` | `SYS_GETARG`   | `()` | Retrieve `arg0` passed via `SYS_EXEC` |
 
 ## 4. Binary & Protocol Formats
 

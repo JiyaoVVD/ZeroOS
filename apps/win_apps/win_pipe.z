@@ -1,0 +1,161 @@
+// =============================================================================
+// ZeroOS 9.0 UNIX fork() + exec() + pipe() + waitpid() Demo (wpipe.app)
+// Runs 100% in PRIV_USER W^X on Core 1!
+// Demonstrates the complete UNIX process lifecycle live inside ZeroOS:
+//   os_pipe() -> os_fork() -> Child os_exec("/bin/exec_worker.app") ->
+//   Kernel Pipe Stream Read -> os_waitpid() Zombie Reap (EXIT=42)!
+// =============================================================================
+
+var  ev_buf[4];
+byte log_txt[168]; // 7 * 24
+var  log_col[7];
+var  log_n     = 0;
+var  cur_pipe  = -1;
+var  child_pid = -1;
+var  stage     = 0; // 0=idle, 1=reading pipe, 2=waiting zombie, 3=done
+var  exit_st   = 0;
+byte rx_tmp[64];
+byte line_acc[32];
+var  line_len  = 0;
+byte fmt[32];
+byte num_s[12];
+
+func s_cat(dst, src, mx) {
+    var n = strlen(dst);
+    var i = 0;
+    var c = r8(src);
+    while (c != 0 && n + i < mx - 1) { w8(dst + n + i, c); i++; c = r8(src + i); }
+    w8(dst + n + i, 0);
+}
+
+func log_add(s, col) {
+    var i = 0;
+    var dst = 0;
+    if (log_n >= 7) {
+        for (i = 0; i < 6; i++) {
+            memcpy8(log_txt + i * 24, log_txt + (i + 1) * 24, 24);
+            log_col[i] = log_col[i + 1];
+        }
+        log_n = 6;
+    }
+    dst = log_txt + log_n * 24;
+    for (i = 0; i < 21 && r8(s + i) != 0; i++) { w8(dst + i, r8(s + i)); }
+    w8(dst + i, 0);
+    log_col[log_n] = col;
+    log_n++;
+}
+
+func start_unix_demo() {
+    var p = 0;
+    var cid = 0;
+    log_n = 0;
+    line_len = 0;
+    exit_st = 0;
+
+    p = os_pipe();
+    if (p < 0) { log_add("PIPE ALLOC FAILED!", COL_RED); return; }
+    strcpy(fmt, "1.PIPE #"); int_to_str(p, num_s); s_cat(fmt, num_s, 22); s_cat(fmt, " OPEN", 22);
+    log_add(fmt, COL_CYAN);
+
+    cid = os_fork();
+    if (cid == 0) {
+        // === FORKED CHILD PROCESS ===
+        // Replace our own address space in-place with /bin/exec_worker.app!
+        os_exec("/bin/exec_worker.app", p);
+        // Only reached if exec failed
+        os_pipe_close(p, 1);
+        os_exit(99);
+    }
+    if (cid < 0) {
+        os_pipe_close(p, 1);
+        os_pipe_close(p, 0);
+        log_add("FORK FAILED (FULL)", COL_RED);
+        return;
+    }
+
+    cur_pipe  = p;
+    child_pid = cid;
+    stage     = 1;
+    strcpy(fmt, "2.FORK+EXEC PID "); int_to_str(cid, num_s); s_cat(fmt, num_s, 22);
+    log_add(fmt, COL_YELLOW);
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var n = 0; var i = 0; var c = 0; var wp = 0; var spin = 0;
+
+    wg_init();
+    log_add("PRESS [RUN] OR 'R'", COL_GRAY);
+    start_unix_demo(); // Auto-run immediately so user sees live UNIX lifecycle!
+
+    while (1) {
+        wg_poll(ev_buf);
+        mx  = ev_buf[0]; my = ev_buf[1]; flg = ev_buf[2]; ch = ev_buf[3];
+
+        if (stage == 0 || stage == 3) {
+            if (ch == 'r' || ch == 'R' || ((flg & 2) != 0 && mx >= 126 && my >= 0 && my < 13)) {
+                start_unix_demo();
+            }
+        }
+
+        // Stage 1: Drain Kernel Pipe stream from exec_worker.app until EOF (-1)
+        if (stage == 1 && cur_pipe >= 0) {
+            n = os_pipe_read(cur_pipe, rx_tmp, 48);
+            if (n > 0) {
+                for (i = 0; i < n; i++) {
+                    c = r8(rx_tmp + i);
+                    if (c == 10) {
+                        w8(line_acc + line_len, 0);
+                        strcpy(fmt, "| "); s_cat(fmt, line_acc, 22);
+                        log_add(fmt, COL_GREEN);
+                        line_len = 0;
+                    } else if (line_len < 20) {
+                        w8(line_acc + line_len, c); line_len++;
+                    }
+                }
+            } else if (n < 0) {
+                if (line_len > 0) {
+                    w8(line_acc + line_len, 0);
+                    strcpy(fmt, "| "); s_cat(fmt, line_acc, 22);
+                    log_add(fmt, COL_GREEN);
+                    line_len = 0;
+                }
+                os_pipe_close(cur_pipe, 0);
+                cur_pipe = -1;
+                stage = 2;
+            }
+        }
+
+        // Stage 2: Reap Zombie child via SYS_WAITPID & read exit status (42)!
+        if (stage == 2 && child_pid > 0) {
+            wp = os_waitpid(child_pid, &exit_st);
+            if (wp > 0) {
+                strcpy(fmt, "REAP P"); int_to_str(wp, num_s); s_cat(fmt, num_s, 22);
+                s_cat(fmt, " EXIT=", 22); int_to_str(exit_st, num_s); s_cat(fmt, num_s, 22);
+                log_add(fmt, COL_YELLOW);
+                child_pid = -1;
+                stage = 3;
+            } else if (wp < 0) {
+                log_add("WAITPID ERR", COL_RED);
+                child_pid = -1;
+                stage = 3;
+            }
+        }
+
+        // Render UNIX Pipe Window
+        wg_clear(0x060E1C);
+        wg_fill_rect(0, 0, wg_w, 12, 0x162440);
+        wg_hline(0, 12, wg_w, 0x2868A8);
+        wg_text(3, 2, "FORK+EXEC+PIPE", COL_CYAN);
+        wg_fill_rect(130, 1, 41, 10, 0x164468);
+        wg_text(138, 2, "RUN", COL_YELLOW);
+
+        for (i = 0; i < log_n; i++) {
+            wg_text(3, 15 + i * 10, log_txt + i * 24, log_col[i]);
+        }
+
+        wg_present();
+        for (spin = 0; spin < 1600; spin++) {}
+    }
+    return 0;
+}

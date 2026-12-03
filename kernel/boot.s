@@ -256,6 +256,7 @@ _kernel_trap_c1:
     STW  R9,  R11, 24
     STW  R10, R11, 28
     STW  R12, R11, 32
+    STW  LR,  R11, 36       ; default ERET EPC = post-ECALL LR (overridden by SYS_EXEC!)
     LDW  R6,  R0,  4
     STW  R6,  R11, 44       ; original R11
 
@@ -283,8 +284,9 @@ _kernel_trap_c1:
     LI   R6, MMIO_NEXT_PRIV
     LI   R7, 1
     STW  R7, R6, 0
+    LDW  R7,  R11, 36       ; ERET target EPC (LR normally, or 0x00080000 after SYS_EXEC!)
     LI   R6, MMIO_EPC
-    STW  LR, R6, 0
+    STW  R7, R6, 0
     LDW  R6,  R11, 12
     LDW  R7,  R11, 16
     LDW  R11, R11, 44

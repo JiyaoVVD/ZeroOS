@@ -1,0 +1,374 @@
+// =============================================================================
+// ZeroOS 9.0 Native Interactive Scripting Language & REPL (zscript.app)
+// Runs 100% in PRIV_USER W^X on Core 1! Zero external dependencies!
+// Language features:
+//   - 26 persistent variables (a..z) + full recursive-descent expressions
+//     with + - * / % ( ) < > == != and unary -
+//   - Inline loops & conditionals: for i=1..100 s=s+i | if x>10 print x
+//   - Live split-pane 56x64 graphics canvas: rect x y w h col | cls
+//   - Execute scripts from ZeroFS 2.0: run /src/hello.zs (or click [DEMO])!
+// =============================================================================
+
+#define ZS_ROWS 6
+#define GFX_W   54
+#define GFX_H   62
+
+table zs_pal = {
+    0x30F0FF, // 0: Cyan
+    0x38FF70, // 1: Green
+    0xFFE840, // 2: Yellow
+    0xF048FF, // 3: Magenta
+    0xFF9030, // 4: Orange
+    0xFF4858, // 5: Red
+    0x4098FF, // 6: Blue
+    0xFFFFFF  // 7: White
+};
+
+var  ev_buf[4];
+var  zs_vars[26];
+byte zs_lines[144]; // 6 * 24
+var  zs_lcol[6];
+var  zs_ln     = 0;
+byte in_buf[56];
+var  in_n      = 0;
+byte script_buf[512];
+byte line_tmp[64];
+byte num_s[16];
+byte fmt_s[32];
+byte gfx_fb[3400]; // 54 * 62 palette index (0=bg, 1..8=zs_pal[0..7])
+
+var  ep = 0; // Expression cursor pointer
+
+func s_cat(dst, src, mx) {
+    var n = strlen(dst);
+    var i = 0;
+    var c = r8(src);
+    while (c != 0 && n + i < mx - 1) { w8(dst + n + i, c); i++; c = r8(src + i); }
+    w8(dst + n + i, 0);
+}
+
+func zs_print(msg, col) {
+    var i = 0; var dst = 0;
+    if (zs_ln >= ZS_ROWS) {
+        for (i = 0; i < ZS_ROWS - 1; i++) {
+            memcpy8(zs_lines + i * 24, zs_lines + (i + 1) * 24, 24);
+            zs_lcol[i] = zs_lcol[i + 1];
+        }
+        zs_ln = ZS_ROWS - 1;
+    }
+    dst = zs_lines + zs_ln * 24;
+    for (i = 0; i < 14 && r8(msg + i) != 0; i++) { w8(dst + i, r8(msg + i)); }
+    w8(dst + i, 0);
+    zs_lcol[zs_ln] = col;
+    zs_ln++;
+}
+
+func gfx_cls() {
+    memset8(gfx_fb, 0, GFX_W * GFX_H);
+}
+
+func gfx_box(x, y, w, h, cidx) {
+    var ix = 0; var iy = 0;
+    var pv = (cidx & 7) + 1;
+    for (iy = y; iy < y + h; iy++) {
+        if (iy < 0 || iy >= GFX_H) { continue; }
+        for (ix = x; ix < x + w; ix++) {
+            if (ix < 0 || ix >= GFX_W) { continue; }
+            w8(gfx_fb + iy * GFX_W + ix, pv);
+        }
+    }
+}
+
+// --- Recursive-Descent Expression Evaluator ---
+func skip_ws() {
+    while (r8(ep) == ' ' || r8(ep) == 9) { ep++; }
+}
+
+func eval_atom() {
+    var v = 0;
+    var c = 0;
+    skip_ws();
+    c = r8(ep);
+    if (c == '-') { ep++; return -eval_atom(); }
+    if (c == '(') {
+        ep++;
+        v = eval_cmp();
+        skip_ws();
+        if (r8(ep) == ')') { ep++; }
+        return v;
+    }
+    if (c >= '0' && c <= '9') {
+        while (r8(ep) >= '0' && r8(ep) <= '9') {
+            v = v * 10 + (r8(ep) - '0');
+            ep++;
+        }
+        return v;
+    }
+    if (c >= 'a' && c <= 'z') {
+        ep++;
+        return zs_vars[c - 'a'];
+    }
+    if (c >= 'A' && c <= 'Z') {
+        ep++;
+        return zs_vars[c - 'A'];
+    }
+    return 0;
+}
+
+func eval_mul() {
+    var v = eval_atom();
+    var op = 0;
+    var r = 0;
+    while (1) {
+        skip_ws();
+        op = r8(ep);
+        if (op != '*' && op != '/' && op != '%') { break; }
+        ep++;
+        r = eval_atom();
+        if (op == '*') { v = v * r; }
+        else if (op == '/') { if (r != 0) { v = v / r; } else { v = 0; } }
+        else { if (r != 0) { v = v % r; } else { v = 0; } }
+    }
+    return v;
+}
+
+func eval_add() {
+    var v = eval_mul();
+    var op = 0;
+    while (1) {
+        skip_ws();
+        op = r8(ep);
+        if (op != '+' && op != '-') { break; }
+        ep++;
+        if (op == '+') { v += eval_mul(); }
+        else           { v -= eval_mul(); }
+    }
+    return v;
+}
+
+func eval_cmp() {
+    var v = eval_add();
+    var c = 0;
+    var c2 = 0;
+    skip_ws();
+    c = r8(ep); c2 = r8(ep + 1);
+    if (c == '=' && c2 == '=') { ep += 2; return v == eval_add(); }
+    if (c == '!' && c2 == '=') { ep += 2; return v != eval_add(); }
+    if (c == '<')              { ep++;    return v < eval_add(); }
+    if (c == '>')              { ep++;    return v > eval_add(); }
+    return v;
+}
+
+func match_kw(kw) {
+    var i = 0; var c = 0;
+    skip_ws();
+    while (r8(kw + i) != 0) {
+        c = r8(ep + i);
+        if (c >= 'A' && c <= 'Z') { c += 32; }
+        if (c != r8(kw + i)) { return 0; }
+        i++;
+    }
+    c = r8(ep + i);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return 0; }
+    ep += i;
+    return 1;
+}
+
+func exec_stmt(src) {
+    var v = 0; var c = 0; var idx = 0;
+    var st = 0; var en = 0; var body_p = 0;
+    var rx = 0; var ry = 0; var rw = 0; var rh = 0; var rc = 0;
+    var p_save = 0; var i = 0;
+    byte path[40];
+
+    ep = src;
+    skip_ws();
+    c = r8(ep);
+    if (c == 0 || (c == '/' && r8(ep + 1) == '/')) { return; }
+
+    if (match_kw("cls"))   { gfx_cls(); return; }
+    if (match_kw("clear")) { zs_ln = 0; gfx_cls(); return; }
+    if (match_kw("help")) {
+        zs_print("A=2+3*4 | PRINT", COL_CYAN);
+        zs_print("FOR I=1..10 ...", COL_CYAN);
+        zs_print("RECT X Y W H C", COL_CYAN);
+        zs_print("RUN /SRC/H.ZS", COL_CYAN);
+        return;
+    }
+    if (match_kw("vars")) {
+        for (i = 0; i < 26; i++) {
+            if (zs_vars[i] != 0) {
+                w8(fmt_s, 'A' + i); w8(fmt_s + 1, '='); w8(fmt_s + 2, 0);
+                int_to_str(zs_vars[i], num_s); s_cat(fmt_s, num_s, 20);
+                zs_print(fmt_s, COL_YELLOW);
+            }
+        }
+        return;
+    }
+    if (match_kw("print")) {
+        v = eval_cmp();
+        strcpy(fmt_s, "= "); int_to_str(v, num_s); s_cat(fmt_s, num_s, 20);
+        zs_print(fmt_s, COL_GREEN);
+        return;
+    }
+    if (match_kw("rect")) {
+        rx = eval_add(); ry = eval_add(); rw = eval_add(); rh = eval_add(); rc = eval_add();
+        gfx_box(rx, ry, rw, rh, rc);
+        return;
+    }
+    if (match_kw("if")) {
+        v = eval_cmp();
+        if (v != 0) { exec_stmt(ep); }
+        return;
+    }
+    if (match_kw("for")) {
+        skip_ws();
+        c = r8(ep);
+        if (c >= 'A' && c <= 'Z') { c += 32; }
+        if (c < 'a' || c > 'z') { return; }
+        idx = c - 'a'; ep++;
+        skip_ws(); if (r8(ep) == '=') { ep++; }
+        st = eval_add();
+        skip_ws(); if (r8(ep) == '.' && r8(ep + 1) == '.') { ep += 2; }
+        en = eval_add();
+        skip_ws();
+        body_p = ep;
+        if (en - st > 200) { en = st + 200; }
+        for (i = st; i <= en; i++) {
+            zs_vars[idx] = i;
+            exec_stmt(body_p);
+        }
+        return;
+    }
+    if (match_kw("run")) {
+        skip_ws();
+        i = 0;
+        while (r8(ep) > 32 && i < 38) {
+            c = r8(ep);
+            if (c >= 'A' && c <= 'Z') { c += 32; }
+            w8(path + i, c); i++; ep++;
+        }
+        w8(path + i, 0);
+        run_script_file(path);
+        return;
+    }
+
+    // Check variable assignment: <letter> = <expr> (not ==)
+    p_save = ep;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        if (c >= 'A' && c <= 'Z') { idx = c - 'A'; } else { idx = c - 'a'; }
+        ep++;
+        skip_ws();
+        if (r8(ep) == '=' && r8(ep + 1) != '=') {
+            ep++;
+            v = eval_cmp();
+            zs_vars[idx] = v;
+            return;
+        }
+    }
+    // Otherwise bare expression -> evaluate & print result!
+    ep = p_save;
+    v = eval_cmp();
+    strcpy(fmt_s, "= "); int_to_str(v, num_s); s_cat(fmt_s, num_s, 20);
+    zs_print(fmt_s, COL_GREEN);
+}
+
+func run_script_file(path) {
+    var sz = os_fs_read(path, script_buf, 500);
+    var p = 0; var j = 0; var c = 0;
+    if (sz < 0) { zs_print("FILE NOT FOUND", COL_RED); return; }
+    w8(script_buf + sz, 0);
+    while (p < sz) {
+        j = 0;
+        while (p < sz && r8(script_buf + p) != 10 && j < 60) {
+            c = r8(script_buf + p);
+            if (c != 13) { w8(line_tmp + j, c); j++; }
+            p++;
+        }
+        w8(line_tmp + j, 0);
+        while (p < sz && r8(script_buf + p) != 10) { p++; }
+        if (p < sz && r8(script_buf + p) == 10) { p++; }
+        exec_stmt(line_tmp);
+    }
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var i = 0; var gx = 0; var gy = 0; var pv = 0;
+    var blink = 0; var spin = 0;
+
+    wg_init();
+    gfx_cls();
+    zs_print("ZEROSCRIPT 1.0", COL_CYAN);
+    zs_print("TRY:DEMO OR X=6*7", COL_GRAY);
+
+    while (1) {
+        blink++;
+        wg_poll(ev_buf);
+        mx  = ev_buf[0]; my = ev_buf[1]; flg = ev_buf[2]; ch = ev_buf[3];
+
+        // [DEMO] button (x=130..174, y=0..12)
+        if ((flg & 2) != 0 && mx >= 128 && my >= 0 && my < 13) {
+            zs_print("> RUN HELLO.ZS", COL_WHITE);
+            run_script_file("/src/hello.zs");
+        }
+
+        while (ch != 0) {
+            if ((ch == 13 || ch == 10) && in_n > 0) {
+                w8(in_buf + in_n, 0);
+                strcpy(fmt_s, ">"); s_cat(fmt_s, in_buf, 16);
+                zs_print(fmt_s, COL_WHITE);
+                exec_stmt(in_buf);
+                in_n = 0; w8(in_buf, 0);
+            } else if (ch == 8 && in_n > 0) {
+                in_n--; w8(in_buf + in_n, 0);
+            } else if (ch >= 32 && ch <= 126 && in_n < 50) {
+                if (ch >= 'A' && ch <= 'Z') { ch += 32; }
+                w8(in_buf + in_n, ch); in_n++; w8(in_buf + in_n, 0);
+            }
+            wg_poll(ev_buf);
+            flg = ev_buf[2]; ch = ev_buf[3];
+        }
+
+        // Render Split-Pane ZeroScript Window
+        wg_clear(0x060C18);
+        wg_fill_rect(0, 0, wg_w, 12, 0x26123E);
+        wg_hline(0, 12, wg_w, 0x8040C0);
+        wg_text(3, 2, "ZEROSCRIPT", COL_MAGENTA);
+        wg_fill_rect(130, 1, 43, 10, 0x482074);
+        wg_text(135, 2, "DEMO", COL_YELLOW);
+
+        // Left REPL lines
+        for (i = 0; i < zs_ln; i++) {
+            wg_text(3, 15 + i * 10, zs_lines + i * 24, zs_lcol[i]);
+        }
+
+        // Right 54x62 Live Script Graphics Canvas (x=119..173, y=15..77)
+        wg_fill_rect(118, 14, 56, 64, 0x03060E);
+        wg_hline(118, 14, 56, 0x385888);
+        wg_hline(118, 77, 56, 0x385888);
+        for (gy = 0; gy < GFX_H; gy++) {
+            for (gx = 0; gx < GFX_W; gx++) {
+                pv = r8(gfx_fb + gy * GFX_W + gx);
+                if (pv != 0) {
+                    w32(WIN_CANVAS + (((15 + gy) * wg_w + (119 + gx)) << 2), zs_pal[pv - 1]);
+                }
+            }
+        }
+
+        // Bottom Input Bar
+        wg_hline(0, wg_h - 13, wg_w, 0x302050);
+        wg_text(3, wg_h - 10, ">", COL_MAGENTA);
+        if (in_n > 18) {
+            wg_text(13, wg_h - 10, in_buf + (in_n - 18), COL_WHITE);
+            if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(13 + 144, wg_h - 10, 6, 8, COL_MAGENTA); }
+        } else {
+            wg_text(13, wg_h - 10, in_buf, COL_WHITE);
+            if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(13 + (in_n << 3), wg_h - 10, 6, 8, COL_MAGENTA); }
+        }
+
+        wg_present();
+        for (spin = 0; spin < 1600; spin++) {}
+    }
+    return 0;
+}

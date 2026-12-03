@@ -36,6 +36,10 @@ byte cat_buf[256];
 byte net_pkt[512];
 var  net_st[4];
 var  net_seq = 100;
+var  sh_pipe_out = -1;
+byte sh_pbuf[64];
+byte sh_plhs[64];
+byte sh_prhs[64];
 
 func s_append(dst, src, max_len) {
     var n = strlen(dst);
@@ -62,6 +66,15 @@ func sh_print(msg, col) {
     var i = 0;
     var dst = 0;
     var c = 0;
+    var ln = 0;
+    if (sh_pipe_out >= 0) {
+        ln = strlen(msg);
+        if (ln > 58) { ln = 58; }
+        memcpy8(sh_pbuf, msg, ln);
+        w8(sh_pbuf + ln, 10);
+        os_pipe_write(sh_pipe_out, sh_pbuf, ln + 1);
+        return;
+    }
     if (line_n >= WTERM_ROWS) {
         for (i = 0; i < WTERM_ROWS - 1; i++) {
             memcpy8(lines + i * 24, lines + (i + 1) * 24, 24);
@@ -94,7 +107,104 @@ func sh_tok(src, dst, max_n) {
     return p;
 }
 
+func sh_contains_ci(hay, needle) {
+    var i = 0; var j = 0; var ch = 0; var cn = 0;
+    if (r8(needle) == 0) { return 1; }
+    while (r8(hay + i) != 0) {
+        j = 0;
+        while (1) {
+            cn = r8(needle + j);
+            if (cn == 0) { return 1; }
+            ch = r8(hay + i + j);
+            if (ch == 0) { return 0; }
+            if (ch >= 'A' && ch <= 'Z') { ch += 32; }
+            if (cn >= 'A' && cn <= 'Z') { cn += 32; }
+            if (ch != cn) { break; }
+            j++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+func sh_exec_pipe_rhs(pid_p, rhs) {
+    byte fcmd[20];
+    byte farg[32];
+    byte rx[64];
+    byte ln_buf[64];
+    byte out[48];
+    var p = 0; var n = 0; var i = 0; var c = 0;
+    var llen = 0; var lines_c = 0; var bytes_c = 0; var hits = 0;
+    var is_grep = 0; var is_wc = 0;
+
+    p = sh_tok(rhs, fcmd, 20);
+    sh_tok(p, farg, 32);
+    is_grep = str_eq(fcmd, "grep");
+    is_wc   = str_eq(fcmd, "wc");
+    if (!is_grep && !is_wc) {
+        sh_print("PIPE: USE GREP OR WC", COL_RED);
+        return;
+    }
+
+    while (1) {
+        n = os_pipe_read(pid_p, rx, 60);
+        if (n <= 0) { break; }
+        bytes_c += n;
+        for (i = 0; i < n; i++) {
+            c = r8(rx + i);
+            if (c == 10) {
+                w8(ln_buf + llen, 0);
+                lines_c++;
+                if (is_grep && sh_contains_ci(ln_buf, farg)) {
+                    sh_print(ln_buf, COL_GREEN);
+                    hits++;
+                }
+                llen = 0;
+            } else if (llen < 60) {
+                w8(ln_buf + llen, c); llen++;
+            }
+        }
+    }
+    if (is_wc) {
+        strcpy(out, "LINES:"); int_to_str(lines_c, num_s); s_append(out, num_s, 24);
+        s_append(out, " BYTES:", 24); int_to_str(bytes_c, num_s); s_append(out, num_s, 24);
+        sh_print(out, COL_CYAN);
+    } else if (is_grep && hits == 0) {
+        sh_print("(NO MATCH)", COL_GRAY);
+    }
+}
+
 func sh_exec(line) {
+    var i = 0;
+    var bar = -1;
+    var pid_p = -1;
+    byte hdr[32];
+
+    strcpy(hdr, "> "); s_append(hdr, line, 24);
+    sh_print(hdr, COL_WHITE);
+
+    while (r8(line + i) != 0) {
+        if (r8(line + i) == '|') { bar = i; break; }
+        i++;
+    }
+    if (bar >= 0) {
+        for (i = 0; i < bar && i < 60; i++) { w8(sh_plhs + i, r8(line + i)); }
+        w8(sh_plhs + i, 0);
+        strcpy(sh_prhs, line + bar + 1);
+        pid_p = os_pipe();
+        if (pid_p < 0) { sh_print("PIPE ALLOC ERR", COL_RED); return; }
+        sh_pipe_out = pid_p;
+        sh_exec_single(sh_plhs);
+        sh_pipe_out = -1;
+        os_pipe_close(pid_p, 1);
+        sh_exec_pipe_rhs(pid_p, sh_prhs);
+        os_pipe_close(pid_p, 0);
+        return;
+    }
+    sh_exec_single(line);
+}
+
+func sh_exec_single(line) {
     byte cmd[20];
     byte out[64];
     byte hx[8];
@@ -105,15 +215,13 @@ func sh_exec(line) {
     var used_s = 0;
     var fcnt = 0;
 
-    strcpy(out, "> "); s_append(out, line, 24);
-    sh_print(out, COL_WHITE);
     p = sh_tok(line, cmd, 20);
     if (r8(cmd) == 0) { return; }
 
     if (str_eq(cmd, "help")) {
-        sh_print("CD PWD LS MKDIR RM CAT", COL_CYAN);
-        sh_print("CP STAT DF PS SPAWN", COL_CYAN);
-        sh_print("KILL SEND BUILD RUN ZDB", COL_CYAN);
+        sh_print("LS CAT PS PMM | GREP/WC", COL_CYAN);
+        sh_print("SPAWN PIPE/SCRIPT/FILES", COL_CYAN);
+        sh_print("SPAWN FORK/VMM/3D/NET", COL_CYAN);
         return;
     }
     if (str_eq(cmd, "clear")) { line_n = 0; return; }
@@ -360,8 +468,8 @@ func main() {
     var spin = 0;
 
     wg_init();
-    sh_print("ZEROOS 8.0 USR SHELL", COL_CYAN);
-    sh_print("COW FORK+PMM | CORE 1", COL_YELLOW);
+    sh_print("ZEROOS 9.0 USR SHELL", COL_CYAN);
+    sh_print("UNIX PIPE+SCRIPT+FILES", COL_YELLOW);
 
     while (1) {
         blink++;

@@ -33,6 +33,13 @@ const SYS_PMM_INFO   = 26;
 const SYS_FORK       = 27;
 const SYS_GETPID     = 28;
 const SYS_COW_STATS  = 29;
+const SYS_EXEC       = 30;
+const SYS_WAITPID    = 31;
+const SYS_PIPE       = 32;
+const SYS_PIPE_WRITE = 33;
+const SYS_PIPE_READ  = 34;
+const SYS_PIPE_CLOSE = 35;
+const SYS_GETARG     = 36;
 
 const ZNET_PING      = 1;
 const ZNET_PONG      = 2;
@@ -86,6 +93,13 @@ func os_pmm_info(out_16b, opt_bm_128b)    { return os_syscall(SYS_PMM_INFO, out_
 func os_fork()                            { return os_syscall(SYS_FORK, 0, 0, 0, 0); }
 func os_getpid()                          { return os_syscall(SYS_GETPID, 0, 0, 0, 0); }
 func os_cow_stats(out_16b)                { return os_syscall(SYS_COW_STATS, out_16b, 0, 0, 0); }
+func os_exec(app_path, arg0)              { return os_syscall(SYS_EXEC, app_path, arg0, 0, 0); }
+func os_waitpid(pid, out_status)          { return os_syscall(SYS_WAITPID, pid, out_status, 0, 0); }
+func os_pipe()                            { return os_syscall(SYS_PIPE, 0, 0, 0, 0); }
+func os_pipe_write(id, src, len)          { return os_syscall(SYS_PIPE_WRITE, id, src, len, 0); }
+func os_pipe_read(id, dst, max_len)       { return os_syscall(SYS_PIPE_READ, id, dst, max_len, 0); }
+func os_pipe_close(id, is_write)          { return os_syscall(SYS_PIPE_CLOSE, id, is_write, 0, 0); }
+func os_getarg()                          { return os_syscall(SYS_GETARG, 0, 0, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }
