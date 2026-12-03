@@ -21,7 +21,17 @@ func wg_clear(col) {
 }
 
 func wg_present() {
-    os_win_blit(WIN_CANVAS);
+    var sz = os_win_blit_wh(WIN_CANVAS, wg_w, wg_h);
+    var nw = 0;
+    var nh = 0;
+    if (sz > 0) {
+        nw = (sz >>> 16) & 65535;
+        nh = sz & 65535;
+        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) {
+            wg_w = nw;
+            wg_h = nh;
+        }
+    }
 }
 
 func wg_poll(out_ev_16b) {

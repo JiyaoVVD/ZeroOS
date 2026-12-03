@@ -139,6 +139,8 @@ struct Win {
     w;
     h;
     fb;
+    fb_w;
+    fb_h;
     minimized;
     pid;
     accent;
@@ -1030,6 +1032,8 @@ func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
     wins[slot].w       = w;
     wins[slot].h       = h;
     wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
+    wins[slot].fb_w    = w;
+    wins[slot].fb_h    = h;
     wins[slot].minimized = 0;
     wins[slot].pid     = pid;
     wins[slot].accent  = accent;
@@ -1378,6 +1382,8 @@ func kernel_fork_locked(parent_pid) {
     wins[slot].w       = ww;
     wins[slot].h       = wh;
     wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
+    wins[slot].fb_w    = ww;
+    wins[slot].fb_h    = wh;
     wins[slot].minimized = 0;
     wins[slot].pid     = child_pid;
     wins[slot].accent  = COL_GREEN;
@@ -1722,10 +1728,18 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     if (num == SYS_WIN_BLIT) {
         slot = procs[caller].win_slot;
         if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
+        val = (wins[slot].w << 16) | (wins[slot].h & 65535);
+        // Stride-safe commit: if caller tagged (a2=w, a3=h) and window resized mid-frame,
+        // skip committing the stale-stride buffer and return authoritative (w<<16)|h!
+        if (a2 > 0 && a3 > 0 && (a2 != wins[slot].w || a3 != wins[slot].h)) {
+            return val;
+        }
         nbytes = (wins[slot].w * wins[slot].h) << 2;
         if (nbytes > 262144) { nbytes = 262144; }
         if (copy_from_user(wins[slot].fb, a1, nbytes) < 0) { return -1; }
-        return 0;
+        wins[slot].fb_w = wins[slot].w;
+        wins[slot].fb_h = wins[slot].h;
+        return val;
     }
     if (num == SYS_WIN_POLL) {
         slot = procs[caller].win_slot;
@@ -2330,7 +2344,6 @@ func win_apply_resize_locked(slot, nx, ny, nw, nh) {
     wins[slot].y = ny;
     wins[slot].w = nw;
     wins[slot].h = nh;
-    hw_blit_fill(wins[slot].fb, 0x0A1020, nw * nh);
     win_resized[slot] = 1;
 }
 
@@ -2339,6 +2352,8 @@ func blit_window(struct Win* win, is_focused) {
     var wy = win->y;
     var ww = win->w;
     var wh = win->h;
+    var fw = win->fb_w;
+    var fh = win->fb_h;
     var fb_ptr = win->fb;
     var bar_col = 0x142038;
     var bd_col  = 0x2E4470;
@@ -2348,6 +2363,9 @@ func blit_window(struct Win* win, is_focused) {
     var cw = 0;
     var sy = 0;
 
+    if (fw <= 0) { fw = ww; }
+    if (fh <= 0) { fh = wh; }
+
     if (is_focused) {
         bar_col = 0x1C3258;
         bd_col  = win->accent;
@@ -2356,7 +2374,14 @@ func blit_window(struct Win* win, is_focused) {
     gfx_fill_rect(wx + 2, wy + 2, ww + 2, wh + WIN_BAR_H + 2, 0x04060E);
     gfx_fill_rect(wx, wy, ww + 2, WIN_BAR_H, bar_col);
     gfx_fill_rect(wx + 2, wy + 2, 3, 7, win->accent);
-    gfx_text(wx + 8, wy + 2, win->title, COL_WHITE, 1);
+    // Clip title text cleanly before the [^] [_] [X] buttons when window is narrow
+    cw = (ww - 44) >> 3;
+    if (cw > 0) {
+        if (cw > 19) { cw = 19; }
+        for (row = 0; row < cw && r8(win->title + row) != 0; row++) {
+            gfx_char(wx + 8 + (row << 3), wy + 2, r8(win->title + row), COL_WHITE, 1);
+        }
+    }
 
     gfx_fill_rect(wx + ww - 34, wy + 1, 11, 9, 0x163848);
     if (win->maximized != 0) { gfx_text(wx + ww - 32, wy + 2, "v", COL_YELLOW, 1); }
@@ -2366,18 +2391,24 @@ func blit_window(struct Win* win, is_focused) {
     gfx_fill_rect(wx + ww - 10, wy + 1, 11, 9, 0x601828);
     gfx_text(wx + ww - 8, wy + 2, "X", COL_WHITE, 1);
 
-    for (row = 0; row < wh; row++) {
+    // If window just expanded before app committed a new-stride frame, fill exposed area cleanly!
+    if (fw < ww || fh < wh) {
+        gfx_fill_rect(wx + 1, wy + WIN_BAR_H, ww, wh, 0x0A1020);
+    }
+
+    for (row = 0; row < wh && row < fh; row++) {
         sy = wy + WIN_BAR_H + row;
         if (sy < 14 || sy >= gfx_h - 14) { continue; }
         sx0 = 0;
         dx0 = wx + 1;
         cw = ww;
+        if (cw > fw) { cw = fw; }
         if (dx0 < 46) { sx0 = 46 - dx0; cw -= sx0; dx0 = 46; }
         if (dx0 + cw > gfx_w) { cw = gfx_w - dx0; }
         if (cw > 0) {
             hw_blit_copy(
                 gfx_back + ((sy * gfx_w + dx0) << 2),
-                fb_ptr + ((row * ww + sx0) << 2),
+                fb_ptr + ((row * fw + sx0) << 2),
                 cw
             );
         }

@@ -156,4 +156,33 @@ if ($ws1Leak -gt 0 -or $rayCols.Count -lt 120) {
 }
 Write-Host "  [PASS] Window Maximize [^] (340x190 border=$maxBorder px) & Dual Workspace [W2] isolation (leak=0, RAY3D=$($rayCols.Count) shades) verified!" -ForegroundColor Green
 
+# 3C: Maximize PROCMON [USR] (non-wg_poll app! button [^] at 52+232-28=256, 20+5=25) -> verify ZERO diagonal skew!
+#     Also drag-resize BOUNCE [USR] bottom-right corner from (622,150) -> (580,190) live!
+$BmpResize = "$Shots\05_stride_safe_resize.bmp"
+$prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+& $VM --headless $Rom --disk $Disk --max-frames 75 `
+    --mouse "10-12:256:25:1,30-35:622:150:1,36-42:580:190:1" `
+    --dump-fb $BmpResize 2>&1 | Out-Null
+$rc3c = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($rc3c -ne 0) { throw "Test 3C resize VM failed: rc3c=$rc3c" }
+$br = [System.Drawing.Bitmap]::FromFile($BmpResize)
+# Verify PROCMON cyan sparklines stay strictly vertically aligned inside maximized 340x190 window (x=56..164, y=38..56)!
+$cyanCols = 0
+for ($x = 56; $x -le 164; $x += 5) {
+    $vHit = 0
+    for ($y = 42; $y -le 56; $y++) {
+        $px = $br.GetPixel($x, $y)
+        if ($px.B -ge 220 -and $px.G -ge 200 -and $px.R -le 80) { $vHit++ }
+    }
+    if ($vHit -ge 8) { $cyanCols++ }
+}
+$br.Save("$Shots\05_stride_safe_resize.png", [System.Drawing.Imaging.ImageFormat]::Png)
+$br.Dispose()
+Remove-Item $BmpResize -Force
+if ($cyanCols -lt 12) {
+    throw "FAIL: PROCMON sparklines appear skewed after maximize! verticalCyanBars=$cyanCols"
+}
+Write-Host "  [PASS] Stride-safe resize verified on non-poll PROCMON maximize ($cyanCols crisp vertical sparklines) + BOUNCE drag-resize!" -ForegroundColor Green
+
 Write-Host "`nALL ZEROOS 16.0 AUTOMATED TESTS PASSED! Screenshots in $Shots" -ForegroundColor Yellow

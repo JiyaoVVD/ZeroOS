@@ -186,10 +186,14 @@ func main() {
         wg_text(176, 15, "WAVE#", COL_GRAY);
         wg_num(218, 15, th_wave, COL_YELLOW);
 
-        // Shared Parallel 3-Band Canvas (blitted zero-copy from TH_CANVAS!)
+        // Shared Parallel 3-Band Canvas (blitted zero-copy from TH_CANVAS, clamped to wg_w/wg_h!)
         wg_fill_rect(9, 25, TH_CW + 2, TH_CH + 2, 0x243864);
-        for (y = 0; y < TH_CH; y++) {
-            fast_memcpy32(WIN_CANVAS + (((26 + y) * wg_w + 10) << 2), TH_CANVAS + ((y * TH_CW) << 2), TH_CW);
+        bw = TH_CW;
+        if (bw > wg_w - 11) { bw = wg_w - 11; }
+        if (bw > 0) {
+            for (y = 0; y < TH_CH && 26 + y < wg_h; y++) {
+                fast_memcpy32(WIN_CANVAS + (((26 + y) * wg_w + 10) << 2), TH_CANVAS + ((y * TH_CW) << 2), bw);
+            }
         }
         wg_text(13, 29, "T1", 0x060A18);
         wg_text(13, 45, "T2", 0x060A18);

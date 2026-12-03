@@ -391,8 +391,11 @@ func main() {
     var ang = 6;
     var step = 0;
     var vh = 0;
+    var prev_w = 0;
+    var prev_h = 0;
 
     wg_init();
+    prev_w = wg_w; prev_h = wg_h;
     vh = wg_h - 13;
     wg_clear(0x060A18);
     init_scene(ang);
@@ -403,6 +406,13 @@ func main() {
 
     while (1) {
         wg_poll(ev_buf);
+        if (wg_w != prev_w || wg_h != prev_h) {
+            prev_w = wg_w; prev_h = wg_h;
+            vh = wg_h - 13;
+            wg_clear(0x060A18);
+            cur_row = 0;
+            dirty = 1;
+        }
         mx  = ev_buf[0];
         my  = ev_buf[1];
         flg = ev_buf[2];

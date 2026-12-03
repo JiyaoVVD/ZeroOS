@@ -98,6 +98,7 @@ func os_proc_info(pid, dst_pcb)           { return os_syscall(SYS_PROC_INFO, pid
 func os_peek_mem(addr, dst, len)          { return os_syscall(SYS_PEEK_MEM, addr, dst, len, 0); }
 func os_win_info(out_w, out_h)            { return os_syscall(SYS_WIN_INFO, out_w, out_h, 0, 0); }
 func os_win_blit(user_buf_va)             { return os_syscall(SYS_WIN_BLIT, user_buf_va, 0, 0, 0); }
+func os_win_blit_wh(user_buf_va, w, h)    { return os_syscall(SYS_WIN_BLIT, user_buf_va, w, h, 0); }
 func os_time_ms()                         { return os_syscall(SYS_TIME_MS, 0, 0, 0, 0); }
 func os_rand()                            { return os_syscall(SYS_RAND, 0, 0, 0, 0); }
 func os_pt_read(pid, vpn)                 { return os_syscall(SYS_PT_READ, pid, vpn, 0, 0); }

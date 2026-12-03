@@ -103,9 +103,9 @@ func main() {
         wg_fill_rect(3, 44, 130, 98, 0x040812);
         wg_hline(3, 44, 130, 0x204068);
         wg_hline(3, 141, 130, 0x204068);
-        for (gy = 0; gy < 32; gy++) {
+        for (gy = 0; gy < 32 && 45 + gy * 3 + 1 < wg_h; gy++) {
             s = WIN_CANVAS + (((45 + gy * 3) * wg_w + 4) << 2);
-            for (gx = 0; gx < 64; gx++) {
+            for (gx = 0; gx < 64 && 4 + (gx << 1) + 1 < wg_w; gx++) {
                 idx = (gy << 6) + gx;
                 bit = (pmm_bm[idx >>> 5] >>> (idx & 31)) & 1;
                 if (bit != 0) {
