@@ -102,7 +102,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 11.0 ZeroSynth 4-Ch Audio + ZeroWeb 2.0 Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 12.0 ZeroVNC + POSIX SHM + LZ77 Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -141,7 +141,7 @@ Compile-ZExe "wprocmon" @(
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wprocmon.app"
 
 Compile-ZExe "wshell" @(
-    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_shell.z"
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\lz77.z", "$Root\apps\win_apps\win_shell.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wshell.app"
 
 Compile-ZExe "wbounce" @(
@@ -212,6 +212,10 @@ Compile-ZExe "zsynth" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_synth.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zsynth.app"
 
+Compile-ZExe "wshm" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_shm.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\wshm.app"
+
 Compile-ZExe "zero3d" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\sdk\os_api.z", "$Root\sdk\gfx3d.z", "$Root\apps\zero3d\zero3d.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zero3d.app"
@@ -229,7 +233,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 11.0 SYNTH+WEB2.0`nHTTP://127.0.0.1:8080`n4CH AUDIO + /SCREEN.BMP`nCLICK [OS11] START MENU`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 12.0 ZEROVNC+SHM`nHTTP://127.0.0.1:8080`nPOSIX SHM + LZ77 ZIP`nCLICK [OS12] START MENU`n")
 
 function Mkdir-ZeroFS($dirPath) {
     $cmd = "$Build\_fs_m.tmp"
@@ -279,6 +283,7 @@ Import-ZeroFS "/bin/zscript.app"     "2" "$Build\zscript.app"
 Import-ZeroFS "/bin/zfiles.app"      "2" "$Build\zfiles.app"
 Import-ZeroFS "/bin/zhttpd.app"      "2" "$Build\zhttpd.app"
 Import-ZeroFS "/bin/zsynth.app"      "2" "$Build\zsynth.app"
+Import-ZeroFS "/bin/wshm.app"        "2" "$Build\wshm.app"
 Import-ZeroFS "/bin/zero3d.app"      "2" "$Build\zero3d.app"
 Import-ZeroFS "/sys/zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "/sys/zsasm2.tool"    "1" "$Build\zsasm2.tool"
@@ -294,4 +299,4 @@ Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 11.0 (ZeroSynth 4-Ch Polyphonic Audio + ZeroWeb 2.0 Remote Desktop & Control) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 12.0 (ZeroVNC Interactive Remote Desktop + POSIX SHM + LZ77 Compression) build complete!" -ForegroundColor Yellow

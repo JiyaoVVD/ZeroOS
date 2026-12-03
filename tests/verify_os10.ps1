@@ -76,7 +76,7 @@ Start-Sleep -Milliseconds 80
 
 # 1. GET / (Live HTML Dashboard)
 $rIndex = Send-RawHttpGet $Port "/"
-if ($rIndex -notmatch "HTTP/1\.0 200 OK" -or $rIndex -notmatch "ZeroOS 1[01]\.0 Live Microkernel Web Server" -or $rIndex -notmatch "wprocmon") {
+if ($rIndex -notmatch "HTTP/1\.0 200 OK" -or $rIndex -notmatch "ZeroOS 1[0-9]\.0 Live Microkernel Web Server" -or $rIndex -notmatch "wprocmon") {
     throw "FAIL: GET / response invalid:`n$rIndex"
 }
 Write-Host "  [PASS] GET / -> 200 OK (Live HTML Dashboard, $($rIndex.Length) B)" -ForegroundColor Green
@@ -86,7 +86,7 @@ $rJson = Send-RawHttpGet $Port "/api/stats"
 if ($rJson -notmatch "HTTP/1\.0 200 OK") { throw "FAIL: GET /api/stats failed:`n$rJson" }
 $bodyIdx = $rJson.IndexOf("`r`n`r`n")
 $jsonObj = ($rJson.Substring($bodyIdx + 4)) | ConvertFrom-Json
-if ($jsonObj.os -notmatch "^ZeroOS 1[01]\.0$" -or $jsonObj.pmm_total -ne 1024 -or $jsonObj.pmm_used -le 0 -or $jsonObj.dp_faults -le 0) {
+if ($jsonObj.os -notmatch "^ZeroOS 1[0-9]\.0$" -or $jsonObj.pmm_total -ne 1024 -or $jsonObj.pmm_used -le 0 -or $jsonObj.dp_faults -le 0) {
     throw "FAIL: Invalid JSON telemetry: $($jsonObj | ConvertTo-Json -Compress)"
 }
 Write-Host "  [PASS] GET /api/stats -> JSON OK (pmm=$($jsonObj.pmm_used)/1024, dp=$($jsonObj.dp_faults), irqs=$($jsonObj.irqs))" -ForegroundColor Green

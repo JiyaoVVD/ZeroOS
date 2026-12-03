@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v8.0 / ZeroOS 11.0) Dual-Core SMP, 4-Ch Polyphonic Audio, ZeroWeb 2.0, 8-Proc W^X, UNIX ABI & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v8.0 / ZeroOS 12.0) Dual-Core SMP, ZeroVNC, POSIX SHM, LZ77, 4-Ch Polyphonic Audio & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v6.0 Dual-Core SMP + Virtual NIC)
 
@@ -93,7 +93,7 @@
 | `0x003F0140`–`54` | `MMIO_AUD1..3_*` | R/W  | Audio Channels 1–3 (`FREQ`/`CTRL` pairs, mixed into 4-voice polyphonic PCM) |
 | `0x003F0158` | `MMIO_AUD_WAVE_IDX`| R/W    | W: select mixed oscilloscope sample index `0..63`; R: 8-bit unsigned PCM (`128`=0) |
 
-## 3. ZeroOS 11.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 12.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 
@@ -144,6 +144,9 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `42` | `SYS_AUDIO_CH` | `(ch, freq, ctrl)` | Control polyphonic audio voice `ch` (`0..3`), or `-1` to mute all 4 voices |
 | `43` | `SYS_AUDIO_SCOPE`| `(dst_64b)` | Copy live 64-byte mixed hardware PCM oscilloscope waveform into user buffer |
 | `44` | `SYS_FB_ROW`   | `(y, dst_bgr_960b)` | Pack VRAM scanline `y` (`0..199`) as 24-bit BGR (`960 B`) into user buffer for `/screen.bmp` |
+| `45` | `SYS_INPUT_INJ`| `(kind, a, b, c)` | ZeroVNC remote input injection (`1`=click `(x,y,btn)`, `2`=move `(x,y)`, `3`=keystroke `ch` to focused window) |
+| `46` | `SYS_SHM_MAP`  | `(shm_id)` | Map 16 KB (`4 × 4 KB` PMM frames) shared memory segment `0..3` RW into `VA 0x00280000 + (id<<14)` (zero-copy across W^X processes) |
+| `47` | `SYS_SHM_INFO` | `(shm_id, out_16b)` | Query `{ phys_base_pa, attach_cnt, pages(4), active }` for shared memory segment `0..3` |
 
 ## 4. Binary & Protocol Formats
 
@@ -160,3 +163,5 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
   - 16-byte header (`"ZSPR"`, `w`, `h`, `pal_n`) + `pal_n × 4` byte 32-bit RGB palette (index `0` = transparent) + `w × h` palette index bytes.
 - **`.zmod` ZeroSynth 4-Track Module Format (`72 B`)**:
   - 8-byte header (`magic=0x444F4D5A ("ZMOD")`, `bpm`, `playing`, `mute_mask`, `tracks=4`) + 64-byte `4 × 16` step-activation matrix (`/assets/cyber.zmod`).
+- **`.zlz` Native LZ77 Compressed Archive Format (`sdk/lz77.z`)**:
+  - 12-byte header (`magic=0x315A4C5A ("ZLZ1")`, `orig_len`, `crc16`) + 8-token flag-byte stream (`bit=0`: literal byte; `bit=1`: 2-byte `{ dist[7:0], (dist[11:8]<<4)|(len-3) }` sliding-window match, distance `1..1024`, length `3..18`, supports RLE overlap).

@@ -1,0 +1,188 @@
+// =============================================================================
+// ZeroOS 12.0 POSIX Zero-Copy Shared Memory Showcase (wshm.app)
+// Pure User-Space PRIV_USER W^X on Core 1 (128 x 94)
+//   - Maps 16 KB (4 x 4KB PMM frames) via os_shm_map(0) -> VA 0x00280000
+//   - Two isolated W^X processes (WRITER + READER) share the EXACT same physical
+//     PMM frames with ZERO syscalls & ZERO copies during live pixel transfer!
+//   - Dragging the mouse in EITHER window paints bidirectionally into SHM!
+// =============================================================================
+
+#define SHM_MAGIC 0x53484D31
+#define CW        60
+#define CH        28
+
+var  ev_buf[4];
+var  shm_st[4];   // { phys_base_pa, attach_cnt, pages, active }
+byte pa_hex[10];
+
+table pal = {
+    0x060C18, // 0: bg
+    0x00F0FF, // 1: neon cyan
+    0xFF40D8, // 2: neon magenta
+    0x38FF78, // 3: neon green
+    0xFFE040, // 4: bright yellow
+    0xFFFFFF, // 5: white brush
+    0x3868FF, // 6: electric blue
+    0xFF6030  // 7: orange
+};
+
+func fmt_hex6(val, dst) {
+    var i = 0; var d = 0;
+    for (i = 0; i < 6; i++) {
+        d = (val >>> ((5 - i) << 2)) & 15;
+        if (d < 10) { w8(dst + i, '0' + d); }
+        else        { w8(dst + i, 'A' + d - 10); }
+    }
+    w8(dst + 6, 0);
+}
+
+func shm_plot(base, x, y, c) {
+    if (x >= 0 && x < CW && y >= 0 && y < CH) {
+        w8(base + 64 + y * CW + x, c);
+    }
+}
+
+func main() {
+    var shm_va = 0;
+    var my_pid = 0;
+    var is_writer = 0;
+    var tick = 0;
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var x = 0; var y = 0; var px = 0; var py = 0; var c = 0;
+    var bx = 0; var by = 0; var seq = 0; var spin = 0;
+
+    wg_init();
+    my_pid = os_getpid();
+    shm_va = os_shm_map(0);
+
+    if (shm_va > 0) {
+        if (r32(shm_va) != SHM_MAGIC) {
+            is_writer = 1;
+            w32(shm_va + 0, SHM_MAGIC);
+            w32(shm_va + 4, 0);
+            w32(shm_va + 8, my_pid);
+            w32(shm_va + 12, 0);
+            memset8(shm_va + 64, 0, CW * CH);
+        } else {
+            is_writer = 0;
+            w32(shm_va + 12, my_pid);
+        }
+    }
+
+    while (1) {
+        tick++;
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        os_shm_info(0, shm_st);
+
+        // [+PEER] button (x=76..126, y=0..12) or 'p' spawns side-by-side Reader!
+        if (ch == 'p' || ch == 'P' || ((flg & 2) != 0 && mx >= 76 && mx < wg_w && my >= 0 && my < 13)) {
+            if (shm_st[1] < 2) {
+                os_spawn("shm", "");
+            } else if (shm_va > 0) {
+                memset8(shm_va + 64, 0, CW * CH);
+            }
+        }
+
+        if (shm_va > 0) {
+            // Bidirectional mouse painting directly into shared PMM frames!
+            if ((flg & 1) != 0 && mx >= 4 && mx < 124 && my >= 25 && my < 81) {
+                px = (mx - 4) >> 1;
+                py = (my - 25) >> 1;
+                if (is_writer != 0) { c = 5; } else { c = 4; }
+                shm_plot(shm_va, px, py, c);
+                shm_plot(shm_va, px + 1, py, c);
+                shm_plot(shm_va, px, py + 1, c);
+            }
+
+            if (is_writer != 0) {
+                // Writer drives live animated neon Lissajous trail directly into SHM!
+                if ((tick & 3) == 0) {
+                    // Subtle decay pass on one band per tick so trails glow
+                    py = (tick >> 2) % CH;
+                    for (px = 0; px < CW; px++) {
+                        c = r8(shm_va + 64 + py * CW + px);
+                        if (c == 1 || c == 2 || c == 3) {
+                            if ((px + tick) % 5 == 0) { w8(shm_va + 64 + py * CW + px, 0); }
+                        }
+                    }
+                }
+                bx = 30 + ((sin256(tick * 2) * 24) >> 8);
+                by = 14 + ((cos256(tick * 3) * 10) >> 8);
+                c = 1 + ((tick >> 4) & 3);
+                shm_plot(shm_va, bx, by, c);
+                shm_plot(shm_va, bx + 1, by, c);
+                shm_plot(shm_va, bx, by + 1, 5);
+                w32(shm_va + 16, bx);
+                w32(shm_va + 20, by);
+                seq = r32(shm_va + 4) + 1;
+                w32(shm_va + 4, seq);
+            } else {
+                seq = r32(shm_va + 4);
+                bx  = r32(shm_va + 16);
+                by  = r32(shm_va + 20);
+            }
+        }
+
+        // --- Render SHM [USR] Window (128 x 94) ---
+        wg_clear(0x060C18);
+        wg_fill_rect(0, 0, wg_w, 12, 0x10223C);
+        wg_hline(0, 12, wg_w, 0x2868A8);
+
+        if (is_writer != 0) {
+            wg_text(3, 2, "WR P", COL_CYAN);
+        } else {
+            wg_text(3, 2, "RD P", COL_GREEN);
+        }
+        wg_num(35, 2, my_pid, COL_YELLOW);
+
+        if (shm_st[1] < 2) {
+            wg_fill_rect(76, 1, 50, 10, 0x144434);
+            wg_text(78, 2, "+PEER", COL_GREEN);
+        } else {
+            wg_fill_rect(82, 1, 44, 10, 0x382048);
+            wg_text(86, 2, "CLEAR", COL_MAGENTA);
+        }
+
+        // Physical Address Proof (IDENTICAL PA across isolated W^X processes!)
+        fmt_hex6(shm_st[0], pa_hex);
+        wg_text(3, 15, "PA:", COL_GRAY);
+        wg_text(27, 15, pa_hex, COL_YELLOW);
+        wg_text(82, 15, "AT:", COL_GRAY);
+        wg_num(106, 15, shm_st[1], COL_GREEN);
+
+        // Zero-Copy Shared Canvas (x=4..123, y=25..80 -> 60x28 @ 2x2 px)
+        wg_fill_rect(3, 24, 122, 58, 0x040812);
+        wg_hline(3, 24, 122, 0x244878);
+        wg_hline(3, 81, 122, 0x244878);
+        if (shm_va > 0) {
+            for (y = 0; y < CH; y++) {
+                for (x = 0; x < CW; x++) {
+                    c = r8(shm_va + 64 + y * CW + x) & 7;
+                    if (c != 0) {
+                        wg_fill_rect(4 + (x << 1), 25 + (y << 1), 2, 2, pal[c]);
+                    }
+                }
+            }
+            // Live shared cursor crosshair
+            wg_fill_rect(4 + (bx << 1), 25 + (by << 1), 2, 2, COL_WHITE);
+        }
+
+        // Bottom Live Sync Strip
+        wg_text(3, 84, "SQ:", COL_GRAY);
+        wg_num(27, 84, seq, COL_CYAN);
+        if (shm_va > 0 && r32(shm_va) == SHM_MAGIC && shm_st[1] >= 2) {
+            wg_text(78, 84, "0CP:OK", COL_GREEN);
+        } else {
+            wg_text(78, 84, "1-PEER", COL_ORANGE);
+        }
+
+        wg_present();
+        for (spin = 0; spin < 1400; spin++) {}
+    }
+    return 0;
+}

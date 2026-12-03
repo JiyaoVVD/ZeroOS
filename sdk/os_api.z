@@ -48,6 +48,9 @@ const SYS_TCP_CLOSE  = 41;
 const SYS_AUDIO_CH   = 42;
 const SYS_AUDIO_SCOPE= 43;
 const SYS_FB_ROW     = 44;
+const SYS_INPUT_INJ  = 45;
+const SYS_SHM_MAP    = 46;
+const SYS_SHM_INFO   = 47;
 
 const ZNET_PING      = 1;
 const ZNET_PONG      = 2;
@@ -116,6 +119,9 @@ func os_tcp_close()                       { return os_syscall(SYS_TCP_CLOSE, 0, 
 func os_audio_ch(ch, freq, ctrl)          { return os_syscall(SYS_AUDIO_CH, ch, freq, ctrl, 0); }
 func os_audio_scope(dst_64b)              { return os_syscall(SYS_AUDIO_SCOPE, dst_64b, 0, 0, 0); }
 func os_fb_row(y, dst_bgr_960b)           { return os_syscall(SYS_FB_ROW, y, dst_bgr_960b, 0, 0); }
+func os_input_inject(kind, a, b, c)       { return os_syscall(SYS_INPUT_INJ, kind, a, b, c); }
+func os_shm_map(shm_id)                   { return os_syscall(SYS_SHM_MAP, shm_id, 0, 0, 0); }
+func os_shm_info(shm_id, out_16b)         { return os_syscall(SYS_SHM_INFO, shm_id, out_16b, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }

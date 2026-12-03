@@ -457,6 +457,42 @@ func sh_exec_single(line) {
         sh_print(out, COL_GREEN);
         return;
     }
+    if (str_eq(cmd, "zip")) {
+        p = sh_tok(p, arg1, 38);
+        p = sh_tok(p, arg2, 38);
+        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: ZIP <SRC> <DST>", COL_ORANGE); return; }
+        for (i = 0; i < 16384; i += 4096) { w8(0x001E0000 + i, 0); w8(0x001E4000 + i, 0); }
+        rc = os_fs_read(arg1, 0x001E0000, 16000);
+        if (rc <= 0) { sh_print("ZIP: SRC NOT FOUND", COL_RED); return; }
+        i = lz77_compress(0x001E0000, rc, 0x001E4000, 16000);
+        if (i <= 0) { sh_print("ZIP: COMPRESS ERR", COL_RED); return; }
+        if (os_fs_write(arg2, 0x001E4000, i, FS_FLAG_FILE) < 0) { sh_print("ZIP: FS WRITE ERR", COL_RED); return; }
+        strcpy(out, "ZIP ");
+        int_to_str(rc, num_s); s_append(out, num_s, 24);
+        s_append(out, "->", 24);
+        int_to_str(i, num_s); s_append(out, num_s, 24);
+        s_append(out, "B(", 24);
+        int_to_str((i * 100) / rc, num_s); s_append(out, num_s, 24);
+        s_append(out, "%)", 24);
+        sh_print(out, COL_GREEN);
+        return;
+    }
+    if (str_eq(cmd, "unzip")) {
+        p = sh_tok(p, arg1, 38);
+        p = sh_tok(p, arg2, 38);
+        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: UNZIP <SRC> <DST>", COL_ORANGE); return; }
+        for (i = 0; i < 16384; i += 4096) { w8(0x001E0000 + i, 0); w8(0x001E4000 + i, 0); }
+        rc = os_fs_read(arg1, 0x001E0000, 16000);
+        if (rc <= 0) { sh_print("UNZIP: SRC NOT FOUND", COL_RED); return; }
+        i = lz77_decompress(0x001E0000, rc, 0x001E4000, 16000);
+        if (i < 0) { sh_print("UNZIP: BAD ZLZ/CRC", COL_RED); return; }
+        if (os_fs_write(arg2, 0x001E4000, i, FS_FLAG_FILE) < 0) { sh_print("UNZIP: FS WRITE ERR", COL_RED); return; }
+        strcpy(out, "UNZIP ");
+        int_to_str(i, num_s); s_append(out, num_s, 24);
+        s_append(out, "B CRC:OK", 24);
+        sh_print(out, COL_CYAN);
+        return;
+    }
     sh_print("UNKNOWN CMD (HELP)", COL_RED);
 }
 
@@ -468,8 +504,8 @@ func main() {
     var spin = 0;
 
     wg_init();
-    sh_print("ZEROOS 11.0 USR SHELL", COL_CYAN);
-    sh_print("SYNTH+WEB2.0 | CORE 1", COL_YELLOW);
+    sh_print("ZEROOS 12.0 USR SHELL", COL_CYAN);
+    sh_print("VNC+SHM+LZ77 | CORE 1", COL_YELLOW);
 
     while (1) {
         blink++;

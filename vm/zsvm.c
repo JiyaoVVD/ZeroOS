@@ -659,7 +659,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 / ZeroOS 11.0 (320x200 @ 60Hz)",
+                               "ZeroStack ZS-32 / ZeroOS 12.0 (320x200 @ 60Hz)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);

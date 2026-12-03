@@ -174,14 +174,21 @@ func serve_index() {
 
     r_reset();
     r_puts("HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n");
-    r_puts("<!doctype html><html><head><title>ZeroOS 11.0 ZeroWeb 2.0</title><style>");
-    r_puts("body{background:#091022;color:#dce8ff;font-family:monospace;padding:16px}");
-    r_puts("h1{color:#38f0ff;margin:0 0 8px}a{color:#38ff70;margin-right:8px}");
+    r_puts("<!doctype html><html><head><title>ZeroOS 12.0 ZeroVNC</title><style>");
+    r_puts("body{background:#091022;color:#dce8ff;font-family:monospace;padding:14px}");
+    r_puts("h1{color:#38f0ff;margin:0 0 8px}a,button{color:#38ff70;background:#142848;border:1px solid #2868a8;padding:3px 7px;margin:2px;cursor:pointer;text-decoration:none;font-family:monospace}");
     r_puts(".box{background:#101c38;border:1px solid #2868a8;padding:10px;margin:8px 0}");
-    r_puts("img{image-rendering:pixelated;border:2px solid #38f0ff;display:block;margin-top:6px}");
-    r_puts("</style></head><body><h1>ZeroOS 11.0 Live Microkernel Web Server</h1>");
-    r_puts("<div class='box'><b>Live Remote Desktop (/screen.bmp):</b> ");
-    r_puts("<a href='/'>[Refresh]</a><img src='/screen.bmp' width='640' height='400'></div>");
+    r_puts("img{image-rendering:pixelated;border:2px solid #38f0ff;display:block;margin-top:6px;cursor:crosshair}");
+    r_puts("input{background:#081020;color:#fff;border:1px solid #38f0ff;padding:4px;width:280px;font-family:monospace}");
+    r_puts("</style></head><body><h1>ZeroOS 12.0 Live Microkernel Web Server (ZeroVNC)</h1>");
+    r_puts("<div class='box'><b>Interactive Remote Desktop (Click Screen or Type Below!):</b> ");
+    r_puts("<button onclick='rf()'>[Refresh]</button><button id='lb' onclick='tg()'>[Live:OFF]</button>");
+    r_puts("<img id='scr' src='/screen.bmp' width='640' height='400' onclick='ck(event)'>");
+    r_puts("<div style='margin-top:6px'><input id='kb' placeholder='Type text/cmd to focused window...'>");
+    r_puts("<button onclick='tp(1)'>[Send+Enter]</button><button onclick='tp(0)'>[Send]</button></div></div>");
+    send_all(resp_buf, resp_len);
+
+    r_reset();
     r_puts("<div class='box'><b>SMP:</b> Dual-Core | <b>IRQs:</b> ");
     r_putn(sys_st[0]);
     r_puts(" | <b>PMM:</b> "); r_putn(pmm_st[2]); r_puts("/1024 (");
@@ -189,12 +196,13 @@ func serve_index() {
     r_puts(" | <b>COW:</b> "); r_putn(cow_st[1]);
     r_puts(" | <b>Reqs:</b> "); r_putn(req_cnt);
     r_puts("</div><div class='box'><b>Remote Spawn:</b> ");
+    r_puts("<a href='/api/spawn?app=shm'>[+SHM]</a>");
     r_puts("<a href='/api/spawn?app=synth'>[+Synth]</a>");
+    r_puts("<a href='/api/spawn?app=shell'>[+Shell]</a>");
     r_puts("<a href='/api/spawn?app=3d'>[+3D]</a>");
     r_puts("<a href='/api/spawn?app=files'>[+Files]</a>");
     r_puts("<a href='/api/spawn?app=script'>[+Script]</a>");
-    r_puts("<a href='/api/spawn?app=vmm'>[+VMM]</a>");
-    r_puts("<a href='/api/spawn?app=shell'>[+Shell]</a></div>");
+    r_puts("<a href='/api/spawn?app=vmm'>[+VMM]</a></div>");
     r_puts("<div class='box'><b>Processes:</b><ul>");
     for (i = 0; i < 9; i++) {
         if (os_proc_info(i, &hp_pcb) != 0) {
@@ -214,8 +222,13 @@ func serve_index() {
     r_puts("<a href='/api/stats'>/api/stats</a>");
     r_puts("<a href='/fs/home/readme.txt'>/home/readme.txt</a>");
     r_puts("<a href='/fs/src/hello.zs'>/src/hello.zs</a>");
-    r_puts("<a href='/api/build?src=/src/demo_inc.z&out=/bin/web_built.app'>[Compile demo_inc.z]</a>");
-    r_puts("</div></body></html>");
+    r_puts("<a href='/api/build?src=/src/demo_inc.z&out=/bin/web_built.app'>[Compile demo_inc.z]</a></div>");
+    r_puts("<script>var lv=0,im=document.getElementById('scr');");
+    r_puts("function rf(){im.src='/screen.bmp?t='+Date.now();}");
+    r_puts("function ck(e){var x=Math.floor(e.offsetX/2),y=Math.floor(e.offsetY/2);fetch('/api/click?x='+x+'&y='+y).then(function(){setTimeout(rf,120);});}");
+    r_puts("function tp(nl){var k=document.getElementById('kb'),v=k.value+(nl?String.fromCharCode(10):'');k.value='';fetch('/api/type?text='+encodeURIComponent(v)).then(function(){setTimeout(rf,160);});}");
+    r_puts("im.onload=function(){if(lv)setTimeout(rf,400);};");
+    r_puts("function tg(){lv^=1;document.getElementById('lb').textContent=lv?'[Live:ON]':'[Live:OFF]';if(lv)rf();}</script></body></html>");
     send_all(resp_buf, resp_len);
 }
 
@@ -255,7 +268,7 @@ func serve_api_stats() {
 
     r_reset();
     r_puts("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
-    r_puts("{\"os\":\"ZeroOS 11.0\",\"arch\":\"ZS-32 SMP\",\"irqs\":");
+    r_puts("{\"os\":\"ZeroOS 12.0\",\"arch\":\"ZS-32 SMP\",\"irqs\":");
     r_putn(sys_st[0]);
     r_puts(",\"faults\":");      r_putn(sys_st[1]);
     r_puts(",\"pmm_used\":");    r_putn(pmm_st[2]);
@@ -340,9 +353,45 @@ func serve_api_build() {
     send_all(resp_buf, resp_len);
 }
 
+func serve_api_click() {
+    var x = 0; var y = 0; var nx = 0; var ny = 0;
+    nx = q_get("x", q_val1, 16);
+    if (nx > 0) { x = str_to_int(q_val1); }
+    ny = q_get("y", q_val2, 16);
+    if (ny > 0) { y = str_to_int(q_val2); }
+    r_reset();
+    r_puts("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+    if (nx > 0 && ny > 0) {
+        os_input_inject(1, x, y, 1);
+        r_puts("{\"ok\":true,\"x\":"); r_putn(x);
+        r_puts(",\"y\":"); r_putn(y); r_puts("}\n");
+    } else {
+        r_puts("{\"ok\":false}\n");
+    }
+    send_all(resp_buf, resp_len);
+}
+
+func serve_api_type() {
+    var len = q_get("text", q_val2, 120);
+    var i = 0;
+    var c = 0;
+    r_reset();
+    r_puts("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+    if (len > 0) {
+        for (i = 0; i < len; i++) {
+            c = r8(q_val2 + i);
+            os_input_inject(3, c, 0, 0);
+        }
+        r_puts("{\"ok\":true,\"chars\":"); r_putn(len); r_puts("}\n");
+    } else {
+        r_puts("{\"ok\":false,\"chars\":0}\n");
+    }
+    send_all(resp_buf, resp_len);
+}
+
 func serve_404() {
     r_reset();
-    r_puts("HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n404 Not Found on ZeroOS 11.0\n");
+    r_puts("HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n404 Not Found on ZeroOS 12.0\n");
     send_all(resp_buf, resp_len);
 }
 
@@ -412,6 +461,10 @@ func handle_http_client() {
         serve_api_write();
     } else if (str_eq(url_path, "/api/build")) {
         serve_api_build();
+    } else if (str_eq(url_path, "/api/click")) {
+        serve_api_click();
+    } else if (str_eq(url_path, "/api/type")) {
+        serve_api_type();
     } else if (r8(url_path) == '/' && r8(url_path + 1) == 'f' &&
                r8(url_path + 2) == 's' && r8(url_path + 3) == '/') {
         fsz = os_fs_read(url_path + 3, file_buf, 3100);
@@ -446,9 +499,9 @@ func main() {
     wg_init();
     http_port = os_tcp_listen(8080);
     if (http_port > 0) {
-        strcpy(fmt_s, "WEB2 : "); int_to_str(http_port, num_s); s_cat(fmt_s, num_s, 21);
+        strcpy(fmt_s, "VNC  : "); int_to_str(http_port, num_s); s_cat(fmt_s, num_s, 21);
         log_push(fmt_s, COL_CYAN);
-        log_push("CTRL+BMP READY!", COL_GRAY);
+        log_push("ZEROVNC READY!", COL_GRAY);
     } else {
         log_push("TCP LISTEN FAILED!", COL_RED);
     }
@@ -463,7 +516,7 @@ func main() {
         wg_clear(0x061018);
         wg_fill_rect(0, 0, wg_w, 12, 0x0E2A22);
         wg_hline(0, 12, wg_w, 0x28A068);
-        wg_text(3, 2, "ZEROWEB2 :", COL_GREEN);
+        wg_text(3, 2, "ZEROVNC  :", COL_GREEN);
         wg_num(83, 2, http_port, COL_YELLOW);
 
         wg_text(3, 15, "REQ:", COL_GRAY);
