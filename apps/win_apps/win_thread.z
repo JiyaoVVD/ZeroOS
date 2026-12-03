@@ -1,0 +1,237 @@
+// =============================================================================
+// ZeroOS 17.0 Pure User-Space Shared-Address-Space Multithreading Demo (wthread.app)
+// Runs 100% in PRIV_USER W^X on Core 1 (260 x 152)!
+// Demonstrates:
+//   - 1 Main Thread (T0) + 3 Concurrent Worker Threads (T1..T3) sharing the
+//     EXACT SAME 4 KB Hardware Page Table (PTBR) & Heap with isolated 32 KB stacks!
+//   - Zero-copy parallel 3-band rendering into shared heap (0x00200000)
+//   - Kernel-synchronized Mutex (SYS_MUTEX_LOCK/UNLOCK) vs Unlocked Race Demo
+//   - Clean SYS_THREAD_JOIN exit-code reaping (100, 101, 102)
+// =============================================================================
+
+#define TH_CANVAS  0x00200000 // Shared 240 x 48 x 4 B = 46 KB parallel render buffer!
+#define TH_CW      240
+#define TH_CH      48
+#define TH_STEPS   200
+
+struct PCB {
+    regs[16];
+    pc;
+    ptbr;
+    priv;
+    pid;
+    state;
+    ticks;
+    win_slot;
+    task_kind;
+    arena_phys;
+    byte name[16];
+};
+
+struct PCB my_pcb;
+var ev_buf[4];
+var use_mutex  = 1;
+var shared_cnt = 0;
+var th_tid[3];
+var th_prog[3];
+var th_joined[3];
+var th_exitc[3];
+var th_wave    = 0;
+var my_ptbr    = 0;
+byte hex_s[8];
+
+func fmt_hex6(val, dst) {
+    var i = 0; var d = 0;
+    for (i = 0; i < 6; i++) {
+        d = (val >>> ((5 - i) << 2)) & 15;
+        if (d < 10) { w8(dst + i, '0' + d); }
+        else        { w8(dst + i, 'A' + d - 10); }
+    }
+    w8(dst + 6, 0);
+}
+
+// Worker thread entry (executes on its own isolated 32 KB stack in shared PTBR!)
+func worker_run(idx) {
+    var s = 0; var y = 0; var x = 0; var tmp = 0; var d = 0;
+    var y0 = idx * 16;
+    var r = 0; var g = 0; var b = 0; var col = 0;
+    var v = 0;
+
+    for (s = 0; s < TH_STEPS; s++) {
+        // 1. Parallel zero-copy render of column slice into shared TH_CANVAS!
+        x = (s * TH_CW) / TH_STEPS;
+        for (y = 0; y < 16; y++) {
+            v = ((x + y * 5 + th_wave * 23) & 127) + 120;
+            if (v > 255) { v = 255; }
+            if (idx == 0)      { r = 20;      g = v;       b = 255; }
+            else if (idx == 1) { r = 30;      g = 255;     b = v >> 1; }
+            else               { r = 255;     g = v >> 1;  b = 240; }
+            col = (r << 16) | (g << 8) | b;
+            w32(TH_CANVAS + (((y0 + y) * TH_CW + x) << 2), col);
+            if (x + 1 < TH_CW) {
+                w32(TH_CANVAS + (((y0 + y) * TH_CW + x + 1) << 2), col);
+            }
+        }
+
+        // 2. Shared global counter increment (Mutex-protected vs Intentional Race!)
+        if (use_mutex != 0) {
+            os_mutex_lock(0);
+            tmp = shared_cnt;
+            for (d = 0; d < 20; d++) {}
+            shared_cnt = tmp + 1;
+            os_mutex_unlock(0);
+        } else {
+            tmp = shared_cnt;
+            for (d = 0; d < 80; d++) {}
+            shared_cnt = tmp + 1;
+        }
+        th_prog[idx] = s + 1;
+    }
+}
+
+func launch_wave() {
+    var k = 0; var tid = 0; var jcode = 0;
+    // Wait/reap any still-running threads before starting a new wave
+    for (k = 0; k < 3; k++) {
+        while (th_tid[k] > 0 && th_joined[k] == 0) {
+            if (os_thread_join(th_tid[k], &jcode) != 0) {
+                th_joined[k] = 1;
+                th_exitc[k]  = jcode;
+            }
+        }
+    }
+
+    th_wave++;
+    shared_cnt = 0;
+    fast_memset32(TH_CANVAS, 0x081020, TH_CW * TH_CH);
+    for (k = 0; k < 3; k++) {
+        th_tid[k]    = 0;
+        th_prog[k]   = 0;
+        th_joined[k] = 0;
+        th_exitc[k]  = 0;
+    }
+
+    for (k = 0; k < 3; k++) {
+        tid = os_thread_create(0x0032FFF0 - (k << 15));
+        if (tid == 0) {
+            // Worker Thread Context (shared PTBR, isolated 32 KB private stack!)
+            worker_run(k);
+            os_exit(100 + k);
+        }
+        th_tid[k] = tid;
+    }
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var k = 0; var y = 0; var jcode = 0; var all_j = 0; var bw = 0;
+    var my_pid = 0; var spin = 0; var col = 0;
+
+    wg_init();
+    my_pid = os_getpid();
+    if (os_proc_info(my_pid, &my_pcb) != 0) { my_ptbr = my_pcb.ptbr; }
+    fmt_hex6(my_ptbr, hex_s);
+
+    // Pre-fault shared parallel canvas pages (12 x 4KB pages)
+    for (k = 0; k < 49152; k += 4096) { w8(TH_CANVAS + k, 0); }
+
+    launch_wave();
+
+    while (1) {
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        // Top buttons: [RUN] (150..192) | [MTX]/[RAC] (196..254)
+        if (ch == ' ' || ch == 'r' || ch == 'R' || ((flg & 2) != 0 && my >= 0 && my < 13 && mx >= 150 && mx < 194)) {
+            launch_wave();
+        }
+        if (ch == 'm' || ch == 'M' || ((flg & 2) != 0 && my >= 0 && my < 13 && mx >= 196 && mx < wg_w)) {
+            use_mutex ^= 1;
+            launch_wave();
+        }
+
+        // Non-blocking join poll for all 3 worker threads
+        all_j = 1;
+        for (k = 0; k < 3; k++) {
+            if (th_tid[k] > 0 && th_joined[k] == 0) {
+                if (os_thread_join(th_tid[k], &jcode) > 0) {
+                    th_joined[k] = 1;
+                    th_exitc[k]  = jcode;
+                } else {
+                    all_j = 0;
+                }
+            }
+        }
+
+        // Render THREADS [USR] Window (260 x 152)
+        wg_clear(0x070C1A);
+
+        // Top Bar
+        wg_fill_rect(0, 0, wg_w, 12, 0x1A1234);
+        wg_hline(0, 12, wg_w, 0x7048B8);
+        wg_text(3, 2, "PTHREADS 3+1", COL_MAGENTA);
+        wg_fill_rect(150, 1, 42, 10, 0x144230); wg_text(158, 2, "RUN", COL_GREEN);
+        if (use_mutex != 0) {
+            wg_fill_rect(196, 1, 60, 10, 0x143858); wg_text(204, 2, "MUTEX", COL_CYAN);
+        } else {
+            wg_fill_rect(196, 1, 60, 10, 0x521820); wg_text(208, 2, "RACE", COL_ORANGE);
+        }
+
+        // Shared Page Table Info
+        wg_text(4, 15, "SHARED PTBR:0x", COL_GRAY);
+        wg_text(116, 15, hex_s, COL_ORANGE);
+        wg_text(176, 15, "WAVE#", COL_GRAY);
+        wg_num(218, 15, th_wave, COL_YELLOW);
+
+        // Shared Parallel 3-Band Canvas (blitted zero-copy from TH_CANVAS!)
+        wg_fill_rect(9, 25, TH_CW + 2, TH_CH + 2, 0x243864);
+        for (y = 0; y < TH_CH; y++) {
+            fast_memcpy32(WIN_CANVAS + (((26 + y) * wg_w + 10) << 2), TH_CANVAS + ((y * TH_CW) << 2), TH_CW);
+        }
+        wg_text(13, 29, "T1", 0x060A18);
+        wg_text(13, 45, "T2", 0x060A18);
+        wg_text(13, 61, "T3", 0x060A18);
+
+        // Per-Thread Progress Bars + TID + Join Exit Code
+        for (k = 0; k < 3; k++) {
+            y = 78 + k * 14;
+            if (k == 0)      { col = COL_CYAN; }
+            else if (k == 1) { col = COL_GREEN; }
+            else             { col = COL_MAGENTA; }
+            wg_text(4, y, "T", col);
+            wg_num(12, y, k + 1, col);
+            wg_text(24, y, "#", COL_GRAY);
+            wg_num(32, y, th_tid[k], COL_YELLOW);
+            wg_fill_rect(48, y + 1, 130, 7, 0x0E1830);
+            bw = (th_prog[k] * 128) / TH_STEPS;
+            if (bw > 0) { wg_fill_rect(49, y + 2, bw, 5, col); }
+            if (th_joined[k] != 0) {
+                wg_text(184, y, "EX:", COL_GRAY);
+                wg_num(208, y, th_exitc[k], COL_GREEN);
+            } else {
+                wg_num(184, y, th_prog[k], COL_WHITE);
+                wg_text(214, y, "/200", COL_GRAY);
+            }
+        }
+
+        // Bottom Mutex / Race Verification Banner
+        wg_hline(2, 122, wg_w - 4, 0x243864);
+        wg_text(4, 127, "SHARED CNT:", COL_GRAY);
+        wg_num(94, 127, shared_cnt, COL_YELLOW);
+        wg_text(124, 127, "/600", COL_GRAY);
+        if (all_j != 0) {
+            if (shared_cnt == 600) { wg_text(170, 127, "MUTEX OK!", COL_GREEN); }
+            else                   { wg_text(170, 127, "RACE ERR!", COL_RED); }
+        } else {
+            wg_text(170, 127, "RUNNING..", COL_CYAN);
+        }
+        wg_text(4, 139, "3 PRIVATE 32K STACKS + 1 PTBR", 0x6088B8);
+
+        wg_present();
+        for (spin = 0; spin < 1000; spin++) {}
+    }
+    return 0;
+}

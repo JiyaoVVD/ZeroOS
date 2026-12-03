@@ -137,6 +137,14 @@
 #define MMIO_BLIT_CNT     0x003F0178u /* R/W: 2D Blitter DMA 32-bit word count */
 #define MMIO_BLIT_CMD     0x003F017Cu /* W: 1=FILL32, 2=COPY32 */
 
+/* Virtual TCP Client NIC (v10.0 - Winsock2 Outbound TCP for ZeroBrowser / zget) */
+#define MMIO_TCPC_STATUS  0x003F0180u /* R: bit0=connected, bit2=rx_ready, bit3=err */
+#define MMIO_TCPC_ADDR    0x003F0184u /* R/W: DMA RAM physical address */
+#define MMIO_TCPC_LEN     0x003F0188u /* R/W: TX/RX byte count (max 4096 B; -1 EOF) */
+#define MMIO_TCPC_CMD     0x003F018Cu /* W: 1=CONNECT, 2=SEND, 3=RECV, 4=CLOSE */
+#define MMIO_TCPC_PORT    0x003F0190u /* R/W: Remote TCP port (default 8080) */
+#define MMIO_TCPC_IP      0x003F0194u /* R/W: Remote IPv4 big-endian (0x7F000001) */
+
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
 #define KEY_DOWN   (1u << 1)
@@ -351,6 +359,13 @@ typedef struct {
     uint32_t blit_dst;
     uint32_t blit_src;
     uint32_t blit_cnt;
+    /* Virtual TCP Client NIC (ZeroOS 17.0 ZeroBrowser / zget) */
+    SOCKET   tcpc_sock;
+    uint32_t tcpc_addr;
+    uint32_t tcpc_len;
+    uint32_t tcpc_port;
+    uint32_t tcpc_ip;
+    uint32_t tcpc_err;
 } VM;
 
 static VM g_vm;
@@ -612,7 +627,7 @@ static void gui_apply_mode_size(VM *vm) {
     SetWindowPos(vm->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                  SWP_NOMOVE | SWP_NOZORDER);
     char title[128];
-    snprintf(title, sizeof(title), "ZeroStack ZS-32 v10.0 / ZeroOS 15.0 (%ux%u @ 60Hz, 16MB RAM)",
+    snprintf(title, sizeof(title), "ZeroStack ZS-32 v10.0 / ZeroOS 17.0 (%ux%u @ 60Hz, 16MB RAM)",
              vm->disp_w, vm->disp_h);
     SetWindowTextA(vm->hwnd, title);
 }
@@ -645,7 +660,7 @@ static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_CHAR: {
             uint32_t ch = (uint32_t)(wp & 0xFF);
-            if (ch == 13 || ch == 8 || ch == 9 || ch == 27 || (ch >= 32 && ch <= 126)) {
+            if (ch == 3 || ch == 22 || ch == 13 || ch == 8 || ch == 9 || ch == 27 || (ch >= 32 && ch <= 126)) {
                 push_char_event(&g_vm, ch);
             }
             return 0;
@@ -868,6 +883,10 @@ static void net_init(VM *vm) {
     vm->net_sock = INVALID_SOCKET;
     vm->tcp_listen_sock = INVALID_SOCKET;
     vm->tcp_client_sock = INVALID_SOCKET;
+    vm->tcpc_sock = INVALID_SOCKET;
+    vm->tcpc_ip = 0x7F000001u;
+    vm->tcpc_port = 8080u;
+    vm->tcpc_err = 0;
     if (vm->net_port == 0) return; /* Internal loopback mode */
     if (!net_ensure_wsa(vm)) return;
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -939,7 +958,70 @@ static uint32_t tcp_poll_status(VM *vm) {
     return st;
 }
 
+static void tcpc_close(VM *vm) {
+    if (vm->tcpc_sock != INVALID_SOCKET) {
+        shutdown(vm->tcpc_sock, SD_BOTH);
+        closesocket(vm->tcpc_sock);
+        vm->tcpc_sock = INVALID_SOCKET;
+    }
+}
+
+static void tcpc_connect(VM *vm) {
+    tcpc_close(vm);
+    vm->tcpc_err = 1u;
+    if (!net_ensure_wsa(vm)) return;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return;
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(vm->tcpc_ip ? vm->tcpc_ip : INADDR_LOOPBACK);
+    sin.sin_port = htons((u_short)(vm->tcpc_port ? vm->tcpc_port : 8080u));
+    int rc = connect(s, (struct sockaddr *)&sin, sizeof(sin));
+    if (rc != 0) {
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            closesocket(s);
+            return;
+        }
+        fd_set wfds, efds;
+        FD_ZERO(&wfds); FD_ZERO(&efds);
+        FD_SET(s, &wfds); FD_SET(s, &efds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 400000; /* 400 ms non-hanging connect timeout */
+        int sel = select(0, NULL, &wfds, &efds, &tv);
+        if (sel <= 0 || FD_ISSET(s, &efds) || !FD_ISSET(s, &wfds)) {
+            closesocket(s);
+            return;
+        }
+        int so_err = 0;
+        int slen = (int)sizeof(so_err);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) != 0 || so_err != 0) {
+            closesocket(s);
+            return;
+        }
+    }
+    vm->tcpc_sock = s;
+    vm->tcpc_err = 0u;
+}
+
+static uint32_t tcpc_poll_status(VM *vm) {
+    uint32_t st = vm->tcpc_err ? 8u : 0u;
+    if (vm->tcpc_sock != INVALID_SOCKET) {
+        st |= 1u;
+        u_long avail = 0;
+        if (ioctlsocket(vm->tcpc_sock, FIONREAD, &avail) == 0 && avail > 0) {
+            st |= 4u;
+        }
+    }
+    return st;
+}
+
 static void net_shutdown(VM *vm) {
+    tcpc_close(vm);
     tcp_close_client(vm);
     if (vm->tcp_listen_sock != INVALID_SOCKET) {
         closesocket(vm->tcp_listen_sock);
@@ -1094,6 +1176,11 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_BLIT_DST:     return vm->blit_dst;
         case MMIO_BLIT_SRC:     return vm->blit_src;
         case MMIO_BLIT_CNT:     return vm->blit_cnt;
+        case MMIO_TCPC_STATUS:  return tcpc_poll_status(vm);
+        case MMIO_TCPC_ADDR:    return vm->tcpc_addr;
+        case MMIO_TCPC_LEN:     return vm->tcpc_len;
+        case MMIO_TCPC_PORT:    return vm->tcpc_port;
+        case MMIO_TCPC_IP:      return vm->tcpc_ip;
         default: return 0;
     }
 }
@@ -1315,6 +1402,58 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 }
             } else if (val == 5u) {
                 tcp_close_client(vm);
+            }
+            break;
+        case MMIO_TCPC_ADDR: vm->tcpc_addr = val; break;
+        case MMIO_TCPC_LEN:  vm->tcpc_len  = val; break;
+        case MMIO_TCPC_PORT: vm->tcpc_port = val & 0xFFFFu; break;
+        case MMIO_TCPC_IP:   vm->tcpc_ip   = val; break;
+        case MMIO_TCPC_CMD:
+            if (val == 1u) {
+                tcpc_connect(vm);
+            } else if (val == 2u) {
+                /* Outbound TCP SEND */
+                if (vm->tcpc_sock != INVALID_SOCKET && vm->tcpc_len > 0 &&
+                    vm->tcpc_len <= TCP_MAX_BUF && vm->tcpc_addr + vm->tcpc_len <= RAM_SIZE) {
+                    uint32_t sent = 0;
+                    int tries = 0;
+                    while (sent < vm->tcpc_len && tries < 40) {
+                        int n = send(vm->tcpc_sock,
+                                     (const char *)(vm->ram + vm->tcpc_addr + sent),
+                                     (int)(vm->tcpc_len - sent), 0);
+                        if (n > 0) { sent += (uint32_t)n; }
+                        else if (WSAGetLastError() == WSAEWOULDBLOCK) { Sleep(2); tries++; }
+                        else { tcpc_close(vm); break; }
+                    }
+                    vm->tcpc_len = sent;
+                } else {
+                    vm->tcpc_len = 0;
+                }
+            } else if (val == 3u) {
+                /* Outbound TCP RECV */
+                if (vm->tcpc_sock == INVALID_SOCKET) {
+                    vm->tcpc_len = 0xFFFFFFFFu;
+                } else {
+                    uint32_t cap = vm->tcpc_len;
+                    if (cap > TCP_MAX_BUF) cap = TCP_MAX_BUF;
+                    if (cap == 0 || vm->tcpc_addr + cap > RAM_SIZE) {
+                        vm->tcpc_len = 0;
+                    } else {
+                        int n = recv(vm->tcpc_sock, (char *)(vm->ram + vm->tcpc_addr), (int)cap, 0);
+                        if (n > 0) {
+                            vm->tcpc_len = (uint32_t)n;
+                        } else if (n == 0) {
+                            tcpc_close(vm);
+                            vm->tcpc_len = 0xFFFFFFFFu;
+                        } else {
+                            int err = WSAGetLastError();
+                            if (err == WSAEWOULDBLOCK) vm->tcpc_len = 0;
+                            else { tcpc_close(vm); vm->tcpc_len = 0xFFFFFFFFu; }
+                        }
+                    }
+                }
+            } else if (val == 4u) {
+                tcpc_close(vm);
             }
             break;
         case MMIO_EXIT:

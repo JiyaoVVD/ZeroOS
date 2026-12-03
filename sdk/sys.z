@@ -89,6 +89,12 @@ const MMIO_BLIT_DST     = 0x003F0170;
 const MMIO_BLIT_SRC     = 0x003F0174;
 const MMIO_BLIT_CNT     = 0x003F0178;
 const MMIO_BLIT_CMD     = 0x003F017C;
+const MMIO_TCPC_STATUS  = 0x003F0180;
+const MMIO_TCPC_ADDR    = 0x003F0184;
+const MMIO_TCPC_LEN     = 0x003F0188;
+const MMIO_TCPC_CMD     = 0x003F018C;
+const MMIO_TCPC_PORT    = 0x003F0190;
+const MMIO_TCPC_IP      = 0x003F0194;
 
 const PTE_V             = 1;
 const PTE_W             = 2;

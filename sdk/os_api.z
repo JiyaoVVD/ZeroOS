@@ -52,8 +52,16 @@ const SYS_INPUT_INJ  = 45;
 const SYS_SHM_MAP    = 46;
 const SYS_SHM_INFO   = 47;
 const SYS_DISP_INFO  = 48;
-const SYS_CLIP_SET   = 49;
-const SYS_CLIP_GET   = 50;
+const SYS_CLIP_SET      = 49;
+const SYS_CLIP_GET      = 50;
+const SYS_TCPC_CONNECT  = 51;
+const SYS_TCPC_SEND     = 52;
+const SYS_TCPC_RECV     = 53;
+const SYS_TCPC_CLOSE    = 54;
+const SYS_THREAD_CREATE = 55;
+const SYS_THREAD_JOIN   = 56;
+const SYS_MUTEX_LOCK    = 57;
+const SYS_MUTEX_UNLOCK  = 58;
 
 const ZNET_PING      = 1;
 const ZNET_PONG      = 2;
@@ -128,6 +136,17 @@ func os_shm_info(shm_id, out_16b)         { return os_syscall(SYS_SHM_INFO, shm_
 func os_disp_info(out_16b)                { return os_syscall(SYS_DISP_INFO, out_16b, 0, 0, 0); }
 func os_clip_set(src_str, len)            { return os_syscall(SYS_CLIP_SET, src_str, len, 0, 0); }
 func os_clip_get(dst_buf, max_len)        { return os_syscall(SYS_CLIP_GET, dst_buf, max_len, 0, 0); }
+func os_tcpc_connect(ip_be, port)         { return os_syscall(SYS_TCPC_CONNECT, ip_be, port, 0, 0); }
+func os_tcpc_send(src_buf, len)           { return os_syscall(SYS_TCPC_SEND, src_buf, len, 0, 0); }
+func os_tcpc_recv(dst_buf, max_len)       { return os_syscall(SYS_TCPC_RECV, dst_buf, max_len, 0, 0); }
+func os_tcpc_close()                      { return os_syscall(SYS_TCPC_CLOSE, 0, 0, 0, 0); }
+func os_thread_create(stack_top)          { return os_syscall(SYS_THREAD_CREATE, stack_top, 0, 0, 0); }
+func os_thread_join(tid, out_code)        { return os_syscall(SYS_THREAD_JOIN, tid, out_code, 0, 0); }
+func os_mutex_trylock(mid)                { return os_syscall(SYS_MUTEX_LOCK, mid, 0, 0, 0); }
+func os_mutex_lock(mid) {
+    while (os_syscall(SYS_MUTEX_LOCK, mid, 0, 0, 0) == 0) {}
+}
+func os_mutex_unlock(mid)                 { return os_syscall(SYS_MUTEX_UNLOCK, mid, 0, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }

@@ -1,0 +1,497 @@
+// =============================================================================
+// ZeroOS 17.0 Pure User-Space HTTP/HTML Web Browser (zbrowser.app)
+// Runs 100% in PRIV_USER W^X on Core 1 (326x184 default, dynamically resizable!)
+// Uses ZS-32 v10.0 Outbound Virtual TCP Client NIC (SYS_TCPC_CONNECT/SEND/RECV):
+//   - Editable address bar: <port><path> (e.g. "8080/" or "18090/index.html")
+//   - Lightweight HTML parser: strips <style>/<script>, renders <h1>/<h2>/<li>/<b>
+//     and clickable underlined <a href="..."> hyperlinks!
+//   - Plain-text & JSON view + [SV] save fetched body to /home/web_dl.z!
+// =============================================================================
+
+#define BRW_RAW      0x00200000 // 12 KB raw HTTP response buffer
+#define BRW_LINES    0x00204000 // 48 lines x 64 B rendered text
+#define BRW_LINK_URL 0x00205000 // 16 clickable link hrefs x 64 B
+#define BRW_MAX_LN   48
+#define BRW_MAX_LNK  16
+
+var  ev_buf[4];
+byte url_buf[64];     // Editable URL string: "<port>/<path>"
+var  url_n       = 0;
+var  cur_port    = 8080;
+byte cur_path[56];
+byte req_buf[256];
+byte status_msg[44];
+var  status_col  = COL_CYAN;
+byte num_s[16];
+byte tag_buf[24];
+byte href_buf[64];
+
+var  line_col[48];
+var  line_cnt    = 0;
+var  scroll_y    = 0;
+var  raw_body_off = 0;
+var  raw_body_len = 0;
+
+var  lnk_cnt     = 0;
+var  lnk_row[16];
+var  lnk_c0[16];
+var  lnk_c1[16];
+var  blink       = 0;
+
+func s_cat(dst, src, mx) {
+    var n = strlen(dst); var i = 0; var c = r8(src);
+    while (c != 0 && n + i < mx - 1) { w8(dst + n + i, c); i++; c = r8(src + i); }
+    w8(dst + n + i, 0);
+}
+
+func to_lower(c) {
+    if (c >= 'A' && c <= 'Z') { return c + 32; }
+    return c;
+}
+
+func parse_url_bar() {
+    var i = 0; var p = 0; var c = 0; var j = 0;
+    // Skip optional "http://127.0.0.1:" prefix
+    if (r8(url_buf) == 'h' && r8(url_buf + 4) == ':') {
+        while (r8(url_buf + i) != 0 && r8(url_buf + i) != ':') { i++; }
+        if (r8(url_buf + i) == ':') { i += 3; }
+        while (r8(url_buf + i) != 0 && r8(url_buf + i) != ':' && r8(url_buf + i) != '/') { i++; }
+        if (r8(url_buf + i) == ':') { i++; }
+    }
+    // Parse port digits if present
+    c = r8(url_buf + i);
+    if (c >= '0' && c <= '9') {
+        p = 0;
+        while (c >= '0' && c <= '9') {
+            p = p * 10 + (c - '0');
+            i++; c = r8(url_buf + i);
+        }
+        if (p > 0 && p < 65536) { cur_port = p; }
+    }
+    // Remainder is HTTP path (defaults to "/")
+    if (r8(url_buf + i) != '/') {
+        w8(cur_path, '/'); j = 1;
+    } else {
+        j = 0;
+    }
+    while (r8(url_buf + i) != 0 && j < 52) {
+        w8(cur_path + j, r8(url_buf + i));
+        i++; j++;
+    }
+    w8(cur_path + j, 0);
+}
+
+func set_url_from_parts(port, path) {
+    int_to_str(port, url_buf);
+    if (r8(path) != '/') { s_cat(url_buf, "/", 60); }
+    s_cat(url_buf, path, 60);
+    url_n = strlen(url_buf);
+}
+
+func ln_ptr(r) { return BRW_LINES + (r << 6); }
+func lnk_ptr(k) { return BRW_LINK_URL + (k << 6); }
+
+func doc_clear() {
+    var i = 0;
+    for (i = 0; i < BRW_MAX_LN; i++) { w8(ln_ptr(i), 0); line_col[i] = COL_WHITE; }
+    line_cnt = 0;
+    lnk_cnt  = 0;
+    scroll_y = 0;
+}
+
+func doc_add_line(txt, col) {
+    var i = 0; var dst = 0;
+    if (line_cnt >= BRW_MAX_LN) { return; }
+    dst = ln_ptr(line_cnt);
+    for (i = 0; i < 60 && r8(txt + i) != 0; i++) { w8(dst + i, r8(txt + i)); }
+    w8(dst + i, 0);
+    line_col[line_cnt] = col;
+    line_cnt++;
+}
+
+func show_welcome() {
+    doc_clear();
+    doc_add_line("ZEROBROWSER 17.0 (TCP CLIENT)", COL_CYAN);
+    doc_add_line("================================", 0x285080);
+    doc_add_line("REAL OUTBOUND WINSOCK2 TCP NIC!", COL_GREEN);
+    doc_add_line("TYPE <PORT>/<PATH> + ENTER:", COL_YELLOW);
+    doc_add_line("  * 8080/          ZEROOS HTTPD", COL_WHITE);
+    doc_add_line("  * 8080/api/stats LIVE JSON", COL_WHITE);
+    doc_add_line("  * 18090/         HOST SERVER", COL_WHITE);
+    doc_add_line("CLICK [SV] TO SAVE BODY -> ZFS2", 0x90B4E0);
+    strcpy(status_msg, "READY (TYPE PORT/PATH + ENTER)");
+    status_col = COL_CYAN;
+}
+
+func render_plain(body, blen, vis_cols) {
+    var i = 0; var c = 0; var col_x = 0; var dst = 0;
+    doc_clear();
+    if (vis_cols > 58) { vis_cols = 58; }
+    if (blen <= 0) { doc_add_line("(EMPTY BODY)", COL_GRAY); return; }
+    dst = ln_ptr(0);
+    line_col[0] = COL_WHITE;
+    line_cnt = 1;
+    for (i = 0; i < blen && line_cnt <= BRW_MAX_LN; i++) {
+        c = r8(body + i);
+        if (c == 13) { continue; }
+        if (c == 10 || col_x >= vis_cols) {
+            w8(dst + col_x, 0);
+            if (line_cnt >= BRW_MAX_LN) { break; }
+            dst = ln_ptr(line_cnt);
+            line_col[line_cnt] = COL_WHITE;
+            line_cnt++;
+            col_x = 0;
+            if (c == 10) { continue; }
+        }
+        if (c >= 32 && c <= 126) { w8(dst + col_x, c); col_x++; }
+    }
+    w8(dst + col_x, 0);
+}
+
+func render_html(body, blen, vis_cols) {
+    var i = 0; var j = 0; var k = 0; var c = 0; var q = 0;
+    var skip_mode = 0; // 1=style, 2=script
+    var cur_col_txt = COL_WHITE;
+    var in_a = 0;
+    var cur_lnk = -1;
+    var col_x = 0;
+    var dst = 0;
+    var is_close = 0;
+
+    doc_clear();
+    if (vis_cols > 58) { vis_cols = 58; }
+    dst = ln_ptr(0);
+    line_col[0] = COL_WHITE;
+    line_cnt = 1;
+
+    while (i < blen && line_cnt <= BRW_MAX_LN) {
+        c = r8(body + i);
+        if (c == '<') {
+            i++;
+            is_close = 0;
+            if (i < blen && r8(body + i) == '/') { is_close = 1; i++; }
+            j = 0;
+            while (i < blen && j < 20) {
+                c = to_lower(r8(body + i));
+                if (c == '>' || c == ' ' || c == '/' || c == 9 || c == 10 || c == 13) { break; }
+                w8(tag_buf + j, c); j++; i++;
+            }
+            w8(tag_buf + j, 0);
+
+            // Extract href="..." if <a ...>
+            w8(href_buf, 0);
+            while (i < blen && r8(body + i) != '>') {
+                if (is_close == 0 && str_eq(tag_buf, "a") &&
+                    to_lower(r8(body + i)) == 'h' && to_lower(r8(body + i + 1)) == 'r' &&
+                    to_lower(r8(body + i + 2)) == 'e' && to_lower(r8(body + i + 3)) == 'f' &&
+                    r8(body + i + 4) == '=') {
+                    i += 5;
+                    q = r8(body + i);
+                    if (q == '"' || q == 39) { i++; }
+                    k = 0;
+                    while (i < blen && k < 58) {
+                        c = r8(body + i);
+                        if (c == q || c == '>' || c == ' ') { break; }
+                        w8(href_buf + k, c); k++; i++;
+                    }
+                    w8(href_buf + k, 0);
+                } else {
+                    i++;
+                }
+            }
+            if (i < blen && r8(body + i) == '>') { i++; }
+
+            if (str_eq(tag_buf, "style"))  { if (is_close) { skip_mode = 0; } else { skip_mode = 1; } continue; }
+            if (str_eq(tag_buf, "script")) { if (is_close) { skip_mode = 0; } else { skip_mode = 2; } continue; }
+            if (str_eq(tag_buf, "title"))  { if (is_close) { skip_mode = 0; } else { skip_mode = 1; } continue; }
+            if (skip_mode != 0) { continue; }
+
+            if (str_eq(tag_buf, "h1") || str_eq(tag_buf, "h2") || str_eq(tag_buf, "p") ||
+                str_eq(tag_buf, "div") || str_eq(tag_buf, "br") || str_eq(tag_buf, "li")) {
+                if (col_x > 0 && line_cnt < BRW_MAX_LN) {
+                    w8(dst + col_x, 0);
+                    dst = ln_ptr(line_cnt);
+                    line_cnt++;
+                    col_x = 0;
+                }
+                if (is_close == 0 && (str_eq(tag_buf, "h1") || str_eq(tag_buf, "h2"))) {
+                    cur_col_txt = COL_CYAN;
+                    line_col[line_cnt - 1] = COL_CYAN;
+                } else if (is_close != 0 && (str_eq(tag_buf, "h1") || str_eq(tag_buf, "h2"))) {
+                    cur_col_txt = COL_WHITE;
+                } else if (is_close == 0 && str_eq(tag_buf, "li")) {
+                    w8(dst, '*'); w8(dst + 1, ' '); col_x = 2;
+                    line_col[line_cnt - 1] = COL_GREEN;
+                } else {
+                    line_col[line_cnt - 1] = COL_WHITE;
+                }
+            } else if (str_eq(tag_buf, "b") || str_eq(tag_buf, "strong")) {
+                if (is_close == 0 && col_x == 0) { line_col[line_cnt - 1] = COL_YELLOW; }
+            } else if (str_eq(tag_buf, "a")) {
+                if (is_close == 0 && r8(href_buf) != 0 && lnk_cnt < BRW_MAX_LNK) {
+                    if (col_x > 0 && col_x < vis_cols) { w8(dst + col_x, ' '); col_x++; }
+                    in_a = 1;
+                    cur_lnk = lnk_cnt;
+                    lnk_row[cur_lnk] = line_cnt - 1;
+                    lnk_c0[cur_lnk]  = col_x;
+                    lnk_c1[cur_lnk]  = col_x;
+                    strcpy(lnk_ptr(cur_lnk), href_buf);
+                    lnk_cnt++;
+                } else if (is_close != 0 && in_a != 0) {
+                    if (cur_lnk >= 0) { lnk_c1[cur_lnk] = col_x; }
+                    in_a = 0; cur_lnk = -1;
+                }
+            }
+            continue;
+        }
+
+        if (skip_mode != 0) { i++; continue; }
+
+        // Basic HTML entity decode
+        if (c == '&') {
+            if (r8(body + i + 1) == 'a' && r8(body + i + 2) == 'm' && r8(body + i + 3) == 'p') { c = '&'; i += 5; }
+            else if (r8(body + i + 1) == 'l' && r8(body + i + 2) == 't') { c = '<'; i += 4; }
+            else if (r8(body + i + 1) == 'g' && r8(body + i + 2) == 't') { c = '>'; i += 4; }
+            else { i++; }
+        } else {
+            i++;
+        }
+
+        if (c == 10 || c == 13 || c == 9) { c = ' '; }
+        if (c == ' ' && (col_x == 0 || r8(dst + col_x - 1) == ' ')) { continue; }
+        if (c >= 32 && c <= 126) {
+            if (col_x >= vis_cols) {
+                if (in_a != 0 && cur_lnk >= 0) { lnk_c1[cur_lnk] = col_x; in_a = 0; cur_lnk = -1; }
+                w8(dst + col_x, 0);
+                if (line_cnt >= BRW_MAX_LN) { break; }
+                dst = ln_ptr(line_cnt);
+                line_col[line_cnt] = cur_col_txt;
+                line_cnt++;
+                col_x = 0;
+                if (c == ' ') { continue; }
+            }
+            w8(dst + col_x, c);
+            col_x++;
+        }
+    }
+    w8(dst + col_x, 0);
+}
+
+func fetch_current_url(vis_cols) {
+    var rc = 0; var got = 0; var n = 0; var t0 = 0; var dt = 0; var spin = 0;
+    var sep = -1; var i = 0; var is_html = 0;
+
+    parse_url_bar();
+    strcpy(status_msg, "CONNECTING :");
+    int_to_str(cur_port, num_s); s_cat(status_msg, num_s, 42);
+    status_col = COL_YELLOW;
+
+    rc = os_tcpc_connect(0, cur_port);
+    if (rc < 0) {
+        doc_clear();
+        doc_add_line("CONNECTION FAILED!", COL_RED);
+        strcpy(req_buf, "HOST 127.0.0.1:");
+        int_to_str(cur_port, num_s); s_cat(req_buf, num_s, 60);
+        doc_add_line(req_buf, COL_ORANGE);
+        doc_add_line("START HTTPD OR HOST SERVER!", COL_GRAY);
+        strcpy(status_msg, "CONNECT ERR :");
+        int_to_str(cur_port, num_s); s_cat(status_msg, num_s, 42);
+        status_col = COL_RED;
+        return;
+    }
+
+    strcpy(req_buf, "GET ");
+    s_cat(req_buf, cur_path, 160);
+    s_cat(req_buf, " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 250);
+    os_tcpc_send(req_buf, strlen(req_buf));
+
+    t0 = os_time_ms();
+    got = 0;
+    while (got < 11800) {
+        n = os_tcpc_recv(BRW_RAW + got, 11800 - got);
+        if (n > 0) {
+            got += n;
+            t0 = os_time_ms();
+        } else if (n < 0) {
+            break;
+        } else {
+            dt = os_time_ms() - t0;
+            if (dt < 0 || dt > 1200) { break; }
+            for (spin = 0; spin < 250; spin++) {}
+        }
+    }
+    os_tcpc_close();
+    w8(BRW_RAW + got, 0);
+
+    if (got <= 0) {
+        doc_clear();
+        doc_add_line("EMPTY RESPONSE FROM SERVER", COL_RED);
+        strcpy(status_msg, "0 BYTES RECEIVED");
+        status_col = COL_RED;
+        return;
+    }
+
+    // Find \r\n\r\n header/body separator
+    sep = -1;
+    for (i = 0; i + 3 < got; i++) {
+        if (r8(BRW_RAW + i) == 13 && r8(BRW_RAW + i + 1) == 10 &&
+            r8(BRW_RAW + i + 2) == 13 && r8(BRW_RAW + i + 3) == 10) {
+            sep = i + 4; break;
+        }
+    }
+    if (sep < 0) { sep = 0; }
+    raw_body_off = sep;
+    raw_body_len = got - sep;
+
+    // Detect HTML vs Plain/JSON
+    is_html = 0;
+    for (i = 0; i < 64 && sep + i < got; i++) {
+        if (r8(BRW_RAW + sep + i) == '<') { is_html = 1; break; }
+        if (r8(BRW_RAW + sep + i) == '{') { is_html = 0; break; }
+    }
+    if (is_html != 0) { render_html(BRW_RAW + sep, raw_body_len, vis_cols); }
+    else              { render_plain(BRW_RAW + sep, raw_body_len, vis_cols); }
+
+    strcpy(status_msg, "OK ");
+    int_to_str(raw_body_len, num_s); s_cat(status_msg, num_s, 42);
+    s_cat(status_msg, "B", 42);
+    if (lnk_cnt > 0) {
+        s_cat(status_msg, " (", 42);
+        int_to_str(lnk_cnt, num_s); s_cat(status_msg, num_s, 42);
+        s_cat(status_msg, " LNK)", 42);
+    }
+    status_col = COL_GREEN;
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var vis_rows = 16; var vis_cols = 39;
+    var i = 0; var k = 0; var r = 0; var c = 0; var py = 0; var spin = 0;
+    var lx0 = 0; var lx1 = 0;
+
+    wg_init();
+    // Fault in Demand-Paged heap buffers
+    w8(BRW_RAW, 0); w8(BRW_RAW + 4096, 0); w8(BRW_RAW + 8192, 0);
+    w8(BRW_LINES, 0); w8(BRW_LINK_URL, 0);
+
+    set_url_from_parts(8080, "/");
+    show_welcome();
+
+    while (1) {
+        blink++;
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        vis_rows = (wg_h - 38) / 9;
+        if (vis_rows < 4) { vis_rows = 4; }
+        vis_cols = (wg_w - 8) >> 3;
+        if (vis_cols < 16) { vis_cols = 16; }
+
+        // Mouse clicks
+        if ((flg & 2) != 0) {
+            if (my >= 0 && my < 13) {
+                if (mx >= wg_w - 74 && mx < wg_w - 50) {
+                    fetch_current_url(vis_cols);
+                } else if (mx >= wg_w - 48 && mx < wg_w - 26) {
+                    if (raw_body_len > 0 && os_fs_write("/home/web_dl.z", BRW_RAW + raw_body_off, raw_body_len, FS_FLAG_SRC) >= 0) {
+                        strcpy(status_msg, "SAVED /HOME/WEB_DL.Z!");
+                        status_col = COL_GREEN;
+                    } else {
+                        strcpy(status_msg, "NO BODY TO SAVE");
+                        status_col = COL_RED;
+                    }
+                } else if (mx >= wg_w - 24 && mx < wg_w) {
+                    os_clip_set(url_buf, url_n);
+                    strcpy(status_msg, "URL COPIED TO CLIP!");
+                    status_col = COL_YELLOW;
+                }
+            } else if (my >= 13 && my < 24) {
+                if (mx >= 2 && mx < 46)        { set_url_from_parts(cur_port, "/"); fetch_current_url(vis_cols); }
+                else if (mx >= 49 && mx < 102) { set_url_from_parts(cur_port, "/api/stats"); fetch_current_url(vis_cols); }
+                else if (mx >= 105 && mx < 150){ set_url_from_parts(cur_port, "/fs/src/demo_inc.z"); fetch_current_url(vis_cols); }
+                else if (mx >= 153 && mx < 206){ show_welcome(); }
+            } else if (my >= 25 && my < wg_h - 12) {
+                // Clickable HTML hyperlink hit-test!
+                r = scroll_y + ((my - 25) / 9);
+                c = (mx - 4) >> 3;
+                for (k = 0; k < lnk_cnt; k++) {
+                    if (lnk_row[k] == r && c >= lnk_c0[k] && c < lnk_c1[k]) {
+                        set_url_from_parts(cur_port, lnk_ptr(k));
+                        fetch_current_url(vis_cols);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Keyboard input for URL bar & scrolling
+        while (ch != 0) {
+            if (ch == 13 || ch == 10) {
+                fetch_current_url(vis_cols);
+            } else if (ch == 8) {
+                if (url_n > 0) { url_n--; w8(url_buf + url_n, 0); }
+            } else if (ch == 0x80) { // Up scroll
+                if (scroll_y > 0) { scroll_y--; }
+            } else if (ch == 0x81) { // Down scroll
+                if (scroll_y + vis_rows < line_cnt) { scroll_y++; }
+            } else if (ch >= 32 && ch <= 126 && url_n < 56) {
+                w8(url_buf + url_n, ch);
+                url_n++;
+                w8(url_buf + url_n, 0);
+            }
+            wg_poll(ev_buf);
+            ch = ev_buf[3];
+        }
+
+        // Render ZeroBrowser Window
+        wg_clear(0x060C1A);
+
+        // Top Address Bar (y=0..12)
+        wg_fill_rect(0, 0, wg_w, 12, 0x0E1E38);
+        wg_hline(0, 12, wg_w, 0x2868A8);
+        wg_fill_rect(2, 1, wg_w - 78, 10, 0x061020);
+        wg_text(4, 2, url_buf, COL_WHITE);
+        if ((flg & 8) != 0 && (blink & 8) == 0 && (url_n << 3) + 6 < wg_w - 78) {
+            wg_fill_rect(4 + (url_n << 3), 2, 2, 8, COL_CYAN);
+        }
+        wg_fill_rect(wg_w - 74, 1, 24, 10, 0x144830); wg_text(wg_w - 70, 2, "GO", COL_GREEN);
+        wg_fill_rect(wg_w - 48, 1, 22, 10, 0x3C2810); wg_text(wg_w - 45, 2, "SV", COL_YELLOW);
+        wg_fill_rect(wg_w - 24, 1, 22, 10, 0x183458); wg_text(wg_w - 21, 2, "CP", COL_CYAN);
+
+        // Quick Bookmarks Strip (y=13..23)
+        wg_fill_rect(0, 13, wg_w, 11, 0x0A152A);
+        wg_hline(0, 24, wg_w, 0x1C3860);
+        wg_fill_rect(2,   14, 44, 9, 0x142A48); wg_text(6,   15, "HOME",  COL_CYAN);
+        wg_fill_rect(49,  14, 53, 9, 0x142A48); wg_text(53,  15, "STATS", COL_GREEN);
+        wg_fill_rect(105, 14, 45, 9, 0x142A48); wg_text(111, 15, "SRC",   COL_ORANGE);
+        wg_fill_rect(153, 14, 53, 9, 0x142A48); wg_text(158, 15, "ABOUT", COL_GRAY);
+
+        // Document Viewport
+        for (i = 0; i < vis_rows; i++) {
+            r = scroll_y + i;
+            if (r >= line_cnt) { break; }
+            py = 26 + i * 9;
+            wg_text(4, py, ln_ptr(r), line_col[r]);
+            // Highlight & underline clickable hyperlinks on this row!
+            for (k = 0; k < lnk_cnt; k++) {
+                if (lnk_row[k] == r && lnk_c1[k] > lnk_c0[k]) {
+                    lx0 = 4 + (lnk_c0[k] << 3);
+                    lx1 = (lnk_c1[k] - lnk_c0[k]) << 3;
+                    wg_hline(lx0, py + 8, lx1, COL_CYAN);
+                }
+            }
+        }
+
+        // Bottom Status Bar
+        wg_fill_rect(0, wg_h - 11, wg_w, 11, 0x0B162C);
+        wg_hline(0, wg_h - 11, wg_w, 0x204068);
+        wg_text(3, wg_h - 9, status_msg, status_col);
+
+        wg_present();
+        for (spin = 0; spin < 1400; spin++) {}
+    }
+    return 0;
+}

@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v10.0 / ZeroOS 16.0) 640×400 Hi-Res, Blitter DMA, 16MB RAM, Dual-Core SMP, IEEE-754 FPU, ZLang 4.0, ZIDE, Workspaces, Clipboard & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v10.0 / ZeroOS 17.0) 640×400 Hi-Res, Blitter DMA, TCP Client, User Threads & Mutexes, 16MB RAM, Dual-Core SMP, IEEE-754 FPU & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v10.0 Dual-Mode 640×400 Hi-Res + Blitter DMA + 16 MB RAM + 4 MB Disk + Dual-Core SMP + IEEE-754 FPU)
 
@@ -103,8 +103,14 @@
 | `0x003F0168` | `MMIO_DISP_H`      | R      | Active display height (`200` or `400`) |
 | `0x003F016C` | `MMIO_RAM_MB`      | R      | Physical RAM size in MB (`16`) |
 | `0x003F0170`–`7C` | `MMIO_BLIT_*` | R/W    | Hardware 2D Blitter DMA (`DST`, `SRC`/fill-val, `CNT` 32-bit words, `CMD`: `1=FILL32`, `2=COPY32`) |
+| `0x003F0180` | `MMIO_TCPC_STATUS` | R      | Outbound TCP Client status (`bit0`=connected, `bit2`=RX bytes ready, `bit3`=connect error) |
+| `0x003F0184` | `MMIO_TCPC_ADDR`   | R/W    | TCP Client DMA RAM physical address |
+| `0x003F0188` | `MMIO_TCPC_LEN`    | R/W    | TCP Client TX/RX byte count (max 4096 B; `-1` on EOF/error) |
+| `0x003F018C` | `MMIO_TCPC_CMD`    | W      | `1`=CONNECT (400 ms non-blocking timeout), `2`=SEND, `3`=RECV, `4`=CLOSE |
+| `0x003F0190` | `MMIO_TCPC_PORT`   | R/W    | Remote TCP port (default `8080`) |
+| `0x003F0194` | `MMIO_TCPC_IP`     | R/W    | Remote IPv4 address big-endian (`0x7F000001` = `127.0.0.1`) |
 
-## 3. ZeroOS 16.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 17.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 
@@ -161,6 +167,14 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `48` | `SYS_DISP_INFO`| `(out_16b)` | Query `{ disp_w, disp_h, ram_mb, pmm_total }` (`{ 640, 400, 16, 2048 }` on ZeroOS 16.0 Desktop) |
 | `49` | `SYS_CLIP_SET` | `(src_va, len)` | Copy up to 255 bytes into the global cross-window kernel clipboard (returns stored byte count) |
 | `50` | `SYS_CLIP_GET` | `(dst_va, max_len)` | Copy global clipboard string + NUL terminator into user buffer (returns copied byte count) |
+| `51` | `SYS_TCPC_CONNECT` | `(ip_be, port)` | Connect outbound TCP Client socket to `ip_be` (`0` = `127.0.0.1`) & `port` (`0` = OK, `-1` = err) |
+| `52` | `SYS_TCPC_SEND` | `(src_va, len)` | Send up to 4096 bytes over active outbound TCP Client connection |
+| `53` | `SYS_TCPC_RECV` | `(dst_va, max_len)` | Non-blocking receive up to 4096 bytes (`>0`=bytes, `0`=would-block, `-1`=EOF) |
+| `54` | `SYS_TCPC_CLOSE` | `()` | Shutdown & close active outbound TCP Client socket |
+| `55` | `SYS_THREAD_CREATE`| `(stack_top)` | Spawn shared-`PTBR` user thread on Core 1 with private demand-paged stack (`FP`-chain relocated); returns `tid` to caller, `0` to new thread |
+| `56` | `SYS_THREAD_JOIN` | `(tid, out_code)` | Reap `ZOMBIE` worker thread `tid` & copy exit code (`>0`=reaped, `0`=running, `-1`=invalid) |
+| `57` | `SYS_MUTEX_LOCK` | `(mid)` | Non-blocking kernel-synchronized try-lock on mutex `0..7` (`1`=acquired, `0`=busy; `os_mutex_lock` spins cooperatively) |
+| `58` | `SYS_MUTEX_UNLOCK`| `(mid)` | Release mutex `0..7` owned by caller (auto-released on thread exit/kill) |
 
 ## 4. Binary & Protocol Formats
 

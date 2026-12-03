@@ -87,15 +87,24 @@ const SYS_INPUT_INJ   = 45;
 const SYS_SHM_MAP     = 46;
 const SYS_SHM_INFO    = 47;
 const SYS_DISP_INFO   = 48;
-const SYS_CLIP_SET    = 49;
-const SYS_CLIP_GET    = 50;
-const SHM_VA_BASE     = 0x00280000; // 4 x 16 KB POSIX Zero-Copy SHM Segments (VPN 0x280..0x28F)
-const MAX_SHM         = 4;
-const SHM_PAGES       = 4;
-const TRAP_SAVE_C1    = 0x00182100;
-const MAX_PIPES       = 4;
-const KPIPE_SZ        = 512;
-const TCP_DMA_BUF     = 0x00186000; // 4 KB physical TCP DMA buffer (0x186000..0x186FFF)
+const SYS_CLIP_SET      = 49;
+const SYS_CLIP_GET      = 50;
+const SYS_TCPC_CONNECT  = 51;
+const SYS_TCPC_SEND     = 52;
+const SYS_TCPC_RECV     = 53;
+const SYS_TCPC_CLOSE    = 54;
+const SYS_THREAD_CREATE = 55;
+const SYS_THREAD_JOIN   = 56;
+const SYS_MUTEX_LOCK    = 57;
+const SYS_MUTEX_UNLOCK  = 58;
+const SHM_VA_BASE       = 0x00280000; // 4 x 16 KB POSIX Zero-Copy SHM Segments (VPN 0x280..0x28F)
+const MAX_SHM           = 4;
+const SHM_PAGES         = 4;
+const TRAP_SAVE_C1      = 0x00182100;
+const MAX_PIPES         = 4;
+const KPIPE_SZ          = 512;
+const TCP_DMA_BUF       = 0x00186000; // 4 KB physical TCP Server DMA buffer
+const TCPC_DMA_BUF      = 0x00187000; // 4 KB physical TCP Client DMA buffer (ZeroOS 17.0)
 
 const ZNET_MAGIC      = 0x54454E5A; // "ZNET"
 const NET_DMA_BUF     = 0x00185C00; // 512 B physical NIC DMA buffer
@@ -168,11 +177,15 @@ var pmm_info_tmp[4];
 var cow_info_tmp[4];
 var disp_info_tmp[4];
 
-// UNIX Process Parent/Zombie/Exec Metadata (kept separate to preserve 116B PCB ABI!)
+// UNIX Process Parent/Zombie/Exec & User-Thread Metadata (preserves 116B PCB ABI!)
 var proc_ppid[9];
+var proc_tgid[9];        // 0 = process/leader (owns PTBR); >0 = worker thread sharing leader's PTBR!
 var proc_exit_code[9];
 var proc_exec_arg[9];
+var k_mutex_owner[8];    // 8 Kernel-Synchronized User Mutexes (0=free, >0=owning TID)
 var total_execs     = 0;
+var total_threads   = 0;
+byte th_stk_tmp[512];
 var start_menu_open = 0;
 
 // 4 Kernel Anonymous Pipes (512 B ring buffer each = 2 KB total)
@@ -740,21 +753,45 @@ func shm_detach_pid_locked(pid) {
     }
 }
 
+func mutex_release_pid_locked(pid) {
+    var m = 0;
+    for (m = 0; m < 8; m++) {
+        if (k_mutex_owner[m] == pid) { k_mutex_owner[m] = 0; }
+    }
+}
+
 func kill_pid_locked(pid) {
     var slot = 0;
     var i = 0;
     if (pid <= 0 || pid >= MAX_PROCS) { return -1; }
     if (procs[pid].state == 0) { return -1; }
     slot = procs[pid].win_slot;
-    shm_detach_pid_locked(pid);
-    if (procs[pid].ptbr != 0) {
-        pmm_free_pt(procs[pid].ptbr); // Reclaim ALL 4KB physical frames back to PMM!
+    mutex_release_pid_locked(pid);
+    if (proc_tgid[pid] == 0) {
+        // Process leader dying -> clean up all shared-PTBR worker threads FIRST, then free PTBR once!
+        for (i = 1; i < MAX_PROCS; i++) {
+            if (proc_tgid[i] == pid) {
+                mutex_release_pid_locked(i);
+                procs[i].state      = 0;
+                procs[i].ptbr       = 0;
+                procs[i].priv       = PRIV_KERN;
+                procs[i].arena_phys = 0;
+                proc_tgid[i]        = 0;
+                proc_ppid[i]        = 0;
+                if (cur_pid_c1 == i) { cur_pid_c1 = 0; w32(12, 0); }
+            }
+        }
+        shm_detach_pid_locked(pid);
+        if (procs[pid].ptbr != 0) {
+            pmm_free_pt(procs[pid].ptbr); // Reclaim ALL 4KB physical frames back to PMM!
+        }
     }
     procs[pid].state      = 0;
     procs[pid].ptbr       = 0;
     procs[pid].priv       = PRIV_KERN;
     procs[pid].arena_phys = 0;
     proc_ppid[pid]        = 0;
+    proc_tgid[pid]        = 0;
     proc_exec_arg[pid]    = 0;
     if (str_eq(procs[pid].name, "zsyn")) {
         w32(MMIO_AUD_FREQ, 0);  w32(MMIO_AUD_CTRL, 0);
@@ -842,33 +879,56 @@ func kernel_user_exit(code) {
     spin_lock();
     pid = cur_pid_c1;
     if (pid > 0 && pid < MAX_PROCS && procs[pid].state == 1) {
-        pp = proc_ppid[pid];
-        if (pp > 0 && pp < MAX_PROCS && procs[pp].state == 1) {
-            // UNIX ZOMBIE state: immediately free PMM RAM & window, keep exit_code for waitpid!
-            slot = procs[pid].win_slot;
-            shm_detach_pid_locked(pid);
-            if (procs[pid].ptbr != 0) { pmm_free_pt(procs[pid].ptbr); }
-            procs[pid].ptbr       = 0;
-            procs[pid].priv       = PRIV_KERN;
-            procs[pid].arena_phys = 0;
-            procs[pid].state      = 2; // ZOMBIE
-            proc_exit_code[pid]   = code;
-            if (slot >= 0 && slot < MAX_WINS) {
-                wins[slot].active = 0;
-                if (focused_win == slot) { focused_win = -1; }
-                if (drag_win == slot)    { drag_win = -1; }
-                if (resize_win == slot)  { resize_win = -1; }
+        mutex_release_pid_locked(pid);
+        if (proc_tgid[pid] > 0) {
+            // Worker thread exiting -> become joinable ZOMBIE WITHOUT freeing shared PTBR!
+            pp = proc_tgid[pid];
+            if (pp > 0 && pp < MAX_PROCS && procs[pp].state == 1) {
+                procs[pid].ptbr       = 0;
+                procs[pid].priv       = PRIV_KERN;
+                procs[pid].arena_phys = 0;
+                procs[pid].state      = 2; // ZOMBIE for SYS_THREAD_JOIN
+                proc_exit_code[pid]   = code;
+                cur_pid_c1 = 0;
+                w32(12, 0);
+            } else {
+                kill_pid_locked(pid);
             }
-            for (i = 1; i < MAX_PROCS; i++) {
-                if (proc_ppid[i] == pid) {
-                    proc_ppid[i] = 0;
-                    if (procs[i].state == 2) { procs[i].state = 0; }
-                }
-            }
-            cur_pid_c1 = 0;
-            w32(12, 0);
         } else {
-            kill_pid_locked(pid);
+            pp = proc_ppid[pid];
+            if (pp > 0 && pp < MAX_PROCS && procs[pp].state == 1) {
+                // UNIX ZOMBIE state: immediately free PMM RAM & window, keep exit_code for waitpid!
+                slot = procs[pid].win_slot;
+                for (i = 1; i < MAX_PROCS; i++) {
+                    if (proc_tgid[i] == pid) {
+                        mutex_release_pid_locked(i);
+                        procs[i].state = 0; procs[i].ptbr = 0; proc_tgid[i] = 0; proc_ppid[i] = 0;
+                    }
+                }
+                shm_detach_pid_locked(pid);
+                if (procs[pid].ptbr != 0) { pmm_free_pt(procs[pid].ptbr); }
+                procs[pid].ptbr       = 0;
+                procs[pid].priv       = PRIV_KERN;
+                procs[pid].arena_phys = 0;
+                procs[pid].state      = 2; // ZOMBIE
+                proc_exit_code[pid]   = code;
+                if (slot >= 0 && slot < MAX_WINS) {
+                    wins[slot].active = 0;
+                    if (focused_win == slot) { focused_win = -1; }
+                    if (drag_win == slot)    { drag_win = -1; }
+                    if (resize_win == slot)  { resize_win = -1; }
+                }
+                for (i = 1; i < MAX_PROCS; i++) {
+                    if (proc_ppid[i] == pid) {
+                        proc_ppid[i] = 0;
+                        if (procs[i].state == 2) { procs[i].state = 0; }
+                    }
+                }
+                cur_pid_c1 = 0;
+                w32(12, 0);
+            } else {
+                kill_pid_locked(pid);
+            }
         }
     }
     pick_next_c1_locked();
@@ -1008,6 +1068,7 @@ func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
     procs[pid].task_kind  = TASK_USER_APP;
     procs[pid].arena_phys = arena;
     proc_ppid[pid]        = 0;
+    proc_tgid[pid]        = 0;
     proc_exit_code[pid]   = 0;
     proc_exec_arg[pid]    = 0;
     strcpy(procs[pid].name, pname);
@@ -1091,6 +1152,12 @@ func spawn_by_alias_locked(arg, custom_title) {
     }
     if (str_eq(arg, "ide") || str_eq(arg, "zide")) {
         return spawn_user_app_locked("/bin/zide.app", 300, 168, 328, 196, COL_CYAN, "ZIDE 4.0 [USR]", "zide");
+    }
+    if (str_eq(arg, "browser") || str_eq(arg, "zbrowser") || str_eq(arg, "brw")) {
+        return spawn_user_app_locked("/bin/zbrowser.app", 298, 20, 326, 184, COL_CYAN, "ZEROBROWSER [USR]", "zbrw");
+    }
+    if (str_eq(arg, "thread") || str_eq(arg, "wthread") || str_eq(arg, "pthread")) {
+        return spawn_user_app_locked("/bin/wthread.app", 300, 174, 260, 152, COL_MAGENTA, "THREADS [USR]", "wthr");
     }
     if (r8(custom_title) != 0) {
         return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, custom_title, custom_title);
@@ -1358,6 +1425,7 @@ func kernel_fork_locked(parent_pid) {
     procs[child_pid].task_kind = TASK_USER_APP;
     procs[child_pid].arena_phys = procs[parent_pid].arena_phys;
     proc_ppid[child_pid]        = parent_pid;
+    proc_tgid[child_pid]        = 0;
     proc_exit_code[child_pid]   = 0;
     proc_exec_arg[child_pid]    = proc_exec_arg[parent_pid];
     strcpy(procs[child_pid].name, "child");
@@ -1526,6 +1594,111 @@ func kpipe_close_locked(id, is_write) {
         kp_cnt[id]  = 0;
     }
     return 0;
+}
+
+// =============================================================================
+// Native User-Space Multithreading (ZeroOS 17.0: Shared PTBR + Private Stack!)
+// =============================================================================
+func kernel_thread_create_locked(caller, stack_top) {
+    var tid = -1;
+    var i = 0;
+    var tg = 0;
+    var p_sp = 0;
+    var p_fp = 0;
+    var slen = 0;
+    var c_sp = 0;
+    var delta = 0;
+    var cur = 0;
+    var off = 0;
+    var nxt = 0;
+    var steps = 0;
+
+    if (caller <= 0 || caller >= MAX_PROCS || procs[caller].state != 1 || procs[caller].ptbr == 0) { return -1; }
+    if (stack_top < 0x00301000 || stack_top > 0x0033FFF0) { return -1; }
+
+    for (i = 1; i < MAX_PROCS; i++) {
+        if (procs[i].state == 0) { tid = i; break; }
+    }
+    if (tid < 0) { return -1; }
+
+    tg = proc_tgid[caller];
+    if (tg == 0) { tg = caller; }
+
+    // Copy active stack frames (up to 512 B) to new isolated stack & relocate FP chain!
+    p_sp = r32(TRAP_SAVE_C1 + 0);
+    p_fp = r32(TRAP_SAVE_C1 + 4);
+    if (p_sp < 0x00300000 || p_sp >= 0x00340000) { return -1; }
+    slen = 0x00340000 - p_sp;
+    if (slen > 512) { slen = 512; }
+    if (slen <= 0) { return -1; }
+    c_sp = (stack_top - slen) & -16;
+    if (c_sp < 0x00300000) { return -1; }
+    delta = c_sp - p_sp;
+
+    if (copy_from_user(th_stk_tmp, p_sp, slen) < 0) { return -1; }
+    cur = p_fp;
+    steps = 0;
+    while (cur >= p_sp && cur + 4 <= p_sp + slen && steps < 12) {
+        off = cur - p_sp;
+        nxt = r32(th_stk_tmp + off);
+        if (nxt >= p_sp && nxt < p_sp + slen) {
+            w32(th_stk_tmp + off, nxt + delta);
+            cur = nxt;
+        } else {
+            break;
+        }
+        steps++;
+    }
+    // Demand Paging automatically maps the worker thread's private stack page in shared PTBR!
+    if (copy_to_user(c_sp, th_stk_tmp, slen) < 0) { return -1; }
+
+    memset8(&procs[tid], 0, sizeof(PCB));
+    procs[tid].regs[1]    = 0; // Child thread receives 0 from os_thread_create()!
+    procs[tid].regs[6]    = r32(TRAP_SAVE_C1 + 12);
+    procs[tid].regs[7]    = r32(TRAP_SAVE_C1 + 16);
+    procs[tid].regs[8]    = r32(TRAP_SAVE_C1 + 20);
+    procs[tid].regs[9]    = r32(TRAP_SAVE_C1 + 24);
+    procs[tid].regs[10]   = r32(TRAP_SAVE_C1 + 28);
+    procs[tid].regs[11]   = r32(TRAP_SAVE_C1 + 44);
+    procs[tid].regs[12]   = r32(TRAP_SAVE_C1 + 32);
+    procs[tid].regs[13]   = p_fp + delta; // Relocated FP on private stack!
+    procs[tid].regs[14]   = c_sp;         // Private SP!
+    procs[tid].regs[15]   = r32(TRAP_SAVE_C1 + 8);
+    procs[tid].pc         = r32(TRAP_SAVE_C1 + 8);
+    procs[tid].ptbr       = procs[caller].ptbr; // SHARED 4 KB Page Table (Zero-Copy Address Space!)
+    procs[tid].priv       = PRIV_USER;
+    procs[tid].pid        = tid;
+    procs[tid].state      = 1;
+    procs[tid].ticks      = 0;
+    procs[tid].win_slot   = -1;
+    procs[tid].task_kind  = TASK_USER_APP;
+    procs[tid].arena_phys = procs[caller].arena_phys;
+    proc_ppid[tid]        = caller;
+    proc_tgid[tid]        = tg;
+    proc_exit_code[tid]   = 0;
+    proc_exec_arg[tid]    = 0;
+    strcpy(procs[tid].name, "thr-0");
+    w8(procs[tid].name + 4, '0' + tid);
+
+    total_threads++;
+    return tid;
+}
+
+func kernel_thread_join_locked(caller, tid, out_code_va) {
+    var st = 0;
+    if (tid <= 0 || tid >= MAX_PROCS) { return -1; }
+    if (proc_tgid[tid] == 0) { return -1; }
+    if (proc_tgid[tid] != caller && proc_ppid[tid] != caller) { return -1; }
+    if (procs[tid].state == 2) {
+        st = proc_exit_code[tid];
+        if (out_code_va != 0) { copy_to_user(out_code_va, &st, 4); }
+        procs[tid].state = 0;
+        proc_tgid[tid]   = 0;
+        proc_ppid[tid]   = 0;
+        return tid;
+    }
+    if (procs[tid].state == 1) { return 0; }
+    return -1;
 }
 
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
@@ -2028,6 +2201,67 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         if (sz < 0) { return -1; }
         return nbytes;
     }
+    // --- Outbound Virtual TCP Client Syscalls (ZeroOS 17.0 ZeroBrowser / zget) ---
+    if (num == SYS_TCPC_CONNECT) {
+        if (a1 != 0) { w32(MMIO_TCPC_IP, a1); }
+        else         { w32(MMIO_TCPC_IP, 0x7F000001); }
+        if (a2 > 0)  { w32(MMIO_TCPC_PORT, a2); }
+        else         { w32(MMIO_TCPC_PORT, 8080); }
+        w32(MMIO_TCPC_CMD, 1);
+        if ((r32(MMIO_TCPC_STATUS) & 1) != 0) { return 0; }
+        return -1;
+    }
+    if (num == SYS_TCPC_SEND) {
+        nbytes = a2;
+        if (nbytes <= 0) { return 0; }
+        if (nbytes > 4096) { nbytes = 4096; }
+        if (copy_from_user(TCPC_DMA_BUF, a1, nbytes) < 0) { return -1; }
+        w32(MMIO_TCPC_ADDR, TCPC_DMA_BUF);
+        w32(MMIO_TCPC_LEN, nbytes);
+        w32(MMIO_TCPC_CMD, 2);
+        return r32(MMIO_TCPC_LEN);
+    }
+    if (num == SYS_TCPC_RECV) {
+        nbytes = a2;
+        if (nbytes <= 0) { return 0; }
+        if (nbytes > 4096) { nbytes = 4096; }
+        w32(MMIO_TCPC_ADDR, TCPC_DMA_BUF);
+        w32(MMIO_TCPC_LEN, nbytes);
+        w32(MMIO_TCPC_CMD, 3);
+        sz = r32(MMIO_TCPC_LEN);
+        if (sz == -1) { return -1; }
+        if (sz > 0 && copy_to_user(a1, TCPC_DMA_BUF, sz) < 0) { return -1; }
+        return sz;
+    }
+    if (num == SYS_TCPC_CLOSE) {
+        w32(MMIO_TCPC_CMD, 4);
+        return 0;
+    }
+    // --- Native User-Space Multithreading & Kernel Mutex Syscalls (ZeroOS 17.0) ---
+    if (num == SYS_THREAD_CREATE) {
+        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        return kernel_thread_create_locked(caller, a1);
+    }
+    if (num == SYS_THREAD_JOIN) {
+        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        return kernel_thread_join_locked(caller, a1, a2);
+    }
+    if (num == SYS_MUTEX_LOCK) {
+        if (a1 < 0 || a1 >= 8 || caller <= 0) { return -1; }
+        if (k_mutex_owner[a1] == 0 || k_mutex_owner[a1] == caller) {
+            k_mutex_owner[a1] = caller;
+            return 1;
+        }
+        return 0; // Busy -> caller retries while Core 1 timer IRQ preempts!
+    }
+    if (num == SYS_MUTEX_UNLOCK) {
+        if (a1 < 0 || a1 >= 8 || caller <= 0) { return -1; }
+        if (k_mutex_owner[a1] == caller) {
+            k_mutex_owner[a1] = 0;
+            return 0;
+        }
+        return -1;
+    }
     return -1;
 }
 
@@ -2194,7 +2428,7 @@ func handle_window_mouse() {
     if (!ui_mclick) { return 0; }
 
     // If Start Menu popup is open and click is inside it, let menu handle click!
-    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 190) {
+    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 214) {
         return 0;
     }
     if (start_menu_open != 0 && ui_my >= 14) { start_menu_open = 0; }
@@ -2358,10 +2592,16 @@ func draw_desktop_and_composite() {
         if (ui_button(3, 302, 40, 15, "+IDE", 0x143850, COL_YELLOW)) {
             spawn_user_app("/bin/zide.app", 300, 168, 328, 196, COL_CYAN, "ZIDE 4.0 [USR]", "zide");
         }
-        gfx_hline(3, bot_y - 38, 40, 0x203860);
-        gfx_text(5, bot_y - 32, "ZS32", 0x5888C0, 1);
-        gfx_text(5, bot_y - 22, "v10",  COL_CYAN, 1);
-        gfx_text(5, bot_y - 12, "16MB", COL_GREEN, 1);
+        if (ui_button(3, 319, 40, 15, "+BRW", 0x103452, COL_CYAN)) {
+            spawn_user_app("/bin/zbrowser.app", 298, 20, 326, 184, COL_CYAN, "ZEROBROWSER [USR]", "zbrw");
+        }
+        if (ui_button(3, 336, 40, 15, "+THR", 0x361448, COL_MAGENTA)) {
+            spawn_user_app("/bin/wthread.app", 300, 174, 260, 152, COL_MAGENTA, "THREADS [USR]", "wthr");
+        }
+        gfx_hline(3, bot_y - 32, 40, 0x203860);
+        gfx_text(5, bot_y - 28, "ZS32", 0x5888C0, 1);
+        gfx_text(5, bot_y - 19, "v10",  COL_CYAN, 1);
+        gfx_text(5, bot_y - 10, "16MB", COL_GREEN, 1);
     }
 
     // Painter's algorithm Z-order compositing (only windows on active virtual workspace cur_ws!)
@@ -2379,11 +2619,11 @@ func draw_desktop_and_composite() {
         blit_window(&wins[win_order[i]], win_order[i] == focused_win);
     }
 
-    // Floating Start Launcher Menu (toggled via [OS16] taskbar button — 14 W^X apps!)
+    // Floating Start Launcher Menu (toggled via [OS17] taskbar button — 16 W^X apps!)
     if (start_menu_open != 0) {
-        gfx_fill_rect(48, 16, 94, 174, 0x040812);
-        gfx_fill_rect(46, 14, 94, 174, 0x0C1830);
-        gfx_rect(46, 14, 94, 174, COL_CYAN);
+        gfx_fill_rect(48, 16, 94, 198, 0x040812);
+        gfx_fill_rect(46, 14, 94, 198, 0x0C1830);
+        gfx_rect(46, 14, 94, 198, COL_CYAN);
         if (ui_button(49, 17,  88, 11, "HTTPD WEB",  0x103828, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp"); }
         if (ui_button(49, 29,  88, 11, "FILES EXP",  0x102C48, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile"); }
         if (ui_button(49, 41,  88, 11, "ZEROSCRIPT", 0x2A1448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr"); }
@@ -2398,12 +2638,14 @@ func draw_desktop_and_composite() {
         if (ui_button(49, 149, 88, 11, "FPU RAY3D",  0x402210, COL_ORANGE))  { start_menu_open = 0; spawn_user_app("/bin/zray.app", 306, 20, 296, 172, COL_ORANGE, "FPU RAY3D [USR]", "zray"); }
         if (ui_button(49, 161, 88, 11, "BENCH 4.0",  0x14304A, COL_YELLOW))  { start_menu_open = 0; spawn_user_app("/bin/zbench.app", 138, 22, 172, 94, COL_CYAN, "ZBENCH [USR]", "zbnch"); }
         if (ui_button(49, 173, 88, 11, "ZIDE 4.0",   0x143858, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zide.app", 300, 168, 328, 196, COL_CYAN, "ZIDE 4.0 [USR]", "zide"); }
+        if (ui_button(49, 185, 88, 11, "BROWSER",    0x103452, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zbrowser.app", 298, 20, 326, 184, COL_CYAN, "ZEROBROWSER [USR]", "zbrw"); }
+        if (ui_button(49, 197, 88, 11, "THREADS",    0x361448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/wthread.app", 300, 174, 260, 152, COL_MAGENTA, "THREADS [USR]", "wthr"); }
     }
 
-    // Top Taskbar (y=0..13): [OS16] Start + Active Workspace Tabs + [W1][W2] + Telemetry!
+    // Top Taskbar (y=0..13): [OS17] Start + Active Workspace Tabs + [W1][W2] + Telemetry!
     gfx_fill_rect(0, 0, gfx_w, 14, 0x0A1024);
     gfx_hline(0, 13, gfx_w, 0x2870D0);
-    if (ui_button(2, 1, 44, 11, "OS16", 0x143860, COL_YELLOW)) {
+    if (ui_button(2, 1, 44, 11, "OS17", 0x143860, COL_YELLOW)) {
         start_menu_open ^= 1;
     }
 
@@ -2492,7 +2734,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (4096 KB)");
     } else {
-        set_toast("ZEROOS 16.0 ZIDE + RESIZE + WS1/2");
+        set_toast("ZEROOS 17.0 BROWSER + THREADS");
     }
 
     // Initialize PID 0 (Desktop/Compositor on Core 0, Kernel Mode)
