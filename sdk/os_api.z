@@ -52,6 +52,8 @@ const SYS_INPUT_INJ  = 45;
 const SYS_SHM_MAP    = 46;
 const SYS_SHM_INFO   = 47;
 const SYS_DISP_INFO  = 48;
+const SYS_CLIP_SET   = 49;
+const SYS_CLIP_GET   = 50;
 
 const ZNET_PING      = 1;
 const ZNET_PONG      = 2;
@@ -124,6 +126,8 @@ func os_input_inject(kind, a, b, c)       { return os_syscall(SYS_INPUT_INJ, kin
 func os_shm_map(shm_id)                   { return os_syscall(SYS_SHM_MAP, shm_id, 0, 0, 0); }
 func os_shm_info(shm_id, out_16b)         { return os_syscall(SYS_SHM_INFO, shm_id, out_16b, 0, 0); }
 func os_disp_info(out_16b)                { return os_syscall(SYS_DISP_INFO, out_16b, 0, 0, 0); }
+func os_clip_set(src_str, len)            { return os_syscall(SYS_CLIP_SET, src_str, len, 0, 0); }
+func os_clip_get(dst_buf, max_len)        { return os_syscall(SYS_CLIP_GET, dst_buf, max_len, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }

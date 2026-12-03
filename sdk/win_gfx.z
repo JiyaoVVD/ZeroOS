@@ -25,7 +25,11 @@ func wg_present() {
 }
 
 func wg_poll(out_ev_16b) {
-    return os_win_poll(out_ev_16b);
+    var rc = os_win_poll(out_ev_16b);
+    if (rc == 0 && (r32(out_ev_16b + 8) & 16) != 0) {
+        os_win_info(&wg_w, &wg_h);
+    }
+    return rc;
 }
 
 func wg_pixel(x, y, col) {

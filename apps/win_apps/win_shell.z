@@ -18,14 +18,17 @@ struct PCB {
     byte name[16];
 };
 
-const WTERM_ROWS = 12;
-const WTERM_COLS = 30;
+const WTERM_ROWS = 16;
+const WTERM_COLS = 38;
 
 struct PCB sh_pcb;
 var  ev_buf[4];
-byte lines[384];
-var  lcols[12];
+byte lines[640]; // 16 * 40
+var  lcols[16];
 var  line_n = 0;
+var  vis_rows = 12;
+var  vis_cols = 30;
+byte clip_buf[64];
 byte in_buf[64];
 var  in_n   = 0;
 byte arg1[40];
@@ -75,15 +78,15 @@ func sh_print(msg, col) {
         os_pipe_write(sh_pipe_out, sh_pbuf, ln + 1);
         return;
     }
-    if (line_n >= WTERM_ROWS) {
-        for (i = 0; i < WTERM_ROWS - 1; i++) {
-            memcpy8(lines + i * 32, lines + (i + 1) * 32, 32);
+    if (line_n >= vis_rows) {
+        for (i = 0; i < vis_rows - 1; i++) {
+            memcpy8(lines + i * 40, lines + (i + 1) * 40, 40);
             lcols[i] = lcols[i + 1];
         }
-        line_n = WTERM_ROWS - 1;
+        line_n = vis_rows - 1;
     }
-    dst = lines + line_n * 32;
-    for (i = 0; i < WTERM_COLS; i++) {
+    dst = lines + line_n * 40;
+    for (i = 0; i < vis_cols && i < WTERM_COLS; i++) {
         c = r8(msg + i);
         if (c == 0) { break; }
         w8(dst + i, c);
@@ -497,6 +500,32 @@ func sh_exec_single(line) {
         sh_print(out, COL_CYAN);
         return;
     }
+    if (str_eq(cmd, "clip")) {
+        while (r8(p) == ' ') { p++; }
+        if (r8(p) == 0) {
+            rc = os_clip_get(clip_buf, 60);
+            if (rc > 0) { sh_print(clip_buf, COL_YELLOW); }
+            else        { sh_print("(CLIPBOARD EMPTY)", COL_GRAY); }
+        } else {
+            rc = os_clip_set(p, strlen(p));
+            strcpy(out, "CLIP SET ");
+            int_to_str(rc, num_s); s_append(out, num_s, 36);
+            s_append(out, "B", 36);
+            sh_print(out, COL_GREEN);
+        }
+        return;
+    }
+    if (str_eq(cmd, "paste")) {
+        rc = os_clip_get(clip_buf, 60);
+        if (rc > 0) {
+            strcpy(out, "CLIP: ");
+            s_append(out, clip_buf, 38);
+            sh_print(out, COL_YELLOW);
+        } else {
+            sh_print("(CLIPBOARD EMPTY)", COL_GRAY);
+        }
+        return;
+    }
     sh_print("UNKNOWN CMD (HELP)", COL_RED);
 }
 
@@ -506,16 +535,29 @@ func main() {
     var flg = 0;
     var blink = 0;
     var spin = 0;
+    var in_vis = 28;
+    var cn = 0;
 
     wg_init();
-    sh_print("ZEROOS 15.0 HI-RES SHELL", COL_CYAN);
-    sh_print("640x400 16MB SMP | CORE 1", COL_YELLOW);
+    vis_rows = (wg_h - 16) / 10;
+    if (vis_rows > WTERM_ROWS) { vis_rows = WTERM_ROWS; }
+    if (vis_rows < 4) { vis_rows = 4; }
+    vis_cols = (wg_w - 8) >> 3;
+    if (vis_cols > WTERM_COLS) { vis_cols = WTERM_COLS; }
+    sh_print("ZEROOS 16.0 HI-RES SHELL", COL_CYAN);
+    sh_print("640x400 CLIP+WS+RESIZE", COL_YELLOW);
 
     while (1) {
         blink++;
         wg_poll(ev_buf);
         flg = ev_buf[2];
         ch  = ev_buf[3];
+        vis_rows = (wg_h - 16) / 10;
+        if (vis_rows > WTERM_ROWS) { vis_rows = WTERM_ROWS; }
+        if (vis_rows < 4) { vis_rows = 4; }
+        vis_cols = (wg_w - 8) >> 3;
+        if (vis_cols > WTERM_COLS) { vis_cols = WTERM_COLS; }
+        if (vis_cols < 12) { vis_cols = 12; }
         while (ch != 0) {
             if (ch == 13 || ch == 10) {
                 w8(in_buf + in_n, 0);
@@ -524,6 +566,13 @@ func main() {
                 w8(in_buf, 0);
             } else if (ch == 8) {
                 if (in_n > 0) { in_n--; w8(in_buf + in_n, 0); }
+            } else if (ch == 22) { // Ctrl+V paste from global clipboard!
+                cn = os_clip_get(clip_buf, 56 - in_n);
+                for (i = 0; i < cn && in_n < 56; i++) {
+                    w8(in_buf + in_n, r8(clip_buf + i));
+                    in_n++;
+                }
+                w8(in_buf + in_n, 0);
             } else if (ch >= 32 && ch <= 126 && in_n < 56) {
                 if (ch >= 'A' && ch <= 'Z') { ch += 32; }
                 w8(in_buf + in_n, ch);
@@ -536,14 +585,16 @@ func main() {
         }
 
         wg_clear(0x060C18);
-        for (i = 0; i < line_n; i++) {
-            wg_text(4, 3 + i * 10, lines + i * 32, lcols[i]);
+        for (i = 0; i < line_n && i < vis_rows; i++) {
+            wg_text(4, 3 + i * 10, lines + i * 40, lcols[i]);
         }
         wg_hline(0, wg_h - 13, wg_w, 0x183454);
         wg_text(4, wg_h - 10, ">", COL_GREEN);
-        if (in_n > 28) {
-            wg_text(14, wg_h - 10, in_buf + (in_n - 28), COL_WHITE);
-            if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(14 + (28 << 3), wg_h - 10, 6, 8, COL_GREEN); }
+        in_vis = vis_cols - 2;
+        if (in_vis < 10) { in_vis = 10; }
+        if (in_n > in_vis) {
+            wg_text(14, wg_h - 10, in_buf + (in_n - in_vis), COL_WHITE);
+            if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(14 + (in_vis << 3), wg_h - 10, 6, 8, COL_GREEN); }
         } else {
             wg_text(14, wg_h - 10, in_buf, COL_WHITE);
             if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(14 + (in_n << 3), wg_h - 10, 6, 8, COL_GREEN); }

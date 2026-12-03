@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v10.0 / ZeroOS 15.0) 640×400 Hi-Res, Blitter DMA, 16MB RAM, Dual-Core SMP, IEEE-754 FPU, ZLang 4.0, ZeroVNC & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v10.0 / ZeroOS 16.0) 640×400 Hi-Res, Blitter DMA, 16MB RAM, Dual-Core SMP, IEEE-754 FPU, ZLang 4.0, ZIDE, Workspaces, Clipboard & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v10.0 Dual-Mode 640×400 Hi-Res + Blitter DMA + 16 MB RAM + 4 MB Disk + Dual-Core SMP + IEEE-754 FPU)
 
@@ -104,7 +104,7 @@
 | `0x003F016C` | `MMIO_RAM_MB`      | R      | Physical RAM size in MB (`16`) |
 | `0x003F0170`–`7C` | `MMIO_BLIT_*` | R/W    | Hardware 2D Blitter DMA (`DST`, `SRC`/fill-val, `CNT` 32-bit words, `CMD`: `1=FILL32`, `2=COPY32`) |
 
-## 3. ZeroOS 15.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 16.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 
@@ -126,7 +126,7 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `13` | `SYS_TIME_MS` | `()` | Read monotonic timer ms without direct MMIO access |
 | `14` | `SYS_RAND` | `()` | Read hardware PRNG without direct MMIO access |
 | `15` | `SYS_PT_READ` | `(pid, vpn)` | Read raw 32-bit PTE for `(pid, vpn)` |
-| `16` | `SYS_WIN_POLL` | `(out_ev_16b)` | Poll window-local mouse `{ mx, my, mbtn_flags, key_ch }` |
+| `16` | `SYS_WIN_POLL` | `(out_ev_16b)` | Poll window-local `{ mx, my, flags, key_ch }` (`bit0`=LMB, `bit1`=click, `bit3`=focused, `bit4`=resized auto-synced by `wg_poll`) |
 | `17` | `SYS_IPC_SEND` | `(dst_pid, tag, data, len)` | Send up to 24 B IPC message (`dst_pid=-1` broadcasts to all active processes) |
 | `18` | `SYS_IPC_RECV` | `(out_hdr_12b, out_data_24b)` | Non-blocking dequeue `{ src_pid, tag, len }` + payload from process mailbox |
 | `19` | `SYS_SYS_STATS`| `(out_24b)` | Query `{ total_irqs, total_faults, total_ipcs, cpu0_cyc, cpu1_cyc, cpu1_active }` |
@@ -158,7 +158,9 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `45` | `SYS_INPUT_INJ`| `(kind, a, b, c)` | ZeroVNC remote input injection (`1`=click `(x,y,btn)`, `2`=move `(x,y)`, `3`=keystroke `ch` to focused window) |
 | `46` | `SYS_SHM_MAP`  | `(shm_id)` | Map 16 KB (`4 × 4 KB` PMM frames) shared memory segment `0..3` RW into `VA 0x00280000 + (id<<14)` (zero-copy across W^X processes) |
 | `47` | `SYS_SHM_INFO` | `(shm_id, out_16b)` | Query `{ phys_base_pa, attach_cnt, pages(4), active }` for shared memory segment `0..3` |
-| `48` | `SYS_DISP_INFO`| `(out_16b)` | Query `{ disp_w, disp_h, ram_mb, pmm_total }` (`{ 640, 400, 16, 2048 }` on ZeroOS 15.0 Desktop) |
+| `48` | `SYS_DISP_INFO`| `(out_16b)` | Query `{ disp_w, disp_h, ram_mb, pmm_total }` (`{ 640, 400, 16, 2048 }` on ZeroOS 16.0 Desktop) |
+| `49` | `SYS_CLIP_SET` | `(src_va, len)` | Copy up to 255 bytes into the global cross-window kernel clipboard (returns stored byte count) |
+| `50` | `SYS_CLIP_GET` | `(dst_va, max_len)` | Copy global clipboard string + NUL terminator into user buffer (returns copied byte count) |
 
 ## 4. Binary & Protocol Formats
 
