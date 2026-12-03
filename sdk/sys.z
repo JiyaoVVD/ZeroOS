@@ -72,6 +72,13 @@ const MMIO_TCP_ADDR     = 0x003F0124;
 const MMIO_TCP_LEN      = 0x003F0128;
 const MMIO_TCP_CMD      = 0x003F012C;
 const MMIO_TCP_PORT     = 0x003F0130;
+const MMIO_AUD1_FREQ    = 0x003F0140;
+const MMIO_AUD1_CTRL    = 0x003F0144;
+const MMIO_AUD2_FREQ    = 0x003F0148;
+const MMIO_AUD2_CTRL    = 0x003F014C;
+const MMIO_AUD3_FREQ    = 0x003F0150;
+const MMIO_AUD3_CTRL    = 0x003F0154;
+const MMIO_AUD_WAVE_IDX = 0x003F0158;
 
 const PTE_V             = 1;
 const PTE_W             = 2;

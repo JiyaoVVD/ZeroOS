@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v7.0 / ZeroOS 10.0) Dual-Core SMP, Virtual TCP/UDP NIC, 8-Proc W^X, UNIX ABI, Hardware COW fork() & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v8.0 / ZeroOS 11.0) Dual-Core SMP, 4-Ch Polyphonic Audio, ZeroWeb 2.0, 8-Proc W^X, UNIX ABI & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v6.0 Dual-Core SMP + Virtual NIC)
 
@@ -49,8 +49,8 @@
 | `0x003F0030` | `MMIO_DISK_SEC`    | R/W    | Disk sector (`0..4095`) |
 | `0x003F0034` | `MMIO_DISK_ADDR`   | R/W    | DMA RAM physical address |
 | `0x003F0038` | `MMIO_DISK_CMD`    | W      | `1`=Read sector, `2`=Write sector |
-| `0x003F0040` | `MMIO_AUD_FREQ`    | W      | Audio frequency Hz (0=mute) |
-| `0x003F0044` | `MMIO_AUD_CTRL`    | W      | `[7:0]` vol, `[9:8]` wave (0=sq, 1=saw, 2=noise) |
+| `0x003F0040` | `MMIO_AUD_FREQ`    | R/W    | Audio Channel 0 frequency Hz (0=mute) |
+| `0x003F0044` | `MMIO_AUD_CTRL`    | R/W    | Channel 0: `[7:0]` vol, `[9:8]` wave (`0`=sq, `1`=saw, `2`=noise, `3`=triangle) |
 | `0x003F0050` | `MMIO_EXIT`        | W      | Halt VM with exit code |
 | `0x003F0054` | `MMIO_TRAP_VEC`    | R/W    | Hardware `ECALL` trap handler PC |
 | `0x003F0058` | `MMIO_EPC`         | R/W    | Saved Exception / Interrupt PC |
@@ -90,8 +90,10 @@
 | `0x003F0128` | `MMIO_TCP_LEN`     | R/W    | TCP byte count (max 4096 B; `-1` on peer EOF/closed) |
 | `0x003F012C` | `MMIO_TCP_CMD`     | W      | `1`=LISTEN, `2`=POLL/ACCEPT, `3`=RECV, `4`=SEND, `5`=CLOSE_CLIENT |
 | `0x003F0130` | `MMIO_TCP_PORT`    | R/W    | TCP listen port on `127.0.0.1` (initialized from `--http-port` or set by guest) |
+| `0x003F0140`–`54` | `MMIO_AUD1..3_*` | R/W  | Audio Channels 1–3 (`FREQ`/`CTRL` pairs, mixed into 4-voice polyphonic PCM) |
+| `0x003F0158` | `MMIO_AUD_WAVE_IDX`| R/W    | W: select mixed oscilloscope sample index `0..63`; R: 8-bit unsigned PCM (`128`=0) |
 
-## 3. ZeroOS 6.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 11.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 
@@ -139,6 +141,9 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `39` | `SYS_TCP_RECV` | `(dst, max_len)` | Non-blocking TCP receive up to 2048 B (`>0`=bytes, `0`=would-block, `-1`=EOF) |
 | `40` | `SYS_TCP_SEND` | `(src, len)` | Transmit up to 4096 B over active TCP client socket |
 | `41` | `SYS_TCP_CLOSE`| `()` | Gracefully shutdown & close active TCP client socket |
+| `42` | `SYS_AUDIO_CH` | `(ch, freq, ctrl)` | Control polyphonic audio voice `ch` (`0..3`), or `-1` to mute all 4 voices |
+| `43` | `SYS_AUDIO_SCOPE`| `(dst_64b)` | Copy live 64-byte mixed hardware PCM oscilloscope waveform into user buffer |
+| `44` | `SYS_FB_ROW`   | `(y, dst_bgr_960b)` | Pack VRAM scanline `y` (`0..199`) as 24-bit BGR (`960 B`) into user buffer for `/screen.bmp` |
 
 ## 4. Binary & Protocol Formats
 
@@ -153,3 +158,5 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
   - Sector 0 = Superblock (`"ZFS2"`), Sector 1 = 256 B Block Allocation Bitmap (2048 bits), Sectors 2..17 = Inode Table (128 × 64 B Inodes: `flags`, `size`, `parent_ino`, `nblocks`, `direct[10]`, `indirect`), Blocks 10..2047 = non-contiguous 1 KB data, directory (32 × 32 B entries/block), and single-indirect blocks.
 - **`.zspr` Sprite Format**:
   - 16-byte header (`"ZSPR"`, `w`, `h`, `pal_n`) + `pal_n × 4` byte 32-bit RGB palette (index `0` = transparent) + `w × h` palette index bytes.
+- **`.zmod` ZeroSynth 4-Track Module Format (`72 B`)**:
+  - 8-byte header (`magic=0x444F4D5A ("ZMOD")`, `bpm`, `playing`, `mute_mask`, `tracks=4`) + 64-byte `4 × 16` step-activation matrix (`/assets/cyber.zmod`).

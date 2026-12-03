@@ -112,6 +112,17 @@
 #define MMIO_TCP_PORT     0x003F0130u
 #define TCP_MAX_BUF       4096u
 
+/* 4-Channel Polyphonic Audio + Hardware Oscilloscope MMIO (v8.0 - ZeroSynth) */
+#define MMIO_AUD1_FREQ    0x003F0140u
+#define MMIO_AUD1_CTRL    0x003F0144u
+#define MMIO_AUD2_FREQ    0x003F0148u
+#define MMIO_AUD2_CTRL    0x003F014Cu
+#define MMIO_AUD3_FREQ    0x003F0150u
+#define MMIO_AUD3_CTRL    0x003F0154u
+#define MMIO_AUD_WAVE_IDX 0x003F0158u /* W: scope idx 0..63, R: mixed PCM byte */
+#define AUD_CHANS         4
+#define AUD_SCOPE_LEN     64
+
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
 #define KEY_DOWN   (1u << 1)
@@ -186,10 +197,12 @@ typedef struct {
     uint8_t  buf[AUD_BUFS][AUD_SAMPLES];
     int      cur_buf;
     int      active;
-    uint32_t phase;
-    uint32_t lfsr;
-    uint32_t freq;
-    uint32_t ctrl;
+    uint32_t phase[AUD_CHANS];
+    uint32_t lfsr[AUD_CHANS];
+    uint32_t freq[AUD_CHANS];
+    uint32_t ctrl[AUD_CHANS];
+    uint8_t  scope[AUD_SCOPE_LEN];
+    uint32_t scope_idx;
 } AudioState;
 
 /* Per-Core CPU + MMU State (ZS-32 v5.0 Dual-Core SMP) */
@@ -373,10 +386,20 @@ static int save_bmp(const char *path, const uint8_t *vram) {
     return 0;
 }
 
-/* --- Win32 Audio Synthesizer --- */
+/* --- Win32 4-Channel Polyphonic Audio Synthesizer + Oscilloscope (v8.0) --- */
+static void audio_reset_state(AudioState *a) {
+    static const uint32_t seeds[AUD_CHANS] = { 0xACE1u, 0xBEEFu, 0xCAFEu, 0x1337u };
+    for (int c = 0; c < AUD_CHANS; c++) {
+        a->phase[c] = 0;
+        a->lfsr[c] = seeds[c];
+        a->freq[c] = 0;
+        a->ctrl[c] = 0;
+    }
+    memset(a->scope, 128, AUD_SCOPE_LEN);
+    a->scope_idx = 0;
+}
+
 static void audio_init(AudioState *a) {
-    memset(a, 0, sizeof(*a));
-    a->lfsr = 0xACE1u;
     WAVEFORMATEX wf;
     memset(&wf, 0, sizeof(wf));
     wf.wFormatTag = WAVE_FORMAT_PCM;
@@ -396,47 +419,90 @@ static void audio_init(AudioState *a) {
         waveOutPrepareHeader(a->hwo, &a->hdr[i], sizeof(WAVEHDR));
         a->hdr[i].dwFlags |= WHDR_DONE;
     }
+    a->cur_buf = 0;
     a->active = 1;
 }
 
-static void audio_push_frame(AudioState *a) {
-    if (!a->active) return;
-    WAVEHDR *h = &a->hdr[a->cur_buf];
-    if (!(h->dwFlags & WHDR_DONE)) return;
+static void audio_mix_frame(AudioState *a, uint8_t *dst) {
+    uint32_t steps[AUD_CHANS];
+    int amps[AUD_CHANS];
+    uint32_t waves[AUD_CHANS];
+    int any_on = 0;
 
-    uint32_t freq = a->freq;
-    uint32_t vol  = a->ctrl & 0xFFu;
-    uint32_t wave = (a->ctrl >> 8) & 3u;
-    uint8_t *dst  = a->buf[a->cur_buf];
-
-    if (freq == 0 || vol == 0) {
-        memset(dst, 128, AUD_SAMPLES);
-    } else {
-        uint32_t step = (uint32_t)(((uint64_t)freq << 32) / AUD_RATE);
-        int amp = (int)(vol >> 2);
-        for (int i = 0; i < AUD_SAMPLES; i++) {
-            uint32_t prev = a->phase;
-            a->phase += step;
-            int s = 0;
-            if (wave == 0) {
-                s = (a->phase & 0x80000000u) ? amp : -amp;
-            } else if (wave == 1) {
-                s = (int)(((a->phase >> 24) - 128) * amp) / 128;
-            } else {
-                if (a->phase < prev) {
-                    uint32_t bit = ((a->lfsr >> 0) ^ (a->lfsr >> 2) ^ (a->lfsr >> 3) ^ (a->lfsr >> 5)) & 1u;
-                    a->lfsr = (a->lfsr >> 1) | (bit << 15);
-                }
-                s = (a->lfsr & 1u) ? amp : -amp;
-            }
-            int v = 128 + s;
-            if (v < 0) v = 0;
-            if (v > 255) v = 255;
-            dst[i] = (uint8_t)v;
+    for (int c = 0; c < AUD_CHANS; c++) {
+        uint32_t f = a->freq[c];
+        uint32_t vol = a->ctrl[c] & 0xFFu;
+        waves[c] = (a->ctrl[c] >> 8) & 3u;
+        if (f > 0 && vol > 0) {
+            steps[c] = (uint32_t)(((uint64_t)f << 32) / AUD_RATE);
+            amps[c] = (int)(vol >> 2);
+            any_on = 1;
+        } else {
+            steps[c] = 0;
+            amps[c] = 0;
         }
     }
-    waveOutWrite(a->hwo, h, sizeof(WAVEHDR));
-    a->cur_buf = (a->cur_buf + 1) % AUD_BUFS;
+
+    if (!any_on) {
+        memset(dst, 128, AUD_SAMPLES);
+        memset(a->scope, 128, AUD_SCOPE_LEN);
+        return;
+    }
+
+    for (int i = 0; i < AUD_SAMPLES; i++) {
+        int mix = 0;
+        for (int c = 0; c < AUD_CHANS; c++) {
+            if (amps[c] == 0) continue;
+            uint32_t prev = a->phase[c];
+            a->phase[c] += steps[c];
+            int amp = amps[c];
+            uint32_t w = waves[c];
+            int s = 0;
+            if (w == 0u) {
+                /* Square */
+                s = (a->phase[c] & 0x80000000u) ? amp : -amp;
+            } else if (w == 1u) {
+                /* Sawtooth */
+                s = ((int)(a->phase[c] >> 24) - 128) * amp / 128;
+            } else if (w == 2u) {
+                /* LFSR Noise */
+                if (a->phase[c] < prev) {
+                    uint32_t l = a->lfsr[c];
+                    uint32_t bit = ((l >> 0) ^ (l >> 2) ^ (l >> 3) ^ (l >> 5)) & 1u;
+                    a->lfsr[c] = (l >> 1) | (bit << 15);
+                }
+                s = (a->lfsr[c] & 1u) ? amp : -amp;
+            } else {
+                /* Triangle */
+                int p8 = (int)(a->phase[c] >> 24);
+                int tri = (p8 < 128) ? (p8 * 2 - 128) : ((255 - p8) * 2 - 128);
+                s = (tri * amp) / 128;
+            }
+            mix += s;
+        }
+        int v = 128 + (mix * 3) / 4;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        dst[i] = (uint8_t)v;
+    }
+
+    for (int k = 0; k < AUD_SCOPE_LEN; k++) {
+        a->scope[k] = dst[(k * AUD_SAMPLES) / AUD_SCOPE_LEN];
+    }
+}
+
+static void audio_push_frame(AudioState *a) {
+    if (a->active) {
+        WAVEHDR *h = &a->hdr[a->cur_buf];
+        if (h->dwFlags & WHDR_DONE) {
+            audio_mix_frame(a, a->buf[a->cur_buf]);
+            waveOutWrite(a->hwo, h, sizeof(WAVEHDR));
+            a->cur_buf = (a->cur_buf + 1) % AUD_BUFS;
+            return;
+        }
+    }
+    uint8_t tmp[AUD_SAMPLES];
+    audio_mix_frame(a, tmp);
 }
 
 static void audio_shutdown(AudioState *a) {
@@ -593,7 +659,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 / ZeroOS 1.0 (320x200 @ 60Hz)",
+                               "ZeroStack ZS-32 / ZeroOS 11.0 (320x200 @ 60Hz)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -958,6 +1024,15 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_TCP_ADDR:     return vm->tcp_addr;
         case MMIO_TCP_LEN:      return vm->tcp_len;
         case MMIO_TCP_PORT:     return vm->tcp_port;
+        case MMIO_AUD_FREQ:     return vm->audio.freq[0];
+        case MMIO_AUD_CTRL:     return vm->audio.ctrl[0];
+        case MMIO_AUD1_FREQ:    return vm->audio.freq[1];
+        case MMIO_AUD1_CTRL:    return vm->audio.ctrl[1];
+        case MMIO_AUD2_FREQ:    return vm->audio.freq[2];
+        case MMIO_AUD2_CTRL:    return vm->audio.ctrl[2];
+        case MMIO_AUD3_FREQ:    return vm->audio.freq[3];
+        case MMIO_AUD3_CTRL:    return vm->audio.ctrl[3];
+        case MMIO_AUD_WAVE_IDX: return (uint32_t)vm->audio.scope[vm->audio.scope_idx & 63u];
         default: return 0;
     }
 }
@@ -972,6 +1047,8 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_VSYNC:
             vm->frame_count++;
             if (vm->headless) {
+                uint8_t aud_tmp[AUD_SAMPLES];
+                audio_mix_frame(&vm->audio, aud_tmp);
                 vm->sim_timer_ms += 16;
                 if (vm->pace_ms > 0) Sleep(vm->pace_ms);
                 update_headless_inputs(vm);
@@ -1013,8 +1090,15 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 }
             }
             break;
-        case MMIO_AUD_FREQ:     vm->audio.freq = val; break;
-        case MMIO_AUD_CTRL:     vm->audio.ctrl = val; break;
+        case MMIO_AUD_FREQ:     vm->audio.freq[0] = val; break;
+        case MMIO_AUD_CTRL:     vm->audio.ctrl[0] = val; break;
+        case MMIO_AUD1_FREQ:    vm->audio.freq[1] = val; break;
+        case MMIO_AUD1_CTRL:    vm->audio.ctrl[1] = val; break;
+        case MMIO_AUD2_FREQ:    vm->audio.freq[2] = val; break;
+        case MMIO_AUD2_CTRL:    vm->audio.ctrl[2] = val; break;
+        case MMIO_AUD3_FREQ:    vm->audio.freq[3] = val; break;
+        case MMIO_AUD3_CTRL:    vm->audio.ctrl[3] = val; break;
+        case MMIO_AUD_WAVE_IDX: vm->audio.scope_idx = val & 63u; break;
         case MMIO_TRAP_VEC:     cpu->trap_vec = val; break;
         case MMIO_EPC:          cpu->epc = val; break;
         case MMIO_IRQ_VEC:      cpu->irq_vec = val; break;
@@ -1553,6 +1637,7 @@ int main(int argc, char **argv) {
     vm->prng = 0x2468ACE1u;
     vm->mouse_x = 160;
     vm->mouse_y = 100;
+    audio_reset_state(&vm->audio);
 
     const char *rom_path = NULL;
     const char *out_path = NULL;

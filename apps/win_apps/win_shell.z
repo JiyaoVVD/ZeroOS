@@ -468,8 +468,8 @@ func main() {
     var spin = 0;
 
     wg_init();
-    sh_print("ZEROOS 10.0 USR SHELL", COL_CYAN);
-    sh_print("8-PROC+HTTPD | CORE 1", COL_YELLOW);
+    sh_print("ZEROOS 11.0 USR SHELL", COL_CYAN);
+    sh_print("SYNTH+WEB2.0 | CORE 1", COL_YELLOW);
 
     while (1) {
         blink++;

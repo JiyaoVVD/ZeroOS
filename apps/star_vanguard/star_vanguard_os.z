@@ -362,6 +362,7 @@ func start_new_game() {
     pl_power = 1; pl_fire_cd = 0; pl_invuln = 60;
     pl_bomb_rad = 0; g_shake = 0;
     sfx_start();
+    bgm_start(2);
 }
 
 func add_score(pts) {
@@ -379,6 +380,7 @@ func damage_player() {
     if (pl_lives <= 0) {
         g_state = STATE_GAMEOVER;
         if (g_new_hi == 1) { save_hiscore(); }
+        bgm_stop();
         sfx_gameover();
     }
 }
@@ -718,7 +720,7 @@ func main() {
         if (g_state == STATE_TITLE) {
             draw_title();
             if ((pressed & (KEY_ENTER | KEY_FIRE)) != 0) { start_new_game(); }
-            if ((pressed & KEY_ESC) != 0) { break; }
+            if ((pressed & KEY_ESC) != 0) { bgm_stop(); audio_mute_all(); break; }
         } else if (g_state == STATE_PLAY) {
             update_play(keys, pressed);
             draw_play(ox, oy);

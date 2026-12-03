@@ -11,6 +11,90 @@ var aud_dvol  = 0;
 var aud_wave  = 0;
 var aud_prio  = 0;
 
+// 4-Channel Cyberpunk Polyphonic BGM Engine (Ch1=Triangle Arp, Ch2=Saw Bass, Ch3=Noise Drums)
+var bgm_song    = 0;
+var bgm_tick    = 0;
+var bgm_step    = 0;
+var bgm_sub     = 0;
+table bgm_arp_c  = { 220, 262, 330, 440, 392, 330, 294, 262, 175, 220, 262, 349, 330, 262, 247, 196 };
+table bgm_bass_c = { 110, 110, 110, 131,  87,  87,  98,  82 };
+table bgm_arp_s  = { 330, 392, 494, 659, 587, 494, 440, 392, 262, 330, 392, 523, 494, 392, 370, 294 };
+table bgm_bass_s = {  82, 165,  82, 165,  65, 131,  73, 123 };
+
+func audio_mute_all() {
+    w32(MMIO_AUD_FREQ, 0);  w32(MMIO_AUD_CTRL, 0);
+    w32(MMIO_AUD1_FREQ, 0); w32(MMIO_AUD1_CTRL, 0);
+    w32(MMIO_AUD2_FREQ, 0); w32(MMIO_AUD2_CTRL, 0);
+    w32(MMIO_AUD3_FREQ, 0); w32(MMIO_AUD3_CTRL, 0);
+    aud_timer = 0;
+    aud_prio = 0;
+}
+
+func bgm_start(song) {
+    bgm_song = song;
+    bgm_tick = 0;
+    bgm_step = 0;
+    bgm_sub  = 0;
+}
+
+func bgm_stop() {
+    bgm_song = 0;
+    w32(MMIO_AUD1_FREQ, 0); w32(MMIO_AUD1_CTRL, 0);
+    w32(MMIO_AUD2_FREQ, 0); w32(MMIO_AUD2_CTRL, 0);
+    w32(MMIO_AUD3_FREQ, 0); w32(MMIO_AUD3_CTRL, 0);
+}
+
+func bgm_update() {
+    var arp_f = 0;
+    var bass_f = 0;
+    var arp_v = 0;
+    var bass_v = 0;
+    var drum_f = 0;
+    var drum_v = 0;
+    var step_len = 8;
+    if (bgm_song <= 0) { return; }
+    if (bgm_song == 2) { step_len = 7; }
+
+    bgm_sub = bgm_tick % step_len;
+    bgm_step = (bgm_tick / step_len) & 15;
+
+    if (bgm_song == 1) {
+        arp_f  = bgm_arp_c[bgm_step];
+        bass_f = bgm_bass_c[bgm_step >> 1];
+    } else {
+        arp_f  = bgm_arp_s[bgm_step];
+        bass_f = bgm_bass_s[bgm_step >> 1];
+    }
+
+    // Ch1: Triangle arpeggio with crisp pluck envelope
+    arp_v = 96 - (bgm_sub * 10);
+    if (arp_v < 16) { arp_v = 16; }
+    w32(MMIO_AUD1_FREQ, arp_f);
+    w32(MMIO_AUD1_CTRL, (3 << 8) | arp_v);
+
+    // Ch2: Sawtooth driving bassline
+    bass_v = 84 - (bgm_sub * 6);
+    if (bass_v < 24) { bass_v = 24; }
+    w32(MMIO_AUD2_FREQ, bass_f);
+    w32(MMIO_AUD2_CTRL, (1 << 8) | bass_v);
+
+    // Ch3: Noise percussion (kick on 0/8, snare on 4/12, hihat on odd steps)
+    if ((bgm_step & 7) == 0 && bgm_sub < 3) {
+        drum_f = 160 - bgm_sub * 35;
+        drum_v = 110 - bgm_sub * 30;
+    } else if ((bgm_step & 7) == 4 && bgm_sub < 4) {
+        drum_f = 520 - bgm_sub * 60;
+        drum_v = 96 - bgm_sub * 22;
+    } else if ((bgm_step & 1) == 1 && bgm_sub < 2) {
+        drum_f = 1400;
+        drum_v = 48 - bgm_sub * 20;
+    }
+    w32(MMIO_AUD3_FREQ, drum_f);
+    w32(MMIO_AUD3_CTRL, (2 << 8) | drum_v);
+
+    bgm_tick += 1;
+}
+
 func audio_play(freq, dfreq, vol, dvol, wave, frames, prio) {
     if (aud_timer > 0 && prio < aud_prio) { return; }
     aud_freq  = freq;
@@ -24,6 +108,7 @@ func audio_play(freq, dfreq, vol, dvol, wave, frames, prio) {
 
 func audio_update() {
     var ctrl = 0;
+    if (bgm_song > 0) { bgm_update(); }
     if (aud_timer <= 0) {
         w32(MMIO_AUD_FREQ, 0);
         w32(MMIO_AUD_CTRL, 0);
