@@ -20,6 +20,7 @@ struct PCB {
 
 struct PCB pm_pcb;
 var stats[6];     // { irqs, faults, ipcs, cpu0_cyc, cpu1_cyc, cpu1_active }
+var pmm_st[4];    // { total, free, used, dp_faults }
 var c0_hist[16];
 var c1_hist[16];
 var last_c0 = 0;
@@ -54,6 +55,7 @@ func main() {
 
     while (1) {
         os_sys_stats(stats);
+        os_pmm_info(pmm_st, 0);
         d0 = (stats[3] - last_c0) >>> 11;
         d1 = (stats[4] - last_c1) >>> 11;
         last_c0 = stats[3];
@@ -68,14 +70,16 @@ func main() {
 
         wg_clear(0x091022);
 
-        // Header: Dual-Core SMP telemetry + Fault counter
+        // Header: Dual-Core SMP + PMM/Demand-Paging telemetry
         wg_text(3, 2, "C0", COL_CYAN);
-        wg_text(22, 2, "C1", COL_GREEN);
-        wg_text(44, 2, "Q:", COL_GRAY);
-        wg_num(60, 2, stats[0], COL_YELLOW);
-        wg_text(110, 2, "F:", COL_GRAY);
-        if (stats[1] > 0) { wg_num(126, 2, stats[1], COL_RED); }
-        else              { wg_num(126, 2, 0, COL_GREEN); }
+        wg_text(20, 2, "C1", COL_GREEN);
+        wg_text(40, 2, "P:", COL_GRAY);
+        wg_num(54, 2, pmm_st[2], COL_CYAN);
+        wg_text(88, 2, "DP:", COL_GRAY);
+        wg_num(110, 2, pmm_st[3], COL_YELLOW);
+        wg_text(138, 2, "F:", COL_GRAY);
+        if (stats[1] > 0) { wg_num(152, 2, stats[1], COL_RED); }
+        else              { wg_num(152, 2, 0, COL_GREEN); }
 
         // Dual-Core Split Sparklines (Left: CPU0 Cyan | Right: CPU1 Green)
         wg_fill_rect(3,  12, 78, 22, 0x050A18);

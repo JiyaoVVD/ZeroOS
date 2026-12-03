@@ -1,0 +1,10 @@
+// =============================================================================
+// Reusable Modular Header (/src/inc_math.z) — Used via #include "/src/inc_math.z"
+// =============================================================================
+#define INC_STEP   3
+#define INC_ACCENT 0x38F0FF
+
+func inc_wave_col(t, x, y) {
+    var v = (sin256(t + x * 2) + sin256(t * 2 + y * 2)) >> 1;
+    return gfx_rgb(clamp(80 + v, 20, 255), clamp(140 - v, 40, 255), 240);
+}

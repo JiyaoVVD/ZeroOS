@@ -195,9 +195,38 @@ _c1_eret_idle:
     ERET
 
 ; =============================================================================
-; Core 1 Hardware Page/W^X Fault Isolation Handler
+; Core 1 Hardware Demand Paging & Page/W^X Fault Isolation Handler (ZeroOS 7.0)
+; Saves ALL 16 user regs + exact faulting EPC so Demand Paging faults can ERET
+; and transparently restart the faulting instruction!
 ; =============================================================================
 _fault_handler_c1:
+    STW  R1, R0, 4
+    STW  R2, R0, 8
+    LDW  R1, R0, 12         ; R1 = _cur_pcb_c1
+    BEQ  R1, R0, _c1_fault_call
+
+    LDW  R2, R0, 4
+    STW  R2, R1, 4
+    LDW  R2, R0, 8
+    STW  R2, R1, 8
+    STW  R3, R1, 12
+    STW  R4, R1, 16
+    STW  R5, R1, 20
+    STW  R6, R1, 24
+    STW  R7, R1, 28
+    STW  R8, R1, 32
+    STW  R9, R1, 36
+    STW  R10, R1, 40
+    STW  R11, R1, 44
+    STW  R12, R1, 48
+    STW  R13, R1, 52
+    STW  R14, R1, 56
+    STW  R15, R1, 60
+    LI   R2, MMIO_EPC
+    LDW  R2, R2, 0
+    STW  R2, R1, 64
+
+_c1_fault_call:
     LI   SP, KERN_IRQ_SP_C1
     LI   R1, MMIO_FAULT_ADDR
     LDW  R1, R1, 0

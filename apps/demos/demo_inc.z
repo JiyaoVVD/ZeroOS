@@ -1,0 +1,27 @@
+// =============================================================================
+// ZeroOS 7.0 Multi-File #include + #define In-OS Self-Hosted Demo (/src/demo_inc.z)
+// Compile right inside ZeroOS: build /src/demo_inc.z /bin/myinc.app
+// =============================================================================
+#include "/sys/sdk.z"
+#include "/src/inc_math.z"
+
+func main() {
+    var t = 0;
+    var x = 0;
+    var y = 0;
+    var spin = 0;
+    wg_init();
+    while (1) {
+        t += INC_STEP;
+        for (y = 0; y < wg_h; y += 4) {
+            for (x = 0; x < wg_w; x += 4) {
+                wg_fill_rect(x, y, 4, 4, inc_wave_col(t, x, y));
+            }
+        }
+        wg_fill_rect(0, 0, wg_w, 12, 0x0A1024);
+        wg_text(4, 2, "#INCLUDE OK!", INC_ACCENT);
+        wg_present();
+        for (spin = 0; spin < 1600; spin++) {}
+    }
+    return 0;
+}

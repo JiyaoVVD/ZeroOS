@@ -29,6 +29,7 @@ const SYS_FS_CMD     = 22;
 const SYS_NET_SEND   = 23;
 const SYS_NET_RECV   = 24;
 const SYS_NET_INFO   = 25;
+const SYS_PMM_INFO   = 26;
 
 const ZNET_PING      = 1;
 const ZNET_PONG      = 2;
@@ -78,6 +79,7 @@ func os_fs_cmd(op, a1, a2, out_buf)       { return os_syscall(SYS_FS_CMD, op, a1
 func os_net_send(type, seq, data, len)    { return os_syscall(SYS_NET_SEND, type, seq, data, len); }
 func os_net_recv(out_hdr, out_data, maxl) { return os_syscall(SYS_NET_RECV, out_hdr, out_data, maxl, 0); }
 func os_net_info(out_16b)                 { return os_syscall(SYS_NET_INFO, out_16b, 0, 0, 0); }
+func os_pmm_info(out_16b, opt_bm_128b)    { return os_syscall(SYS_PMM_INFO, out_16b, opt_bm_128b, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }

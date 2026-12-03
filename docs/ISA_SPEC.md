@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v6.0) Dual-Core SMP, ZeroNet NIC, Hardware MMU W^X, .zexe, IPC & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v6.0 / ZeroOS 7.0) Dual-Core SMP, Dynamic PMM & Demand Paging, ZeroNet NIC, W^X & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v6.0 Dual-Core SMP + Virtual NIC)
 
@@ -26,7 +26,10 @@
   - `0x00300000`–`0x0037FFFF` (512 KB): Kernel/App/Tool/IRQ/Trap Stacks
   - `0x00380000`–`0x003BE7FF` (256 KB): 320×200×32bpp VRAM (`0x00RRGGBB`)
   - `0x003F0000`–`0x003FFFFF` ( 64 KB): MMIO Hardware Registers (Kernel-only under MMU)
-  - `0x00400000`–`0x007FFFFF` (  4 MB): **4 × 1 MB Isolated User Process Physical Arenas (`U0..U3`)**
+  - `0x00400000`–`0x007FFFFF` (  4 MB): **Dynamic 1024-Frame Physical Page Frame Manager (PMM) Pool (`1024 × 4 KB`, Hardware Demand Paging)**
+    - At spawn, user processes allocate ONLY `.text` (RO W^X `PTE_W=0`), `.data` (RW), and 1 initial Stack page (`0x0033F000`).
+    - Heap (`VA 0x001C0000..0x0023FFFF`, 128 pages) and lower Stack (`VA 0x00300000..0x0033EFFF`, 63 pages) start unmapped (`PTE_V=0`) and fault-in transparently on Hardware Page Fault (`cause=3`), restarting the exact faulting `EPC` via `ERET`.
+    - Process exit, `kill`, or fatal W^X/illegal fault walks the process's 1024 PTEs (`pmm_free_pt`) and reclaims all physical frames.
 
 ## 2. MMIO Register Map (`0x003F0000`)
 
@@ -115,6 +118,7 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `23` | `SYS_NET_SEND` | `(type, seq, data, len)` | Encapsulate `ZNET` header + 16-bit checksum and TX over Virtual NIC |
 | `24` | `SYS_NET_RECV` | `(out_hdr_16b, out_pay, max)` | Non-blocking RX dequeue, verify `ZNET` magic & checksum, copy header + payload |
 | `25` | `SYS_NET_INFO` | `(out_16b)` | Query `{ link_up, local_port, peer_port, (rx_cnt<<16)|tx_cnt }` |
+| `26` | `SYS_PMM_INFO` | `(out_16b, opt_bm_128b)` | Query `{ total_frames(1024), free_frames, used_frames, total_dp_faults }` + optional live 1024-bit PMM bitmap |
 
 ## 4. Binary & Protocol Formats
 

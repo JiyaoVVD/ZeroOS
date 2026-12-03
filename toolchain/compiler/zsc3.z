@@ -92,6 +92,7 @@ const TK_SIZEOF    = 164;
 const TK_SWITCH    = 165;
 const TK_CASE      = 166;
 const TK_DEFAULT   = 167;
+const TK_HASH      = 168;
 
 const GK_CONST     = 1;
 const GK_VAR       = 2;
@@ -133,6 +134,14 @@ var sav_val     = 0;
 var sav_line    = 0;
 byte sav_str[64];
 
+// 3-line sliding-window Assembly Peephole Optimizer buffers (ZLang 3.5)
+byte peep_q[384];   // 3 lines * 128 bytes
+var  peep_n     = 0;
+byte peep_cur[128];
+var  peep_len   = 0;
+byte peep_tmp[128];
+var  peep_saved = 0; // total instructions eliminated by peephole optimizer!
+
 func alloc_name() {
     var p = name_stk + name_sp * 40;
     name_sp += 1;
@@ -161,9 +170,155 @@ func z_strcpy(dst, src) {
     w8(dst + i, 0);
 }
 
+func z_startswith(s, pfx) {
+    var i = 0;
+    var cp = r8(pfx);
+    while (cp != 0) {
+        if (r8(s + i) != cp) { return 0; }
+        i += 1;
+        cp = r8(pfx + i);
+    }
+    return 1;
+}
+
+func z_strcat(dst, src) {
+    var n = 0;
+    var i = 0;
+    var c = 0;
+    while (r8(dst + n) != 0) { n += 1; }
+    c = r8(src);
+    while (c != 0) { w8(dst + n + i, c); i += 1; c = r8(src + i); }
+    w8(dst + n + i, 0);
+}
+
+func raw_out_s(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) { w32(SER_OUT, c); i += 1; c = r8(s + i); }
+}
+
+func peep_flush_one() {
+    var l0 = peep_q;
+    if (peep_n <= 0) { return; }
+    if (z_startswith(l0, "  _BRZ ")) {
+        raw_out_s("  BEQ R1, R0, ");
+        raw_out_s(l0 + 7);
+        w32(SER_OUT, 10);
+    } else {
+        raw_out_s(l0);
+        w32(SER_OUT, 10);
+    }
+    if (peep_n > 1) { z_strcpy(peep_q, peep_q + 128); }
+    if (peep_n > 2) { z_strcpy(peep_q + 128, peep_q + 256); }
+    peep_n -= 1;
+}
+
+func peep_is_pure_r1_load(s) {
+    if (z_startswith(s, "  LDW R1, FP, "))  { return 1; }
+    if (z_startswith(s, "  ADDI R1, R0, ")) { return 1; }
+    if (z_startswith(s, "  ADDI R1, FP, ")) { return 1; }
+    if (z_streq(s, "  MOV R1, R0"))         { return 1; }
+    if (z_startswith(s, "  LI R1, "))       { return 1; }
+    if (z_startswith(s, "  LA R1, "))       { return 1; }
+    return 0;
+}
+
+func peep_try_brz_pair(a, b) {
+    if (!z_startswith(b, "  _BRZ ")) { return 0; }
+    if (z_streq(a, "  SEQ R1, R1, R0")) { z_strcpy(peep_tmp, "  BNE R1, R0, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SNE R1, R1, R0")) { z_strcpy(peep_tmp, "  BEQ R1, R0, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SEQ R1, R2, R1")) { z_strcpy(peep_tmp, "  BNE R2, R1, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SNE R1, R2, R1")) { z_strcpy(peep_tmp, "  BEQ R2, R1, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SEQ R1, R1, R2")) { z_strcpy(peep_tmp, "  BNE R1, R2, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SNE R1, R1, R2")) { z_strcpy(peep_tmp, "  BEQ R1, R2, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SLT R1, R2, R1")) { z_strcpy(peep_tmp, "  BGE R2, R1, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SLT R1, R1, R2")) { z_strcpy(peep_tmp, "  BGE R1, R2, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SLT R1, R1, R0")) { z_strcpy(peep_tmp, "  BGE R1, R0, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    if (z_streq(a, "  SLT R1, R0, R1")) { z_strcpy(peep_tmp, "  BGE R0, R1, "); z_strcat(peep_tmp, b + 7); z_strcpy(a, peep_tmp); return 1; }
+    return 0;
+}
+
+func peep_reduce() {
+    var l0 = peep_q;
+    var l1 = peep_q + 128;
+    var l2 = peep_q + 256;
+    var changed = 1;
+
+    while (changed != 0) {
+        changed = 0;
+
+        // 3-line rules
+        if (peep_n == 3) {
+            // Rule 1: PUSH R1 / <pure R1 load> / POP R2  ->  MOV R2, R1 / <pure R1 load>
+            if (z_streq(l0, "  PUSH R1") && z_streq(l2, "  POP R2") && peep_is_pure_r1_load(l1)) {
+                z_strcpy(l0, "  MOV R2, R1");
+                peep_n = 2;
+                peep_saved += 1;
+                changed = 1;
+                continue;
+            }
+            // Rule 2: SLT R1, A, B / XORI R1, R1, 1 / _BRZ L  ->  BLT A, B, L
+            if (z_streq(l1, "  XORI R1, R1, 1") && z_startswith(l2, "  _BRZ ")) {
+                if (z_streq(l0, "  SLT R1, R2, R1")) { z_strcpy(peep_tmp, "  BLT R2, R1, "); z_strcat(peep_tmp, l2 + 7); z_strcpy(l0, peep_tmp); peep_n = 1; peep_saved += 2; changed = 1; continue; }
+                if (z_streq(l0, "  SLT R1, R1, R2")) { z_strcpy(peep_tmp, "  BLT R1, R2, "); z_strcat(peep_tmp, l2 + 7); z_strcpy(l0, peep_tmp); peep_n = 1; peep_saved += 2; changed = 1; continue; }
+                if (z_streq(l0, "  SLT R1, R1, R0")) { z_strcpy(peep_tmp, "  BLT R1, R0, "); z_strcat(peep_tmp, l2 + 7); z_strcpy(l0, peep_tmp); peep_n = 1; peep_saved += 2; changed = 1; continue; }
+                if (z_streq(l0, "  SLT R1, R0, R1")) { z_strcpy(peep_tmp, "  BLT R0, R1, "); z_strcat(peep_tmp, l2 + 7); z_strcpy(l0, peep_tmp); peep_n = 1; peep_saved += 2; changed = 1; continue; }
+            }
+            // 2-line rules on (l1, l2)
+            if (z_startswith(l1, "  STW R1, FP, ") && z_startswith(l2, "  LDW R1, FP, ") && z_streq(l1 + 14, l2 + 14)) {
+                peep_n = 2;
+                peep_saved += 1;
+                changed = 1;
+                continue;
+            }
+            if (peep_try_brz_pair(l1, l2)) {
+                peep_n = 2;
+                peep_saved += 1;
+                changed = 1;
+                continue;
+            }
+        }
+
+        // 2-line rules on (l0, l1)
+        if (peep_n >= 2) {
+            if (z_startswith(l0, "  STW R1, FP, ") && z_startswith(l1, "  LDW R1, FP, ") && z_streq(l0 + 14, l1 + 14)) {
+                if (peep_n == 3) { z_strcpy(l1, l2); }
+                peep_n -= 1;
+                peep_saved += 1;
+                changed = 1;
+                continue;
+            }
+            if (peep_try_brz_pair(l0, l1)) {
+                if (peep_n == 3) { z_strcpy(l1, l2); }
+                peep_n -= 1;
+                peep_saved += 1;
+                changed = 1;
+                continue;
+            }
+        }
+    }
+}
+
+func peep_flush_all() {
+    peep_reduce();
+    while (peep_n > 0) { peep_flush_one(); }
+}
+
 func emit_ch(c) {
-    if (out_mode == 0) { w32(SER_OUT, c); }
-    else { w8(data_p, c); data_p += 1; }
+    if (out_mode == 0) {
+        if (c == 10) {
+            w8(peep_cur + peep_len, 0);
+            if (peep_n == 3) { peep_flush_one(); }
+            z_strcpy(peep_q + (peep_n << 7), peep_cur);
+            peep_n += 1;
+            peep_len = 0;
+            peep_reduce();
+        } else {
+            if (peep_len < 126) { w8(peep_cur + peep_len, c); peep_len += 1; }
+        }
+    } else {
+        w8(data_p, c); data_p += 1;
+    }
 }
 
 func emit_s(s) {
@@ -350,6 +505,7 @@ func next_tok() {
         return;
     }
 
+    if (c == '#') { src_p += 1; cur_tok = TK_HASH; return; }
     w8(tok_str, c); w8(tok_str + 1, 0);
     c2 = r8(src_p + 1);
     src_p += 1;
@@ -533,8 +689,12 @@ func try_imm_rhs(min_v, max_v, allow_mul_after) {
     z_strcpy(sav_str, tok_str);
     next_tok();
     nxt = cur_tok;
-    if (nxt == '[' || nxt == '.' || nxt == TK_ARROW || nxt == '*' || nxt == '/' || nxt == '%') {
-        // Restore!
+    if (nxt == '[' || nxt == '.' || nxt == TK_ARROW) {
+        src_p = sav_src_p; cur_tok = sav_tok; tok_val = sav_val; line_no = sav_line;
+        z_strcpy(tok_str, sav_str);
+        return 0;
+    }
+    if (allow_mul_after < 2 && (nxt == '*' || nxt == '/' || nxt == '%')) {
         src_p = sav_src_p; cur_tok = sav_tok; tok_val = sav_val; line_no = sav_line;
         z_strcpy(tok_str, sav_str);
         return 0;
@@ -786,11 +946,36 @@ func parse_mul() {
     parse_unary();
     while (cur_tok == '*' || cur_tok == '/' || cur_tok == '%') {
         op = cur_tok; next_tok();
-        emit_s("  PUSH R1\n");
-        parse_unary();
-        if (op == '*') { emit_s("  POP R2\n  MUL R1, R2, R1\n"); }
-        else if (op == '/') { emit_s("  POP R2\n  DIV R1, R2, R1\n"); }
-        else { emit_s("  POP R2\n  MOD R1, R2, R1\n"); }
+        if (op == '*' && try_imm_rhs(-8192, 8191, 2)) {
+            if (imm_opt_val == 0)         { emit_s("  MOV R1, R0\n"); }
+            else if (imm_opt_val == 1)    { }
+            else if (imm_opt_val == 2)    { emit_s("  SHLI R1, R1, 1\n"); }
+            else if (imm_opt_val == 4)    { emit_s("  SHLI R1, R1, 2\n"); }
+            else if (imm_opt_val == 8)    { emit_s("  SHLI R1, R1, 3\n"); }
+            else if (imm_opt_val == 16)   { emit_s("  SHLI R1, R1, 4\n"); }
+            else if (imm_opt_val == 32)   { emit_s("  SHLI R1, R1, 5\n"); }
+            else if (imm_opt_val == 64)   { emit_s("  SHLI R1, R1, 6\n"); }
+            else if (imm_opt_val == 128)  { emit_s("  SHLI R1, R1, 7\n"); }
+            else if (imm_opt_val == 256)  { emit_s("  SHLI R1, R1, 8\n"); }
+            else if (imm_opt_val == 512)  { emit_s("  SHLI R1, R1, 9\n"); }
+            else if (imm_opt_val == 1024) { emit_s("  SHLI R1, R1, 10\n"); }
+            else {
+                emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  MUL R1, R1, R2\n");
+            }
+        } else if (op == '/' && try_imm_rhs(-8192, 8191, 2)) {
+            if (imm_opt_val == 1) { }
+            else {
+                emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  DIV R1, R1, R2\n");
+            }
+        } else if (op == '%' && try_imm_rhs(-8192, 8191, 2)) {
+            emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  MOD R1, R1, R2\n");
+        } else {
+            emit_s("  PUSH R1\n");
+            parse_unary();
+            if (op == '*') { emit_s("  POP R2\n  MUL R1, R2, R1\n"); }
+            else if (op == '/') { emit_s("  POP R2\n  DIV R1, R2, R1\n"); }
+            else { emit_s("  POP R2\n  MOD R1, R2, R1\n"); }
+        }
     }
 }
 
@@ -837,8 +1022,20 @@ func parse_rel() {
     parse_shift();
     while (cur_tok == '<' || cur_tok == '>' || cur_tok == TK_LE || cur_tok == TK_GE) {
         op = cur_tok; next_tok();
-        if (op == '<' && try_imm_rhs(-8192, 8191, 0)) {
-            emit_s("  SLTI R1, R1, "); emit_num(imm_opt_val); emit_nl();
+        if (try_imm_rhs(-8192, 8191, 0)) {
+            if (op == '<') {
+                if (imm_opt_val == 0) { emit_s("  SLT R1, R1, R0\n"); }
+                else                  { emit_s("  SLTI R1, R1, "); emit_num(imm_opt_val); emit_nl(); }
+            } else if (op == '>') {
+                if (imm_opt_val == 0) { emit_s("  SLT R1, R0, R1\n"); }
+                else                  { emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  SLT R1, R2, R1\n"); }
+            } else if (op == TK_LE) {
+                if (imm_opt_val == 0) { emit_s("  SLT R1, R0, R1\n  XORI R1, R1, 1\n"); }
+                else                  { emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  SLT R1, R2, R1\n  XORI R1, R1, 1\n"); }
+            } else {
+                if (imm_opt_val == 0) { emit_s("  SLT R1, R1, R0\n  XORI R1, R1, 1\n"); }
+                else                  { emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  SLT R1, R1, R2\n  XORI R1, R1, 1\n"); }
+            }
         } else {
             emit_s("  PUSH R1\n");
             parse_shift();
@@ -855,10 +1052,21 @@ func parse_eq() {
     parse_rel();
     while (cur_tok == TK_EQ || cur_tok == TK_NE) {
         op = cur_tok; next_tok();
-        emit_s("  PUSH R1\n");
-        parse_rel();
-        if (op == TK_EQ) { emit_s("  POP R2\n  SEQ R1, R2, R1\n"); }
-        else { emit_s("  POP R2\n  SNE R1, R2, R1\n"); }
+        if (try_imm_rhs(-8192, 8191, 0)) {
+            if (imm_opt_val == 0) {
+                if (op == TK_EQ) { emit_s("  SEQ R1, R1, R0\n"); }
+                else             { emit_s("  SNE R1, R1, R0\n"); }
+            } else {
+                emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_nl();
+                if (op == TK_EQ) { emit_s("  SEQ R1, R1, R2\n"); }
+                else             { emit_s("  SNE R1, R1, R2\n"); }
+            }
+        } else {
+            emit_s("  PUSH R1\n");
+            parse_rel();
+            if (op == TK_EQ) { emit_s("  POP R2\n  SEQ R1, R2, R1\n"); }
+            else { emit_s("  POP R2\n  SNE R1, R2, R1\n"); }
+        }
     }
 }
 
@@ -1240,7 +1448,7 @@ func parse_stmt() {
     if (cur_tok == TK_IF) {
         next_tok(); expect('('); parse_expr(); expect(')');
         l1 = new_lbl();
-        emit_s("  BEQ R1, R0, "); emit_lbl(l1); emit_nl();
+        emit_s("  _BRZ "); emit_lbl(l1); emit_nl();
         parse_stmt();
         if (cur_tok == TK_ELSE) {
             next_tok(); l2 = new_lbl();
@@ -1257,7 +1465,7 @@ func parse_stmt() {
         loop_cnt[loop_sp] = l1; loop_brk[loop_sp] = l2; loop_sp += 1;
         emit_lbl_def(l1);
         expect('('); parse_expr(); expect(')');
-        emit_s("  BEQ R1, R0, "); emit_lbl(l2); emit_nl();
+        emit_s("  _BRZ "); emit_lbl(l2); emit_nl();
         parse_stmt();
         emit_s("  JMP "); emit_lbl(l1); emit_nl();
         emit_lbl_def(l2);
@@ -1274,7 +1482,7 @@ func parse_stmt() {
         emit_lbl_def(l1);
         if (cur_tok != ';') {
             parse_expr();
-            emit_s("  BEQ R1, R0, "); emit_lbl(l4); emit_nl();
+            emit_s("  _BRZ "); emit_lbl(l4); emit_nl();
         }
         expect(';');
         emit_s("  JMP "); emit_lbl(l3); emit_nl();
@@ -1423,7 +1631,21 @@ func parse_program() {
     var pt = 0;
 
     while (cur_tok != TK_EOF && had_err == 0) {
-        if (cur_tok == TK_STRUCT) {
+        if (cur_tok == TK_HASH) {
+            next_tok();
+            if (cur_tok == TK_IDENT && z_streq(tok_str, "define")) {
+                next_tok(); z_strcpy(name, tok_str); next_tok();
+                v = parse_const_val();
+                gsym_add(name, GK_CONST, v, 0);
+            } else if (cur_tok == TK_IDENT && z_streq(tok_str, "include")) {
+                // Expanded by ZeroOS kernel_build_z or host build script; skip string literal here
+                next_tok();
+                if (cur_tok == TK_STR) { next_tok(); }
+            } else {
+                fatal("unknown preprocessor directive");
+                free_name(); return;
+            }
+        } else if (cur_tok == TK_STRUCT) {
             parse_top_struct();
         } else if (cur_tok == TK_CONST) {
             next_tok(); z_strcpy(name, tok_str); next_tok();
@@ -1515,6 +1737,7 @@ func main() {
     lbl_id = 0; str_id = 0;
     data_p = Z3_DATA_BUF;
     out_mode = 0; line_no = 1; loop_sp = 0; had_err = 0;
+    peep_n = 0; peep_len = 0; peep_saved = 0;
 
     while (p < Z3_SRC_BUF + Z3_SRC_MAX) {
         c = r32(SER_IN);
@@ -1524,13 +1747,14 @@ func main() {
     w8(p, 0);
     src_p = Z3_SRC_BUF;
 
-    emit_s("; Generated by ZeroStack ZLang 2.0 Optimizing Compiler (zsc3)\n;@MOD\n");
+    emit_s("; Generated by ZeroStack ZLang 3.5 Optimizing Compiler (zsc3)\n;@MOD\n");
     next_tok();
     parse_program();
     if (had_err != 0) { return 1; }
 
     out_mode = 0;
     emit_s("\n;@DATA\n; === Data Section ===\n.algn\n");
+    peep_flush_all();
     for (i = Z3_DATA_BUF; i < data_p; i += 1) {
         w32(SER_OUT, r8(i));
     }

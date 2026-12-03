@@ -1,0 +1,133 @@
+// =============================================================================
+// ZeroOS 7.0 Pure User-Space PMM & Hardware Demand Paging Demo (wvmm.app)
+// Runs 100% in PRIV_USER W^X on Core 1!
+// Features:
+//   - Live 1024-Frame Physical RAM Bitmap (64x16 = 4 MB PMM Pool) via SYS_PMM_INFO
+//   - [+64K] / Space: touches 16 unmapped Heap pages (0x1D0000..0x23F000) to
+//     trigger real Hardware Demand Page Faults & verifies read-back integrity!
+//   - [STK]  / 's'  : deep recursion across unmapped Lazy Stack pages (<0x33F000)!
+// =============================================================================
+
+#define HEAP_TEST_BASE 0x001D0000
+#define MAX_TEST_PAGES 112
+
+var  ev_buf[4];
+var  pmm_st[4];     // { total_frames, free_frames, used_frames, total_dp_faults }
+var  pmm_bm[32];    // 1024-bit live physical frame bitmap
+var  heap_pgs   = 0;
+var  stk_ok     = 0;
+var  verify_ok  = 1;
+
+// Deep recursion to transparently grow Lazy Stack across multiple 4KB pages!
+func lazy_stack_probe(n) {
+    byte pad[96]; // 96 bytes per stack frame -> 100 calls = ~11 KB (3+ lazy stack pages!)
+    w32(pad, n);
+    w32(pad + 92, n ^ 0x5A);
+    if (n <= 0) { return 0; }
+    return r32(pad) + lazy_stack_probe(n - 1);
+}
+
+func fault_in_heap_64k() {
+    var i = 0;
+    var va = 0;
+    var sig = 0;
+    for (i = 0; i < 16; i++) {
+        if (heap_pgs >= MAX_TEST_PAGES) { break; }
+        va  = HEAP_TEST_BASE + (heap_pgs << 12);
+        sig = 0x7000A500 ^ (heap_pgs * 17);
+        // Hardware MMU Demand Page Fault fires on this write!
+        w32(va, sig);
+        w32(va + 4092, sig ^ 0xFFFF);
+        // Verify read-back from newly demand-mapped physical frame!
+        if (r32(va) != sig || r32(va + 4092) != (sig ^ 0xFFFF)) {
+            verify_ok = 0;
+        }
+        heap_pgs++;
+    }
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var idx = 0; var gx = 0; var gy = 0; var bit = 0;
+    var col = 0; var spin = 0; var s = 0;
+
+    wg_init();
+
+    while (1) {
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        // [+64K] button (x=90..128, y=1..11) or Space
+        if (ch == ' ' || ((flg & 2) != 0 && mx >= 90 && mx < 130 && my >= 0 && my < 13)) {
+            fault_in_heap_64k();
+        }
+        // [STK] button (x=132..166, y=1..11) or 's'/'S'
+        if (ch == 's' || ch == 'S' || ((flg & 2) != 0 && mx >= 132 && mx < wg_w && my >= 0 && my < 13)) {
+            s = lazy_stack_probe(100);
+            if (s == 5050) { stk_ok = 1; } else { verify_ok = 0; }
+        }
+
+        os_pmm_info(pmm_st, pmm_bm);
+
+        wg_clear(0x060E1C);
+
+        // Top Bar with [+64K] and [STK] Demand Paging triggers
+        wg_fill_rect(0, 0, wg_w, 12, 0x0E223C);
+        wg_hline(0, 12, wg_w, 0x2868A8);
+        wg_text(3, 2, "PMM 4MB", COL_CYAN);
+        wg_fill_rect(90, 1, 38, 10, 0x164468);
+        wg_text(93, 2, "+64K", COL_YELLOW);
+        wg_fill_rect(132, 1, 33, 10, 0x2E1C54);
+        wg_text(136, 2, "STK", COL_WHITE);
+
+        // Live Telemetry: Used Frames, Demand Page Faults
+        wg_text(3, 15, "FRM:", COL_GRAY);
+        wg_num(35, 15, pmm_st[2], COL_GREEN);
+        wg_text(63, 15, "/1024", COL_GRAY);
+        wg_text(108, 15, "DP:", COL_GRAY);
+        wg_num(132, 15, pmm_st[3], COL_CYAN);
+
+        wg_text(3, 25, "HEAP:", COL_GRAY);
+        wg_num(43, 25, heap_pgs << 2, COL_YELLOW);
+        wg_text(70, 25, "K", COL_YELLOW);
+        if (stk_ok != 0) { wg_text(86, 25, "STK:OK", COL_GREEN); }
+        else             { wg_text(86, 25, "STK:1P", COL_GRAY); }
+        if (verify_ok != 0) { wg_text(142, 25, "OK", COL_GREEN); }
+        else                { wg_text(142, 25, "ERR", COL_RED); }
+
+        // Live 1024-Frame Physical Memory Bitmap (64 cols x 16 rows, 2x2 px per 4KB frame!)
+        wg_text(3, 35, "1024x4KB PHYS RAM:", 0x6088B8);
+        wg_fill_rect(3, 44, 130, 48, 0x040812);
+        wg_hline(3, 44, 130, 0x204068);
+        wg_hline(3, 91, 130, 0x204068);
+        for (gy = 0; gy < 16; gy++) {
+            for (gx = 0; gx < 64; gx++) {
+                idx = (gy << 6) + gx;
+                bit = (pmm_bm[idx >>> 5] >>> (idx & 31)) & 1;
+                if (bit != 0) {
+                    if (idx < 64) { col = COL_CYAN; }
+                    else          { col = COL_GREEN; }
+                } else {
+                    col = 0x101C30;
+                }
+                wg_fill_rect(4 + (gx << 1), 45 + gy * 3, 2, 2, col);
+            }
+        }
+
+        // Right legend
+        wg_fill_rect(136, 47, 5, 5, COL_CYAN);
+        wg_text(143, 46, "SYS", COL_GRAY);
+        wg_fill_rect(136, 58, 5, 5, COL_GREEN);
+        wg_text(143, 57, "DP", COL_GRAY);
+        wg_fill_rect(136, 69, 5, 5, 0x101C30);
+        wg_text(143, 68, "FR", COL_GRAY);
+        wg_text(136, 81, "W^X", COL_YELLOW);
+
+        wg_present();
+        for (spin = 0; spin < 1800; spin++) {}
+    }
+    return 0;
+}
