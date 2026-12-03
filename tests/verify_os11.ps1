@@ -151,22 +151,22 @@ Write-Host "  [PASS] GET /api/spawn?app=synth -> remotely spawned PID $synthPid 
 # Let ZeroSynth render a couple of live frames before capturing remote desktop!
 Start-Sleep -Milliseconds 350
 
-# 2. GET /screen.bmp -> Download live 320x200x24bpp BMP straight from ZeroOS VRAM!
+# 2. GET /screen.bmp -> Download live 640x400x24bpp BMP straight from ZeroOS VRAM!
 $rBmp = Split-HttpResp (Send-RawHttpGetBytes $Port "/screen.bmp")
-if ($rBmp.Header -notmatch "HTTP/1\.0 200 OK" -or $rBmp.Body.Length -ne 192054) {
+if ($rBmp.Header -notmatch "HTTP/1\.0 200 OK" -or $rBmp.Body.Length -ne 768054) {
     throw "FAIL: /screen.bmp invalid! Header=$($rBmp.Header) BodyLen=$($rBmp.Body.Length)"
 }
 $remoteBmpPath = "$Shots\02_browser_remote_screen.bmp"
 [IO.File]::WriteAllBytes($remoteBmpPath, $rBmp.Body)
 $rb = [System.Drawing.Bitmap]::FromFile($remoteBmpPath)
-if ($rb.Width -ne 320 -or $rb.Height -ne 200) {
+if ($rb.Width -ne 640 -or $rb.Height -ne 400) {
     $rb.Dispose()
     throw "FAIL: /screen.bmp dimensions invalid: $($rb.Width)x$($rb.Height)"
 }
 $rb.Save("$Shots\02_browser_remote_screen.png", [System.Drawing.Imaging.ImageFormat]::Png)
 $rb.Dispose()
 Remove-Item $remoteBmpPath -Force
-Write-Host "  [PASS] GET /screen.bmp -> 192,054 B valid 320x200x24bpp live VRAM frame captured over HTTP!" -ForegroundColor Green
+Write-Host "  [PASS] GET /screen.bmp -> 768,054 B valid 640x400x24bpp live VRAM frame captured over HTTP!" -ForegroundColor Green
 
 # 3. GET /api/write + GET /fs readback
 $rWrite = Split-HttpResp (Send-RawHttpGetBytes $Port "/api/write?path=/home/web_note.txt&data=HELLO+FROM+BROWSER%21")

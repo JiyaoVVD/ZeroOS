@@ -21,11 +21,11 @@ struct PCB {
 struct PCB pm_pcb;
 var stats[6];     // { irqs, faults, ipcs, cpu0_cyc, cpu1_cyc, cpu1_active }
 var pmm_st[4];    // { total, free, used, dp_faults }
-var c0_hist[16];
-var c1_hist[16];
+var c0_hist[22];
+var c1_hist[22];
 var last_c0 = 0;
 var last_c1 = 0;
-byte pm_name[8];
+byte pm_name[10];
 byte pm_hex[8];
 
 func fmt_hex6(val, dst) {
@@ -61,60 +61,62 @@ func main() {
         last_c0 = stats[3];
         last_c1 = stats[4];
 
-        for (i = 0; i < 15; i++) {
+        for (i = 0; i < 21; i++) {
             c0_hist[i] = c0_hist[i + 1];
             c1_hist[i] = c1_hist[i + 1];
         }
-        c0_hist[15] = clamp(d0, 3, 20);
-        c1_hist[15] = clamp(d1, 3, 20);
+        c0_hist[21] = clamp(d0, 3, 20);
+        c1_hist[21] = clamp(d1, 3, 20);
 
         wg_clear(0x091022);
 
-        // Header: Dual-Core SMP + PMM/Demand-Paging telemetry
+        // Header: Dual-Core SMP + 8MB PMM/Demand-Paging telemetry
         wg_text(3, 2, "C0", COL_CYAN);
-        wg_text(20, 2, "C1", COL_GREEN);
-        wg_text(40, 2, "P:", COL_GRAY);
-        wg_num(54, 2, pmm_st[2], COL_CYAN);
-        wg_text(88, 2, "DP:", COL_GRAY);
-        wg_num(110, 2, pmm_st[3], COL_YELLOW);
-        wg_text(138, 2, "F:", COL_GRAY);
-        if (stats[1] > 0) { wg_num(152, 2, stats[1], COL_RED); }
-        else              { wg_num(152, 2, 0, COL_GREEN); }
+        wg_text(22, 2, "C1", COL_GREEN);
+        wg_text(44, 2, "PMM:", COL_GRAY);
+        wg_num(76, 2, pmm_st[2], COL_CYAN);
+        wg_text(104, 2, "/", COL_GRAY);
+        wg_num(112, 2, pmm_st[0], COL_GRAY);
+        wg_text(152, 2, "DP:", COL_GRAY);
+        wg_num(176, 2, pmm_st[3], COL_YELLOW);
+        wg_text(204, 2, "F:", COL_GRAY);
+        if (stats[1] > 0) { wg_num(220, 2, stats[1], COL_RED); }
+        else              { wg_num(220, 2, 0, COL_GREEN); }
 
         // Dual-Core Split Sparklines (Left: CPU0 Cyan | Right: CPU1 Green)
-        wg_fill_rect(3,  12, 78, 22, 0x050A18);
-        wg_fill_rect(85, 12, 78, 22, 0x050A18);
-        for (i = 0; i < 16; i++) {
+        wg_fill_rect(3,   12, 111, 22, 0x050A18);
+        wg_fill_rect(118, 12, 111, 22, 0x050A18);
+        for (i = 0; i < 22; i++) {
             bar = c0_hist[i];
-            wg_fill_rect(5 + i * 5 - (i >> 2), 33 - bar, 3, bar, COL_CYAN);
+            wg_fill_rect(5 + i * 5, 33 - bar, 3, bar, COL_CYAN);
             bar = c1_hist[i];
-            wg_fill_rect(87 + i * 5 - (i >> 2), 33 - bar, 3, bar, COL_GREEN);
+            wg_fill_rect(120 + i * 5, 33 - bar, 3, bar, COL_GREEN);
         }
 
-        // Live PCB Table (ID NAME C M TK PTBR)
-        wg_text(3, 37, "ID NAME  C M TK PTBR", COL_GRAY);
-        wg_hline(3, 46, 160, 0x243864);
+        // Live PCB Table (all 9 PIDs: ID NAME C M TICKS PTBR)
+        wg_text(3, 37, "ID NAME    C M TICKS  PTBR", COL_GRAY);
+        wg_hline(3, 46, wg_w - 6, 0x243864);
         y = 48;
         for (i = 0; i < 9; i++) {
-            if (os_proc_info(i, &pm_pcb) != 0 && y <= 90) {
+            if (os_proc_info(i, &pm_pcb) != 0 && y <= wg_h - 9) {
                 wg_num(3, y, i, COL_YELLOW);
-                for (k = 0; k < 5; k++) {
+                for (k = 0; k < 7; k++) {
                     w8(pm_name + k, r8(pm_pcb.name + k));
                     if (r8(pm_pcb.name + k) == 0) { break; }
                 }
-                w8(pm_name + 5, 0);
-                wg_text(13, y, pm_name, COL_WHITE);
+                w8(pm_name + 7, 0);
+                wg_text(15, y, pm_name, COL_WHITE);
                 if (i == 0) {
-                    wg_text(57, y, "0", COL_CYAN);
-                    wg_text(67, y, "K", COL_CYAN);
-                    wg_num(79, y, pm_pcb.ticks, COL_CYAN);
-                    wg_text(115, y, "DIRECT", 0x5078A8);
+                    wg_text(82, y, "0", COL_CYAN);
+                    wg_text(96, y, "K", COL_CYAN);
+                    wg_num(110, y, pm_pcb.ticks, COL_CYAN);
+                    wg_text(168, y, "DIRECT", 0x5078A8);
                 } else {
-                    wg_text(57, y, "1", COL_GREEN);
-                    wg_text(67, y, "U", COL_YELLOW);
-                    wg_num(79, y, pm_pcb.ticks, COL_GREEN);
+                    wg_text(82, y, "1", COL_GREEN);
+                    wg_text(96, y, "U", COL_YELLOW);
+                    wg_num(110, y, pm_pcb.ticks, COL_GREEN);
                     fmt_hex6(pm_pcb.ptbr, pm_hex);
-                    wg_text(115, y, pm_hex, COL_ORANGE);
+                    wg_text(168, y, pm_hex, COL_ORANGE);
                 }
                 y += 9;
             }

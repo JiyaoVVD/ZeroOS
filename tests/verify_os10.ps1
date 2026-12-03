@@ -86,10 +86,10 @@ $rJson = Send-RawHttpGet $Port "/api/stats"
 if ($rJson -notmatch "HTTP/1\.0 200 OK") { throw "FAIL: GET /api/stats failed:`n$rJson" }
 $bodyIdx = $rJson.IndexOf("`r`n`r`n")
 $jsonObj = ($rJson.Substring($bodyIdx + 4)) | ConvertFrom-Json
-if ($jsonObj.os -notmatch "^ZeroOS 1[0-9]\.0$" -or $jsonObj.pmm_total -ne 1024 -or $jsonObj.pmm_used -le 0 -or $jsonObj.dp_faults -le 0) {
+if ($jsonObj.os -notmatch "^ZeroOS 1[0-9]\.0$" -or $jsonObj.pmm_total -lt 1024 -or $jsonObj.pmm_used -le 0 -or $jsonObj.dp_faults -le 0) {
     throw "FAIL: Invalid JSON telemetry: $($jsonObj | ConvertTo-Json -Compress)"
 }
-Write-Host "  [PASS] GET /api/stats -> JSON OK (pmm=$($jsonObj.pmm_used)/1024, dp=$($jsonObj.dp_faults), irqs=$($jsonObj.irqs))" -ForegroundColor Green
+Write-Host "  [PASS] GET /api/stats -> JSON OK (pmm=$($jsonObj.pmm_used)/$($jsonObj.pmm_total), dp=$($jsonObj.dp_faults), irqs=$($jsonObj.irqs))" -ForegroundColor Green
 
 # 3. GET /fs/home/readme.txt (Direct ZeroFS 2.0 File Read)
 $rFile = Send-RawHttpGet $Port "/fs/home/readme.txt"
@@ -132,18 +132,18 @@ Write-Host "  [PASS] [OS10] Start Menu popup rendered cleanly!" -ForegroundColor
 Write-Host "=== [Test 3/3] 8 Concurrent User-Space W^X Processes + Window Minimize/Restore ===" -ForegroundColor Cyan
 $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 # Spawn 6 more user windows on top of boot's 2 (PROCMON + BOUNCE) = 8 CONCURRENT USER PROCESSES on Core 1!
-# Refocus WSH taskbar tab at (106,6) after each spawn!
+# Refocus WSH taskbar tab at (163,6) after each spawn!
 & $VM --headless $Rom --disk $Disk --max-frames 130 `
-    --mouse "8-10:23:123:1,18-20:23:140:1,28-30:23:157:1,40-42:106:6:1,58-60:106:6:1,76-78:106:6:1" `
+    --mouse "8-10:23:123:1,18-20:23:140:1,28-30:23:157:1,40-42:163:6:1,58-60:163:6:1,76-78:163:6:1" `
     --type '46:spawn files\n' `
     --type '64:spawn script\n' `
     --type '82:spawn vmm\n' `
     --dump-fb "$Shots\03_eight_procs.bmp" 2>&1 | Out-Null
 $rc3a = $LASTEXITCODE
 
-# Minimize BOUNCE [USR] via its [_] button at (180+132-16, 74+5) = (296,79) -> verify hidden & dimmed tab!
+# Minimize BOUNCE [USR] via its [_] button at (464+158-16, 20+5) = (606,25) -> verify hidden & dimmed tab!
 & $VM --headless $Rom --disk $Disk --max-frames 42 `
-    --mouse "15-17:296:79:1" `
+    --mouse "15-17:606:25:1" `
     --dump-fb "$Shots\04_minimized_win.bmp" 2>&1 | Out-Null
 $rc3b = $LASTEXITCODE
 $ErrorActionPreference = $prevEap

@@ -8,7 +8,7 @@ $Root  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Build = "$Root\build"
 New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
-Write-Host "=== [1/7] Building ZS-32 v9.0 Virtual Machine + IEEE-754 Hardware FPU (vm/zsvm.c) ===" -ForegroundColor Cyan
+Write-Host "=== [1/7] Building ZS-32 v10.0 Virtual Machine (640x400 Hi-Res, 16MB RAM, Blitter DMA, 4MB Disk) ===" -ForegroundColor Cyan
 gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm -lws2_32 -lm
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile vm/zsvm.c" }
 $VM = "$Build\zsvm.exe"
@@ -107,7 +107,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 14.0 ZLang 4.0 Optimizing Compiler + ZBench Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 15.0 Hi-Res 640x400 + 16MB RAM + 8MB PMM Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -246,7 +246,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 14.0 ZLANG 4.0`nHTTP://127.0.0.1:8080`nFLOAT LIT+4L PEEPHOLE`nCLICK [OS14] START MENU`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 15.0 HI-RES 640x400`n16MB RAM | 8MB PMM | 4MB FS`nHTTP://127.0.0.1:8080 VNC`nCLICK [OS15] START MENU`n")
 
 function Mkdir-ZeroFS($dirPath) {
     $cmd = "$Build\_fs_m.tmp"
@@ -314,4 +314,4 @@ Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 14.0 (ZLang 4.0 Deep Optimizer + Native Float Literals + ZBench Hardware Benchmark) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 15.0 (ZS-32 v10.0: 640x400 Hi-Res + Hardware Blitter DMA + 16MB RAM + 8MB PMM + 4MB ZeroFS) build complete!" -ForegroundColor Yellow

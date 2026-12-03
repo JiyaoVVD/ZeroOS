@@ -18,47 +18,73 @@ const COL_DARKGRAY   = 0x303646;
 const COL_DEEPBLUE   = 0x060A18;
 
 byte gfx_num_buf[20];
+var  gfx_w      = 320;
+var  gfx_h      = 200;
+var  gfx_pitch  = 1280;
+var  gfx_pixels = 64000;
+var  gfx_vram   = VRAM_ADDR;
+var  gfx_back   = BACKBUF_ADDR;
+
+func gfx_set_mode(mode) {
+    if (mode != 0) {
+        w32(MMIO_DISP_MODE, 1);
+        gfx_w      = 640;
+        gfx_h      = 400;
+        gfx_pitch  = 2560;
+        gfx_pixels = 256000;
+        gfx_vram   = VRAM_HI_ADDR;
+        gfx_back   = BACKBUF_HI_ADDR;
+    } else {
+        w32(MMIO_DISP_MODE, 0);
+        gfx_w      = 320;
+        gfx_h      = 200;
+        gfx_pitch  = 1280;
+        gfx_pixels = 64000;
+        gfx_vram   = VRAM_ADDR;
+        gfx_back   = BACKBUF_ADDR;
+    }
+}
 
 func gfx_rgb(r, g, b) {
     return ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
 }
 
 func gfx_clear(col) {
-    fast_memset32(BACKBUF_ADDR, col, SCREEN_PIXELS);
+    hw_blit_fill(gfx_back, col, gfx_pixels);
 }
 
 func gfx_present() {
-    fast_memcpy32(VRAM_ADDR, BACKBUF_ADDR, SCREEN_PIXELS);
+    hw_blit_copy(gfx_vram, gfx_back, gfx_pixels);
     sys_vsync();
 }
 
 func gfx_pixel(x, y, col) {
-    if (x < 0 || x >= SCREEN_W || y < 0 || y >= SCREEN_H) { return; }
-    w32(BACKBUF_ADDR + ((y * SCREEN_W + x) << 2), col);
+    if (x < 0 || x >= gfx_w || y < 0 || y >= gfx_h) { return; }
+    w32(gfx_back + ((y * gfx_w + x) << 2), col);
 }
 
 func gfx_hline(x, y, w, col) {
     var x0 = x;
     var x1 = x + w;
-    if (y < 0 || y >= SCREEN_H || w <= 0) { return; }
+    if (y < 0 || y >= gfx_h || w <= 0) { return; }
     if (x0 < 0) { x0 = 0; }
-    if (x1 > SCREEN_W) { x1 = SCREEN_W; }
+    if (x1 > gfx_w) { x1 = gfx_w; }
     if (x1 <= x0) { return; }
-    fast_memset32(BACKBUF_ADDR + ((y * SCREEN_W + x0) << 2), col, x1 - x0);
+    hw_blit_fill(gfx_back + ((y * gfx_w + x0) << 2), col, x1 - x0);
 }
 
 func gfx_vline(x, y, h, col) {
     var y0 = y;
     var y1 = y + h;
     var p = 0;
-    if (x < 0 || x >= SCREEN_W || h <= 0) { return; }
+    if (x < 0 || x >= gfx_w || h <= 0) { return; }
     if (y0 < 0) { y0 = 0; }
-    if (y1 > SCREEN_H) { y1 = SCREEN_H; }
+    if (y1 > gfx_h) { y1 = gfx_h; }
     if (y1 <= y0) { return; }
-    p = BACKBUF_ADDR + ((y0 * SCREEN_W + x) << 2);
+    p = gfx_back + ((y0 * gfx_w + x) << 2);
     while (y0 < y1) {
         w32(p, col);
-        p += 1280; // 320 * 4
+        p += gfx_pitch;
         y0 += 1;
     }
 }
@@ -72,15 +98,15 @@ func gfx_fill_rect(x, y, w, h, col) {
     var p = 0;
     if (w <= 0 || h <= 0) { return; }
     if (x0 < 0) { x0 = 0; }
-    if (x1 > SCREEN_W) { x1 = SCREEN_W; }
+    if (x1 > gfx_w) { x1 = gfx_w; }
     if (y0 < 0) { y0 = 0; }
-    if (y1 > SCREEN_H) { y1 = SCREEN_H; }
+    if (y1 > gfx_h) { y1 = gfx_h; }
     row_w = x1 - x0;
     if (row_w <= 0 || y1 <= y0) { return; }
-    p = BACKBUF_ADDR + ((y0 * SCREEN_W + x0) << 2);
+    p = gfx_back + ((y0 * gfx_w + x0) << 2);
     while (y0 < y1) {
-        fast_memset32(p, col, row_w);
-        p += 1280;
+        hw_blit_fill(p, col, row_w);
+        p += gfx_pitch;
         y0 += 1;
     }
 }
@@ -366,12 +392,12 @@ func gfx_text_shadow(x, y, str, col, shadow, scale) {
 
 func gfx_text_center(y, str, col, scale) {
     var w = strlen(str) * 8 * scale;
-    gfx_text((SCREEN_W - w) / 2, y, str, col, scale);
+    gfx_text((gfx_w - w) / 2, y, str, col, scale);
 }
 
 func gfx_text_center_shadow(y, str, col, shadow, scale) {
     var w = strlen(str) * 8 * scale;
-    gfx_text_shadow((SCREEN_W - w) / 2, y, str, col, shadow, scale);
+    gfx_text_shadow((gfx_w - w) / 2, y, str, col, shadow, scale);
 }
 
 func gfx_num(x, y, val, col, scale) {

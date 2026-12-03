@@ -23,11 +23,11 @@ const PIPE_CAP        = 262144;
 
 const PT_BASE         = 0x00190000;
 const PT_STRIDE       = 0x00001000; // 4 KB Page Table per window slot
-const PMM_BASE        = 0x00400000; // 4 MB Unified Physical Frame Pool (0x400000..0x7FFFFF)
-const PMM_FRAMES      = 1024;       // 1024 x 4 KB Physical Page Frames!
+const PMM_BASE        = 0x00400000; // 8 MB Unified Physical Frame Pool (0x400000..0xBFFFFF)
+const PMM_FRAMES      = 2048;       // 2048 x 4 KB Physical Page Frames (ZS-32 v10.0)!
 
-const WIN_FB_BASE     = 0x00240000;
-const WIN_FB_STRIDE   = 0x00010000; // 64 KB per window x 8 windows = 512 KB (0x240000..0x2BFFFF)
+const WIN_FB_BASE     = 0x00E00000;
+const WIN_FB_STRIDE   = 0x00040000; // 256 KB per window x 8 windows = 2 MB (0xE00000..0xFFFFFF)
 
 const MAX_PROCS       = 9; // PID 0 = Desktop (Core 0), PID 1..8 = 8 Concurrent User Apps (Core 1)!
 const MAX_WINS        = 8;
@@ -86,6 +86,7 @@ const SYS_FB_ROW      = 44;
 const SYS_INPUT_INJ   = 45;
 const SYS_SHM_MAP     = 46;
 const SYS_SHM_INFO    = 47;
+const SYS_DISP_INFO   = 48;
 const SHM_VA_BASE     = 0x00280000; // 4 x 16 KB POSIX Zero-Copy SHM Segments (VPN 0x280..0x28F)
 const MAX_SHM         = 4;
 const SHM_PAGES       = 4;
@@ -152,11 +153,12 @@ var total_dp_faults = 0; // Hardware Demand Paging faults transparently resolved
 var total_cow_faults = 0; // Hardware Copy-on-Write page splits resolved!
 var total_forks     = 0; // Total SYS_FORK process clones created!
 var total_ipcs      = 0;
-var pmm_used        = 0; // Currently allocated 4 KB physical frames (out of 1024)
-var pmm_bm[32];          // 1024-bit Physical Page Frame Manager bitmap
-byte pmm_refcnt[1024];   // Per-frame physical page reference counts (for COW fork!)
+var pmm_used        = 0; // Currently allocated 4 KB physical frames (out of 2048)
+var pmm_bm[64];          // 2048-bit Physical Page Frame Manager bitmap
+byte pmm_refcnt[2048];   // Per-frame physical page reference counts (for COW fork!)
 var pmm_info_tmp[4];
 var cow_info_tmp[4];
+var disp_info_tmp[4];
 
 // UNIX Process Parent/Zombie/Exec Metadata (kept separate to preserve 116B PCB ABI!)
 var proc_ppid[9];
@@ -175,7 +177,7 @@ var  kp_cnt[4];
 byte kp_buf[2048];
 byte kp_io_tmp[128];
 byte aud_scope_tmp[64];
-byte fb_row_tmp[960];
+byte fb_row_tmp[1920]; // Up to 640 px x 3 B/px (24bpp BGR) for Hi-Res ZeroVNC!
 
 // ZeroVNC Remote Input Injection State (ZeroOS 12.0)
 var vnc_pend_click  = 0;
@@ -226,7 +228,7 @@ var  ipc_hdr_tmp[4];
 var  win_ev_tmp[4];
 var  sys_stats_tmp[6];
 var  win_order[8];
-byte tab_lbl[6];
+byte tab_lbl[10];
 
 // =============================================================================
 // Hardware Atomic Spinlock & SMP Core 1 Lifecycle Helpers
@@ -286,12 +288,12 @@ func str_append(dst, src, max_len) {
 }
 
 // =============================================================================
-// Dynamic Physical Page Frame Manager (PMM: 1024 x 4KB) + RefCount + COW (OS 8.0)
+// Dynamic Physical Page Frame Manager (PMM: 2048 x 4KB = 8MB) + RefCount + COW
 // =============================================================================
 func pmm_init() {
     var i = 0;
-    for (i = 0; i < 32; i++) { pmm_bm[i] = 0; }
-    memset8(pmm_refcnt, 0, 1024);
+    for (i = 0; i < 64; i++) { pmm_bm[i] = 0; }
+    memset8(pmm_refcnt, 0, 2048);
     pmm_used = 0;
 }
 
@@ -301,7 +303,7 @@ func pmm_alloc_frame() {
     var word = 0;
     var idx = 0;
     var pa = 0;
-    for (w = 0; w < 32; w++) {
+    for (w = 0; w < 64; w++) {
         word = pmm_bm[w];
         if (word == -1) { continue; }
         for (b = 0; b < 32; b++) {
@@ -311,7 +313,7 @@ func pmm_alloc_frame() {
                 w8(pmm_refcnt + idx, 1);
                 pmm_used++;
                 pa = PMM_BASE + (idx << 12);
-                fast_memset32(pa, 0, 1024); // Zero-fill 4KB page for security!
+                hw_blit_fill(pa, 0, 1024); // Hardware 1-cycle zero-fill 4KB page!
                 return pa;
             }
         }
@@ -322,7 +324,7 @@ func pmm_alloc_frame() {
 func pmm_ref_inc(pa) {
     var idx = 0;
     var rc = 0;
-    if (pa < PMM_BASE || pa >= 0x00800000 || (pa & 4095) != 0) { return; }
+    if (pa < PMM_BASE || pa >= 0x00C00000 || (pa & 4095) != 0) { return; }
     idx = (pa - PMM_BASE) >>> 12;
     rc = r8(pmm_refcnt + idx);
     if (rc < 255) { w8(pmm_refcnt + idx, rc + 1); }
@@ -331,7 +333,7 @@ func pmm_ref_inc(pa) {
 func pmm_shared_count() {
     var i = 0;
     var cnt = 0;
-    for (i = 0; i < 1024; i++) {
+    for (i = 0; i < 2048; i++) {
         if (r8(pmm_refcnt + i) >= 2) { cnt++; }
     }
     return cnt;
@@ -342,7 +344,7 @@ func pmm_free_frame(pa) {
     var w = 0;
     var b = 0;
     var rc = 0;
-    if (pa < PMM_BASE || pa >= 0x00800000 || (pa & 4095) != 0) { return; }
+    if (pa < PMM_BASE || pa >= 0x00C00000 || (pa & 4095) != 0) { return; }
     idx = (pa - PMM_BASE) >>> 12;
     rc = r8(pmm_refcnt + idx);
     if (rc > 1) {
@@ -495,7 +497,7 @@ func try_cow_fault_locked(pid, va) {
     if ((pte & PTE_V) == 0 || (pte & PTE_W) != 0 || (pte & PTE_COW) == 0) { return 0; }
 
     old_pa = pte & -4096;
-    if (old_pa < PMM_BASE || old_pa >= 0x00800000) { return 0; }
+    if (old_pa < PMM_BASE || old_pa >= 0x00C00000) { return 0; }
     old_idx = (old_pa - PMM_BASE) >>> 12;
 
     if (r8(pmm_refcnt + old_idx) <= 1) {
@@ -505,10 +507,10 @@ func try_cow_fault_locked(pid, va) {
         return 1;
     }
 
-    // Shared frame (refcnt >= 2) -> allocate private 4KB frame & copy 4KB!
+    // Shared frame (refcnt >= 2) -> allocate private 4KB frame & hardware DMA copy 4KB!
     new_pa = pmm_alloc_frame();
     if (new_pa == 0) { return 0; }
-    fast_memcpy32(new_pa, old_pa, 1024);
+    hw_blit_copy(new_pa, old_pa, 1024);
     pmm_free_frame(old_pa); // decrements old_pa refcnt by 1
     w32(pt_phys + (vpn << 2), new_pa | PTE_V | PTE_W | PTE_U);
     total_cow_faults++;
@@ -906,8 +908,8 @@ func adjust_overlap_xy(px, py, w, h) {
             if (wins[i].active != 0 && abs(wins[i].x - x) < 10 && abs(wins[i].y - y) < 10) {
                 x += 16;
                 y += 14;
-                if (x + w + 2 > SCREEN_W) { x = 52; }
-                if (y + h + WIN_BAR_H + 2 > 184) { y = 18; }
+                if (x + w + 2 > gfx_w) { x = 52; }
+                if (y + h + WIN_BAR_H + 2 > gfx_h - 16) { y = 18; }
                 bumped = 1;
                 break;
             }
@@ -964,7 +966,7 @@ func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
     win_ktail[slot]    = 0;
     ipc_head[pid]      = 0;
     ipc_tail[pid]      = 0;
-    fast_memset32(wins[slot].fb, 0x0A1020, w * h);
+    hw_blit_fill(wins[slot].fb, 0x0A1020, w * h);
 
     memset8(&procs[pid], 0, sizeof(PCB));
     procs[pid].regs[14]   = 0x0033FFF0;
@@ -1017,10 +1019,10 @@ func spawn_by_alias_locked(arg, custom_title) {
         return spawn_user_app_locked("/bin/wwxfault.app", 96, 48, 160, 68, COL_RED, "W^X TEST [USR]", "wwxfault");
     }
     if (str_eq(arg, "procmon") || str_eq(arg, "wprocmon")) {
-        return spawn_user_app_locked("/bin/wprocmon.app", 52, 20, 166, 98, COL_YELLOW, "PROCMON [USR]", "wprocmon");
+        return spawn_user_app_locked("/bin/wprocmon.app", 52, 20, 232, 132, COL_YELLOW, "PROCMON [USR]", "wprocmon");
     }
     if (str_eq(arg, "shell") || str_eq(arg, "wshell")) {
-        return spawn_user_app_locked("/bin/wshell.app", 52, 82, 192, 84, COL_GREEN, "SHELL [USR]", "wshell");
+        return spawn_user_app_locked("/bin/wshell.app", 52, 174, 256, 140, COL_GREEN, "SHELL [USR]", "wshell");
     }
     if (str_eq(arg, "net") || str_eq(arg, "wnet")) {
         return spawn_user_app_locked("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet");
@@ -1029,7 +1031,7 @@ func spawn_by_alias_locked(arg, custom_title) {
         return spawn_user_app_locked("/bin/w3d.app", 174, 68, 136, 98, COL_MAGENTA, "ZERO3D [USR]", "w3d");
     }
     if (str_eq(arg, "vmm") || str_eq(arg, "wvmm") || str_eq(arg, "pmm")) {
-        return spawn_user_app_locked("/bin/wvmm.app", 142, 22, 168, 94, COL_CYAN, "VMM/PMM [USR]", "wvmm");
+        return spawn_user_app_locked("/bin/wvmm.app", 306, 20, 220, 148, COL_CYAN, "VMM/PMM [USR]", "wvmm");
     }
     if (str_eq(arg, "fork") || str_eq(arg, "wfork") || str_eq(arg, "cow")) {
         return spawn_user_app_locked("/bin/wfork.app", 54, 22, 126, 94, COL_CYAN, "COW PARENT", "wfork");
@@ -1044,7 +1046,7 @@ func spawn_by_alias_locked(arg, custom_title) {
         return spawn_user_app_locked("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile");
     }
     if (str_eq(arg, "httpd") || str_eq(arg, "zhttpd") || str_eq(arg, "http") || str_eq(arg, "web")) {
-        return spawn_user_app_locked("/bin/zhttpd.app", 142, 22, 168, 94, COL_GREEN, "HTTPD [USR]", "zhttp");
+        return spawn_user_app_locked("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp");
     }
     if (str_eq(arg, "synth") || str_eq(arg, "zsynth") || str_eq(arg, "music")) {
         return spawn_user_app_locked("/bin/zsynth.app", 138, 22, 172, 94, COL_MAGENTA, "SYNTH [USR]", "zsyn");
@@ -1056,7 +1058,7 @@ func spawn_by_alias_locked(arg, custom_title) {
         return spawn_user_app_locked("/bin/wshm.app", 52, 38, 128, 94, COL_CYAN, "SHM WR [USR]", "wshm");
     }
     if (str_eq(arg, "ray") || str_eq(arg, "zray") || str_eq(arg, "fpu") || str_eq(arg, "fractal")) {
-        return spawn_user_app_locked("/bin/zray.app", 136, 20, 174, 92, COL_ORANGE, "FPU RAY3D [USR]", "zray");
+        return spawn_user_app_locked("/bin/zray.app", 306, 20, 296, 172, COL_ORANGE, "FPU RAY3D [USR]", "zray");
     }
     if (str_eq(arg, "bench") || str_eq(arg, "zbench")) {
         return spawn_user_app_locked("/bin/zbench.app", 138, 22, 172, 94, COL_CYAN, "ZBENCH [USR]", "zbnch");
@@ -1268,7 +1270,7 @@ func kernel_fork_locked(parent_pid) {
         wh = wins[p_slot].h;
         wx = wins[p_slot].x + ww + 6;
         wy = wins[p_slot].y;
-        if (wx + ww + 2 > SCREEN_W) { wx = 186; wy = 22; }
+        if (wx + ww + 2 > gfx_w) { wx = 186; wy = 22; }
     } else {
         wx = 186; wy = 22;
     }
@@ -1295,7 +1297,7 @@ func kernel_fork_locked(parent_pid) {
     win_ktail[slot]    = 0;
     ipc_head[child_pid] = 0;
     ipc_tail[child_pid] = 0;
-    fast_memset32(wins[slot].fb, 0x0A1020, ww * wh);
+    hw_blit_fill(wins[slot].fb, 0x0A1020, ww * wh);
 
     // Clone exact user-mode register state from TRAP_SAVE_C1 (except R1 = 0!)
     memset8(&procs[child_pid], 0, sizeof(PCB));
@@ -1512,7 +1514,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         slot = procs[caller].win_slot;
         if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
         nbytes = (wins[slot].w * wins[slot].h) << 2;
-        if (nbytes > 65536) { nbytes = 65536; }
+        if (nbytes > 262144) { nbytes = 262144; }
         if (copy_from_user(wins[slot].fb, a1, nbytes) < 0) { return -1; }
         return 0;
     }
@@ -1704,7 +1706,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     }
     if (num == SYS_PEEK_MEM) {
         if (a1 < 0 || a3 <= 0) { return -1; }
-        if (a1 + a3 <= 0x00380000 || (a1 >= 0x00400000 && a1 + a3 <= 0x00800000)) {
+        if (a1 + a3 <= 0x00380000 || (a1 >= 0x00400000 && a1 + a3 <= 0x01000000)) {
             if (copy_to_user(a2, a1, a3) < 0) { return -1; }
             return a3;
         }
@@ -1763,7 +1765,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         pmm_info_tmp[2] = pmm_used;
         pmm_info_tmp[3] = total_dp_faults;
         if (a1 != 0 && copy_to_user(a1, pmm_info_tmp, 16) < 0) { return -1; }
-        if (a2 != 0 && copy_to_user(a2, pmm_bm, 128) < 0)      { return -1; }
+        if (a2 != 0 && copy_to_user(a2, pmm_bm, 256) < 0)      { return -1; }
         return 0;
     }
     if (num == SYS_FORK) {
@@ -1868,12 +1870,12 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         if (copy_to_user(a1, aud_scope_tmp, 64) < 0) { return -1; }
         return 64;
     }
-    // --- Live VRAM Scanline 24bpp BGR Readback for ZeroWeb 2.0 /screen.bmp ---
+    // --- Live VRAM Scanline 24bpp BGR Readback for Adaptive ZeroVNC /screen.bmp ---
     if (num == SYS_FB_ROW) {
-        if (a1 < 0 || a1 >= SCREEN_H) { return -1; }
-        sz = VRAM_ADDR + (a1 * 1280);
+        if (a1 < 0 || a1 >= gfx_h) { return -1; }
+        sz = gfx_vram + ((a1 * gfx_w) << 2);
         nbytes = fb_row_tmp;
-        for (e = 0; e < SCREEN_W; e++) {
+        for (e = 0; e < gfx_w; e++) {
             val = r32(sz);
             w8(nbytes, val & 255);
             w8(nbytes + 1, (val >>> 8) & 255);
@@ -1881,21 +1883,22 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
             sz += 4;
             nbytes += 3;
         }
-        if (copy_to_user(a2, fb_row_tmp, 960) < 0) { return -1; }
-        return 960;
+        val = gfx_w * 3;
+        if (copy_to_user(a2, fb_row_tmp, val) < 0) { return -1; }
+        return val;
     }
-    // --- ZeroVNC Remote Input Injection (ZeroOS 12.0 ZeroWeb 3.0) ---
+    // --- ZeroVNC Remote Input Injection (ZeroOS 15.0 Hi-Res 640x400) ---
     if (num == SYS_INPUT_INJ) {
         if (a1 == 1) {
-            vnc_mx = clamp(a2, 0, SCREEN_W - 1);
-            vnc_my = clamp(a3, 0, SCREEN_H - 1);
+            vnc_mx = clamp(a2, 0, gfx_w - 1);
+            vnc_my = clamp(a3, 0, gfx_h - 1);
             if (a4 > 0) { vnc_mbtn = a4; } else { vnc_mbtn = 1; }
             vnc_pend_click = 1;
             return 0;
         }
         if (a1 == 2) {
-            vnc_mx = clamp(a2, 0, SCREEN_W - 1);
-            vnc_my = clamp(a3, 0, SCREEN_H - 1);
+            vnc_mx = clamp(a2, 0, gfx_w - 1);
+            vnc_my = clamp(a3, 0, gfx_h - 1);
             vnc_pend_move = 1;
             return 0;
         }
@@ -1958,6 +1961,15 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         if (copy_to_user(a2, shm_info_tmp, 16) < 0) { return -1; }
         return 0;
     }
+    // --- Display & Hardware Capabilities Introspection (ZeroOS 15.0) ---
+    if (num == SYS_DISP_INFO) {
+        disp_info_tmp[0] = r32(MMIO_DISP_W);
+        disp_info_tmp[1] = r32(MMIO_DISP_H);
+        disp_info_tmp[2] = r32(MMIO_RAM_MB);
+        disp_info_tmp[3] = PMM_FRAMES;
+        if (copy_to_user(a1, disp_info_tmp, 16) < 0) { return -1; }
+        return 0;
+    }
     return -1;
 }
 
@@ -1976,12 +1988,14 @@ func launch_fullscreen_app(name) {
     var sz = 0;
     var rc = 0;
     smp_pause_cpu1();
+    gfx_set_mode(0); // Switch hardware display to 320x200 for legacy fullscreen apps!
     strcpy(tmp_app_name, name);
     while (r8(tmp_app_name) != 0) {
         w8(pending_exec, 0);
         sz = load_zexe_or_raw(tmp_app_name, USER_LOAD_ADDR, 0);
         if (sz <= 0) {
             set_err_toast("APP NOT FOUND ON ZEROFS");
+            gfx_set_mode(1);
             smp_resume_cpu1();
             return -1;
         }
@@ -1999,6 +2013,7 @@ func launch_fullscreen_app(name) {
         if (r8(pending_exec) != 0) { strcpy(tmp_app_name, pending_exec); }
         else { w8(tmp_app_name, 0); }
     }
+    gfx_set_mode(1); // Restore Hi-Res 640x400 desktop!
     smp_resume_cpu1();
     return rc;
 }
@@ -2037,15 +2052,15 @@ func blit_window(struct Win* win, is_focused) {
 
     for (row = 0; row < wh; row++) {
         sy = wy + WIN_BAR_H + row;
-        if (sy < 14 || sy >= 186) { continue; }
+        if (sy < 14 || sy >= gfx_h - 14) { continue; }
         sx0 = 0;
         dx0 = wx + 1;
         cw = ww;
         if (dx0 < 46) { sx0 = 46 - dx0; cw -= sx0; dx0 = 46; }
-        if (dx0 + cw > SCREEN_W) { cw = SCREEN_W - dx0; }
+        if (dx0 + cw > gfx_w) { cw = gfx_w - dx0; }
         if (cw > 0) {
-            fast_memcpy32(
-                BACKBUF_ADDR + ((sy * SCREEN_W + dx0) << 2),
+            hw_blit_copy(
+                gfx_back + ((sy * gfx_w + dx0) << 2),
                 fb_ptr + ((row * ww + sx0) << 2),
                 cw
             );
@@ -2065,8 +2080,8 @@ func handle_window_mouse() {
 
     if (drag_win >= 0) {
         if ((ui_mbtn & 1) != 0) {
-            wins[drag_win].x = clamp(ui_mx - drag_ox, 47, SCREEN_W - 24);
-            wins[drag_win].y = clamp(ui_my - drag_oy, 15, 174);
+            wins[drag_win].x = clamp(ui_mx - drag_ox, 47, gfx_w - 24);
+            wins[drag_win].y = clamp(ui_my - drag_oy, 15, gfx_h - 26);
             return 1;
         } else {
             drag_win = -1;
@@ -2156,16 +2171,18 @@ func draw_desktop_and_composite() {
     var j = 0;
     var cnt = 0;
     var tmp = 0;
-    var tx = 96;
+    var tx = 49;
     var k = 0;
+    var work_h = gfx_h - 28;
+    var bot_y  = gfx_h - 14;
 
-    gfx_vgrad(46, 14, SCREEN_W - 46, 172, 8, 14, 30, 14, 10, 34);
-    for (i = 64; i < SCREEN_W; i += 32) { gfx_vline(i, 14, 172, 0x111A36); }
-    for (i = 34; i < 186; i += 32) { gfx_hline(46, i, SCREEN_W - 46, 0x111A36); }
+    gfx_vgrad(46, 14, gfx_w - 46, work_h, 8, 14, 30, 14, 10, 34);
+    for (i = 64; i < gfx_w; i += 32) { gfx_vline(i, 14, work_h, 0x111A36); }
+    for (i = 34; i < bot_y; i += 32) { gfx_hline(46, i, gfx_w - 46, 0x111A36); }
 
-    // Left App & Pure User-Space Dock (x=0..45, y=14..185)
-    gfx_fill_rect(0, 14, 46, 172, 0x0B1224);
-    gfx_vline(45, 14, 172, 0x244278);
+    // Left App & Pure User-Space Dock (x=0..45, y=14..bot_y-1)
+    gfx_fill_rect(0, 14, 46, work_h, 0x0B1224);
+    gfx_vline(45, 14, work_h, 0x244278);
     if (ui_button(3, 16,  40, 13, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("/bin/vanguard.app"); return; }
     if (ui_button(3, 30,  40, 13, "3D",   0x361448, COL_MAGENTA)) { launch_fullscreen_app("/bin/zero3d.app"); return; }
     if (ui_button(3, 44,  40, 13, "SPR",  0x261848, COL_ORANGE))  { launch_fullscreen_app("/bin/spredit.app"); return; }
@@ -2176,7 +2193,7 @@ func draw_desktop_and_composite() {
     gfx_hline(3, 102, 40, 0x284070);
     gfx_text(7, 105, "SMP", COL_YELLOW, 1);
     if (ui_button(3, 116, 40, 15, "+SHL", 0x103224, COL_GREEN)) {
-        spawn_user_app("/bin/wshell.app", 52, 82, 192, 84, COL_GREEN, "SHELL [USR]", "wshell");
+        spawn_user_app("/bin/wshell.app", 52, 174, 256, 140, COL_GREEN, "SHELL [USR]", "wshell");
     }
     if (ui_button(3, 133, 40, 15, "+3D",  0x2E1448, COL_MAGENTA)) {
         spawn_user_app("/bin/w3d.app", 174, 68, 136, 98, COL_MAGENTA, "ZERO3D [USR]", "w3d");
@@ -2186,6 +2203,34 @@ func draw_desktop_and_composite() {
     }
     if (ui_button(3, 167, 40, 15, "+FLT", 0x481018, COL_RED)) {
         spawn_user_app("/bin/wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
+    }
+
+    // Extra Hi-Res 640x400 Quick-Launch Dock Shortcuts
+    if (gfx_h >= 300) {
+        gfx_hline(3, 186, 40, 0x284070);
+        gfx_text(7, 189, "PRO", COL_CYAN, 1);
+        if (ui_button(3, 200, 40, 15, "+RAY", 0x402210, COL_ORANGE)) {
+            spawn_user_app("/bin/zray.app", 306, 20, 296, 172, COL_ORANGE, "FPU RAY3D [USR]", "zray");
+        }
+        if (ui_button(3, 217, 40, 15, "+WEB", 0x103828, COL_GREEN)) {
+            spawn_user_app("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp");
+        }
+        if (ui_button(3, 234, 40, 15, "+VMM", 0x123038, COL_CYAN)) {
+            spawn_user_app("/bin/wvmm.app", 306, 20, 220, 148, COL_CYAN, "VMM/PMM [USR]", "wvmm");
+        }
+        if (ui_button(3, 251, 40, 15, "+SYN", 0x361448, COL_MAGENTA)) {
+            spawn_user_app("/bin/zsynth.app", 138, 22, 172, 94, COL_MAGENTA, "SYNTH [USR]", "zsyn");
+        }
+        if (ui_button(3, 268, 40, 15, "+BNC", 0x14304A, COL_YELLOW)) {
+            spawn_user_app("/bin/zbench.app", 138, 22, 172, 94, COL_CYAN, "ZBENCH [USR]", "zbnch");
+        }
+        if (ui_button(3, 285, 40, 15, "+SHM", 0x103048, COL_CYAN)) {
+            spawn_user_app("/bin/wshm.app", 52, 38, 128, 94, COL_CYAN, "SHM WR [USR]", "wshm");
+        }
+        gfx_hline(3, bot_y - 38, 40, 0x203860);
+        gfx_text(5, bot_y - 32, "ZS32", 0x5888C0, 1);
+        gfx_text(5, bot_y - 22, "v10",  COL_CYAN, 1);
+        gfx_text(5, bot_y - 12, "16MB", COL_GREEN, 1);
     }
 
     // Painter's algorithm Z-order compositing (up to 8 Core 1 User Windows, skipping minimized!)
@@ -2203,45 +2248,48 @@ func draw_desktop_and_composite() {
         blit_window(&wins[win_order[i]], win_order[i] == focused_win);
     }
 
-    // Floating Start Launcher Menu (toggled via [OS14] taskbar button!)
+    // Floating Start Launcher Menu (toggled via [OS15] taskbar button!)
     if (start_menu_open != 0) {
         gfx_fill_rect(48, 16, 94, 162, 0x040812);
         gfx_fill_rect(46, 14, 94, 162, 0x0C1830);
         gfx_rect(46, 14, 94, 162, COL_CYAN);
-        if (ui_button(49, 17,  88, 11, "HTTPD WEB",  0x103828, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/zhttpd.app", 142, 22, 168, 94, COL_GREEN, "HTTPD [USR]", "zhttp"); }
+        if (ui_button(49, 17,  88, 11, "HTTPD WEB",  0x103828, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp"); }
         if (ui_button(49, 29,  88, 11, "FILES EXP",  0x102C48, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile"); }
         if (ui_button(49, 41,  88, 11, "ZEROSCRIPT", 0x2A1448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr"); }
         if (ui_button(49, 53,  88, 11, "UNIX PIPE",  0x302410, COL_YELLOW))  { start_menu_open = 0; spawn_user_app("/bin/wpipe.app", 136, 20, 174, 92, COL_YELLOW, "UNIX PIPE [USR]", "wpipe"); }
         if (ui_button(49, 65,  88, 11, "COW FORK",   0x102840, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/wfork.app", 54, 22, 126, 94, COL_CYAN, "COW PARENT", "wfork"); }
-        if (ui_button(49, 77,  88, 11, "VMM / PMM",  0x123038, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/wvmm.app", 142, 22, 168, 94, COL_CYAN, "VMM/PMM [USR]", "wvmm"); }
+        if (ui_button(49, 77,  88, 11, "VMM / PMM",  0x123038, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/wvmm.app", 306, 20, 220, 148, COL_CYAN, "VMM/PMM [USR]", "wvmm"); }
         if (ui_button(49, 89,  88, 11, "ZERO3D WIN", 0x2E1448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/w3d.app", 174, 68, 136, 98, COL_MAGENTA, "ZERO3D [USR]", "w3d"); }
         if (ui_button(49, 101, 88, 11, "ZERONET",    0x102C48, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet"); }
-        if (ui_button(49, 113, 88, 11, "SHELL USR",  0x103224, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/wshell.app", 52, 82, 192, 84, COL_GREEN, "SHELL [USR]", "wshell"); }
+        if (ui_button(49, 113, 88, 11, "SHELL USR",  0x103224, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/wshell.app", 52, 174, 256, 140, COL_GREEN, "SHELL [USR]", "wshell"); }
         if (ui_button(49, 125, 88, 11, "SYNTH 4CH",  0x361448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zsynth.app", 138, 22, 172, 94, COL_MAGENTA, "SYNTH [USR]", "zsyn"); }
         if (ui_button(49, 137, 88, 11, "SHM 0-COPY", 0x103048, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/wshm.app", 52, 38, 128, 94, COL_CYAN, "SHM WR [USR]", "wshm"); }
-        if (ui_button(49, 149, 88, 11, "FPU RAY3D",  0x402210, COL_ORANGE))  { start_menu_open = 0; spawn_user_app("/bin/zray.app", 136, 20, 174, 92, COL_ORANGE, "FPU RAY3D [USR]", "zray"); }
+        if (ui_button(49, 149, 88, 11, "FPU RAY3D",  0x402210, COL_ORANGE))  { start_menu_open = 0; spawn_user_app("/bin/zray.app", 306, 20, 296, 172, COL_ORANGE, "FPU RAY3D [USR]", "zray"); }
         if (ui_button(49, 161, 88, 11, "BENCH 4.0",  0x14304A, COL_YELLOW))  { start_menu_open = 0; spawn_user_app("/bin/zbench.app", 138, 22, 172, 94, COL_CYAN, "ZBENCH [USR]", "zbnch"); }
     }
 
-    // Top Taskbar (y=0..13): [OS14] Start Button + up to 8 Minimize/Restore Window Tabs!
-    gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0A1024);
-    gfx_hline(0, 13, SCREEN_W, 0x2870D0);
-    if (ui_button(2, 1, 44, 11, "OS14", 0x143860, COL_YELLOW)) {
+    // Top Taskbar (y=0..13): [OS15] Start Button + up to 8 Minimize/Restore Window Tabs!
+    gfx_fill_rect(0, 0, gfx_w, 14, 0x0A1024);
+    gfx_hline(0, 13, gfx_w, 0x2870D0);
+    if (ui_button(2, 1, 44, 11, "OS15", 0x143860, COL_YELLOW)) {
         start_menu_open ^= 1;
     }
 
     tx = 49;
     for (i = 0; i < MAX_WINS; i++) {
-        if (wins[i].active != 0 && tx < 236) {
-            for (k = 0; k < 3; k++) { w8(tab_lbl + k, r8(procs[wins[i].pid].name + k)); }
-            w8(tab_lbl + 3, 0);
+        if (wins[i].active != 0 && tx < gfx_w - 208) {
+            for (k = 0; k < 5; k++) {
+                w8(tab_lbl + k, r8(procs[wins[i].pid].name + k));
+                if (r8(procs[wins[i].pid].name + k) == 0) { break; }
+            }
+            w8(tab_lbl + 5, 0);
             if (wins[i].minimized != 0) {
-                if (ui_button(tx, 1, 22, 11, tab_lbl, 0x0B1222, COL_GRAY)) {
+                if (ui_button(tx, 1, 44, 11, tab_lbl, 0x0B1222, COL_GRAY)) {
                     wins[i].minimized = 0;
                     top_z++; wins[i].z = top_z; focused_win = i;
                 }
             } else {
-                if (ui_button(tx, 1, 22, 11, tab_lbl, 0x162A4C, wins[i].accent)) {
+                if (ui_button(tx, 1, 44, 11, tab_lbl, 0x162A4C, wins[i].accent)) {
                     if (focused_win == i) {
                         wins[i].minimized = 1; focused_win = -1;
                     } else {
@@ -2249,52 +2297,58 @@ func draw_desktop_and_composite() {
                     }
                 }
             }
-            tx += 23;
+            tx += 46;
         }
     }
 
-    gfx_text(244, 3, "2C", COL_YELLOW, 1);
-    gfx_text(262, 3, "Q:", COL_GRAY, 1);
-    gfx_num(278, 3, total_irqs, COL_GREEN, 1);
+    gfx_text(gfx_w - 196, 3, "640x400", COL_CYAN, 1);
+    gfx_text(gfx_w - 134, 3, "16M", COL_GREEN, 1);
+    gfx_text(gfx_w - 104, 3, "2C", COL_YELLOW, 1);
+    gfx_text(gfx_w - 82,  3, "Q:", COL_GRAY, 1);
+    gfx_num(gfx_w - 64,   3, total_irqs, COL_GREEN, 1);
 
-    // Bottom Status Strip (y=186..199)
+    // Bottom Status Strip (y=bot_y..gfx_h-1)
     if (toast_timer > 0 && toast_is_err != 0) {
-        gfx_fill_rect(0, 186, SCREEN_W, 14, 0x4C1018);
-        gfx_hline(0, 186, SCREEN_W, COL_RED);
+        gfx_fill_rect(0, bot_y, gfx_w, 14, 0x4C1018);
+        gfx_hline(0, bot_y, gfx_w, COL_RED);
         toast_timer--;
-        gfx_text(6, 189, toast_msg, COL_YELLOW, 1);
+        gfx_text(6, bot_y + 3, toast_msg, COL_YELLOW, 1);
     } else {
-        gfx_fill_rect(0, 186, SCREEN_W, 14, 0x0A1024);
-        gfx_hline(0, 186, SCREEN_W, 0x203868);
+        gfx_fill_rect(0, bot_y, gfx_w, 14, 0x0A1024);
+        gfx_hline(0, bot_y, gfx_w, 0x203868);
         if (toast_timer > 0) {
             toast_timer--;
-            gfx_text(6, 189, toast_msg, COL_YELLOW, 1);
+            gfx_text(6, bot_y + 3, toast_msg, COL_YELLOW, 1);
         } else {
-            gfx_text(6, 189, "SMP+PMM+COW | F:", 0x6C88B4, 1);
-            if (total_faults > 0) { gfx_num(136, 189, total_faults, COL_RED, 1); }
-            else                  { gfx_num(136, 189, 0, COL_GREEN, 1); }
-            gfx_text(162, 189, "DP:", 0x6C88B4, 1);
-            gfx_num(186, 189, total_dp_faults, COL_CYAN, 1);
-            gfx_text(226, 189, "CW:", 0x6C88B4, 1);
-            gfx_num(250, 189, total_cow_faults, COL_YELLOW, 1);
+            gfx_text(6, bot_y + 3, "SMP+PMM8M+COW | RAM:16MB | ZFS:4MB | F:", 0x6C88B4, 1);
+            if (total_faults > 0) { gfx_num(322, bot_y + 3, total_faults, COL_RED, 1); }
+            else                  { gfx_num(322, bot_y + 3, 0, COL_GREEN, 1); }
+            gfx_text(350, bot_y + 3, "DP:", 0x6C88B4, 1);
+            gfx_num(376, bot_y + 3, total_dp_faults, COL_CYAN, 1);
+            gfx_text(426, bot_y + 3, "CW:", 0x6C88B4, 1);
+            gfx_num(452, bot_y + 3, total_cow_faults, COL_YELLOW, 1);
+            gfx_text(502, bot_y + 3, "PMM:", 0x6C88B4, 1);
+            gfx_num(536, bot_y + 3, pmm_used, COL_GREEN, 1);
+            gfx_text(572, bot_y + 3, "/2048", 0x6C88B4, 1);
         }
     }
 }
 
 // =============================================================================
-// ZeroOS 5.0 Core 0 (BSP) Main — Pure Microkernel Compositor!
+// ZeroOS 15.0 Core 0 (BSP) Main — Hi-Res 640x400 Pure Microkernel Compositor!
 // =============================================================================
 func main() {
     var ch = 0;
     var nxt = 0;
 
+    gfx_set_mode(1); // Activate ZS-32 v10.0 Hi-Res 640x400x32bpp Display!
     pmm_init();
 
     if (fs_mount() == 0) {
         fs_format();
-        set_toast("ZEROFS 2.0 FORMATTED (2048 KB)");
+        set_toast("ZEROFS 2.0 FORMATTED (4096 KB)");
     } else {
-        set_toast("ZEROOS 14.0 ZLANG4 OPT+ZBENCH");
+        set_toast("ZEROOS 15.0 640x400 16MB HI-RES");
     }
 
     // Initialize PID 0 (Desktop/Compositor on Core 0, Kernel Mode)
@@ -2306,9 +2360,9 @@ func main() {
     procs[0].win_slot = -1;
     strcpy(procs[0].name, "desktop");
 
-    // Spawn 2 Pure User-Space W^X Windows (PROCMON + BOUNCE — BOTH PRIV_USER on Core 1!)
-    spawn_user_app("/bin/wprocmon.app", 52, 20, 166, 98, COL_YELLOW, "PROCMON [USR]", "wprocmon");
-    spawn_user_app("/bin/wbounce.app", 180, 74, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
+    // Spawn 2 Pure User-Space W^X Windows (PROCMON + BOUNCE — spacious non-overlapping Hi-Res layout!)
+    spawn_user_app("/bin/wprocmon.app", 52, 20, 232, 132, COL_YELLOW, "PROCMON [USR]", "wprocmon");
+    spawn_user_app("/bin/wbounce.app", 464, 20, 158, 120, COL_ORANGE, "BOUNCE [USR]", "wbounce");
 
     // Cold-Boot Core 1 (AP) to run Preemptive User-Space MMU Processes in parallel!
     smp_boot_cpu1();

@@ -7,6 +7,8 @@ const SCREEN_H       = 200;
 const SCREEN_PIXELS  = 64000;
 const VRAM_ADDR      = 0x00380000;
 const BACKBUF_ADDR   = 0x002C0000;
+const VRAM_HI_ADDR   = 0x00C00000;
+const BACKBUF_HI_ADDR= 0x00D00000;
 const HEAP_START     = 0x001C0000;
 const HEAP_SIZE      = 0x00100000;
 
@@ -79,6 +81,14 @@ const MMIO_AUD2_CTRL    = 0x003F014C;
 const MMIO_AUD3_FREQ    = 0x003F0150;
 const MMIO_AUD3_CTRL    = 0x003F0154;
 const MMIO_AUD_WAVE_IDX = 0x003F0158;
+const MMIO_DISP_MODE    = 0x003F0160;
+const MMIO_DISP_W       = 0x003F0164;
+const MMIO_DISP_H       = 0x003F0168;
+const MMIO_RAM_MB       = 0x003F016C;
+const MMIO_BLIT_DST     = 0x003F0170;
+const MMIO_BLIT_SRC     = 0x003F0174;
+const MMIO_BLIT_CNT     = 0x003F0178;
+const MMIO_BLIT_CMD     = 0x003F017C;
 
 const PTE_V             = 1;
 const PTE_W             = 2;
@@ -115,6 +125,20 @@ func sys_mouse_btn()  { return r32(MMIO_MOUSE_BTN); }
 func sys_time_ms()    { return r32(MMIO_TIMER_MS); }
 func sys_frames()     { return r32(MMIO_FRAMES); }
 func sys_rand()       { return r32(MMIO_RAND) & 0x7FFFFFFF; }
+
+func hw_blit_fill(dst, col, count) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, col);
+    w32(MMIO_BLIT_CNT, count);
+    w32(MMIO_BLIT_CMD, 1);
+}
+
+func hw_blit_copy(dst, src, count) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, src);
+    w32(MMIO_BLIT_CNT, count);
+    w32(MMIO_BLIT_CMD, 2);
+}
 
 func sys_rand_range(lo, hi) {
     if (hi <= lo) { return lo; }

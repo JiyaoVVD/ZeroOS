@@ -20,8 +20,8 @@
 
 const FS_MAGIC       = 0x5A465332; // "ZFS2"
 const FS_BLK_SZ      = 1024;
-const FS_TOTAL_BLKS  = 2048;
-const FS_TOTAL_SEC   = 4096;
+const FS_TOTAL_BLKS  = 4096;
+const FS_TOTAL_SEC   = 8192;
 const FS_DATA_START  = 10;
 const FS_MAX_INODES  = 128;
 const FS_MAX_FILES   = 128;

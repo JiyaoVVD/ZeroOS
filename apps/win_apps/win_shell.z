@@ -18,13 +18,13 @@ struct PCB {
     byte name[16];
 };
 
-const WTERM_ROWS = 7;
-const WTERM_COLS = 23;
+const WTERM_ROWS = 12;
+const WTERM_COLS = 30;
 
 struct PCB sh_pcb;
 var  ev_buf[4];
-byte lines[240];
-var  lcols[10];
+byte lines[384];
+var  lcols[12];
 var  line_n = 0;
 byte in_buf[64];
 var  in_n   = 0;
@@ -77,12 +77,12 @@ func sh_print(msg, col) {
     }
     if (line_n >= WTERM_ROWS) {
         for (i = 0; i < WTERM_ROWS - 1; i++) {
-            memcpy8(lines + i * 24, lines + (i + 1) * 24, 24);
+            memcpy8(lines + i * 32, lines + (i + 1) * 32, 32);
             lcols[i] = lcols[i + 1];
         }
         line_n = WTERM_ROWS - 1;
     }
-    dst = lines + line_n * 24;
+    dst = lines + line_n * 32;
     for (i = 0; i < WTERM_COLS; i++) {
         c = r8(msg + i);
         if (c == 0) { break; }
@@ -321,12 +321,14 @@ func sh_exec_single(line) {
         return;
     }
     if (str_eq(cmd, "df")) {
-        os_fs_info(&used_s, &fcnt);
+        rc = os_fs_info(&used_s, &fcnt);
         strcpy(out, "ZFS2 ");
-        int_to_str(used_s >> 1, num_s); s_append(out, num_s, 24);
-        s_append(out, "/2048K ", 24);
-        int_to_str(fcnt + 1, num_s); s_append(out, num_s, 24);
-        s_append(out, "I", 24);
+        int_to_str(used_s >> 1, num_s); s_append(out, num_s, 30);
+        s_append(out, "/", 30);
+        int_to_str(rc >> 1, num_s); s_append(out, num_s, 30);
+        s_append(out, "K ", 30);
+        int_to_str(fcnt + 1, num_s); s_append(out, num_s, 30);
+        s_append(out, "I", 30);
         sh_print(out, COL_CYAN);
         return;
     }
@@ -409,17 +411,19 @@ func sh_exec_single(line) {
     if (str_eq(cmd, "pmm")) {
         os_pmm_info(net_st, 0);
         strcpy(out, "PMM ");
-        int_to_str(net_st[2], num_s); s_append(out, num_s, 24);
-        s_append(out, "/1024 DP:", 24);
-        int_to_str(net_st[3], num_s); s_append(out, num_s, 24);
+        int_to_str(net_st[2], num_s); s_append(out, num_s, 30);
+        s_append(out, "/", 30);
+        int_to_str(net_st[0], num_s); s_append(out, num_s, 30);
+        s_append(out, " DP:", 30);
+        int_to_str(net_st[3], num_s); s_append(out, num_s, 30);
         sh_print(out, COL_CYAN);
         os_cow_stats(net_st);
         strcpy(out, "SH:");
-        int_to_str(net_st[2], num_s); s_append(out, num_s, 24);
-        s_append(out, " COW:", 24);
-        int_to_str(net_st[1], num_s); s_append(out, num_s, 24);
-        s_append(out, " FK:", 24);
-        int_to_str(net_st[0], num_s); s_append(out, num_s, 24);
+        int_to_str(net_st[2], num_s); s_append(out, num_s, 30);
+        s_append(out, " COW:", 30);
+        int_to_str(net_st[1], num_s); s_append(out, num_s, 30);
+        s_append(out, " FK:", 30);
+        int_to_str(net_st[0], num_s); s_append(out, num_s, 30);
         sh_print(out, COL_YELLOW);
         return;
     }
@@ -461,19 +465,19 @@ func sh_exec_single(line) {
         p = sh_tok(p, arg1, 38);
         p = sh_tok(p, arg2, 38);
         if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: ZIP <SRC> <DST>", COL_ORANGE); return; }
-        for (i = 0; i < 16384; i += 4096) { w8(0x001E0000 + i, 0); w8(0x001E4000 + i, 0); }
-        rc = os_fs_read(arg1, 0x001E0000, 16000);
+        for (i = 0; i < 16384; i += 4096) { w8(0x00210000 + i, 0); w8(0x00214000 + i, 0); }
+        rc = os_fs_read(arg1, 0x00210000, 16000);
         if (rc <= 0) { sh_print("ZIP: SRC NOT FOUND", COL_RED); return; }
-        i = lz77_compress(0x001E0000, rc, 0x001E4000, 16000);
+        i = lz77_compress(0x00210000, rc, 0x00214000, 16000);
         if (i <= 0) { sh_print("ZIP: COMPRESS ERR", COL_RED); return; }
-        if (os_fs_write(arg2, 0x001E4000, i, FS_FLAG_FILE) < 0) { sh_print("ZIP: FS WRITE ERR", COL_RED); return; }
+        if (os_fs_write(arg2, 0x00214000, i, FS_FLAG_FILE) < 0) { sh_print("ZIP: FS WRITE ERR", COL_RED); return; }
         strcpy(out, "ZIP ");
-        int_to_str(rc, num_s); s_append(out, num_s, 24);
-        s_append(out, "->", 24);
-        int_to_str(i, num_s); s_append(out, num_s, 24);
-        s_append(out, "B(", 24);
-        int_to_str((i * 100) / rc, num_s); s_append(out, num_s, 24);
-        s_append(out, "%)", 24);
+        int_to_str(rc, num_s); s_append(out, num_s, 30);
+        s_append(out, "->", 30);
+        int_to_str(i, num_s); s_append(out, num_s, 30);
+        s_append(out, "B(", 30);
+        int_to_str((i * 100) / rc, num_s); s_append(out, num_s, 30);
+        s_append(out, "%)", 30);
         sh_print(out, COL_GREEN);
         return;
     }
@@ -481,15 +485,15 @@ func sh_exec_single(line) {
         p = sh_tok(p, arg1, 38);
         p = sh_tok(p, arg2, 38);
         if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: UNZIP <SRC> <DST>", COL_ORANGE); return; }
-        for (i = 0; i < 16384; i += 4096) { w8(0x001E0000 + i, 0); w8(0x001E4000 + i, 0); }
-        rc = os_fs_read(arg1, 0x001E0000, 16000);
+        for (i = 0; i < 16384; i += 4096) { w8(0x00210000 + i, 0); w8(0x00214000 + i, 0); }
+        rc = os_fs_read(arg1, 0x00210000, 16000);
         if (rc <= 0) { sh_print("UNZIP: SRC NOT FOUND", COL_RED); return; }
-        i = lz77_decompress(0x001E0000, rc, 0x001E4000, 16000);
+        i = lz77_decompress(0x00210000, rc, 0x00214000, 16000);
         if (i < 0) { sh_print("UNZIP: BAD ZLZ/CRC", COL_RED); return; }
-        if (os_fs_write(arg2, 0x001E4000, i, FS_FLAG_FILE) < 0) { sh_print("UNZIP: FS WRITE ERR", COL_RED); return; }
+        if (os_fs_write(arg2, 0x00214000, i, FS_FLAG_FILE) < 0) { sh_print("UNZIP: FS WRITE ERR", COL_RED); return; }
         strcpy(out, "UNZIP ");
-        int_to_str(i, num_s); s_append(out, num_s, 24);
-        s_append(out, "B CRC:OK", 24);
+        int_to_str(i, num_s); s_append(out, num_s, 30);
+        s_append(out, "B CRC:OK", 30);
         sh_print(out, COL_CYAN);
         return;
     }
@@ -504,8 +508,8 @@ func main() {
     var spin = 0;
 
     wg_init();
-    sh_print("ZEROOS 14.0 USR SHELL", COL_CYAN);
-    sh_print("ZLANG4+FPU+VNC|CORE 1", COL_YELLOW);
+    sh_print("ZEROOS 15.0 HI-RES SHELL", COL_CYAN);
+    sh_print("640x400 16MB SMP | CORE 1", COL_YELLOW);
 
     while (1) {
         blink++;
@@ -533,13 +537,13 @@ func main() {
 
         wg_clear(0x060C18);
         for (i = 0; i < line_n; i++) {
-            wg_text(4, 3 + i * 10, lines + i * 24, lcols[i]);
+            wg_text(4, 3 + i * 10, lines + i * 32, lcols[i]);
         }
         wg_hline(0, wg_h - 13, wg_w, 0x183454);
         wg_text(4, wg_h - 10, ">", COL_GREEN);
-        if (in_n > 20) {
-            wg_text(14, wg_h - 10, in_buf + (in_n - 20), COL_WHITE);
-            if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(14 + (20 << 3), wg_h - 10, 6, 8, COL_GREEN); }
+        if (in_n > 28) {
+            wg_text(14, wg_h - 10, in_buf + (in_n - 28), COL_WHITE);
+            if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(14 + (28 << 3), wg_h - 10, 6, 8, COL_GREEN); }
         } else {
             wg_text(14, wg_h - 10, in_buf, COL_WHITE);
             if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(14 + (in_n << 3), wg_h - 10, 6, 8, COL_GREEN); }

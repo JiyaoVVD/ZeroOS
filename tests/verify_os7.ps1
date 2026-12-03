@@ -61,7 +61,7 @@ $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 # Spawn vmm (PID 4), fault-in 128KB (32 pages), click SHELL [USR] titlebar/body at (80,140) to refocus,
 # print pmm (high), kill 4 (reclaims all frames!), print pmm (low!), then spawn wx (W^X killed!)
 & $VM --headless $Rom --disk $Disk --max-frames 160 `
-    --mouse "8-10:23:123:1,78-80:80:145:1" `
+    --mouse "8-10:23:123:1,78-80:80:210:1" `
     --type '22:spawn vmm\n' `
     --type '52: ' `
     --type '62: ' `

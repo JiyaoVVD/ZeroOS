@@ -22,12 +22,15 @@
 #include <string.h>
 #include <math.h>
 
-#define RAM_SIZE          (8 * 1024 * 1024)
+#define RAM_SIZE          (16 * 1024 * 1024)
 #define USER_VA_LIMIT     (4 * 1024 * 1024)
 #define VRAM_BASE         0x00380000u
 #define VRAM_W            320
 #define VRAM_H            200
 #define VRAM_BYTES        (VRAM_W * VRAM_H * 4)
+#define VRAM_HI_BASE      0x00C00000u
+#define VRAM_HI_W         640
+#define VRAM_HI_H         400
 #define MMIO_BASE         0x003F0000u
 #define MMIO_END          0x00400000u
 #define INITIAL_SP        0x0037FFF0u
@@ -124,6 +127,16 @@
 #define AUD_CHANS         4
 #define AUD_SCOPE_LEN     64
 
+/* Hardware Display Mode Controller & 2D Blitter DMA (v10.0 - 640x400 Hi-Res) */
+#define MMIO_DISP_MODE    0x003F0160u /* R/W: 0=320x200@0x380000, 1=640x400@0xC00000 */
+#define MMIO_DISP_W       0x003F0164u /* R: active display width (320 or 640) */
+#define MMIO_DISP_H       0x003F0168u /* R: active display height (200 or 400) */
+#define MMIO_RAM_MB       0x003F016Cu /* R: installed physical RAM in MB (16) */
+#define MMIO_BLIT_DST     0x003F0170u /* R/W: 2D Blitter DMA destination PA */
+#define MMIO_BLIT_SRC     0x003F0174u /* R/W: 2D Blitter DMA source PA or 32-bit fill color */
+#define MMIO_BLIT_CNT     0x003F0178u /* R/W: 2D Blitter DMA 32-bit word count */
+#define MMIO_BLIT_CMD     0x003F017Cu /* W: 1=FILL32, 2=COPY32 */
+
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
 #define KEY_DOWN   (1u << 1)
@@ -165,7 +178,7 @@ enum {
     OP_FSQRT = 0x31, OP_ITOF = 0x32, OP_FTOI = 0x33, OP_FLT  = 0x34
 };
 
-#define DISK_SECTORS 4096
+#define DISK_SECTORS 8192
 #define SECTOR_SIZE  512
 #define DISK_SIZE    (DISK_SECTORS * SECTOR_SIZE)
 
@@ -329,6 +342,15 @@ typedef struct {
     uint32_t tcp_port;
     uint32_t tcp_addr;
     uint32_t tcp_len;
+
+    /* Hardware Display Mode Controller & 2D Blitter DMA (v10.0) */
+    uint32_t disp_mode;
+    uint32_t disp_w;
+    uint32_t disp_h;
+    uint32_t disp_vram;
+    uint32_t blit_dst;
+    uint32_t blit_src;
+    uint32_t blit_cnt;
 } VM;
 
 static VM g_vm;
@@ -364,33 +386,33 @@ static inline void write_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFF);
 }
 
-/* --- BMP Framebuffer Writer (Zero external libs!) --- */
-static int save_bmp(const char *path, const uint8_t *vram) {
+/* --- BMP Framebuffer Writer (Zero external libs, supports 320x200 & 640x400!) --- */
+static int save_bmp(const char *path, const uint8_t *vram, int w, int h) {
     FILE *f = fopen(path, "wb");
     if (!f) {
         fprintf(stderr, "[zsvm] Failed to open BMP output: %s\n", path);
         return -1;
     }
-    uint32_t row_bytes = VRAM_W * 3;
-    uint32_t img_size = row_bytes * VRAM_H;
-    uint32_t file_size = 54 + img_size;
+    uint32_t row_bytes = (uint32_t)w * 3u;
+    uint32_t img_size = row_bytes * (uint32_t)h;
+    uint32_t file_size = 54u + img_size;
     uint8_t hdr[54];
     memset(hdr, 0, sizeof(hdr));
     hdr[0] = 'B'; hdr[1] = 'M';
     write_u32_le(hdr + 2, file_size);
     write_u32_le(hdr + 10, 54);
     write_u32_le(hdr + 14, 40);
-    write_u32_le(hdr + 18, VRAM_W);
-    write_u32_le(hdr + 22, VRAM_H);
+    write_u32_le(hdr + 18, (uint32_t)w);
+    write_u32_le(hdr + 22, (uint32_t)h);
     hdr[26] = 1;
     hdr[28] = 24;
     write_u32_le(hdr + 34, img_size);
     fwrite(hdr, 1, 54, f);
 
-    uint8_t row[VRAM_W * 3];
-    for (int y = VRAM_H - 1; y >= 0; y--) {
-        const uint8_t *src = vram + (size_t)y * VRAM_W * 4;
-        for (int x = 0; x < VRAM_W; x++) {
+    uint8_t row[VRAM_HI_W * 3];
+    for (int y = h - 1; y >= 0; y--) {
+        const uint8_t *src = vram + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++) {
             uint32_t px = read_u32_le(src + x * 4);
             row[x * 3 + 0] = (uint8_t)(px & 0xFF);
             row[x * 3 + 1] = (uint8_t)((px >> 8) & 0xFF);
@@ -570,13 +592,29 @@ static void update_mouse_pos(VM *vm, HWND hwnd, LPARAM lp) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     if (rc.right > 0 && rc.bottom > 0) {
-        vm->mouse_x = (mx * VRAM_W) / rc.right;
-        vm->mouse_y = (my * VRAM_H) / rc.bottom;
+        int dw = (int)vm->disp_w;
+        int dh = (int)vm->disp_h;
+        vm->mouse_x = (mx * dw) / rc.right;
+        vm->mouse_y = (my * dh) / rc.bottom;
         if (vm->mouse_x < 0) vm->mouse_x = 0;
-        if (vm->mouse_x >= VRAM_W) vm->mouse_x = VRAM_W - 1;
+        if (vm->mouse_x >= dw) vm->mouse_x = dw - 1;
         if (vm->mouse_y < 0) vm->mouse_y = 0;
-        if (vm->mouse_y >= VRAM_H) vm->mouse_y = VRAM_H - 1;
+        if (vm->mouse_y >= dh) vm->mouse_y = dh - 1;
     }
+}
+
+static void gui_apply_mode_size(VM *vm) {
+    if (!vm->hwnd) return;
+    int sc = (vm->disp_w >= 640) ? 2 : vm->scale;
+    RECT rc = {0, 0, (int)vm->disp_w * sc, (int)vm->disp_h * sc};
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    AdjustWindowRect(&rc, style, FALSE);
+    SetWindowPos(vm->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                 SWP_NOMOVE | SWP_NOZORDER);
+    char title[128];
+    snprintf(title, sizeof(title), "ZeroStack ZS-32 v10.0 / ZeroOS 15.0 (%ux%u @ 60Hz, 16MB RAM)",
+             vm->disp_w, vm->disp_h);
+    SetWindowTextA(vm->hwnd, title);
 }
 
 static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -643,16 +681,16 @@ static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BITMAPINFO bmi;
             memset(&bmi, 0, sizeof(bmi));
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = VRAM_W;
-            bmi.bmiHeader.biHeight = -VRAM_H;
+            bmi.bmiHeader.biWidth = (LONG)g_vm.disp_w;
+            bmi.bmiHeader.biHeight = -(LONG)g_vm.disp_h;
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
             RECT rc;
             GetClientRect(hwnd, &rc);
             StretchDIBits(hdc, 0, 0, rc.right, rc.bottom,
-                          0, 0, VRAM_W, VRAM_H,
-                          g_vm.ram + VRAM_BASE, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                          0, 0, (int)g_vm.disp_w, (int)g_vm.disp_h,
+                          g_vm.ram + g_vm.disp_vram, &bmi, DIB_RGB_COLORS, SRCCOPY);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -675,7 +713,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 v9.0 / ZeroOS 14.0 (320x200 @ 60Hz)",
+                               "ZeroStack ZS-32 v10.0 / ZeroOS 15.0 (16MB RAM)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -698,8 +736,8 @@ static void gui_present_and_sync(VM *vm) {
     BITMAPINFO bmi;
     memset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = VRAM_W;
-    bmi.bmiHeader.biHeight = -VRAM_H;
+    bmi.bmiHeader.biWidth = (LONG)vm->disp_w;
+    bmi.bmiHeader.biHeight = -(LONG)vm->disp_h;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -707,8 +745,8 @@ static void gui_present_and_sync(VM *vm) {
     RECT rc;
     GetClientRect(vm->hwnd, &rc);
     StretchDIBits(vm->hdc, 0, 0, rc.right, rc.bottom,
-                  0, 0, VRAM_W, VRAM_H,
-                  vm->ram + VRAM_BASE, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                  0, 0, (int)vm->disp_w, (int)vm->disp_h,
+                  vm->ram + vm->disp_vram, &bmi, DIB_RGB_COLORS, SRCCOPY);
 
     audio_push_frame(&vm->audio);
 
@@ -1049,6 +1087,13 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_AUD3_FREQ:    return vm->audio.freq[3];
         case MMIO_AUD3_CTRL:    return vm->audio.ctrl[3];
         case MMIO_AUD_WAVE_IDX: return (uint32_t)vm->audio.scope[vm->audio.scope_idx & 63u];
+        case MMIO_DISP_MODE:    return vm->disp_mode;
+        case MMIO_DISP_W:       return vm->disp_w;
+        case MMIO_DISP_H:       return vm->disp_h;
+        case MMIO_RAM_MB:       return (uint32_t)(RAM_SIZE / (1024u * 1024u));
+        case MMIO_BLIT_DST:     return vm->blit_dst;
+        case MMIO_BLIT_SRC:     return vm->blit_src;
+        case MMIO_BLIT_CNT:     return vm->blit_cnt;
         default: return 0;
     }
 }
@@ -1115,6 +1160,38 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_AUD3_FREQ:    vm->audio.freq[3] = val; break;
         case MMIO_AUD3_CTRL:    vm->audio.ctrl[3] = val; break;
         case MMIO_AUD_WAVE_IDX: vm->audio.scope_idx = val & 63u; break;
+        case MMIO_DISP_MODE:
+            if (val == 1u) {
+                vm->disp_mode = 1u;
+                vm->disp_w    = VRAM_HI_W;
+                vm->disp_h    = VRAM_HI_H;
+                vm->disp_vram = VRAM_HI_BASE;
+            } else {
+                vm->disp_mode = 0u;
+                vm->disp_w    = VRAM_W;
+                vm->disp_h    = VRAM_H;
+                vm->disp_vram = VRAM_BASE;
+            }
+            if (!vm->headless) gui_apply_mode_size(vm);
+            break;
+        case MMIO_BLIT_DST: vm->blit_dst = val; break;
+        case MMIO_BLIT_SRC: vm->blit_src = val; break;
+        case MMIO_BLIT_CNT: vm->blit_cnt = val; break;
+        case MMIO_BLIT_CMD: {
+            uint64_t bytes = (uint64_t)vm->blit_cnt * 4u;
+            if (bytes > 0 && (uint64_t)vm->blit_dst + bytes <= RAM_SIZE) {
+                if (val == 1u) {
+                    /* Fast Hardware 32-bit Fill */
+                    uint32_t *dp = (uint32_t *)(vm->ram + vm->blit_dst);
+                    uint32_t col = vm->blit_src;
+                    for (uint32_t i = 0; i < vm->blit_cnt; i++) dp[i] = col;
+                } else if (val == 2u && (uint64_t)vm->blit_src + bytes <= RAM_SIZE) {
+                    /* Fast Hardware 32-bit Block Copy */
+                    memmove(vm->ram + vm->blit_dst, vm->ram + vm->blit_src, (size_t)bytes);
+                }
+            }
+            break;
+        }
         case MMIO_TRAP_VEC:     cpu->trap_vec = val; break;
         case MMIO_EPC:          cpu->epc = val; break;
         case MMIO_IRQ_VEC:      cpu->irq_vec = val; break;
@@ -1683,6 +1760,10 @@ int main(int argc, char **argv) {
     vm->prng = 0x2468ACE1u;
     vm->mouse_x = 160;
     vm->mouse_y = 100;
+    vm->disp_mode = 0u;
+    vm->disp_w    = VRAM_W;
+    vm->disp_h    = VRAM_H;
+    vm->disp_vram = VRAM_BASE;
     audio_reset_state(&vm->audio);
 
     const char *rom_path = NULL;
@@ -1753,7 +1834,7 @@ int main(int argc, char **argv) {
 
     vm_run(vm);
 
-    if (vm->dump_fb_path) save_bmp(vm->dump_fb_path, vm->ram + VRAM_BASE);
+    if (vm->dump_fb_path) save_bmp(vm->dump_fb_path, vm->ram + vm->disp_vram, (int)vm->disp_w, (int)vm->disp_h);
 
     if (vm->disk_path && vm->disk_dirty) {
         FILE *df = fopen(vm->disk_path, "wb");

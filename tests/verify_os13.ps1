@@ -47,8 +47,8 @@ $uniqCols = New-Object System.Collections.Generic.HashSet[int]
 $cyanSpec = 0
 $goldSpec = 0
 $greenSpec = 0
-for ($x = 138; $x -le 308; $x += 2) {
-    for ($y = 45; $y -le 120; $y += 2) {
+for ($x = 308; $x -le 600; $x += 2) {
+    for ($y = 45; $y -le 198; $y += 2) {
         $px = $bmp.GetPixel($x, $y)
         $rgb = ($px.R -shl 16) -bor ($px.G -shl 8) -bor $px.B
         $null = $uniqCols.Add($rgb)
@@ -70,15 +70,15 @@ Write-Host "=== [Test 3/3] Interactive IEEE-754 Mandelbrot Fractal + 2x Click-to
 $BmpMb1 = "$Shots\02_fpu_mandelbrot.bmp"
 $BmpMb2 = "$Shots\03_fpu_mandelbrot_zoom.bmp"
 $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-# Open FPU RAY3D -> Click [FRACT] at (136+1+70, 20+11+6) = (207, 37)
-& $VM --headless $Rom --disk $Disk --max-frames 130 `
-    --mouse "10-12:24:6:1,22-24:90:154:1,38-40:207:37:1" `
+# Open FPU RAY3D (306,20,296,172) -> Click [FRACT] at (306+1+70, 20+11+6) = (377, 37)
+& $VM --headless $Rom --disk $Disk --max-frames 240 `
+    --mouse "10-12:24:6:1,22-24:90:154:1,38-40:377:37:1" `
     --dump-fb $BmpMb1 2>&1 | Out-Null
 $rc3a = $LASTEXITCODE
 
-# Click [FRACT], wait for render, then click Mandelbrot boundary at (190, 72) to zoom 2x!
-& $VM --headless $Rom --disk $Disk --max-frames 210 `
-    --mouse "10-12:24:6:1,22-24:90:154:1,38-40:207:37:1,115-117:190:72:1" `
+# Click [FRACT], wait for render, then click Mandelbrot boundary at (410, 110) to zoom 2x!
+& $VM --headless $Rom --disk $Disk --max-frames 360 `
+    --mouse "10-12:24:6:1,22-24:90:154:1,38-40:377:37:1,200-202:410:110:1" `
     --dump-fb $BmpMb2 2>&1 | Out-Null
 $rc3b = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
@@ -90,8 +90,8 @@ $b2 = [System.Drawing.Bitmap]::FromFile($BmpMb2)
 $insideCnt = 0
 $bandCols = New-Object System.Collections.Generic.HashSet[int]
 $diffPx = 0
-for ($x = 138; $x -le 308; $x += 2) {
-    for ($y = 45; $y -le 120; $y += 2) {
+for ($x = 308; $x -le 600; $x += 2) {
+    for ($y = 45; $y -le 198; $y += 2) {
         $p1 = $b1.GetPixel($x, $y)
         $p2 = $b2.GetPixel($x, $y)
         if ($p1.R -le 10 -and $p1.G -le 10 -and $p1.B -le 20) { $insideCnt++ }

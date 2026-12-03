@@ -42,34 +42,29 @@ func main() {
         }
 
         // Hardware Summary Bar
-        gfx_text(8, 18, "CPU:ZS-32 W^X  RAM:8MB  FS:ZFS2", COL_CYAN, 1);
+        gfx_text(8, 18, "CPU:ZS-32 v10  RAM:16MB FS:4MB", COL_CYAN, 1);
 
-        // 8 MB Physical RAM Map Visualization
-        gfx_text(8, 31, "8MB RAM: 0-4MB KERN | 4-8MB USER U0-U3", COL_GRAY, 1);
-        draw_mem_seg(8,   28, 0x3090FF, "OS");
-        draw_mem_seg(36,  28, 0xFF8820, "FS");
-        draw_mem_seg(64,  38, 0x30F0FF, "WFB");
-        draw_mem_seg(102, 28, 0xFF4058, "SK");
-        draw_mem_seg(130, 30, 0xE8F4FF, "IO");
-        draw_mem_seg(160, 38, 0x38FF70, "U0");
-        draw_mem_seg(198, 38, 0xFFE840, "U1");
-        draw_mem_seg(236, 38, 0xD048FF, "U2");
-        draw_mem_seg(274, 38, 0xFF68A0, "U3");
+        // 16 MB Physical RAM Map Visualization
+        gfx_text(8, 31, "16MB: 0-4M OS|4-12M PMM|12-16M FB", COL_GRAY, 1);
+        draw_mem_seg(8,   38, 0x3090FF, "OS");
+        draw_mem_seg(46,  38, 0xFF8820, "IO");
+        draw_mem_seg(84,  76, 0x38FF70, "PMM 8M");
+        draw_mem_seg(160, 76, 0xFFE840, "2048P");
+        draw_mem_seg(236, 38, 0x30F0FF, "HI");
+        draw_mem_seg(274, 38, 0xD048FF, "WF");
 
-        // ZeroFS 2.0 2048-Block Visual Bitmap (64 cols x 32 rows, 4x1 px each = 256x32)
-        gfx_text(8, 62, "ZEROFS 2.0 (2048X1KB BLKS, 128 INOD):", COL_GRAY, 1);
+        // ZeroFS 2.0 4096-Block Visual Bitmap (128 cols x 32 rows, 2x1 px each = 256x32)
+        gfx_text(8, 62, "ZEROFS 2.0 (4096X1KB BLKS, 128 INOD):", COL_GRAY, 1);
         gfx_rect(7, 73, 258, 34, 0x284070);
-        for (b = 0; b < 2048; b++) {
-            bx = 8 + ((b & 63) << 2);
-            by = 74 + (b >> 6);
+        for (b = 0; b < 4096; b++) {
+            bx = 8 + ((b & 127) << 1);
+            by = 74 + (b >> 7);
             used = (r8(bm_buf + (b >> 3)) >> (b & 7)) & 1;
             if (b < 10)          { col = COL_CYAN; }
             else if (used != 0)  { col = COL_GREEN; }
             else                 { col = 0x141D34; }
             gfx_pixel(bx,     by, col);
             gfx_pixel(bx + 1, by, col);
-            gfx_pixel(bx + 2, by, col);
-            gfx_pixel(bx + 3, by, col);
         }
         gfx_text(270, 74, "USED:", COL_GRAY, 1);
         gfx_num(270, 84, used_sec >> 1, COL_GREEN, 1);

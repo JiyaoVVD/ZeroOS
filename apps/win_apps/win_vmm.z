@@ -8,12 +8,12 @@
 //   - [STK]  / 's'  : deep recursion across unmapped Lazy Stack pages (<0x33F000)!
 // =============================================================================
 
-#define HEAP_TEST_BASE 0x001D0000
-#define MAX_TEST_PAGES 112
+#define HEAP_TEST_BASE 0x00200000
+#define MAX_TEST_PAGES 64
 
 var  ev_buf[4];
 var  pmm_st[4];     // { total_frames, free_frames, used_frames, total_dp_faults }
-var  pmm_bm[32];    // 1024-bit live physical frame bitmap
+var  pmm_bm[64];    // 2048-bit live physical frame bitmap (8 MB PMM!)
 var  heap_pgs   = 0;
 var  stk_ok     = 0;
 var  verify_ok  = 1;
@@ -77,7 +77,7 @@ func main() {
         // Top Bar with [+64K] and [STK] Demand Paging triggers
         wg_fill_rect(0, 0, wg_w, 12, 0x0E223C);
         wg_hline(0, 12, wg_w, 0x2868A8);
-        wg_text(3, 2, "PMM 4MB", COL_CYAN);
+        wg_text(3, 2, "PMM 8MB", COL_CYAN);
         wg_fill_rect(90, 1, 38, 10, 0x164468);
         wg_text(93, 2, "+64K", COL_YELLOW);
         wg_fill_rect(132, 1, 33, 10, 0x2E1C54);
@@ -86,45 +86,52 @@ func main() {
         // Live Telemetry: Used Frames, Demand Page Faults
         wg_text(3, 15, "FRM:", COL_GRAY);
         wg_num(35, 15, pmm_st[2], COL_GREEN);
-        wg_text(63, 15, "/1024", COL_GRAY);
-        wg_text(108, 15, "DP:", COL_GRAY);
-        wg_num(132, 15, pmm_st[3], COL_CYAN);
+        wg_text(67, 15, "/2048", COL_GRAY);
+        wg_text(116, 15, "DP:", COL_GRAY);
+        wg_num(142, 15, pmm_st[3], COL_CYAN);
 
         wg_text(3, 25, "HEAP:", COL_GRAY);
         wg_num(43, 25, heap_pgs << 2, COL_YELLOW);
         wg_text(70, 25, "K", COL_YELLOW);
-        if (stk_ok != 0) { wg_text(86, 25, "STK:OK", COL_GREEN); }
-        else             { wg_text(86, 25, "STK:1P", COL_GRAY); }
-        if (verify_ok != 0) { wg_text(142, 25, "OK", COL_GREEN); }
-        else                { wg_text(142, 25, "ERR", COL_RED); }
+        if (stk_ok != 0) { wg_text(92, 25, "STK:OK", COL_GREEN); }
+        else             { wg_text(92, 25, "STK:1P", COL_GRAY); }
+        if (verify_ok != 0) { wg_text(156, 25, "OK", COL_GREEN); }
+        else                { wg_text(156, 25, "ERR", COL_RED); }
 
-        // Live 1024-Frame Physical Memory Bitmap (64 cols x 16 rows, 2x2 px per 4KB frame!)
-        wg_text(3, 35, "1024x4KB PHYS RAM:", 0x6088B8);
-        wg_fill_rect(3, 44, 130, 48, 0x040812);
+        // Live 2048-Frame Physical Memory Bitmap (64 cols x 32 rows = 8 MB PMM!)
+        wg_text(3, 35, "2048x4KB PHYS RAM (8MB):", 0x6088B8);
+        wg_fill_rect(3, 44, 130, 98, 0x040812);
         wg_hline(3, 44, 130, 0x204068);
-        wg_hline(3, 91, 130, 0x204068);
-        for (gy = 0; gy < 16; gy++) {
+        wg_hline(3, 141, 130, 0x204068);
+        for (gy = 0; gy < 32; gy++) {
+            s = WIN_CANVAS + (((45 + gy * 3) * wg_w + 4) << 2);
             for (gx = 0; gx < 64; gx++) {
                 idx = (gy << 6) + gx;
                 bit = (pmm_bm[idx >>> 5] >>> (idx & 31)) & 1;
                 if (bit != 0) {
-                    if (idx < 64) { col = COL_CYAN; }
+                    if (idx < 96) { col = COL_CYAN; }
                     else          { col = COL_GREEN; }
                 } else {
                     col = 0x101C30;
                 }
-                wg_fill_rect(4 + (gx << 1), 45 + gy * 3, 2, 2, col);
+                w32(s, col);
+                w32(s + 4, col);
+                w32(s + (wg_w << 2), col);
+                w32(s + (wg_w << 2) + 4, col);
+                s += 8;
             }
         }
 
         // Right legend
-        wg_fill_rect(136, 47, 5, 5, COL_CYAN);
-        wg_text(143, 46, "SYS", COL_GRAY);
-        wg_fill_rect(136, 58, 5, 5, COL_GREEN);
-        wg_text(143, 57, "DP", COL_GRAY);
-        wg_fill_rect(136, 69, 5, 5, 0x101C30);
-        wg_text(143, 68, "FR", COL_GRAY);
-        wg_text(136, 81, "W^X", COL_YELLOW);
+        wg_fill_rect(140, 48, 6, 6, COL_CYAN);
+        wg_text(149, 47, "SYS", COL_GRAY);
+        wg_fill_rect(140, 62, 6, 6, COL_GREEN);
+        wg_text(149, 61, "DP", COL_GRAY);
+        wg_fill_rect(140, 76, 6, 6, 0x101C30);
+        wg_text(149, 75, "FREE", COL_GRAY);
+        wg_text(140, 96, "8MB PMM", COL_CYAN);
+        wg_text(140, 110, "W^X MMU", COL_YELLOW);
+        wg_text(140, 124, "16M RAM", COL_GREEN);
 
         wg_present();
         for (spin = 0; spin < 1800; spin++) {}

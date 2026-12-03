@@ -1,39 +1,41 @@
-# ZeroStack (ZS-32 v9.0 / ZeroOS 14.0) Dual-Core SMP, IEEE-754 FPU, ZLang 4.0, ZeroVNC, POSIX SHM, LZ77 & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v10.0 / ZeroOS 15.0) 640×400 Hi-Res, Blitter DMA, 16MB RAM, Dual-Core SMP, IEEE-754 FPU, ZLang 4.0, ZeroVNC & ZeroFS 2.0 Specification
 
-## 1. Virtual Hardware Architecture (v9.0 Dual-Core SMP + IEEE-754 FPU + Virtual NIC)
+## 1. Virtual Hardware Architecture (v10.0 Dual-Mode 640×400 Hi-Res + Blitter DMA + 16 MB RAM + 4 MB Disk + Dual-Core SMP + IEEE-754 FPU)
 
-- **CPU**: Dual-Core **ZS-32 SMP** (`Core 0` BSP + `Core 1` AP), 32-bit little-endian RISC-like, fixed 32-bit instructions, **53 opcodes** including hardware `ECALL`, `ERET`, and **8 IEEE-754 Single-Precision Hardware FPU instructions (`Zfinx`-style GPR-resident floats: `OP_FADD=0x2D`..`OP_FLT=0x34`)**. Each core maintains private `R0..R15`, `PC`, `EPC`, `PTBR`, `MMU_EN`, `PRIV_MODE`, `TRAP_VEC`, `IRQ_VEC`, `FAULT_VEC`, and Timer IRQ counters, sharing 8 MB RAM, 2 MB Disk, 8 Hardware Atomic Spinlocks (`MMIO_LOCK0..7`), 4-Channel Polyphonic Audio + Oscilloscope, and Win32 Winsock2 UDP/TCP Virtual NICs.
+- **CPU**: Dual-Core **ZS-32 SMP** (`Core 0` BSP + `Core 1` AP), 32-bit little-endian RISC-like, fixed 32-bit instructions, **53 opcodes** including hardware `ECALL`, `ERET`, and **8 IEEE-754 Single-Precision Hardware FPU instructions (`Zfinx`-style GPR-resident floats: `OP_FADD=0x2D`..`OP_FLT=0x34`)**. Each core maintains private `R0..R15`, `PC`, `EPC`, `PTBR`, `MMU_EN`, `PRIV_MODE`, `TRAP_VEC`, `IRQ_VEC`, `FAULT_VEC`, and Timer IRQ counters, sharing **16 MB RAM**, **4 MB Disk (`8192 × 512 B` sectors)**, Dual-Mode Display (`320×200` / `640×400`), Hardware 2D Blitter DMA, 8 Hardware Atomic Spinlocks (`MMIO_LOCK0..7`), 4-Channel Polyphonic Audio + Oscilloscope, and Win32 Winsock2 UDP/TCP Virtual NICs.
 - **Hardware IEEE-754 FPU Instructions (`0x2D..0x34`, R-type `rd, rs1, rs2`)**:
   - `0x2D (45) FADD` (`rd = f2u(u2f(rs1) + u2f(rs2))`), `0x2E (46) FSUB`, `0x2F (47) FMUL`, `0x30 (48) FDIV` (0 on div-by-zero)
   - `0x31 (49) FSQRT` (`rd = sqrtf(rs1)`, 0 for `<= 0`), `0x32 (50) ITOF` (`int32 -> float32`), `0x33 (51) FTOI` (`float32 -> int32`), `0x34 (52) FLT` (`rs1 < rs2 ? 1 : 0`)
   - Exposed in **ZLang 4.0 (`zsc3.z`)** as single-instruction zero-overhead intrinsics (`fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `itof`, `ftoi`, `flt`, `fneg`), native compile-time IEEE-754 float literals (`3.141593f`, `-0.5f`, `0.001f`), and 4-line sliding-window peephole stack-fusion & constant folding.
 - **Registers**: `R0` (hardwired zero), `R1`–`R12` (GPR), `R13` (`FP`), `R14` (`SP`), `R15` (`LR`), `PC`
 - **Privilege Modes**:
-  - `PRIV_KERN (0)`: Direct physical memory access (`0x00000000`–`0x007FFFFF`), full MMIO access, interrupt/MMU control.
+  - `PRIV_KERN (0)`: Direct physical memory access (`0x00000000`–`0x00FFFFFF`), full MMIO access, interrupt/MMU control.
   - `PRIV_USER (1)`: All instruction fetches and data loads/stores translate through the 4 KB hardware MMU page table pointed to by `MMIO_PTBR`. Access to unmapped pages, kernel RAM, VRAM, MMIO, or writes to Read-Only (`PTE_W=0`) `.text` pages raise a hardware Page/Protection Fault (`cause = 3`) jumping to `MMIO_FAULT_VEC` in `PRIV_KERN`.
 - **Hardware 4 KB Single-Level Paging MMU (with W^X)**:
-  - Covers the 4 MB user virtual address space (`VA 0x00000000`–`0x003FFFFF`) via a 4 KB aligned page table of 1024 × 32-bit PTEs (`VPN = VA >> 12`).
+  - Covers the 4 MB user virtual address space (`VA 0x00000000`–`0x003FFFFF`) via a 4 KB aligned page table of 1024 × 32-bit PTEs (`VPN = VA >> 12`), mapping to any 4 KB frame in the 8 MB PMM physical pool (`PA 0x00400000`–`0x00BFFFFF`).
   - **PTE format**: `PA_base[31:12] | reserved[11:4] | COW[3] | U[2] | W[1] | V[0]`
     - `.text` pages (`0x080000 .. data_va - 4096`): `PTE_V | PTE_U` (`5`, Read-Only W^X, shared across `fork()` via `pmm_refcnt`)
-    - `.data` / Demand-Paged Heap (`0x1C0000..0x23FFFF`) / Lazy Stack (`0x300000..0x33FFFF`): `PTE_V | PTE_W | PTE_U` (`7`, Read-Write), or `PTE_V | PTE_U | PTE_COW` (`13`) when shared Copy-on-Write after `SYS_FORK`
+    - `.data` / Demand-Paged Heap (`0x1C0000..0x23FFFF`: `0x1C0000..0x1FFFFF` 256 KB `WIN_CANVAS` + `0x200000..0x23FFFF` 256 KB scratch) / Lazy Stack (`0x300000..0x33FFFF`): `PTE_V | PTE_W | PTE_U` (`7`, Read-Write), or `PTE_V | PTE_U | PTE_COW` (`13`) when shared Copy-on-Write after `SYS_FORK`
     - Kernel (`0x000000..0x07FFFF`), VRAM (`0x380000..`), MMIO (`0x3F0000..`): `0` (Unmapped → Hardware Fault!)
-- **Physical RAM**: 8 MB byte-addressable (`0x00000000`–`0x007FFFFF`)
-  - `0x00000000`–`0x0007FFFF` (512 KB): ZeroOS 4.0 Microkernel + Preemptive MMU Scheduler + Compositor
+- **Physical RAM**: **16 MB** byte-addressable (`0x00000000`–`0x00FFFFFF`)
+  - `0x00000000`–`0x0007FFFF` (512 KB): ZeroOS 15.0 Microkernel + Preemptive MMU Scheduler + Hi-Res Compositor
   - `0x00080000`–`0x000BFFFF` (256 KB): Fullscreen App Slot (`.zexe` unpacked)
-  - `0x000C0000`–`0x000FFFFF` (256 KB): In-OS Toolchain Slot (`zsc3.tool` / `zsasm2.tool`)
+  - `0x000C0000`–`0x000FFFFF` (256 KB): In-OS Toolchain Slot (`zsc3.tool` / `zsasm2.tool` / `zld.tool`)
   - `0x00100000`–`0x0017FFFF` (512 KB): RAM-Pipe DMA Buffers A & B
-  - `0x00180000`–`0x0018FFFF` ( 64 KB): ZeroFS 2.0 Cache (SB/BM/Inodes/Block I/O) & Trap/Ctx Save (`0x182000`)
+  - `0x00180000`–`0x0018FFFF` ( 64 KB): ZeroFS 2.0 Cache, TCP/NIC DMA & Trap/Ctx Save (`0x182000`)
   - `0x00190000`–`0x00197FFF` ( 32 KB): 8 × 4 KB Hardware Page Tables (`PT[0..7]`) for 8 Concurrent User Processes
   - `0x001C0000`–`0x0023FFFF` (512 KB): Fullscreen App Heap / Compiler & Linker Scratch
-  - `0x00240000`–`0x002BFFFF` (512 KB): 8 × 64 KB Window Backing Framebuffers (paired with per-process user `WIN_CANVAS`)
-  - `0x002C0000`–`0x002FE7FF` (256 KB): 320×200×32bpp Desktop Backbuffer
+  - `0x002C0000`–`0x002FE7FF` (256 KB): Legacy Mode 0 (`320×200×32bpp`) Backbuffer
   - `0x00300000`–`0x0037FFFF` (512 KB): Kernel/App/Tool/IRQ/Trap Stacks
-  - `0x00380000`–`0x003BE7FF` (256 KB): 320×200×32bpp VRAM (`0x00RRGGBB`)
+  - `0x00380000`–`0x003BE7FF` (256 KB): Legacy Mode 0 (`320×200×32bpp`) VRAM (`0x00RRGGBB`)
   - `0x003F0000`–`0x003FFFFF` ( 64 KB): MMIO Hardware Registers (Kernel-only under MMU)
-  - `0x00400000`–`0x007FFFFF` (  4 MB): **Dynamic 1024-Frame Physical Page Frame Manager (PMM) Pool (`1024 × 4 KB`, Hardware Demand Paging)**
+  - `0x00400000`–`0x00BFFFFF` (  8 MB): **Dynamic 2048-Frame Physical Page Frame Manager (PMM) Pool (`2048 × 4 KB`, Hardware Demand Paging & COW)**
     - At spawn, user processes allocate ONLY `.text` (RO W^X `PTE_W=0`), `.data` (RW), and 1 initial Stack page (`0x0033F000`).
     - Heap (`VA 0x001C0000..0x0023FFFF`, 128 pages) and lower Stack (`VA 0x00300000..0x0033EFFF`, 63 pages) start unmapped (`PTE_V=0`) and fault-in transparently on Hardware Page Fault (`cause=3`), restarting the exact faulting `EPC` via `ERET`.
     - Process exit, `kill`, or fatal W^X/illegal fault walks the process's 1024 PTEs (`pmm_free_pt`) and reclaims all physical frames.
+  - `0x00C00000`–`0x00CFFFFF` (  1 MB): **Hi-Res Mode 1 (`640×400×32bpp`) VRAM (`VRAM_HI_ADDR`)**
+  - `0x00D00000`–`0x00DFFFFF` (  1 MB): **Hi-Res Mode 1 (`640×400×32bpp`) Backbuffer (`BACKBUF_HI_ADDR`)**
+  - `0x00E00000`–`0x00FFFFFF` (  2 MB): **8 × 256 KB Window Backing Framebuffers (`WIN_FB_BASE`, paired with per-process user `WIN_CANVAS`)**
 
 ## 2. MMIO Register Map (`0x003F0000`)
 
@@ -45,12 +47,12 @@
 | `0x003F000C` | `MMIO_FRAMES`      | R      | VSYNC frame count |
 | `0x003F0010` | `MMIO_VSYNC`       | W      | Present VRAM & sync 60 Hz |
 | `0x003F0014` | `MMIO_RAND`        | R      | 32-bit hardware xorshift PRNG |
-| `0x003F0018` | `MMIO_MOUSE_X`     | R      | Mouse X (`0..319`) |
-| `0x003F001C` | `MMIO_MOUSE_Y`     | R      | Mouse Y (`0..199`) |
+| `0x003F0018` | `MMIO_MOUSE_X`     | R      | Mouse X (`0..disp_w-1`) |
+| `0x003F001C` | `MMIO_MOUSE_Y`     | R      | Mouse Y (`0..disp_h-1`) |
 | `0x003F0020` | `MMIO_SER_IN`      | R      | Serial / RAM-Pipe input byte (`-1` EOF) |
 | `0x003F0024` | `MMIO_SER_OUT`     | W      | Serial / RAM-Pipe output byte |
 | `0x003F0028` | `MMIO_DBG_OUT`     | W      | Debug stderr byte |
-| `0x003F0030` | `MMIO_DISK_SEC`    | R/W    | Disk sector (`0..4095`) |
+| `0x003F0030` | `MMIO_DISK_SEC`    | R/W    | Disk sector (`0..8191`, 4 MB disk) |
 | `0x003F0034` | `MMIO_DISK_ADDR`   | R/W    | DMA RAM physical address |
 | `0x003F0038` | `MMIO_DISK_CMD`    | W      | `1`=Read sector, `2`=Write sector |
 | `0x003F0040` | `MMIO_AUD_FREQ`    | R/W    | Audio Channel 0 frequency Hz (0=mute) |
@@ -96,8 +98,13 @@
 | `0x003F0130` | `MMIO_TCP_PORT`    | R/W    | TCP listen port on `127.0.0.1` (initialized from `--http-port` or set by guest) |
 | `0x003F0140`–`54` | `MMIO_AUD1..3_*` | R/W  | Audio Channels 1–3 (`FREQ`/`CTRL` pairs, mixed into 4-voice polyphonic PCM) |
 | `0x003F0158` | `MMIO_AUD_WAVE_IDX`| R/W    | W: select mixed oscilloscope sample index `0..63`; R: 8-bit unsigned PCM (`128`=0) |
+| `0x003F0160` | `MMIO_DISP_MODE`   | R/W    | Hardware display mode (`0`=`320×200` @ `0x380000`, `1`=`640×400` @ `0xC00000`) |
+| `0x003F0164` | `MMIO_DISP_W`      | R      | Active display width (`320` or `640`) |
+| `0x003F0168` | `MMIO_DISP_H`      | R      | Active display height (`200` or `400`) |
+| `0x003F016C` | `MMIO_RAM_MB`      | R      | Physical RAM size in MB (`16`) |
+| `0x003F0170`–`7C` | `MMIO_BLIT_*` | R/W    | Hardware 2D Blitter DMA (`DST`, `SRC`/fill-val, `CNT` 32-bit words, `CMD`: `1=FILL32`, `2=COPY32`) |
 
-## 3. ZeroOS 14.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 15.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 
@@ -129,7 +136,7 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `23` | `SYS_NET_SEND` | `(type, seq, data, len)` | Encapsulate `ZNET` header + 16-bit checksum and TX over Virtual NIC |
 | `24` | `SYS_NET_RECV` | `(out_hdr_16b, out_pay, max)` | Non-blocking RX dequeue, verify `ZNET` magic & checksum, copy header + payload |
 | `25` | `SYS_NET_INFO` | `(out_16b)` | Query `{ link_up, local_port, peer_port, (rx_cnt<<16)|tx_cnt }` |
-| `26` | `SYS_PMM_INFO` | `(out_16b, opt_bm_128b)` | Query `{ total_frames(1024), free_frames, used_frames, total_dp_faults }` + optional live 1024-bit PMM bitmap |
+| `26` | `SYS_PMM_INFO` | `(out_16b, opt_bm_256b)` | Query `{ total_frames(2048), free_frames, used_frames, total_dp_faults }` + optional live 2048-bit PMM bitmap |
 | `27` | `SYS_FORK`     | `()` | Hardware Copy-on-Write process clone (`child_pid` in parent, `0` in child); shares all pages via `pmm_refcnt` & `PTE_COW` |
 | `28` | `SYS_GETPID`   | `()` | Return caller's active PID (`1..4`) |
 | `29` | `SYS_COW_STATS`| `(out_16b)` | Query `{ total_forks, total_cow_faults, shared_frames_now, pmm_used }` |
@@ -147,10 +154,11 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `41` | `SYS_TCP_CLOSE`| `()` | Gracefully shutdown & close active TCP client socket |
 | `42` | `SYS_AUDIO_CH` | `(ch, freq, ctrl)` | Control polyphonic audio voice `ch` (`0..3`), or `-1` to mute all 4 voices |
 | `43` | `SYS_AUDIO_SCOPE`| `(dst_64b)` | Copy live 64-byte mixed hardware PCM oscilloscope waveform into user buffer |
-| `44` | `SYS_FB_ROW`   | `(y, dst_bgr_960b)` | Pack VRAM scanline `y` (`0..199`) as 24-bit BGR (`960 B`) into user buffer for `/screen.bmp` |
+| `44` | `SYS_FB_ROW`   | `(y, dst_bgr)` | Pack active VRAM scanline `y` as 24-bit BGR (`1920 B` for `640×400` or `960 B` for `320×200`) for `/screen.bmp` |
 | `45` | `SYS_INPUT_INJ`| `(kind, a, b, c)` | ZeroVNC remote input injection (`1`=click `(x,y,btn)`, `2`=move `(x,y)`, `3`=keystroke `ch` to focused window) |
 | `46` | `SYS_SHM_MAP`  | `(shm_id)` | Map 16 KB (`4 × 4 KB` PMM frames) shared memory segment `0..3` RW into `VA 0x00280000 + (id<<14)` (zero-copy across W^X processes) |
 | `47` | `SYS_SHM_INFO` | `(shm_id, out_16b)` | Query `{ phys_base_pa, attach_cnt, pages(4), active }` for shared memory segment `0..3` |
+| `48` | `SYS_DISP_INFO`| `(out_16b)` | Query `{ disp_w, disp_h, ram_mb, pmm_total }` (`{ 640, 400, 16, 2048 }` on ZeroOS 15.0 Desktop) |
 
 ## 4. Binary & Protocol Formats
 
@@ -161,8 +169,8 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 - **`.zexe` Executable (`zld.z`)**:
   - 32-byte Header: `magic=0x4558455A ("ZEXE")`, `version=1`, `load_va`, `entry_va`, `text_size`, `data_va` (4 KB aligned), `data_size`, `sym_count`
   - Payload: `.text` (`text_size` B, mapped RO `PTE_W=0`) + `.data` (`data_size` B, mapped RW) + Symbol Table (`sym_count × 24 B`: `{ uint32_t addr; char name[20]; }`)
-- **ZeroFS 2.0 (`zeroos.img`, 2 MB = 2048 × 1 KB Blocks)**:
-  - Sector 0 = Superblock (`"ZFS2"`), Sector 1 = 256 B Block Allocation Bitmap (2048 bits), Sectors 2..17 = Inode Table (128 × 64 B Inodes: `flags`, `size`, `parent_ino`, `nblocks`, `direct[10]`, `indirect`), Blocks 10..2047 = non-contiguous 1 KB data, directory (32 × 32 B entries/block), and single-indirect blocks.
+- **ZeroFS 2.0 (`zeroos.img`, 4 MB = 4096 × 1 KB Blocks)**:
+  - Sector 0 = Superblock (`"ZFS2"`), Sector 1 = 512 B Block Allocation Bitmap (4096 bits), Sectors 2..17 = Inode Table (128 × 64 B Inodes: `flags`, `size`, `parent_ino`, `nblocks`, `direct[10]`, `indirect`), Blocks 10..4095 = non-contiguous 1 KB data, directory (32 × 32 B entries/block), and single-indirect blocks.
 - **`.zspr` Sprite Format**:
   - 16-byte header (`"ZSPR"`, `w`, `h`, `pal_n`) + `pal_n × 4` byte 32-bit RGB palette (index `0` = transparent) + `w × h` palette index bytes.
 - **`.zmod` ZeroSynth 4-Track Module Format (`72 B`)**:

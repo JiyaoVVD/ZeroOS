@@ -153,7 +153,7 @@ Write-Host "  [PASS] Remote /api/type 'unzip' restored /home/vnc_out.z ($($rOut.
 
 # 5. Live ZeroVNC /screen.bmp capture showing Shell with remote zip/unzip output!
 $rBmp = Split-HttpResp (Send-RawHttpGetBytes $Port "/screen.bmp")
-if ($rBmp.Header -notmatch "200 OK" -or $rBmp.Body.Length -ne 192054) {
+if ($rBmp.Header -notmatch "200 OK" -or $rBmp.Body.Length -ne 768054) {
     throw "FAIL: /screen.bmp invalid: $($rBmp.Body.Length) B"
 }
 $vncBmp = "$Shots\01_zerovnc_remote_shell_lz77.bmp"

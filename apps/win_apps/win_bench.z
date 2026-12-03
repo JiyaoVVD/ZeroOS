@@ -9,8 +9,8 @@
 //   4. LZ77 IO  (1 KB LZ77 compress + CRC16 decompress round-trip)
 // =============================================================================
 
-#define BM_HEAP_A 0x001E0000
-#define BM_HEAP_B 0x00200000
+#define BM_HEAP_A 0x00200000
+#define BM_HEAP_B 0x00220000
 
 var ev_buf[4];
 var sys_st[6];

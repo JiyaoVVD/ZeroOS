@@ -41,18 +41,18 @@ func ui_button(x, y, w, h, label, bg, fg) {
 
 // Draws app titlebar (top 14px) with clickable [X] close button. Returns 1 if closed.
 func ui_titlebar(title, accent) {
-    var close_hover = ui_in_rect(SCREEN_W - 14, 1, 13, 12);
-    gfx_fill_rect(0, 0, SCREEN_W, 14, 0x0C142A);
-    gfx_hline(0, 13, SCREEN_W, accent);
+    var close_hover = ui_in_rect(gfx_w - 14, 1, 13, 12);
+    gfx_fill_rect(0, 0, gfx_w, 14, 0x0C142A);
+    gfx_hline(0, 13, gfx_w, accent);
     gfx_fill_rect(3, 3, 4, 8, accent);
     gfx_text(11, 3, title, COL_WHITE, 1);
     // Close button [X]
     if (close_hover) {
-        gfx_fill_rect(SCREEN_W - 14, 1, 13, 11, COL_RED);
+        gfx_fill_rect(gfx_w - 14, 1, 13, 11, COL_RED);
     } else {
-        gfx_fill_rect(SCREEN_W - 14, 1, 13, 11, 0x581828);
+        gfx_fill_rect(gfx_w - 14, 1, 13, 11, 0x581828);
     }
-    gfx_text(SCREEN_W - 11, 3, "X", COL_WHITE, 1);
+    gfx_text(gfx_w - 11, 3, "X", COL_WHITE, 1);
     return close_hover && ui_mclick;
 }
 

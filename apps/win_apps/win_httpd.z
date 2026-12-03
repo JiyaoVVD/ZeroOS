@@ -12,7 +12,7 @@
 //   GET /fs/<path>                       -> Direct ZeroFS 2.0 file reader
 // =============================================================================
 
-#define LOG_MAX 6
+#define LOG_MAX 9
 
 struct PCB {
     regs[16];
@@ -32,6 +32,7 @@ struct PCB hp_pcb;
 var  sys_st[6];
 var  pmm_st[4];
 var  cow_st[4];
+var  disp_st[4]; // { disp_w, disp_h, ram_mb, pmm_total }
 byte rx_buf[640];
 byte url_path[80];
 byte query_str[384];
@@ -40,10 +41,10 @@ byte q_val2[256];
 byte resp_buf[3900];
 byte file_buf[3200];
 byte bmp_hdr[54];
-byte bmp_chunk[3840]; // 4 scanlines x 960 B (24bpp BGR) <= 4096 B TCP chunk
+byte bmp_chunk[3840]; // 2x1920B (640x400) or 4x960B (320x200) <= 4096B TCP chunk
 byte num_s[16];
-byte log_txt[144]; // 6 * 24
-var  log_col[6];
+byte log_txt[288]; // 9 * 32
+var  log_col[9];
 var  log_n     = 0;
 var  http_port = 0;
 var  req_cnt   = 0;
@@ -127,13 +128,13 @@ func log_push(msg, col) {
     var i = 0; var dst = 0;
     if (log_n >= LOG_MAX) {
         for (i = 0; i < LOG_MAX - 1; i++) {
-            memcpy8(log_txt + i * 24, log_txt + (i + 1) * 24, 24);
+            memcpy8(log_txt + i * 32, log_txt + (i + 1) * 32, 32);
             log_col[i] = log_col[i + 1];
         }
         log_n = LOG_MAX - 1;
     }
-    dst = log_txt + log_n * 24;
-    for (i = 0; i < 20 && r8(msg + i) != 0; i++) { w8(dst + i, r8(msg + i)); }
+    dst = log_txt + log_n * 32;
+    for (i = 0; i < 26 && r8(msg + i) != 0; i++) { w8(dst + i, r8(msg + i)); }
     w8(dst + i, 0);
     log_col[log_n] = col;
     log_n++;
@@ -167,20 +168,25 @@ func send_all(buf, len) {
 
 func serve_index() {
     var i = 0;
+    var dw = 640; var dh = 400; var ram_mb = 16; var pmm_tot = 2048;
     var my_pid = os_getpid();
     os_sys_stats(sys_st);
     os_pmm_info(pmm_st, 0);
     os_cow_stats(cow_st);
+    if (os_disp_info(disp_st) == 0 && disp_st[0] > 0) {
+        dw = disp_st[0]; dh = disp_st[1]; ram_mb = disp_st[2]; pmm_tot = disp_st[3];
+    }
 
     r_reset();
     r_puts("HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n");
-    r_puts("<!doctype html><html><head><title>ZeroOS 12.0 ZeroVNC</title><style>");
+    r_puts("<!doctype html><html><head><title>ZeroOS 15.0 Hi-Res ZeroVNC</title><style>");
     r_puts("body{background:#091022;color:#dce8ff;font-family:monospace;padding:14px}");
     r_puts("h1{color:#38f0ff;margin:0 0 8px}a,button{color:#38ff70;background:#142848;border:1px solid #2868a8;padding:3px 7px;margin:2px;cursor:pointer;text-decoration:none;font-family:monospace}");
     r_puts(".box{background:#101c38;border:1px solid #2868a8;padding:10px;margin:8px 0}");
     r_puts("img{image-rendering:pixelated;border:2px solid #38f0ff;display:block;margin-top:6px;cursor:crosshair}");
     r_puts("input{background:#081020;color:#fff;border:1px solid #38f0ff;padding:4px;width:280px;font-family:monospace}");
-    r_puts("</style></head><body><h1>ZeroOS 12.0 Live Microkernel Web Server (ZeroVNC)</h1>");
+    r_puts("</style></head><body><h1>ZeroOS 15.0 Live Microkernel Web Server (ZeroVNC ");
+    r_putn(dw); r_puts("x"); r_putn(dh); r_puts(")</h1>");
     r_puts("<div class='box'><b>Interactive Remote Desktop (Click Screen or Type Below!):</b> ");
     r_puts("<button onclick='rf()'>[Refresh]</button><button id='lb' onclick='tg()'>[Live:OFF]</button>");
     r_puts("<img id='scr' src='/screen.bmp' width='640' height='400' onclick='ck(event)'>");
@@ -189,9 +195,10 @@ func serve_index() {
     send_all(resp_buf, resp_len);
 
     r_reset();
-    r_puts("<div class='box'><b>SMP:</b> Dual-Core | <b>IRQs:</b> ");
+    r_puts("<div class='box'><b>HW:</b> ZS-32 v10 "); r_putn(dw); r_puts("x"); r_putn(dh);
+    r_puts(" "); r_putn(ram_mb); r_puts("MB | <b>IRQs:</b> ");
     r_putn(sys_st[0]);
-    r_puts(" | <b>PMM:</b> "); r_putn(pmm_st[2]); r_puts("/1024 (");
+    r_puts(" | <b>PMM:</b> "); r_putn(pmm_st[2]); r_puts("/"); r_putn(pmm_tot); r_puts(" (");
     r_putn(pmm_st[2] << 2); r_puts(" KB) | <b>DP:</b> "); r_putn(pmm_st[3]);
     r_puts(" | <b>COW:</b> "); r_putn(cow_st[1]);
     r_puts(" | <b>Reqs:</b> "); r_putn(req_cnt);
@@ -227,7 +234,9 @@ func serve_index() {
     r_puts("<a href='/api/build?src=/src/demo_inc.z&out=/bin/web_built.app'>[Compile demo_inc.z]</a></div>");
     r_puts("<script>var lv=0,im=document.getElementById('scr');");
     r_puts("function rf(){im.src='/screen.bmp?t='+Date.now();}");
-    r_puts("function ck(e){var x=Math.floor(e.offsetX/2),y=Math.floor(e.offsetY/2);fetch('/api/click?x='+x+'&y='+y).then(function(){setTimeout(rf,120);});}");
+    r_puts("function ck(e){var x=Math.floor(e.offsetX*"); r_putn(dw);
+    r_puts("/640),y=Math.floor(e.offsetY*"); r_putn(dh);
+    r_puts("/400);fetch('/api/click?x='+x+'&y='+y).then(function(){setTimeout(rf,120);});}");
     r_puts("function tp(nl){var k=document.getElementById('kb'),v=k.value+(nl?String.fromCharCode(10):'');k.value='';fetch('/api/type?text='+encodeURIComponent(v)).then(function(){setTimeout(rf,160);});}");
     r_puts("im.onload=function(){if(lv)setTimeout(rf,400);};");
     r_puts("function tg(){lv^=1;document.getElementById('lb').textContent=lv?'[Live:ON]':'[Live:OFF]';if(lv)rf();}</script></body></html>");
@@ -236,45 +245,71 @@ func serve_index() {
 
 func serve_screen_bmp() {
     var y = 0;
-    // Construct 54-byte 320x200x24bpp BMP header (192,054 bytes total)
+    var dw = 320; var dh = 200;
+    var row_b = 960; var img_sz = 192000; var file_sz = 192054;
+    if (os_disp_info(disp_st) == 0 && disp_st[0] > 0) {
+        dw = disp_st[0]; dh = disp_st[1];
+    }
+    row_b   = dw * 3;
+    img_sz  = row_b * dh;
+    file_sz = 54 + img_sz;
+
+    // Construct 54-byte 24bpp BMP header (768,054 B for 640x400 or 192,054 B for 320x200)
     memset8(bmp_hdr, 0, 54);
     w8(bmp_hdr + 0, 'B'); w8(bmp_hdr + 1, 'M');
-    put_u32_le(bmp_hdr + 2, 192054);
+    put_u32_le(bmp_hdr + 2, file_sz);
     put_u32_le(bmp_hdr + 10, 54);
     put_u32_le(bmp_hdr + 14, 40);
-    put_u32_le(bmp_hdr + 18, 320);
-    put_u32_le(bmp_hdr + 22, 200);
+    put_u32_le(bmp_hdr + 18, dw);
+    put_u32_le(bmp_hdr + 22, dh);
     w8(bmp_hdr + 26, 1);
     w8(bmp_hdr + 28, 24);
-    put_u32_le(bmp_hdr + 34, 192000);
+    put_u32_le(bmp_hdr + 34, img_sz);
 
     r_reset();
-    r_puts("HTTP/1.0 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: 192054\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    r_puts("HTTP/1.0 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: ");
+    r_putn(file_sz);
+    r_puts("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
     send_all(resp_buf, resp_len);
     send_all(bmp_hdr, 54);
 
-    // Stream live VRAM 4 scanlines at a time bottom-up (50 chunks x 3840 B = 192,000 B!)
-    for (y = 199; y >= 3; y -= 4) {
-        os_fb_row(y,     bmp_chunk + 0);
-        os_fb_row(y - 1, bmp_chunk + 960);
-        os_fb_row(y - 2, bmp_chunk + 1920);
-        os_fb_row(y - 3, bmp_chunk + 2880);
-        if (send_all(bmp_chunk, 3840) == 0) { break; }
+    // Stream live VRAM bottom-up in 3840-byte chunks (<= 4096 B TCP DMA buffer)!
+    if (dw == 640) {
+        for (y = dh - 1; y >= 1; y -= 2) {
+            os_fb_row(y,     bmp_chunk + 0);
+            os_fb_row(y - 1, bmp_chunk + 1920);
+            if (send_all(bmp_chunk, 3840) == 0) { break; }
+        }
+    } else {
+        for (y = dh - 1; y >= 3; y -= 4) {
+            os_fb_row(y,     bmp_chunk + 0);
+            os_fb_row(y - 1, bmp_chunk + 960);
+            os_fb_row(y - 2, bmp_chunk + 1920);
+            os_fb_row(y - 3, bmp_chunk + 2880);
+            if (send_all(bmp_chunk, 3840) == 0) { break; }
+        }
     }
 }
 
 func serve_api_stats() {
+    var dw = 640; var dh = 400; var ram_mb = 16; var pmm_tot = 2048;
     os_sys_stats(sys_st);
     os_pmm_info(pmm_st, 0);
     os_cow_stats(cow_st);
+    if (os_disp_info(disp_st) == 0 && disp_st[0] > 0) {
+        dw = disp_st[0]; dh = disp_st[1]; ram_mb = disp_st[2]; pmm_tot = disp_st[3];
+    }
 
     r_reset();
     r_puts("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
-    r_puts("{\"os\":\"ZeroOS 12.0\",\"arch\":\"ZS-32 SMP\",\"irqs\":");
-    r_putn(sys_st[0]);
+    r_puts("{\"os\":\"ZeroOS 15.0\",\"arch\":\"ZS-32 v10 SMP\",\"disp_w\":");
+    r_putn(dw);
+    r_puts(",\"disp_h\":");      r_putn(dh);
+    r_puts(",\"ram_mb\":");      r_putn(ram_mb);
+    r_puts(",\"irqs\":");        r_putn(sys_st[0]);
     r_puts(",\"faults\":");      r_putn(sys_st[1]);
     r_puts(",\"pmm_used\":");    r_putn(pmm_st[2]);
-    r_puts(",\"pmm_total\":1024");
+    r_puts(",\"pmm_total\":");   r_putn(pmm_tot);
     r_puts(",\"dp_faults\":");   r_putn(pmm_st[3]);
     r_puts(",\"cow_faults\":");  r_putn(cow_st[1]);
     r_puts(",\"forks\":");       r_putn(cow_st[0]);
@@ -487,10 +522,10 @@ func handle_http_client() {
     os_tcp_close();
 
     if (status == 200) {
-        strcpy(fmt_s, "200 "); s_cat(fmt_s, url_path, 21);
+        strcpy(fmt_s, "200 "); s_cat(fmt_s, url_path, 27);
         log_push(fmt_s, COL_GREEN);
     } else {
-        strcpy(fmt_s, "404 "); s_cat(fmt_s, url_path, 21);
+        strcpy(fmt_s, "404 "); s_cat(fmt_s, url_path, 27);
         log_push(fmt_s, COL_RED);
     }
 }
@@ -501,9 +536,9 @@ func main() {
     wg_init();
     http_port = os_tcp_listen(8080);
     if (http_port > 0) {
-        strcpy(fmt_s, "VNC  : "); int_to_str(http_port, num_s); s_cat(fmt_s, num_s, 21);
+        strcpy(fmt_s, "VNC  : "); int_to_str(http_port, num_s); s_cat(fmt_s, num_s, 27);
         log_push(fmt_s, COL_CYAN);
-        log_push("ZEROVNC READY!", COL_GRAY);
+        log_push("HI-RES 640x400 VNC READY!", COL_GRAY);
     } else {
         log_push("TCP LISTEN FAILED!", COL_RED);
     }
@@ -514,21 +549,22 @@ func main() {
             handle_http_client();
         }
 
-        // Render HTTPD [USR] Window (168 x 94)
+        // Render HTTPD [USR] Window (220 x 130)
         wg_clear(0x061018);
         wg_fill_rect(0, 0, wg_w, 12, 0x0E2A22);
         wg_hline(0, 12, wg_w, 0x28A068);
-        wg_text(3, 2, "ZEROVNC  :", COL_GREEN);
-        wg_num(83, 2, http_port, COL_YELLOW);
+        wg_text(3, 2, "ZEROVNC :", COL_GREEN);
+        wg_num(76, 2, http_port, COL_YELLOW);
+        wg_text(140, 2, "640x400", COL_CYAN);
 
         wg_text(3, 15, "REQ:", COL_GRAY);
         wg_num(35, 15, req_cnt, COL_CYAN);
-        if ((st & 1) != 0) { wg_text(98, 15, "LISTEN", COL_GREEN); }
-        else               { wg_text(98, 15, "DOWN", COL_RED); }
+        if ((st & 1) != 0) { wg_text(136, 15, "LISTEN", COL_GREEN); }
+        else               { wg_text(136, 15, "DOWN", COL_RED); }
         wg_hline(0, 25, wg_w, 0x183830);
 
         for (i = 0; i < log_n; i++) {
-            wg_text(3, 28 + i * 10, log_txt + i * 24, log_col[i]);
+            wg_text(3, 28 + i * 11, log_txt + i * 32, log_col[i]);
         }
 
         wg_present();
