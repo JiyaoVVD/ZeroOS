@@ -67,6 +67,11 @@ const MMIO_NET_LEN      = 0x003F0108;
 const MMIO_NET_CMD      = 0x003F010C;
 const MMIO_NET_PORT     = 0x003F0110;
 const MMIO_NET_PEER     = 0x003F0114;
+const MMIO_TCP_STATUS   = 0x003F0120;
+const MMIO_TCP_ADDR     = 0x003F0124;
+const MMIO_TCP_LEN      = 0x003F0128;
+const MMIO_TCP_CMD      = 0x003F012C;
+const MMIO_TCP_PORT     = 0x003F0130;
 
 const PTE_V             = 1;
 const PTE_W             = 2;

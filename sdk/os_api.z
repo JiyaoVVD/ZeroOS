@@ -40,6 +40,11 @@ const SYS_PIPE_WRITE = 33;
 const SYS_PIPE_READ  = 34;
 const SYS_PIPE_CLOSE = 35;
 const SYS_GETARG     = 36;
+const SYS_TCP_LISTEN = 37;
+const SYS_TCP_POLL   = 38;
+const SYS_TCP_RECV   = 39;
+const SYS_TCP_SEND   = 40;
+const SYS_TCP_CLOSE  = 41;
 
 const ZNET_PING      = 1;
 const ZNET_PONG      = 2;
@@ -100,6 +105,11 @@ func os_pipe_write(id, src, len)          { return os_syscall(SYS_PIPE_WRITE, id
 func os_pipe_read(id, dst, max_len)       { return os_syscall(SYS_PIPE_READ, id, dst, max_len, 0); }
 func os_pipe_close(id, is_write)          { return os_syscall(SYS_PIPE_CLOSE, id, is_write, 0, 0); }
 func os_getarg()                          { return os_syscall(SYS_GETARG, 0, 0, 0, 0); }
+func os_tcp_listen(default_port)          { return os_syscall(SYS_TCP_LISTEN, default_port, 0, 0, 0); }
+func os_tcp_poll()                        { return os_syscall(SYS_TCP_POLL, 0, 0, 0, 0); }
+func os_tcp_recv(dst, max_len)            { return os_syscall(SYS_TCP_RECV, dst, max_len, 0, 0); }
+func os_tcp_send(src, len)                { return os_syscall(SYS_TCP_SEND, src, len, 0, 0); }
+func os_tcp_close()                       { return os_syscall(SYS_TCP_CLOSE, 0, 0, 0, 0); }
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }

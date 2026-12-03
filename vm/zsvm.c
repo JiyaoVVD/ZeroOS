@@ -104,6 +104,14 @@
 #define NET_MAX_PKT       512
 #define NET_RX_SLOTS      16
 
+/* Virtual TCP Listener NIC (v7.0 - Winsock2 Non-Blocking TCP for ZeroHTTP) */
+#define MMIO_TCP_STATUS   0x003F0120u
+#define MMIO_TCP_ADDR     0x003F0124u
+#define MMIO_TCP_LEN      0x003F0128u
+#define MMIO_TCP_CMD      0x003F012Cu
+#define MMIO_TCP_PORT     0x003F0130u
+#define TCP_MAX_BUF       4096u
+
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
 #define KEY_DOWN   (1u << 1)
@@ -297,6 +305,13 @@ typedef struct {
     int      net_rx_head;
     int      net_rx_tail;
     uint32_t pace_ms;
+
+    /* Virtual TCP Listener (v7.0 - Winsock2 Non-Blocking TCP Server) */
+    SOCKET   tcp_listen_sock;
+    SOCKET   tcp_client_sock;
+    uint32_t tcp_port;
+    uint32_t tcp_addr;
+    uint32_t tcp_len;
 } VM;
 
 static VM g_vm;
@@ -720,13 +735,21 @@ static void update_headless_inputs(VM *vm) {
     }
 }
 
-/* --- Virtual NIC Helpers (Winsock2 Non-Blocking UDP + Internal Loopback) --- */
+/* --- Virtual NIC Helpers (Winsock2 Non-Blocking UDP + TCP Server) --- */
+static int net_ensure_wsa(VM *vm) {
+    if (vm->net_wsa_ok) return 1;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+    vm->net_wsa_ok = 1;
+    return 1;
+}
+
 static void net_init(VM *vm) {
     vm->net_sock = INVALID_SOCKET;
+    vm->tcp_listen_sock = INVALID_SOCKET;
+    vm->tcp_client_sock = INVALID_SOCKET;
     if (vm->net_port == 0) return; /* Internal loopback mode */
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
-    vm->net_wsa_ok = 1;
+    if (!net_ensure_wsa(vm)) return;
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return;
     u_long nb = 1;
@@ -744,7 +767,64 @@ static void net_init(VM *vm) {
     vm->net_sock = s;
 }
 
+static void tcp_close_client(VM *vm) {
+    if (vm->tcp_client_sock != INVALID_SOCKET) {
+        shutdown(vm->tcp_client_sock, SD_SEND);
+        closesocket(vm->tcp_client_sock);
+        vm->tcp_client_sock = INVALID_SOCKET;
+    }
+}
+
+static void tcp_do_listen(VM *vm) {
+    if (vm->tcp_listen_sock != INVALID_SOCKET) return;
+    if (vm->tcp_port == 0) vm->tcp_port = 8080;
+    if (!net_ensure_wsa(vm)) return;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return;
+    BOOL reuse = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons((u_short)vm->tcp_port);
+    if (bind(s, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(s, 8) != 0) {
+        fprintf(stderr, "[zsvm] Warning: TCP listen 127.0.0.1:%u failed\n", vm->tcp_port);
+        closesocket(s);
+        return;
+    }
+    vm->tcp_listen_sock = s;
+}
+
+static uint32_t tcp_poll_status(VM *vm) {
+    if (vm->tcp_listen_sock == INVALID_SOCKET) return 0u;
+    if (vm->tcp_client_sock == INVALID_SOCKET) {
+        SOCKET c = accept(vm->tcp_listen_sock, NULL, NULL);
+        if (c != INVALID_SOCKET) {
+            u_long nb = 1;
+            ioctlsocket(c, FIONBIO, &nb);
+            vm->tcp_client_sock = c;
+        }
+    }
+    uint32_t st = 1u;
+    if (vm->tcp_client_sock != INVALID_SOCKET) {
+        st |= 2u;
+        u_long avail = 0;
+        if (ioctlsocket(vm->tcp_client_sock, FIONREAD, &avail) == 0 && avail > 0) {
+            st |= 4u;
+        }
+    }
+    return st;
+}
+
 static void net_shutdown(VM *vm) {
+    tcp_close_client(vm);
+    if (vm->tcp_listen_sock != INVALID_SOCKET) {
+        closesocket(vm->tcp_listen_sock);
+        vm->tcp_listen_sock = INVALID_SOCKET;
+    }
     if (vm->net_sock != INVALID_SOCKET) {
         closesocket(vm->net_sock);
         vm->net_sock = INVALID_SOCKET;
@@ -874,6 +954,10 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_NET_LEN:      return vm->net_len;
         case MMIO_NET_PORT:     return vm->net_port;
         case MMIO_NET_PEER:     return vm->net_peer;
+        case MMIO_TCP_STATUS:   return tcp_poll_status(vm);
+        case MMIO_TCP_ADDR:     return vm->tcp_addr;
+        case MMIO_TCP_LEN:      return vm->tcp_len;
+        case MMIO_TCP_PORT:     return vm->tcp_port;
         default: return 0;
     }
 }
@@ -1004,6 +1088,56 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 } else {
                     vm->net_len = 0;
                 }
+            }
+            break;
+        case MMIO_TCP_ADDR:     vm->tcp_addr = val; break;
+        case MMIO_TCP_LEN:      vm->tcp_len = val; break;
+        case MMIO_TCP_PORT:     if (vm->tcp_listen_sock == INVALID_SOCKET) vm->tcp_port = val; break;
+        case MMIO_TCP_CMD:
+            if (val == 1u) {
+                tcp_do_listen(vm);
+            } else if (val == 2u) {
+                (void)tcp_poll_status(vm);
+            } else if (val == 3u) {
+                /* Non-blocking TCP RECV into DMA RAM */
+                if (vm->tcp_client_sock == INVALID_SOCKET || vm->tcp_addr >= RAM_SIZE) {
+                    vm->tcp_len = 0xFFFFFFFFu;
+                } else {
+                    uint32_t cap = vm->tcp_len;
+                    if (cap > TCP_MAX_BUF) cap = TCP_MAX_BUF;
+                    if (vm->tcp_addr + cap > RAM_SIZE) cap = RAM_SIZE - vm->tcp_addr;
+                    int n = recv(vm->tcp_client_sock, (char *)(vm->ram + vm->tcp_addr), (int)cap, 0);
+                    if (n > 0) {
+                        vm->tcp_len = (uint32_t)n;
+                    } else if (n == 0) {
+                        tcp_close_client(vm);
+                        vm->tcp_len = 0xFFFFFFFFu;
+                    } else {
+                        int err = WSAGetLastError();
+                        if (err == WSAEWOULDBLOCK) vm->tcp_len = 0;
+                        else { tcp_close_client(vm); vm->tcp_len = 0xFFFFFFFFu; }
+                    }
+                }
+            } else if (val == 4u) {
+                /* TCP SEND from DMA RAM */
+                if (vm->tcp_client_sock != INVALID_SOCKET && vm->tcp_len > 0 &&
+                    vm->tcp_len <= TCP_MAX_BUF && vm->tcp_addr + vm->tcp_len <= RAM_SIZE) {
+                    uint32_t sent = 0;
+                    int tries = 0;
+                    while (sent < vm->tcp_len && tries < 40) {
+                        int n = send(vm->tcp_client_sock,
+                                     (const char *)(vm->ram + vm->tcp_addr + sent),
+                                     (int)(vm->tcp_len - sent), 0);
+                        if (n > 0) { sent += (uint32_t)n; }
+                        else if (WSAGetLastError() == WSAEWOULDBLOCK) { Sleep(2); tries++; }
+                        else { tcp_close_client(vm); break; }
+                    }
+                    vm->tcp_len = sent;
+                } else {
+                    vm->tcp_len = 0;
+                }
+            } else if (val == 5u) {
+                tcp_close_client(vm);
             }
             break;
         case MMIO_EXIT:
@@ -1445,6 +1579,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) parse_type_script(vm, argv[++i]);
         else if (strcmp(argv[i], "--net-port") == 0 && i + 1 < argc) vm->net_port = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--net-peer") == 0 && i + 1 < argc) vm->net_peer = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--http-port") == 0 && i + 1 < argc) vm->tcp_port = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--pace-ms") == 0 && i + 1 < argc) vm->pace_ms = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (argv[i][0] != '-') rom_path = argv[i];
         else { fprintf(stderr, "[zsvm] Unknown option: %s\n", argv[i]); return 1; }

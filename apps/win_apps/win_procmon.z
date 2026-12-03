@@ -95,8 +95,8 @@ func main() {
         wg_text(3, 37, "ID NAME  C M TK PTBR", COL_GRAY);
         wg_hline(3, 46, 160, 0x243864);
         y = 48;
-        for (i = 0; i < 5; i++) {
-            if (os_proc_info(i, &pm_pcb) != 0) {
+        for (i = 0; i < 9; i++) {
+            if (os_proc_info(i, &pm_pcb) != 0 && y <= 90) {
                 wg_num(3, y, i, COL_YELLOW);
                 for (k = 0; k < 5; k++) {
                     w8(pm_name + k, r8(pm_pcb.name + k));

@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v6.0 / ZeroOS 9.0) Dual-Core SMP, UNIX Process/Pipe ABI, Hardware COW fork(), PMM Demand Paging & ZeroNet Specification
+# ZeroStack (ZS-32 v7.0 / ZeroOS 10.0) Dual-Core SMP, Virtual TCP/UDP NIC, 8-Proc W^X, UNIX ABI, Hardware COW fork() & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v6.0 Dual-Core SMP + Virtual NIC)
 
@@ -19,9 +19,9 @@
   - `0x000C0000`–`0x000FFFFF` (256 KB): In-OS Toolchain Slot (`zsc3.tool` / `zsasm2.tool`)
   - `0x00100000`–`0x0017FFFF` (512 KB): RAM-Pipe DMA Buffers A & B
   - `0x00180000`–`0x0018FFFF` ( 64 KB): ZeroFS 2.0 Cache (SB/BM/Inodes/Block I/O) & Trap/Ctx Save (`0x182000`)
-  - `0x00190000`–`0x00193FFF` ( 16 KB): 4 × 4 KB Hardware Page Tables (`PT[0..3]`)
+  - `0x00190000`–`0x00197FFF` ( 32 KB): 8 × 4 KB Hardware Page Tables (`PT[0..7]`) for 8 Concurrent User Processes
   - `0x001C0000`–`0x0023FFFF` (512 KB): Fullscreen App Heap / Compiler & Linker Scratch
-  - `0x00240000`–`0x002BFFFF` (512 KB): 4 × 128 KB Double-Buffered Window Framebuffers
+  - `0x00240000`–`0x002BFFFF` (512 KB): 8 × 64 KB Window Backing Framebuffers (paired with per-process user `WIN_CANVAS`)
   - `0x002C0000`–`0x002FE7FF` (256 KB): 320×200×32bpp Desktop Backbuffer
   - `0x00300000`–`0x0037FFFF` (512 KB): Kernel/App/Tool/IRQ/Trap Stacks
   - `0x00380000`–`0x003BE7FF` (256 KB): 320×200×32bpp VRAM (`0x00RRGGBB`)
@@ -85,6 +85,11 @@
 | `0x003F010C` | `MMIO_NET_CMD`     | W      | `1`=TX DMA packet (`UDP` or loopback), `2`=RX dequeue into DMA RAM |
 | `0x003F0110` | `MMIO_NET_PORT`    | R      | Bound local UDP port (`0`=internal loopback) |
 | `0x003F0114` | `MMIO_NET_PEER`    | R/W    | Target peer UDP port on `127.0.0.1` |
+| `0x003F0120` | `MMIO_TCP_STATUS`  | R      | Virtual TCP listener status (`bit0`=listening, `bit1`=client connected, `bit2`=RX bytes ready) |
+| `0x003F0124` | `MMIO_TCP_ADDR`    | R/W    | TCP DMA RAM physical address |
+| `0x003F0128` | `MMIO_TCP_LEN`     | R/W    | TCP byte count (max 4096 B; `-1` on peer EOF/closed) |
+| `0x003F012C` | `MMIO_TCP_CMD`     | W      | `1`=LISTEN, `2`=POLL/ACCEPT, `3`=RECV, `4`=SEND, `5`=CLOSE_CLIENT |
+| `0x003F0130` | `MMIO_TCP_PORT`    | R/W    | TCP listen port on `127.0.0.1` (initialized from `--http-port` or set by guest) |
 
 ## 3. ZeroOS 6.0 Syscall ABI (`ECALL`)
 
@@ -129,6 +134,11 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `34` | `SYS_PIPE_READ`| `(id, dst, max)` | Read bytes from kernel pipe (`>0`=bytes, `0`=empty/open, `-1`=EOF) |
 | `35` | `SYS_PIPE_CLOSE`| `(id, is_write)` | Close write (`1`) or read (`0`) end of kernel pipe |
 | `36` | `SYS_GETARG`   | `()` | Retrieve `arg0` passed via `SYS_EXEC` |
+| `37` | `SYS_TCP_LISTEN`| `(default_port)` | Bind Virtual TCP listener on `127.0.0.1` (honoring `--http-port` if set), return bound port |
+| `38` | `SYS_TCP_POLL` | `()` | Accept pending client & return `MMIO_TCP_STATUS` bitmask |
+| `39` | `SYS_TCP_RECV` | `(dst, max_len)` | Non-blocking TCP receive up to 2048 B (`>0`=bytes, `0`=would-block, `-1`=EOF) |
+| `40` | `SYS_TCP_SEND` | `(src, len)` | Transmit up to 4096 B over active TCP client socket |
+| `41` | `SYS_TCP_CLOSE`| `()` | Gracefully shutdown & close active TCP client socket |
 
 ## 4. Binary & Protocol Formats
 

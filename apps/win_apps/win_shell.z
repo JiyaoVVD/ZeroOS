@@ -332,7 +332,7 @@ func sh_exec_single(line) {
     }
     if (str_eq(cmd, "ps")) {
         sh_print("ID NAME   C M PTBR", COL_YELLOW);
-        for (i = 0; i < 5; i++) {
+        for (i = 0; i < 9; i++) {
             if (os_proc_info(i, &sh_pcb) != 0) {
                 int_to_str(i, out);
                 s_append(out, " ", 24);
@@ -468,8 +468,8 @@ func main() {
     var spin = 0;
 
     wg_init();
-    sh_print("ZEROOS 9.0 USR SHELL", COL_CYAN);
-    sh_print("UNIX PIPE+SCRIPT+FILES", COL_YELLOW);
+    sh_print("ZEROOS 10.0 USR SHELL", COL_CYAN);
+    sh_print("8-PROC+HTTPD | CORE 1", COL_YELLOW);
 
     while (1) {
         blink++;

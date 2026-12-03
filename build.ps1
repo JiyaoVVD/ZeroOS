@@ -102,7 +102,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 9.0 UNIX (fork+exec+pipe+waitpid) + ZeroScript + Files ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 10.0 ZeroHTTP Web Server + 8-Proc Desktop Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -204,6 +204,10 @@ Compile-ZExe "zfiles" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_files.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zfiles.app"
 
+Compile-ZExe "zhttpd" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_httpd.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\zhttpd.app"
+
 Compile-ZExe "zero3d" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\sdk\os_api.z", "$Root\sdk\gfx3d.z", "$Root\apps\zero3d\zero3d.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zero3d.app"
@@ -221,7 +225,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 9.0 UNIX+SCRIPT`nFORK+EXEC+PIPE+WAITPID`nZEROSCRIPT + FILE EXP`nTRY: SPAWN PIPE/SCRIPT`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 10.0 HTTPD+8PROC`nHTTP://127.0.0.1:8080`nUNIX+COW+PMM+ZERO3D`nCLICK [OS10] START MENU`n")
 
 function Mkdir-ZeroFS($dirPath) {
     $cmd = "$Build\_fs_m.tmp"
@@ -269,6 +273,7 @@ Import-ZeroFS "/bin/exec_worker.app" "2" "$Build\exec_worker.app"
 Import-ZeroFS "/bin/wpipe.app"       "2" "$Build\wpipe.app"
 Import-ZeroFS "/bin/zscript.app"     "2" "$Build\zscript.app"
 Import-ZeroFS "/bin/zfiles.app"      "2" "$Build\zfiles.app"
+Import-ZeroFS "/bin/zhttpd.app"      "2" "$Build\zhttpd.app"
 Import-ZeroFS "/bin/zero3d.app"      "2" "$Build\zero3d.app"
 Import-ZeroFS "/sys/zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "/sys/zsasm2.tool"    "1" "$Build\zsasm2.tool"
@@ -284,4 +289,4 @@ Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 9.0 (UNIX fork+exec+pipe+waitpid + ZeroScript + File Explorer) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 10.0 (ZeroHTTP Web Server + 8 Concurrent User Processes + Start Menu) build complete!" -ForegroundColor Yellow
