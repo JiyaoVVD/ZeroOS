@@ -111,6 +111,29 @@ func gfx_fill_rect(x, y, w, h, col) {
     }
 }
 
+func gfx_alpha_rect(x, y, w, h, col, alpha) {
+    var x0 = x;
+    var x1 = x + w;
+    var y0 = y;
+    var y1 = y + h;
+    var row_w = 0;
+    var p = 0;
+    var rgba = ((alpha & 255) << 24) | (col & 0x00FFFFFF);
+    if (w <= 0 || h <= 0 || alpha <= 0) { return; }
+    if (x0 < 0) { x0 = 0; }
+    if (x1 > gfx_w) { x1 = gfx_w; }
+    if (y0 < 0) { y0 = 0; }
+    if (y1 > gfx_h) { y1 = gfx_h; }
+    row_w = x1 - x0;
+    if (row_w <= 0 || y1 <= y0) { return; }
+    p = gfx_back + ((y0 * gfx_w + x0) << 2);
+    while (y0 < y1) {
+        hw_blit_alpha(p, rgba, row_w);
+        p += gfx_pitch;
+        y0 += 1;
+    }
+}
+
 func gfx_rect(x, y, w, h, col) {
     gfx_hline(x, y, w, col);
     gfx_hline(x, y + h - 1, w, col);

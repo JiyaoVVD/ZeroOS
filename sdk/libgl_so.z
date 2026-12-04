@@ -1,0 +1,450 @@
+// =============================================================================
+// ZeroOS 21.0 ZeroGL 3D Rasterizer Shared Library (/lib/libgl.zso -> 0x002B0000)
+// 100% Pure, Stateless, Re-Entrant, Hardware W^X Read-Only Shared Library!
+// ZERO mutable globals: safe for simultaneous 3-Core SMP parallel rasterization!
+//
+// Features:
+//   - IEEE-754 Hardware FPU 4x4 Matrix Math & Perspective Projection
+//   - Backface Culling + Screen/Tile Clipping (clip_y0..clip_y1 for SMP tiles!)
+//   - Scanline Triangle Rasterizer with True 32-bit Z-Buffer Depth Test
+//   - Mode 0: Smooth Gouraud RGB Shading
+//   - Mode 1: 32x32 Lit Texture Mapping
+//   - Mode 2: Shaded + Crisp Neon Wireframe Overlay
+// =============================================================================
+
+const GL_F0     = 0x00000000; // 0.0
+const GL_F01    = 0x3DCCCCCD; // 0.1
+const GL_F025   = 0x3E800000; // 0.25
+const GL_F05    = 0x3F000000; // 0.5
+const GL_F1     = 0x3F800000; // 1.0
+const GL_F256   = 0x43800000; // 256.0
+const GL_F65536 = 0x47800000; // 65536.0
+const GL_ZFAR   = 0x7FFFFFFF;
+
+// Read-only 64-entry sine LUT (-256..256), linearly interpolated to 256 steps
+table gl_sin64 = {
+       0,   25,   50,   74,   98,  121,  142,  162,
+     181,  198,  213,  226,  237,  245,  251,  255,
+     256,  255,  251,  245,  237,  226,  213,  198,
+     181,  162,  142,  121,   98,   74,   50,   25,
+       0,  -25,  -50,  -74,  -98, -121, -142, -162,
+    -181, -198, -213, -226, -237, -245, -251, -255,
+    -256, -255, -251, -245, -237, -226, -213, -198,
+    -181, -162, -142, -121,  -98,  -74,  -50,  -25
+};
+
+func gl_sin_f(ang256) {
+    var a = ang256 & 255;
+    var idx = a >>> 2;
+    var frac = a & 3;
+    var s0 = gl_sin64[idx];
+    var s1 = gl_sin64[(idx + 1) & 63];
+    var v = (s0 << 2) + (s1 - s0) * frac;
+    return fdiv(itof(v), itof(1024));
+}
+
+func gl_cos_f(ang256) {
+    return gl_sin_f(ang256 + 64);
+}
+
+// Slot 0: Library Version (0x00150000 = ZeroOS 21.0)
+func gl_version() {
+    return 0x00150000;
+}
+
+// Slot 3: 4x4 Identity Matrix (IEEE-754 float)
+func gl_mat4_identity(m) {
+    var i = 0;
+    for (i = 0; i < 16; i++) { w32(m + (i << 2), GL_F0); }
+    w32(m + 0,  GL_F1);
+    w32(m + 20, GL_F1);
+    w32(m + 40, GL_F1);
+    w32(m + 60, GL_F1);
+    return 0;
+}
+
+// Slot 1: Initialize caller-owned GLCtx (128 bytes)
+func gl_init(ctx, fb, zb, w, h) {
+    w32(ctx + 0,   fb);
+    w32(ctx + 4,   zb);
+    w32(ctx + 8,   w);
+    w32(ctx + 12,  h);
+    w32(ctx + 16,  0);       // clip_y0
+    w32(ctx + 20,  h);       // clip_y1
+    w32(ctx + 24,  0);       // tex_ptr
+    w32(ctx + 28,  31);      // tex_mask (32x32)
+    gl_mat4_identity(ctx + 32);
+    w32(ctx + 96,  fdiv(itof(55),  itof(100)));
+    w32(ctx + 100, fdiv(itof(75),  itof(100)));
+    w32(ctx + 104, fdiv(itof(-37), itof(100)));
+    w32(ctx + 108, GL_F025);
+    w32(ctx + 112, 0);       // tri_drawn
+    w32(ctx + 116, 0);       // tri_culled
+    w32(ctx + 120, 0);       // px_drawn
+    w32(ctx + 124, 0);       // flags
+    return 0;
+}
+
+// Slot 2: Clear Framebuffer (vertical gradient) & Z-Buffer within [clip_y0..clip_y1)
+func gl_clear(ctx, rgb_top, rgb_bot) {
+    var fb = r32(ctx + 0);
+    var zb = r32(ctx + 4);
+    var w  = r32(ctx + 8);
+    var h  = r32(ctx + 12);
+    var y0 = r32(ctx + 16);
+    var y1 = r32(ctx + 20);
+    var r0 = (rgb_top >>> 16) & 255;
+    var g0 = (rgb_top >>> 8) & 255;
+    var b0 = rgb_top & 255;
+    var dr = ((rgb_bot >>> 16) & 255) - r0;
+    var dg = ((rgb_bot >>> 8) & 255) - g0;
+    var db = (rgb_bot & 255) - b0;
+    var y = 0;
+    var x = 0;
+    var col = 0;
+    var fp = 0;
+    var zp = 0;
+    var den = h - 1;
+    if (den < 1) { den = 1; }
+    if (y0 < 0) { y0 = 0; }
+    if (y1 > h) { y1 = h; }
+    w32(ctx + 112, 0);
+    w32(ctx + 116, 0);
+    w32(ctx + 120, 0);
+    for (y = y0; y < y1; y++) {
+        col = (((r0 + (dr * y) / den) & 255) << 16)
+            | (((g0 + (dg * y) / den) & 255) << 8)
+            |  ((b0 + (db * y) / den) & 255);
+        fp = fb + ((y * w) << 2);
+        zp = zb + ((y * w) << 2);
+        for (x = 0; x < w; x++) {
+            w32(fp, col);
+            w32(zp, GL_ZFAR);
+            fp += 4;
+            zp += 4;
+        }
+    }
+    return 0;
+}
+
+// Slot 4: IEEE-754 Hardware FPU 4x4 Matrix Multiply (out = a * b, alias-safe!)
+func gl_mat4_mul(out, a, b) {
+    byte tmp[64];
+    var r = 0;
+    var c = 0;
+    var k = 0;
+    var sum = 0;
+    var av = 0;
+    var bv = 0;
+    for (r = 0; r < 4; r++) {
+        for (c = 0; c < 4; c++) {
+            sum = GL_F0;
+            for (k = 0; k < 4; k++) {
+                av = r32(a + (((r << 2) + k) << 2));
+                bv = r32(b + (((k << 2) + c) << 2));
+                sum = fadd(sum, fmul(av, bv));
+            }
+            w32(tmp + (((r << 2) + c) << 2), sum);
+        }
+    }
+    for (k = 0; k < 16; k++) {
+        w32(out + (k << 2), r32(tmp + (k << 2)));
+    }
+    return 0;
+}
+
+// Slot 5: Build Y-axis Rotation Matrix (ang256 in 0..255)
+func gl_mat4_rot_y(m, ang256) {
+    var s = gl_sin_f(ang256);
+    var c = gl_cos_f(ang256);
+    gl_mat4_identity(m);
+    w32(m + 0,  c);
+    w32(m + 8,  s);
+    w32(m + 32, fneg(s));
+    w32(m + 40, c);
+    return 0;
+}
+
+// Slot 6: Build X-axis Rotation Matrix (ang256 in 0..255)
+func gl_mat4_rot_x(m, ang256) {
+    var s = gl_sin_f(ang256);
+    var c = gl_cos_f(ang256);
+    gl_mat4_identity(m);
+    w32(m + 20, c);
+    w32(m + 24, fneg(s));
+    w32(m + 36, s);
+    w32(m + 40, c);
+    return 0;
+}
+
+// Slot 7: Build Perspective Projection Matrix (+Z forward into screen)
+func gl_mat4_persp(m, fov, aspect, znear, zfar) {
+    var i = 0;
+    var dz = fsub(zfar, znear);
+    for (i = 0; i < 16; i++) { w32(m + (i << 2), GL_F0); }
+    w32(m + 0,  fdiv(fov, aspect));
+    w32(m + 20, fov);
+    w32(m + 40, fdiv(zfar, dz));
+    w32(m + 44, fneg(fdiv(fmul(znear, zfar), dz)));
+    w32(m + 56, GL_F1);
+    return 0;
+}
+
+// Slot 8: Project 3D Vertex v_in[fx,fy,fz,u,v,rgb] -> v_out[sx,sy,sz_fp,u,v,rgb]
+func gl_project_vtx(ctx, v_in, v_out) {
+    var m  = ctx + 32;
+    var x  = r32(v_in + 0);
+    var y  = r32(v_in + 4);
+    var z  = r32(v_in + 8);
+    var cx = fadd(fadd(fmul(r32(m + 0),  x), fmul(r32(m + 4),  y)), fadd(fmul(r32(m + 8),  z), r32(m + 12)));
+    var cy = fadd(fadd(fmul(r32(m + 16), x), fmul(r32(m + 20), y)), fadd(fmul(r32(m + 24), z), r32(m + 28)));
+    var cz = fadd(fadd(fmul(r32(m + 32), x), fmul(r32(m + 36), y)), fadd(fmul(r32(m + 40), z), r32(m + 44)));
+    var cw = fadd(fadd(fmul(r32(m + 48), x), fmul(r32(m + 52), y)), fadd(fmul(r32(m + 56), z), r32(m + 60)));
+    var inv_w = 0;
+    var nx = 0;
+    var ny = 0;
+    var nz = 0;
+    var hw = fmul(itof(r32(ctx + 8)),  GL_F05);
+    var hh = fmul(itof(r32(ctx + 12)), GL_F05);
+    var sz = 0;
+
+    if (flt(cw, GL_F01)) {
+        w32(v_out + 8, -1);
+        return 0;
+    }
+    inv_w = fdiv(GL_F1, cw);
+    nx = fmul(cx, inv_w);
+    ny = fmul(cy, inv_w);
+    nz = fmul(cz, inv_w);
+
+    sz = ftoi(fmul(nz, GL_F65536));
+    if (sz < 0) { sz = 0; }
+    w32(v_out + 0,  ftoi(fmul(fadd(nx, GL_F1), hw)));
+    w32(v_out + 4,  ftoi(fmul(fsub(GL_F1, ny), hh)));
+    w32(v_out + 8,  sz);
+    w32(v_out + 12, r32(v_in + 12));
+    w32(v_out + 16, r32(v_in + 16));
+    w32(v_out + 20, r32(v_in + 20));
+    return 1;
+}
+
+// Helper: clipped Bresenham edge line (for Wireframe overlay Mode 2)
+func gl_wire_line(ctx, x0, y0, x1, y1, col) {
+    var fb = r32(ctx + 0);
+    var w  = r32(ctx + 8);
+    var cy0 = r32(ctx + 16);
+    var cy1 = r32(ctx + 20);
+    var dx = x1 - x0;
+    var dy = y1 - y0;
+    var sx = 1;
+    var sy = 1;
+    var err = 0;
+    var e2 = 0;
+    var steps = 0;
+    if (dx < 0) { dx = -dx; sx = -1; }
+    if (dy < 0) { dy = -dy; sy = -1; }
+    err = dx - dy;
+    while (steps < 512) {
+        if (x0 >= 0 && x0 < w && y0 >= cy0 && y0 < cy1) {
+            w32(fb + ((y0 * w + x0) << 2), col);
+        }
+        if (x0 == x1 && y0 == y1) { break; }
+        e2 = err << 1;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+        steps++;
+    }
+}
+
+// Slot 9: Z-Buffered Scanline Triangle Rasterizer (Backface Culling + Gouraud/Textured/Wire)
+// mode bits: 0..1 = (0=Gouraud, 1=Textured+Lit, 2=Shaded+Wireframe), bit 3 (8) = disable culling
+func gl_draw_tri(ctx, v0, v1, v2, mode) {
+    var fb = r32(ctx + 0);
+    var zb = r32(ctx + 4);
+    var w  = r32(ctx + 8);
+    var cy0 = r32(ctx + 16);
+    var cy1 = r32(ctx + 20);
+    var tex = r32(ctx + 24);
+    var tmask = r32(ctx + 28);
+    var shd = mode & 3;
+    var p0 = v0;
+    var p1 = v1;
+    var p2 = v2;
+    var tmp = 0;
+    var x0 = 0; var y0 = 0; var z0 = 0; var u0 = 0; var vv0 = 0; var c0 = 0;
+    var x1 = 0; var y1 = 0; var z1 = 0; var u1 = 0; var vv1 = 0; var c1 = 0;
+    var x2 = 0; var y2 = 0; var z2 = 0; var u2 = 0; var vv2 = 0; var c2 = 0;
+    var r0 = 0; var g0 = 0; var b0 = 0;
+    var r1 = 0; var g1 = 0; var b1 = 0;
+    var r2 = 0; var g2 = 0; var b2 = 0;
+    var cross = 0;
+    var y = 0;
+    var y_start = 0;
+    var y_end = 0;
+    var dy_long = 0;
+    var dy_short = 0;
+    var t_long = 0;
+    var t_short = 0;
+    var lx = 0; var rx = 0;
+    var lz = 0; var rz = 0;
+    var lr = 0; var rr = 0;
+    var lg = 0; var rg = 0;
+    var lb = 0; var rb = 0;
+    var lu = 0; var ru = 0;
+    var lv = 0; var rv = 0;
+    var span = 0;
+    var sx0 = 0; var sx1 = 0; var skip = 0;
+    var dz = 0; var dr = 0; var dg = 0; var db = 0; var du = 0; var dv = 0;
+    var cz = 0; var cr = 0; var cg = 0; var cb = 0; var cu = 0; var cv = 0;
+    var x = 0;
+    var off = 0;
+    var fp = 0;
+    var zp = 0;
+    var tc = 0;
+    var pr = 0; var pg = 0; var pb = 0;
+    var px_cnt = 0;
+
+    if (r32(p0 + 8) < 0 || r32(p1 + 8) < 0 || r32(p2 + 8) < 0) { return 0; }
+
+    x0 = r32(p0 + 0); y0 = r32(p0 + 4);
+    x1 = r32(p1 + 0); y1 = r32(p1 + 4);
+    x2 = r32(p2 + 0); y2 = r32(p2 + 4);
+
+    // 2D Screen-Space Backface Culling
+    cross = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (cross == 0) { return 0; }
+    if ((mode & 8) == 0 && cross < 0) {
+        w32(ctx + 116, r32(ctx + 116) + 1);
+        return 0;
+    }
+
+    // Sort vertices vertically: y0 <= y1 <= y2
+    if (r32(p1 + 4) < r32(p0 + 4)) { tmp = p0; p0 = p1; p1 = tmp; }
+    if (r32(p2 + 4) < r32(p0 + 4)) { tmp = p0; p0 = p2; p2 = tmp; }
+    if (r32(p2 + 4) < r32(p1 + 4)) { tmp = p1; p1 = p2; p2 = tmp; }
+
+    x0 = r32(p0 + 0); y0 = r32(p0 + 4); z0 = r32(p0 + 8);  u0 = r32(p0 + 12); vv0 = r32(p0 + 16); c0 = r32(p0 + 20);
+    x1 = r32(p1 + 0); y1 = r32(p1 + 4); z1 = r32(p1 + 8);  u1 = r32(p1 + 12); vv1 = r32(p1 + 16); c1 = r32(p1 + 20);
+    x2 = r32(p2 + 0); y2 = r32(p2 + 4); z2 = r32(p2 + 8);  u2 = r32(p2 + 12); vv2 = r32(p2 + 16); c2 = r32(p2 + 20);
+
+    if (y2 < cy0 || y0 >= cy1) { return 0; }
+    w32(ctx + 112, r32(ctx + 112) + 1);
+
+    r0 = (c0 >>> 16) & 255; g0 = (c0 >>> 8) & 255; b0 = c0 & 255;
+    r1 = (c1 >>> 16) & 255; g1 = (c1 >>> 8) & 255; b1 = c1 & 255;
+    r2 = (c2 >>> 16) & 255; g2 = (c2 >>> 8) & 255; b2 = c2 & 255;
+
+    y_start = y0; if (y_start < cy0) { y_start = cy0; }
+    y_end   = y2; if (y_end >= cy1)  { y_end = cy1 - 1; }
+    dy_long = y2 - y0;
+    if (dy_long <= 0) { return 0; }
+
+    for (y = y_start; y <= y_end; y++) {
+        t_long = y - y0;
+        lx = x0  + ((x2  - x0)  * t_long) / dy_long;
+        lz = z0  + ((z2  - z0)  * t_long) / dy_long;
+        lr = r0  + ((r2  - r0)  * t_long) / dy_long;
+        lg = g0  + ((g2  - g0)  * t_long) / dy_long;
+        lb = b0  + ((b2  - b0)  * t_long) / dy_long;
+        lu = u0  + ((u2  - u0)  * t_long) / dy_long;
+        lv = vv0 + ((vv2 - vv0) * t_long) / dy_long;
+
+        if (y < y1) {
+            dy_short = y1 - y0;
+            if (dy_short <= 0) { dy_short = 1; }
+            t_short = y - y0;
+            rx = x0  + ((x1  - x0)  * t_short) / dy_short;
+            rz = z0  + ((z1  - z0)  * t_short) / dy_short;
+            rr = r0  + ((r1  - r0)  * t_short) / dy_short;
+            rg = g0  + ((g1  - g0)  * t_short) / dy_short;
+            rb = b0  + ((b1  - b0)  * t_short) / dy_short;
+            ru = u0  + ((u1  - u0)  * t_short) / dy_short;
+            rv = vv0 + ((vv1 - vv0) * t_short) / dy_short;
+        } else {
+            dy_short = y2 - y1;
+            if (dy_short <= 0) {
+                rx = x1; rz = z1; rr = r1; rg = g1; rb = b1; ru = u1; rv = vv1;
+            } else {
+                t_short = y - y1;
+                rx = x1  + ((x2  - x1)  * t_short) / dy_short;
+                rz = z1  + ((z2  - z1)  * t_short) / dy_short;
+                rr = r1  + ((r2  - r1)  * t_short) / dy_short;
+                rg = g1  + ((g2  - g1)  * t_short) / dy_short;
+                rb = b1  + ((b2  - b1)  * t_short) / dy_short;
+                ru = u1  + ((u2  - u1)  * t_short) / dy_short;
+                rv = vv1 + ((vv2 - vv1) * t_short) / dy_short;
+            }
+        }
+
+        if (lx > rx) {
+            tmp = lx; lx = rx; rx = tmp;
+            tmp = lz; lz = rz; rz = tmp;
+            tmp = lr; lr = rr; rr = tmp;
+            tmp = lg; lg = rg; rg = tmp;
+            tmp = lb; lb = rb; rb = tmp;
+            tmp = lu; lu = ru; ru = tmp;
+            tmp = lv; lv = rv; rv = tmp;
+        }
+
+        if (rx < 0 || lx >= w) { continue; }
+        span = rx - lx;
+        if (span <= 0) { span = 1; }
+        dz = (rz - lz) / span;
+        dr = ((rr - lr) << 8) / span;
+        dg = ((rg - lg) << 8) / span;
+        db = ((rb - lb) << 8) / span;
+        du = ((ru - lu) << 8) / span;
+        dv = ((rv - lv) << 8) / span;
+
+        sx0 = lx; sx1 = rx;
+        skip = 0;
+        if (sx0 < 0)  { skip = -sx0; sx0 = 0; }
+        if (sx1 >= w) { sx1 = w - 1; }
+
+        cz = lz + dz * skip;
+        cr = (lr << 8) + dr * skip;
+        cg = (lg << 8) + dg * skip;
+        cb = (lb << 8) + db * skip;
+        cu = (lu << 8) + du * skip;
+        cv = (lv << 8) + dv * skip;
+
+        off = (y * w + sx0) << 2;
+        fp = fb + off;
+        zp = zb + off;
+
+        if (shd == 1 && tex != 0) {
+            for (x = sx0; x <= sx1; x++) {
+                if (cz < r32(zp)) {
+                    w32(zp, cz);
+                    tc = r32(tex + (((((cv >>> 8) & tmask) << 5) + ((cu >>> 8) & tmask)) << 2));
+                    pr = (((tc >>> 16) & 255) * ((cr >>> 8) & 255)) >>> 8;
+                    pg = (((tc >>> 8)  & 255) * ((cg >>> 8) & 255)) >>> 8;
+                    pb = ((tc          & 255) * ((cb >>> 8) & 255)) >>> 8;
+                    w32(fp, (pr << 16) | (pg << 8) | pb);
+                    px_cnt++;
+                }
+                cz += dz; cr += dr; cg += dg; cb += db; cu += du; cv += dv;
+                fp += 4; zp += 4;
+            }
+        } else {
+            for (x = sx0; x <= sx1; x++) {
+                if (cz < r32(zp)) {
+                    w32(zp, cz);
+                    w32(fp, (((cr >>> 8) & 255) << 16) | (((cg >>> 8) & 255) << 8) | ((cb >>> 8) & 255));
+                    px_cnt++;
+                }
+                cz += dz; cr += dr; cg += dg; cb += db;
+                fp += 4; zp += 4;
+            }
+        }
+    }
+
+    if (shd == 2) {
+        gl_wire_line(ctx, x0, y0, x1, y1, 0x38F8FF);
+        gl_wire_line(ctx, x1, y1, x2, y2, 0x38F8FF);
+        gl_wire_line(ctx, x2, y2, x0, y0, 0x38F8FF);
+    }
+
+    w32(ctx + 120, r32(ctx + 120) + px_cnt);
+    return px_cnt;
+}

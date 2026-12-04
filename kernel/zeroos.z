@@ -109,7 +109,8 @@ const SIGUSR1           = 10;
 const SIGTERM           = 15;
 const ZSO_VA_BASE       = 0x002A0000;
 const ZSO_VPN_BASE      = 0x2A0;
-const ZSO_MAX_PAGES     = 8;
+const ZSO_MAX_LIBS      = 4;
+const ZSO_MAX_PAGES     = 16;
 const ZSO_MAGIC         = 0x4F535A01;
 const SHM_VA_BASE       = 0x00280000; // 4 x 16 KB POSIX Zero-Copy SHM Segments (VPN 0x280..0x28F)
 const MAX_SHM           = 4;
@@ -189,9 +190,17 @@ var smp_info_tmp[20];
 var proc_sig_pend[12];
 var proc_sig_mask[12];
 var proc_sig_ign[12];
-var zso_pa[8];
-var zso_npages      = 0;
+var zso_pa[64];         // 4 shared libraries x 16 pages (64 KB each)
+var zso_npages[4];
 var zso_info_tmp[4];
+var sys_audio_mute  = 0;
+var alttab_open     = 0;
+var alttab_sel      = 0;
+var alttab_timer    = 0;
+var alttab_cnt      = 0;
+var alttab_list[8];
+var tray_prev_cyc[4];
+var tray_cpu_bar[4];
 var total_irqs      = 0;
 var total_faults    = 0;
 var total_dp_faults = 0; // Hardware Demand Paging faults transparently resolved!
@@ -1257,6 +1266,9 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "store") || str_eq(arg, "zstore") || str_eq(arg, "pkg") || str_eq(arg, "zpkg")) {
         return spawn_user_app_locked("/bin/zstore.app", 298, 168, 296, 184, COL_CYAN, "STORE [USR]", "zstor");
     }
+    if (str_eq(arg, "gl") || str_eq(arg, "zgl3d") || str_eq(arg, "gl3d") || str_eq(arg, "zerogl")) {
+        return spawn_user_app_locked("/bin/zgl3d.app", 298, 168, 304, 184, COL_CYAN, "ZEROGL 3D [USR]", "zgl3d");
+    }
     if (r8(custom_title) != 0) {
         return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, custom_title, custom_title);
     }
@@ -1925,7 +1937,7 @@ func kernel_send_sig_locked(target_pid, sig) {
     return 0;
 }
 
-func kernel_zso_map_locked(caller, out_info_va) {
+func kernel_zso_map_locked(caller, out_info_va, lib_id) {
     var pt = 0;
     var sz = 0;
     var np = 0;
@@ -1934,14 +1946,23 @@ func kernel_zso_map_locked(caller, out_info_va) {
     var vpn = 0;
     var pte = 0;
     var chunk = 0;
+    var base_idx = 0;
+    var va_base = 0;
+    var vpn_base = 0;
 
     if (caller <= 0 || caller >= MAX_PROCS || procs[caller].state != 1) { return -1; }
+    if (lib_id < 0 || lib_id >= 2) { return -1; }
     pt = procs[caller].ptbr;
     if (pt == 0) { return -1; }
 
-    // Lazy-load /lib/libzero.zso ONCE into PMM physical frames (shared RO across all processes!)
-    if (zso_npages == 0) {
-        sz = fs_read("/lib/libzero.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12);
+    base_idx = lib_id << 4;
+    va_base  = ZSO_VA_BASE + (lib_id << 16);
+    vpn_base = ZSO_VPN_BASE + (lib_id << 4);
+
+    // Lazy-load /lib/*.zso ONCE into PMM physical frames (shared RO across all processes!)
+    if (zso_npages[lib_id] == 0) {
+        if (lib_id == 0) { sz = fs_read("/lib/libzero.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); }
+        else             { sz = fs_read("/lib/libgl.zso",   PIPE_A_ADDR, ZSO_MAX_PAGES << 12); }
         if (sz < 16 || r32(PIPE_A_ADDR) != ZSO_MAGIC) { return -1; }
         np = (sz + 4095) >>> 12;
         if (np > ZSO_MAX_PAGES) { np = ZSO_MAX_PAGES; }
@@ -1952,29 +1973,30 @@ func kernel_zso_map_locked(caller, out_info_va) {
             if (chunk > 4096) { chunk = 4096; }
             fast_memset32(pa, 0, 1024);
             if (chunk > 0) { memcpy8(pa, PIPE_A_ADDR + (p << 12), chunk); }
-            zso_pa[p] = pa; // Kernel retains base refcnt=1 so .zso stays hot-cached!
+            zso_pa[base_idx + p] = pa; // Kernel retains base refcnt=1 so .zso stays hot-cached!
         }
-        zso_npages = np;
+        zso_npages[lib_id] = np;
     }
 
     // Map identical physical frames Read-Only W^X (PTE_V | PTE_U, NO PTE_W!) into caller PTBR
-    for (p = 0; p < zso_npages; p++) {
-        vpn = ZSO_VPN_BASE + p;
+    np = zso_npages[lib_id];
+    for (p = 0; p < np; p++) {
+        vpn = vpn_base + p;
         pte = r32(pt + (vpn << 2));
         if ((pte & PTE_V) == 0) {
-            pmm_ref_inc(zso_pa[p]);
-            w32(pt + (vpn << 2), zso_pa[p] | PTE_V | PTE_U);
+            pmm_ref_inc(zso_pa[base_idx + p]);
+            w32(pt + (vpn << 2), zso_pa[base_idx + p] | PTE_V | PTE_U);
         }
     }
 
     if (out_info_va != 0) {
-        zso_info_tmp[0] = ZSO_VA_BASE;
-        zso_info_tmp[1] = zso_pa[0];
-        zso_info_tmp[2] = zso_npages;
-        zso_info_tmp[3] = r8(pmm_refcnt + ((zso_pa[0] - PMM_BASE) >>> 12));
+        zso_info_tmp[0] = va_base;
+        zso_info_tmp[1] = zso_pa[base_idx];
+        zso_info_tmp[2] = np;
+        zso_info_tmp[3] = r8(pmm_refcnt + ((zso_pa[base_idx] - PMM_BASE) >>> 12));
         copy_to_user(out_info_va, zso_info_tmp, 16);
     }
-    return ZSO_VA_BASE;
+    return va_base;
 }
 
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
@@ -2343,8 +2365,9 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         w32(MMIO_TCP_CMD, 5);
         return 0;
     }
-    // --- 4-Channel Polyphonic Audio & Hardware Oscilloscope Syscalls (ZeroOS 11.0) ---
+    // --- 4-Channel Polyphonic Audio & Hardware Oscilloscope Syscalls (ZeroOS 11.0 / 21.0 Mute) ---
     if (num == SYS_AUDIO_CH) {
+        if (sys_audio_mute != 0 && a1 >= 0) { return 0; }
         if (a1 == 0)      { w32(MMIO_AUD_FREQ, a2);  w32(MMIO_AUD_CTRL, a3);  return 0; }
         else if (a1 == 1) { w32(MMIO_AUD1_FREQ, a2); w32(MMIO_AUD1_CTRL, a3); return 0; }
         else if (a1 == 2) { w32(MMIO_AUD2_FREQ, a2); w32(MMIO_AUD2_CTRL, a3); return 0; }
@@ -2601,9 +2624,9 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     if (num == SYS_KILL_SIG) {
         return kernel_send_sig_locked(a1, a2);
     }
-    // --- Zero-Copy System Shared Library Mapper (/lib/libzero.zso -> 0x002A0000 RO) ---
+    // --- Multi-Library Zero-Copy Shared Library Mapper (/lib/libzero.zso, /lib/libgl.zso) ---
     if (num == SYS_ZSO_MAP) {
-        return kernel_zso_map_locked(caller, a1);
+        return kernel_zso_map_locked(caller, a1, a2);
     }
     return -1;
 }
@@ -2707,8 +2730,17 @@ func blit_window(struct Win* win, is_focused) {
         if (is_focused) { bar_col = 0x1C3258; bd_col = win->accent; }
     }
 
-    gfx_fill_rect(wx + 2, wy + 2, ww + 2, wh + WIN_BAR_H + 2, 0x04060E);
+    // ZeroWM 2.0: Hardware Alpha-Blended Soft Drop Shadow (2-pass for focused window!)
+    if (is_focused) {
+        gfx_alpha_rect(wx + 4, wy + 4, ww + 4, wh + WIN_BAR_H + 4, 0x000000, 64);
+        gfx_alpha_rect(wx + 2, wy + 2, ww + 2, wh + WIN_BAR_H + 2, 0x000000, 124);
+    } else {
+        gfx_alpha_rect(wx + 2, wy + 2, ww + 2, wh + WIN_BAR_H + 2, 0x000000, 86);
+    }
     gfx_fill_rect(wx, wy, ww + 2, WIN_BAR_H, bar_col);
+    if (is_focused) {
+        gfx_alpha_rect(wx + 1, wy + 1, ww, 4, 0xFFFFFF, 28);
+    }
     gfx_fill_rect(wx + 2, wy + 2, 3, 7, win->accent);
     // Clip title text cleanly before the [^] [_] [X] buttons when window is narrow
     cw = (ww - 44) >> 3;
@@ -2719,12 +2751,15 @@ func blit_window(struct Win* win, is_focused) {
         }
     }
 
-    gfx_fill_rect(wx + ww - 34, wy + 1, 11, 9, 0x163848);
+    if (ui_in_rect(wx + ww - 34, wy + 1, 11, 9)) { gfx_fill_rect(wx + ww - 34, wy + 1, 11, 9, 0x265A70); }
+    else                                         { gfx_fill_rect(wx + ww - 34, wy + 1, 11, 9, 0x163848); }
     if (win->maximized != 0) { gfx_text(wx + ww - 32, wy + 2, "v", COL_YELLOW, 1); }
     else                     { gfx_text(wx + ww - 32, wy + 2, "^", COL_GREEN, 1); }
-    gfx_fill_rect(wx + ww - 22, wy + 1, 11, 9, 0x183458);
+    if (ui_in_rect(wx + ww - 22, wy + 1, 11, 9)) { gfx_fill_rect(wx + ww - 22, wy + 1, 11, 9, 0x285488); }
+    else                                         { gfx_fill_rect(wx + ww - 22, wy + 1, 11, 9, 0x183458); }
     gfx_text(wx + ww - 20, wy + 2, "_", COL_CYAN, 1);
-    gfx_fill_rect(wx + ww - 10, wy + 1, 11, 9, 0x601828);
+    if (ui_in_rect(wx + ww - 10, wy + 1, 11, 9)) { gfx_fill_rect(wx + ww - 10, wy + 1, 11, 9, 0xB82438); }
+    else                                         { gfx_fill_rect(wx + ww - 10, wy + 1, 11, 9, 0x601828); }
     gfx_text(wx + ww - 8, wy + 2, "X", COL_WHITE, 1);
 
     // If window just expanded before app committed a new-stride frame, fill exposed area cleanly!
@@ -2794,8 +2829,9 @@ func handle_window_mouse() {
 
     if (!ui_mclick) { return 0; }
 
-    // If Start Menu popup is open and click is inside it, let menu handle click!
-    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 238) {
+    // If Alt+Tab overlay or Start Menu popup is open, let overlay handle clicks!
+    if (alttab_open != 0) { return 0; }
+    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 250) {
         return 0;
     }
     if (start_menu_open != 0 && ui_my >= 14) { start_menu_open = 0; }
@@ -2895,6 +2931,150 @@ func update_window_hover() {
     }
 }
 
+// =============================================================================
+// ZeroWM 2.0 Helpers: Alt+Tab Switcher & Live 4-Core System Tray Telemetry
+// =============================================================================
+func alttab_trigger() {
+    var i = 0;
+    var j = 0;
+    var tmp = 0;
+    if (alttab_open == 0) {
+        alttab_cnt = 0;
+        for (i = 0; i < MAX_WINS; i++) {
+            if (wins[i].active != 0 && wins[i].ws == cur_ws) {
+                alttab_list[alttab_cnt] = i;
+                alttab_cnt++;
+            }
+        }
+        if (alttab_cnt <= 0) { return; }
+        // Sort descending by Z so index 0 is current top window, index 1 is next!
+        for (i = 0; i < alttab_cnt; i++) {
+            for (j = i + 1; j < alttab_cnt; j++) {
+                if (wins[alttab_list[j]].z > wins[alttab_list[i]].z) {
+                    tmp = alttab_list[i]; alttab_list[i] = alttab_list[j]; alttab_list[j] = tmp;
+                }
+            }
+        }
+        alttab_open = 1;
+        if (alttab_cnt > 1) { alttab_sel = 1; }
+        else                { alttab_sel = 0; }
+        alttab_timer = 24;
+    } else {
+        if (alttab_cnt > 0) { alttab_sel = (alttab_sel + 1) % alttab_cnt; }
+        alttab_timer = 24;
+    }
+}
+
+func alttab_commit() {
+    var target = 0;
+    if (alttab_open == 0) { return; }
+    if (alttab_cnt > 0 && alttab_sel >= 0 && alttab_sel < alttab_cnt) {
+        target = alttab_list[alttab_sel];
+        if (wins[target].active != 0) {
+            wins[target].minimized = 0;
+            top_z++;
+            wins[target].z = top_z;
+            focused_win = target;
+        }
+    }
+    alttab_open  = 0;
+    alttab_timer = 0;
+}
+
+func update_tray_cpu() {
+    var c0 = r32(MMIO_CPU0_CYC);
+    var c1 = r32(MMIO_CPU1_CYC);
+    var c2 = r32(MMIO_CPU2_CYC);
+    var c3 = r32(MMIO_CPU3_CYC);
+    var d = 0;
+    var h = 0;
+
+    d = (c0 - tray_prev_cyc[0]) >>> 11; tray_prev_cyc[0] = c0;
+    h = 2 + (d & 7); if (d >= 16) { h = 9; } if (h > 9) { h = 9; } tray_cpu_bar[0] = h;
+
+    d = (c1 - tray_prev_cyc[1]) >>> 11; tray_prev_cyc[1] = c1;
+    h = 2 + (d & 7); if (cur_pid_core[1] > 0 && h < 5) { h = 6; } if (d >= 16) { h = 9; } if (h > 9) { h = 9; } tray_cpu_bar[1] = h;
+
+    d = (c2 - tray_prev_cyc[2]) >>> 11; tray_prev_cyc[2] = c2;
+    h = 2 + (d & 7); if (cur_pid_core[2] > 0 && h < 5) { h = 6; } if (d >= 16) { h = 9; } if (h > 9) { h = 9; } tray_cpu_bar[2] = h;
+
+    d = (c3 - tray_prev_cyc[3]) >>> 11; tray_prev_cyc[3] = c3;
+    h = 2 + (d & 7); if (cur_pid_core[3] > 0 && h < 5) { h = 6; } if (d >= 16) { h = 9; } if (h > 9) { h = 9; } tray_cpu_bar[3] = h;
+}
+
+func draw_alttab_overlay(menu_bg, bar_line) {
+    var i = 0;
+    var k = 0;
+    var wi = 0;
+    var card_w = 88;
+    var card_h = 46;
+    var gap = 6;
+    var n = alttab_cnt;
+    var pw = 0;
+    var ph = 72;
+    var px = 0;
+    var py = 0;
+    var cx = 0;
+    var cy = 0;
+    var is_sel = 0;
+    byte short_t[12];
+
+    if (alttab_open == 0 || n <= 0) { return; }
+    if (n > 6) { n = 6; }
+    pw = n * card_w + (n - 1) * gap + 20;
+    if (pw < 210) { pw = 210; }
+    px = (gfx_w - pw) >> 1;
+    py = (gfx_h - ph) >> 1;
+
+    // Multi-layer soft shadow + translucent frosted glass switcher box
+    gfx_alpha_rect(px + 5, py + 5, pw, ph, 0x000000, 76);
+    gfx_alpha_rect(px + 2, py + 2, pw, ph, 0x000000, 128);
+    gfx_alpha_rect(px, py, pw, ph, menu_bg, 224);
+    gfx_alpha_rect(px + 1, py + 1, pw - 2, 14, 0xFFFFFF, 22);
+    gfx_rect(px, py, pw, ph, bar_line);
+    gfx_text(px + 10, py + 4, "ALT+TAB SWITCHER", COL_CYAN, 1);
+
+    cx = px + ((pw - (n * card_w + (n - 1) * gap)) >> 1);
+    cy = py + 19;
+    for (i = 0; i < n; i++) {
+        wi = alttab_list[i];
+        is_sel = (i == alttab_sel);
+        if (is_sel) {
+            gfx_alpha_rect(cx, cy, card_w, card_h, 0x184878, 220);
+            gfx_rect(cx, cy, card_w, card_h, COL_YELLOW);
+            gfx_rect(cx + 1, cy + 1, card_w - 2, card_h - 2, COL_CYAN);
+        } else {
+            gfx_alpha_rect(cx, cy, card_w, card_h, 0x0C1428, 200);
+            gfx_rect(cx, cy, card_w, card_h, 0x385480);
+        }
+        gfx_fill_rect(cx + 3, cy + 3, card_w - 6, 4, wins[wi].accent);
+        for (k = 0; k < 9 && r8(wins[wi].title + k) != 0; k++) {
+            w8(short_t + k, r8(wins[wi].title + k));
+        }
+        w8(short_t + k, 0);
+        gfx_text(cx + 6, cy + 12, short_t, COL_WHITE, 1);
+        gfx_text(cx + 6, cy + 24, "PID:", COL_GRAY, 1);
+        gfx_num(cx + 38, cy + 24, wins[wi].pid, COL_CYAN, 1);
+        if (wins[wi].minimized != 0) { gfx_text(cx + 6, cy + 35, "[MIN]", COL_YELLOW, 1); }
+        else if (is_sel)             { gfx_text(cx + 6, cy + 35, "ACTIVE", COL_GREEN, 1); }
+        else                         { gfx_text(cx + 6, cy + 35, "READY",  0x6888B0, 1); }
+
+        if (ui_mclick && ui_in_rect(cx, cy, card_w, card_h)) {
+            alttab_sel = i;
+            alttab_commit();
+            return;
+        }
+        cx += card_w + gap;
+    }
+
+    if (alttab_timer > 0) {
+        alttab_timer--;
+        if (alttab_timer == 0) {
+            alttab_commit();
+        }
+    }
+}
+
 func draw_desktop_and_composite() {
     var i = 0;
     var j = 0;
@@ -2913,6 +3093,11 @@ func draw_desktop_and_composite() {
     var menu_bg   = 0x0C1830;
     var mid_y     = 204;
     var step      = 4;
+    var sec_now   = 0;
+    var mins      = 0;
+    var secs      = 0;
+    var net_lit   = 0;
+    byte clk_str[8];
 
     if (cfg_theme == 1) {
         grid_col  = 0x0F3A20;
@@ -2922,7 +3107,7 @@ func draw_desktop_and_composite() {
         bar_line  = 0x28D068;
         dock_line = 0x1E6838;
         menu_bg   = 0x0A2414;
-        gfx_vgrad(46, 14, gfx_w - 46, work_h, 4, 22, 10, 6, 40, 16);
+        gfx_vgrad(0, 0, gfx_w, gfx_h, 4, 22, 10, 6, 40, 16);
     } else if (cfg_theme == 2) {
         grid_col  = 0x481A60;
         dot_col   = 0x9038A8;
@@ -2931,9 +3116,9 @@ func draw_desktop_and_composite() {
         bar_line  = 0xE048F0;
         dock_line = 0x702888;
         menu_bg   = 0x240C3C;
-        gfx_vgrad(46, 14, gfx_w - 46, work_h, 30, 8, 46, 72, 16, 56);
+        gfx_vgrad(0, 0, gfx_w, gfx_h, 30, 8, 46, 72, 16, 56);
     } else {
-        gfx_vgrad(46, 14, gfx_w - 46, work_h, 8, 14, 30, 14, 10, 34);
+        gfx_vgrad(0, 0, gfx_w, gfx_h, 8, 14, 30, 14, 10, 34);
     }
 
     if (cfg_grid == 1) {
@@ -2965,8 +3150,8 @@ func draw_desktop_and_composite() {
         for (i = 34; i < bot_y; i += 32) { gfx_hline(46, i, gfx_w - 46, grid_col); }
     }
 
-    // Left App & Pure User-Space Dock (x=0..45, y=14..bot_y-1)
-    gfx_fill_rect(0, 14, 46, work_h, dock_bg);
+    // Left App & Pure User-Space Frosted Dock (ZeroWM 2.0 Alpha-Blended!)
+    gfx_alpha_rect(0, 14, 46, work_h, dock_bg, 214);
     gfx_vline(45, 14, work_h, dock_line);
     if (ui_button(3, 16,  40, 13, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("/bin/vanguard.app"); return; }
     if (ui_button(3, 30,  40, 13, "3D",   0x361448, COL_MAGENTA)) { launch_fullscreen_app("/bin/zero3d.app"); return; }
@@ -3023,7 +3208,7 @@ func draw_desktop_and_composite() {
         }
         gfx_hline(3, bot_y - 32, 40, 0x203860);
         gfx_text(5, bot_y - 28, "ZS32", 0x5888C0, 1);
-        gfx_text(5, bot_y - 19, "v10",  COL_CYAN, 1);
+        gfx_text(5, bot_y - 19, "v11",  COL_CYAN, 1);
         gfx_text(5, bot_y - 10, "16MB", COL_GREEN, 1);
     }
 
@@ -3042,11 +3227,12 @@ func draw_desktop_and_composite() {
         blit_window(&wins[win_order[i]], win_order[i] == focused_win);
     }
 
-    // Floating Start Launcher Menu (toggled via [OS20] taskbar button — 18 W^X apps!)
+    // Floating Translucent Start Launcher Menu (ZeroWM 2.0 Frosted Glass — 19 W^X apps!)
     if (start_menu_open != 0) {
-        gfx_fill_rect(48, 16, 94, 222, 0x040812);
-        gfx_fill_rect(46, 14, 94, 222, menu_bg);
-        gfx_rect(46, 14, 94, 222, bar_line);
+        gfx_alpha_rect(51, 19, 94, 234, 0x000000, 58);
+        gfx_alpha_rect(48, 16, 94, 234, 0x000000, 118);
+        gfx_alpha_rect(46, 14, 94, 234, menu_bg, 212);
+        gfx_rect(46, 14, 94, 234, bar_line);
         if (ui_button(49, 17,  88, 11, "HTTPD WEB",  0x103828, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp"); }
         if (ui_button(49, 29,  88, 11, "FILES EXP",  0x102C48, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile"); }
         if (ui_button(49, 41,  88, 11, "ZEROSCRIPT", 0x2A1448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr"); }
@@ -3065,12 +3251,14 @@ func draw_desktop_and_composite() {
         if (ui_button(49, 197, 88, 11, "THREADS",    0x361448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/wthread.app", 300, 174, 260, 152, COL_MAGENTA, "THREADS [USR]", "wthr"); }
         if (ui_button(49, 209, 88, 11, "SETTINGS",   0x183848, COL_YELLOW))  { start_menu_open = 0; spawn_user_app("/bin/zsettings.app", 300, 168, 286, 174, COL_YELLOW, "SETTINGS [USR]", "zcfg"); }
         if (ui_button(49, 221, 88, 11, "STORE PKG",  0x104038, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zstore.app", 298, 168, 296, 184, COL_CYAN, "STORE [USR]", "zstor"); }
+        if (ui_button(49, 233, 88, 11, "ZEROGL 3D",  0x182858, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zgl3d.app", 298, 168, 304, 184, COL_CYAN, "ZEROGL 3D [USR]", "zgl3d"); }
     }
 
-    // Top Taskbar (y=0..13): [OS20] Start + Active Workspace Tabs + [W1][W2] + 4C Telemetry!
-    gfx_fill_rect(0, 0, gfx_w, 14, bar_bg);
+    // Top Frosted Taskbar (y=0..13): [OS21] Start + Tabs + [W1][W2] + ZeroWM 2.0 System Tray!
+    gfx_alpha_rect(0, 0, gfx_w, 14, bar_bg, 212);
+    gfx_alpha_rect(0, 0, gfx_w, 1, 0xFFFFFF, 26);
     gfx_hline(0, 13, gfx_w, bar_line);
-    if (ui_button(2, 1, 44, 11, "OS20", 0x143860, COL_YELLOW)) {
+    if (ui_button(2, 1, 44, 11, "OS21", 0x143860, COL_YELLOW)) {
         start_menu_open ^= 1;
     }
 
@@ -3109,19 +3297,53 @@ func draw_desktop_and_composite() {
         if (ui_button(458, 1, 18, 11, "W2", 0x184838, COL_GREEN)) { cur_ws = 1; }
     }
 
-    gfx_text(480, 3, "640x400", COL_CYAN, 1);
-    gfx_text(542, 3, "4C", COL_YELLOW, 1);
-    gfx_text(564, 3, "Q:", COL_GRAY, 1);
-    gfx_num(580,  3, total_irqs, COL_GREEN, 1);
+    // ZeroWM 2.0 System Tray: [4-Core Mini CPU] [SND/MUT] [NET LED] [4C MM:SS]
+    gfx_fill_rect(479, 2, 26, 10, 0x060B18);
+    gfx_rect(479, 2, 26, 10, 0x243A60);
+    gfx_fill_rect(481, 11 - tray_cpu_bar[0], 4, tray_cpu_bar[0], COL_CYAN);
+    gfx_fill_rect(487, 11 - tray_cpu_bar[1], 4, tray_cpu_bar[1], COL_GREEN);
+    gfx_fill_rect(493, 11 - tray_cpu_bar[2], 4, tray_cpu_bar[2], COL_YELLOW);
+    gfx_fill_rect(499, 11 - tray_cpu_bar[3], 4, tray_cpu_bar[3], COL_MAGENTA);
 
-    // Bottom Status Strip (y=bot_y..gfx_h-1)
+    if (sys_audio_mute == 0) {
+        if (ui_button(508, 1, 32, 11, "SND", 0x103424, COL_GREEN)) {
+            sys_audio_mute = 1;
+            w32(MMIO_AUD_CTRL, 0); w32(MMIO_AUD1_CTRL, 0);
+            w32(MMIO_AUD2_CTRL, 0); w32(MMIO_AUD3_CTRL, 0);
+            set_toast("SYSTEM AUDIO MUTED");
+        }
+    } else {
+        if (ui_button(508, 1, 32, 11, "MUT", 0x4C141E, COL_RED)) {
+            sys_audio_mute = 0;
+            set_toast("SYSTEM AUDIO ENABLED");
+        }
+    }
+
+    net_lit = (net_tx_cnt + net_rx_cnt > 0) || (r32(MMIO_TCP_STATUS) != 0) || (r32(MMIO_TCPC_STATUS) != 0);
+    gfx_text(543, 3, "NET", 0x6C88B4, 1);
+    if (net_lit) { gfx_fill_rect(569, 4, 5, 5, COL_GREEN); }
+    else         { gfx_fill_rect(569, 4, 5, 5, 0x206088); }
+
+    gfx_text(578, 3, "4C", COL_YELLOW, 1);
+    sec_now = sys_time_ms() / 1000;
+    mins = (sec_now / 60) % 100;
+    secs = sec_now % 60;
+    w8(clk_str + 0, 48 + (mins / 10));
+    w8(clk_str + 1, 48 + (mins % 10));
+    w8(clk_str + 2, 58); // ':'
+    w8(clk_str + 3, 48 + (secs / 10));
+    w8(clk_str + 4, 48 + (secs % 10));
+    w8(clk_str + 5, 0);
+    gfx_text(597, 3, clk_str, COL_CYAN, 1);
+
+    // Bottom Frosted Status Strip (y=bot_y..gfx_h-1)
     if (toast_timer > 0 && toast_is_err != 0) {
-        gfx_fill_rect(0, bot_y, gfx_w, 14, 0x4C1018);
+        gfx_alpha_rect(0, bot_y, gfx_w, 14, 0x4C1018, 224);
         gfx_hline(0, bot_y, gfx_w, COL_RED);
         toast_timer--;
         gfx_text(6, bot_y + 3, toast_msg, COL_YELLOW, 1);
     } else {
-        gfx_fill_rect(0, bot_y, gfx_w, 14, bar_bg);
+        gfx_alpha_rect(0, bot_y, gfx_w, 14, bar_bg, 214);
         gfx_hline(0, bot_y, gfx_w, dock_line);
         if (toast_timer > 0) {
             toast_timer--;
@@ -3143,6 +3365,11 @@ func draw_desktop_and_composite() {
             gfx_text(538, bot_y + 3, "/2048", 0x6C88B4, 1);
         }
     }
+
+    // Alt+Tab Visual Window Switcher Overlay (drawn above all chrome, below cursor!)
+    if (alttab_open != 0) {
+        draw_alttab_overlay(menu_bg, bar_line);
+    }
 }
 
 // =============================================================================
@@ -3159,7 +3386,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (4096 KB)");
     } else {
-        set_toast("ZEROOS 20.0 ZSO + SIGNALS + STORE");
+        set_toast("ZEROOS 21.0 LIBGL.ZSO + ZEROWM 2.0");
     }
     load_sys_cfg();
 
@@ -3212,10 +3439,16 @@ func main() {
             continue;
         }
 
-        // Route keyboard characters to focused Window FIFO (Ctrl+C -> POSIX SIGINT!)
+        // Route keyboard characters (Alt+Tab -> Visual Switcher, Ctrl+C -> POSIX SIGINT!)
         ch = sys_char_in();
         while (ch != 0) {
-            if (focused_win >= 0 && wins[focused_win].active != 0) {
+            if (ch == CH_ALTTAB) {
+                alttab_trigger();
+            } else if (alttab_open != 0 && ch == 13) {
+                alttab_commit();
+            } else if (alttab_open != 0 && ch == 27) {
+                alttab_open = 0; alttab_timer = 0;
+            } else if (focused_win >= 0 && wins[focused_win].active != 0) {
                 spin_lock();
                 if (ch == 3) {
                     kernel_send_sig_locked(wins[focused_win].pid, SIGINT);
@@ -3231,6 +3464,7 @@ func main() {
             ch = sys_char_in();
         }
 
+        update_tray_cpu();
         handle_window_mouse();
         update_window_hover();
         draw_desktop_and_composite();

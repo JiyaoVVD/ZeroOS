@@ -126,6 +126,7 @@ const CH_DOWN        = 0x81;
 const CH_LEFT        = 0x82;
 const CH_RIGHT       = 0x83;
 const CH_F5          = 0x85;
+const CH_ALTTAB      = 0x86;
 
 // --- Hardware Wrappers ---
 func sys_vsync()      { w32(MMIO_VSYNC, 1); }
@@ -151,6 +152,13 @@ func hw_blit_copy(dst, src, count) {
     w32(MMIO_BLIT_SRC, src);
     w32(MMIO_BLIT_CNT, count);
     w32(MMIO_BLIT_CMD, 2);
+}
+
+func hw_blit_alpha(dst, rgba, count) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, rgba);
+    w32(MMIO_BLIT_CNT, count);
+    w32(MMIO_BLIT_CMD, 3);
 }
 
 func sys_rand_range(lo, hi) {

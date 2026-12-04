@@ -172,6 +172,7 @@
 #define CH_LEFT    0x82u
 #define CH_RIGHT   0x83u
 #define CH_F5      0x85u
+#define CH_ALTTAB  0x86u
 
 /* Opcodes */
 enum {
@@ -639,7 +640,7 @@ static void gui_apply_mode_size(VM *vm) {
     SetWindowPos(vm->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                  SWP_NOMOVE | SWP_NOZORDER);
     char title[128];
-    snprintf(title, sizeof(title), "ZeroStack ZS-32 v11.0 / ZeroOS 20.0 (%ux%u @ 60Hz, 4-Core SMP, 16MB RAM)",
+    snprintf(title, sizeof(title), "ZeroStack ZS-32 v11.0 / ZeroOS 21.0 (%ux%u @ 60Hz, 4-Core SMP, 16MB RAM)",
              vm->disp_w, vm->disp_h);
     SetWindowTextA(vm->hwnd, title);
 }
@@ -652,6 +653,13 @@ static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_vm.halted = 1;
             PostQuitMessage(0);
             return 0;
+        case WM_SYSKEYDOWN: {
+            if (wp == VK_TAB) {
+                push_char_event(&g_vm, CH_ALTTAB);
+                return 0;
+            }
+            break;
+        }
         case WM_KEYDOWN: {
             uint32_t bit = vk_to_keybit(wp);
             if (bit) {
@@ -663,6 +671,7 @@ static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_LEFT)  push_char_event(&g_vm, CH_LEFT);
             if (wp == VK_RIGHT) push_char_event(&g_vm, CH_RIGHT);
             if (wp == VK_F5)    push_char_event(&g_vm, CH_F5);
+            if (wp == VK_F6 || (wp == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000))) push_char_event(&g_vm, CH_ALTTAB);
             return 0;
         }
         case WM_KEYUP: {
@@ -740,7 +749,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 v11.0 / ZeroOS 20.0 (4-Core SMP, 16MB RAM)",
+                               "ZeroStack ZS-32 v11.0 / ZeroOS 21.0 (4-Core SMP, 16MB RAM)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -882,6 +891,9 @@ static void update_headless_inputs(VM *vm) {
                     s++;
                 } else if (s[0] == '\\' && s[1] == 'd') {
                     push_char_event(vm, CH_DOWN);
+                    s++;
+                } else if (s[0] == '\\' && s[1] == 'a') {
+                    push_char_event(vm, CH_ALTTAB);
                     s++;
                 } else {
                     push_char_event(vm, (uint8_t)*s);
@@ -1309,6 +1321,22 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 } else if (val == 2u && (uint64_t)vm->blit_src + bytes <= RAM_SIZE) {
                     /* Fast Hardware 32-bit Block Copy */
                     memmove(vm->ram + vm->blit_dst, vm->ram + vm->blit_src, (size_t)bytes);
+                } else if (val == 3u) {
+                    /* Fast Hardware Alpha-Blend Fill (ZeroWM 2.0): src = (alpha<<24) | 0xRRGGBB */
+                    uint32_t *dp = (uint32_t *)(vm->ram + vm->blit_dst);
+                    uint32_t src = vm->blit_src;
+                    uint32_t a   = (src >> 24) & 0xFFu;
+                    uint32_t inv = 256u - a;
+                    uint32_t sr  = ((src >> 16) & 0xFFu) * a;
+                    uint32_t sg  = ((src >>  8) & 0xFFu) * a;
+                    uint32_t sb  = ( src        & 0xFFu) * a;
+                    for (uint32_t i = 0; i < vm->blit_cnt; i++) {
+                        uint32_t d = dp[i];
+                        uint32_t r = (sr + ((d >> 16) & 0xFFu) * inv) >> 8;
+                        uint32_t g = (sg + ((d >>  8) & 0xFFu) * inv) >> 8;
+                        uint32_t b = (sb + ( d        & 0xFFu) * inv) >> 8;
+                        dp[i] = (r << 16) | (g << 8) | b;
+                    }
                 }
             }
             break;

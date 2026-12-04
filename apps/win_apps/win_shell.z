@@ -602,7 +602,7 @@ func sh_exec_single(line) {
     }
     if (str_eq(cmd, "zso")) {
         byte zinfo[16];
-        rc = os_zso_map(zinfo);
+        rc = os_zso_map_lib(ZSO_LIB_ZERO, zinfo);
         if (rc == ZSO_VA_BASE) {
             strcpy(out, "ZSO VA:2A0000 PA:");
             fmt_hex6(r32(zinfo + 4), hx); s_append(out, hx, 38);
@@ -616,6 +616,16 @@ func sh_exec_single(line) {
             sh_print(out, COL_GREEN);
         } else {
             sh_print("ZSO MAP FAILED!", COL_RED);
+        }
+        rc = os_zso_map_lib(ZSO_LIB_GL, zinfo);
+        if (rc == GL_VA_BASE && gl_version() == 0x00150000) {
+            strcpy(out, "GL  VA:2B0000 PA:");
+            fmt_hex6(r32(zinfo + 4), hx); s_append(out, hx, 38);
+            s_append(out, " R:", 38);
+            int_to_str(r32(zinfo + 12), num_s); s_append(out, num_s, 38);
+            sh_print(out, COL_MAGENTA);
+            strcpy(out, "LIBGL VER:21.0 3D+ZBUF RO:OK");
+            sh_print(out, COL_YELLOW);
         }
         return;
     }

@@ -1,0 +1,475 @@
+// =============================================================================
+// ZeroOS 21.0 ZeroGL 3D Engine Showcase (apps/win_apps/win_zgl3d.z -> zgl3d.app)
+// Runs 100% in PRIV_USER W^X across Cores 1, 2 & 3 simultaneously!
+//   - Dynamically maps TWO Zero-Copy Read-Only Shared Libraries at once:
+//       1) /lib/libzero.zso (VA 0x002A0000 RO) -> Gradient HUD Header
+//       2) /lib/libgl.zso   (VA 0x002B0000 RO) -> FPU 3D Z-Buffer Rasterizer
+//   - 3-Core Parallel Tile Rasterization (Cores 1, 2, 3 execute libgl.zso!)
+//   - Scene 0 (STARSHIP): Faceted 3D Cyber-Cruiser + Orbiting Satellite Cube
+//   - Scene 1 (TERRAIN) : 7x7 Procedural 3D Cyber-Mountain Terrain (72 tris)
+//   - Modes: [GRD] Gouraud RGB | [TEX] 32x32 Lit Texture | [WIR] Neon Wireframe
+// =============================================================================
+
+const GL_ZBUF     = 0x00200000; // 256 KB Demand-Paged 32-bit Z-Buffer in User Heap!
+const HUD_H       = 14;
+const MAX_VERTS   = 64;
+const MAX_TRIS    = 96;
+
+const F_0         = 0x00000000;
+const F_022       = 0x3E6147AE;
+const F_078       = 0x3F47AE14;
+const F_1         = 0x3F800000;
+
+var ev_buf[4];
+var z0_info[4];
+var z1_info[4];
+var z0_ok         = 0;
+var z1_ok         = 0;
+
+// 3 Disjoint GLCtx structs (32 words = 128 B each -> 96 words total!)
+var gl_ctxs[96];
+var tex32[1024];   // Procedural 32x32 Cyber-Tech Texture
+
+// 4x4 Transformation Matrices (16 floats each)
+var mat_ry[16];
+var mat_rx[16];
+var mat_rot[16];
+var mat_tr[16];
+var mat_mv[16];
+var mat_proj[16];
+var mat_mvp[16];
+
+// Model & Projected Vertex Buffers (6 words per vertex: [x, y, z, u, v, rgb])
+var v_in[384];     // 64 * 6
+var v_proj[384];   // 64 * 6
+var tri_idx[384];  // 96 * 4: [i0, i1, i2, flags]
+var n_verts       = 0;
+var n_tris        = 0;
+
+// Interactive State
+var scene_id      = 0; // 0 = STARSHIP + SAT, 1 = TERRAIN
+var shade_mode    = 0; // 0 = GRD, 1 = TEX, 2 = WIR
+var auto_spin     = 1;
+var yaw256        = 28;
+var pitch256      = 24;
+var orbit256      = 0;
+var prev_mx       = -1;
+var prev_my       = -1;
+var last_tris     = 0;
+var last_culled   = 0;
+
+// 3-Core Parallel SMP Tile Sync (Zero-Mutex Barrier across Cores 1, 2, 3)
+var job_gen       = 0;
+var job_shd       = 0;
+var job_vh        = 170;
+var w_alive[3];
+var w_done[3];
+var active_cores  = 1;
+
+func f_frac(n, d) { return fdiv(itof(n), itof(d)); }
+
+func pack_rgb_scale(rgb, lit256) {
+    var r = (((rgb >>> 16) & 255) * lit256) >>> 8;
+    var g = (((rgb >>> 8)  & 255) * lit256) >>> 8;
+    var b = ((rgb          & 255) * lit256) >>> 8;
+    if (r > 255) { r = 255; }
+    if (g > 255) { g = 255; }
+    if (b > 255) { b = 255; }
+    return (r << 16) | (g << 8) | b;
+}
+
+func build_cyber_texture() {
+    var y = 0;
+    var x = 0;
+    var col = 0;
+    for (y = 0; y < 32; y++) {
+        for (x = 0; x < 32; x++) {
+            if (x == 0 || y == 0 || x == 31 || y == 31) {
+                col = 0xE0FFFF;
+            } else if (x == 15 || x == 16 || y == 15 || y == 16) {
+                col = 0x90E8FF;
+            } else if ((((x >>> 3) + (y >>> 3)) & 1) == 0) {
+                col = 0xD8E8F8;
+            } else {
+                col = 0x7098C8;
+            }
+            if ((x == 4 || x == 27) && (y == 4 || y == 27)) { col = 0xFFE840; }
+            tex32[(y << 5) + x] = col;
+        }
+    }
+}
+
+func set_v(idx, fx, fy, fz, u, v, rgb) {
+    var b = idx * 6;
+    v_in[b + 0] = fx;
+    v_in[b + 1] = fy;
+    v_in[b + 2] = fz;
+    v_in[b + 3] = u;
+    v_in[b + 4] = v;
+    v_in[b + 5] = rgb;
+}
+
+func add_tri(i0, i1, i2, flg) {
+    var b = n_tris * 4;
+    if (n_tris >= MAX_TRIS) { return; }
+    tri_idx[b + 0] = i0;
+    tri_idx[b + 1] = i1;
+    tri_idx[b + 2] = i2;
+    tri_idx[b + 3] = flg;
+    n_tris++;
+}
+
+func build_starship_scene(orb_ang) {
+    var ox = fmul(f_frac(165, 100), fdiv(itof(cos256(orb_ang)), itof(256)));
+    var oz = fmul(f_frac(165, 100), fdiv(itof(sin256(orb_ang)), itof(256)));
+    var oy = fmul(f_frac(45, 100),  fdiv(itof(sin256(orb_ang * 2)), itof(256)));
+    var s  = f_frac(38, 100);
+    var nx = fsub(ox, s); var px = fadd(ox, s);
+    var ny = fsub(oy, s); var py = fadd(oy, s);
+    var nz = fsub(oz, s); var pz = fadd(oz, s);
+
+    n_tris = 0;
+
+    // Cyber-Cruiser Starship (Vertices 0..8)
+    set_v(0, F_0,              F_0,              f_frac(165, 100),  16,  0, 0x70FFFF); // Nose
+    set_v(1, F_0,              f_frac(60, 100),  f_frac(20, 100),   16, 16, 0xE0F8FF); // Top ridge
+    set_v(2, F_0,              f_frac(-38, 100), f_frac(20, 100),   16, 31, 0x2068D8); // Keel
+    set_v(3, f_frac(-175,100), f_frac(-10, 100), f_frac(-85, 100),   0, 31, 0xD848FF); // Left wingtip
+    set_v(4, f_frac(175, 100), f_frac(-10, 100), f_frac(-85, 100),  31, 31, 0xD848FF); // Right wingtip
+    set_v(5, f_frac(-58, 100), f_frac(22, 100),  f_frac(-45, 100),   8, 16, 0x38D0FF); // Left shoulder
+    set_v(6, f_frac(58, 100),  f_frac(22, 100),  f_frac(-45, 100),  24, 16, 0x38D0FF); // Right shoulder
+    set_v(7, F_0,              f_frac(6, 100),   f_frac(-108, 100), 16, 31, 0xFF8820); // Rear engine
+    set_v(8, F_0,              f_frac(100, 100), f_frac(-96, 100),  16,  0, 0xFFE840); // Dorsal fin
+
+    // Cruiser Facets (two-sided bit 8 for sleek crisp fin + hull visibility from every angle)
+    add_tri(0, 1, 5, 8);
+    add_tri(0, 6, 1, 8);
+    add_tri(0, 5, 2, 8);
+    add_tri(0, 2, 6, 8);
+    add_tri(0, 5, 3, 8);
+    add_tri(0, 3, 2, 8);
+    add_tri(0, 4, 6, 8);
+    add_tri(0, 2, 4, 8);
+    add_tri(1, 7, 5, 8);
+    add_tri(1, 6, 7, 8);
+    add_tri(5, 7, 3, 8);
+    add_tri(6, 4, 7, 8);
+    add_tri(2, 3, 7, 8);
+    add_tri(2, 7, 4, 8);
+    add_tri(1, 8, 7, 8); // Tail Fin
+
+    // Orbiting 3D Satellite Cube (Vertices 9..16) — tests real Z-Buffer + Backface Culling!
+    set_v(9,  nx, py, nz,  0,  0, 0x40FF88); // Front-Top-Left  (-z)
+    set_v(10, px, py, nz, 31,  0, 0xFFE840); // Front-Top-Right
+    set_v(11, px, ny, nz, 31, 31, 0xFF8820); // Front-Bot-Right
+    set_v(12, nx, ny, nz,  0, 31, 0x20D0FF); // Front-Bot-Left
+    set_v(13, nx, py, pz,  0,  0, 0x30F0FF); // Back-Top-Left   (+z)
+    set_v(14, px, py, pz, 31,  0, 0xF058FF); // Back-Top-Right
+    set_v(15, px, ny, pz, 31, 31, 0xFF4068); // Back-Bot-Right
+    set_v(16, nx, ny, pz,  0, 31, 0x4080FF); // Back-Bot-Left
+
+    // 12 Outward-Wound Cube Triangles (Backface Culling Active: flg = 0!)
+    add_tri(9,  10, 11, 0); add_tri(9,  11, 12, 0); // -Z Front
+    add_tri(14, 13, 16, 0); add_tri(14, 16, 15, 0); // +Z Back
+    add_tri(13, 9,  12, 0); add_tri(13, 12, 16, 0); // -X Left
+    add_tri(10, 14, 15, 0); add_tri(10, 15, 11, 0); // +X Right
+    add_tri(13, 14, 10, 0); add_tri(13, 10, 9,  0); // +Y Top
+    add_tri(12, 11, 15, 0); add_tri(12, 15, 16, 0); // -Y Bottom
+
+    n_verts = 17;
+}
+
+func build_terrain_scene() {
+    var gx = 0;
+    var gz = 0;
+    var idx = 0;
+    var fx = 0;
+    var fz = 0;
+    var h100 = 0;
+    var dx = 0;
+    var dz = 0;
+    var d2 = 0;
+    var col = 0;
+    var a = 0;
+    var b = 0;
+    var c = 0;
+    var d = 0;
+
+    n_tris = 0;
+    for (gz = 0; gz < 7; gz++) {
+        for (gx = 0; gx < 7; gx++) {
+            idx = gz * 7 + gx;
+            dx = gx - 3;
+            dz = gz - 3;
+            d2 = dx * dx + dz * dz;
+            // Central crystal peak + twin secondary hills + deep valley
+            h100 = (128 - d2 * 14) + ((sin256(gx * 42) + cos256(gz * 42)) >>> 3);
+            if (h100 < -65) { h100 = -65; }
+            if (h100 > 135) { h100 = 135; }
+
+            if (h100 > 80)      { col = 0xE0FAFF; } // Snow peak
+            else if (h100 > 35) { col = 0xF8B838; } // Golden ridge
+            else if (h100 > -5) { col = 0x30DC78; } // Emerald slope
+            else                { col = 0x2058D8; } // Deep cyber basin
+
+            fx = f_frac(dx * 54, 100);
+            fz = f_frac(dz * 54, 100);
+            set_v(idx, fx, f_frac(h100 - 18, 100), fz, gx * 5, gz * 5, col);
+        }
+    }
+    for (gz = 0; gz < 6; gz++) {
+        for (gx = 0; gx < 6; gx++) {
+            a = gz * 7 + gx;
+            b = a + 1;
+            c = a + 7;
+            d = c + 1;
+            add_tri(a, b, d, 8);
+            add_tri(a, d, c, 8);
+        }
+    }
+    n_verts = 49;
+}
+
+func render_band(tid) {
+    var ctx = &gl_ctxs[tid * 32];
+    var vh  = job_vh;
+    var y0  = 0;
+    var y1  = vh;
+    var t   = 0;
+    var b   = 0;
+    var i0  = 0;
+    var i1  = 0;
+    var i2  = 0;
+    var flg = 0;
+    var vp0 = 0;
+    var vp1 = 0;
+    var vp2 = 0;
+
+    if (active_cores >= 3) {
+        y0 = (tid * vh) / 3;
+        y1 = ((tid + 1) * vh) / 3;
+    } else if (tid != 0) {
+        return;
+    }
+
+    gl_init(ctx, WIN_CANVAS + ((HUD_H * wg_w) << 2), GL_ZBUF, wg_w, vh);
+    w32(ctx + 16, y0);
+    w32(ctx + 20, y1);
+    w32(ctx + 24, &tex32[0]);
+    w32(ctx + 28, 31);
+
+    if (scene_id == 0) { gl_clear(ctx, 0x05091C, 0x161238); }
+    else               { gl_clear(ctx, 0x061028, 0x142840); }
+
+    for (t = 0; t < n_tris; t++) {
+        b   = t * 4;
+        i0  = tri_idx[b + 0];
+        i1  = tri_idx[b + 1];
+        i2  = tri_idx[b + 2];
+        flg = tri_idx[b + 3];
+        vp0 = &v_proj[i0 * 6];
+        vp1 = &v_proj[i1 * 6];
+        vp2 = &v_proj[i2 * 6];
+        gl_draw_tri(ctx, vp0, vp1, vp2, job_shd | flg);
+    }
+}
+
+func gl_worker_loop(tid) {
+    var seen = 0;
+    w_alive[tid] = 1;
+    while (1) {
+        if (job_gen != seen) {
+            seen = job_gen;
+            render_band(tid);
+            w_done[tid] = seen;
+        }
+    }
+}
+
+func render_frame() {
+    var vh = wg_h - HUD_H;
+    var ctx0 = &gl_ctxs[0];
+    var i = 0;
+    var spin_wait = 0;
+    var asp = 0;
+    var z_dist = f_frac(465, 100);
+    var lit = 0;
+    var yv = 0;
+
+    if (vh < 32) { vh = 32; }
+    job_vh  = vh;
+    job_shd = shade_mode;
+
+    if (scene_id == 0) {
+        build_starship_scene(orbit256);
+        z_dist = f_frac(445, 100);
+    } else {
+        build_terrain_scene();
+        z_dist = f_frac(520, 100);
+    }
+
+    // Build MVP = Persp * Translate(0,0,z_dist) * RotX(pitch) * RotY(yaw) via /lib/libgl.zso!
+    gl_mat4_rot_y(&mat_ry[0], yaw256);
+    gl_mat4_rot_x(&mat_rx[0], pitch256);
+    gl_mat4_mul(&mat_rot[0], &mat_rx[0], &mat_ry[0]);
+
+    gl_mat4_identity(&mat_tr[0]);
+    mat_tr[11] = z_dist; // Translation Z = +z_dist into screen!
+    gl_mat4_mul(&mat_mv[0], &mat_tr[0], &mat_rot[0]);
+
+    asp = fdiv(itof(wg_w), itof(vh));
+    gl_mat4_persp(&mat_proj[0], f_frac(195, 100), asp, f_frac(50, 100), f_frac(2500, 100));
+    gl_mat4_mul(&mat_mvp[0], &mat_proj[0], &mat_mv[0]);
+
+    // Project all vertices once via /lib/libgl.zso (with simple directional height/depth lighting)
+    gl_init(ctx0, WIN_CANVAS + ((HUD_H * wg_w) << 2), GL_ZBUF, wg_w, vh);
+    for (i = 0; i < 16; i++) { w32(ctx0 + 32 + (i << 2), mat_mvp[i]); }
+    for (i = 0; i < n_verts; i++) {
+        gl_project_vtx(ctx0, &v_in[i * 6], &v_proj[i * 6]);
+        // Subtle dynamic directional shading boost from screen-space depth & height
+        yv = v_proj[i * 6 + 1];
+        lit = 250 - ((yv * 76) / vh);
+        if (lit < 130) { lit = 130; }
+        if (lit > 255) { lit = 255; }
+        v_proj[i * 6 + 5] = pack_rgb_scale(v_proj[i * 6 + 5], lit);
+    }
+
+    // Dispatch parallel 3-Core tile rasterization via /lib/libgl.zso!
+    job_gen++;
+    render_band(0);
+    if (active_cores >= 3) {
+        spin_wait = 0;
+        while ((w_done[1] != job_gen || w_done[2] != job_gen) && spin_wait < 400000) {
+            spin_wait++;
+        }
+    }
+
+    last_tris   = gl_ctxs[28] + gl_ctxs[60] + gl_ctxs[92];
+    last_culled = gl_ctxs[29];
+    if (active_cores < 3) { last_tris = gl_ctxs[28]; }
+
+    // Draw Sleek Top HUD Bar via /lib/libzero.zso Gradient Renderer!
+    if (z0_ok != 0) {
+        zso_draw_grad_rect(WIN_CANVAS, wg_w, wg_h, 0, 0, wg_w, HUD_H, 0x102854, 0x1E1248);
+    } else {
+        wg_fill_rect(0, 0, wg_w, HUD_H, 0x102448);
+    }
+    wg_hline(0, HUD_H - 1, wg_w, COL_CYAN);
+
+    // [SCN] Scene Toggle Button (x=2..48)
+    wg_fill_rect(2, 1, 46, 11, 0x163860);
+    wg_rect(2, 1, 46, 11, COL_CYAN);
+    if (scene_id == 0) { wg_text(5, 3, "SHIP", COL_YELLOW); }
+    else               { wg_text(5, 3, "TERR", COL_GREEN); }
+
+    // [SHD] Shading Mode Toggle Button (x=51..91)
+    wg_fill_rect(51, 1, 40, 11, 0x2A1854);
+    wg_rect(51, 1, 40, 11, COL_MAGENTA);
+    if (shade_mode == 0)      { wg_text(55, 3, "GRD", COL_CYAN); }
+    else if (shade_mode == 1) { wg_text(55, 3, "TEX", COL_YELLOW); }
+    else                      { wg_text(55, 3, "WIR", COL_GREEN); }
+
+    // 3C SMP + Dual .zso Telemetry Badges
+    wg_fill_rect(94, 1, 22, 11, 0x103824);
+    wg_rect(94, 1, 22, 11, COL_GREEN);
+    if (active_cores >= 3) { wg_text(97, 3, "3C", COL_GREEN); }
+    else                   { wg_text(97, 3, "1C", COL_YELLOW); }
+
+    wg_text(120, 3, "GL21", COL_CYAN);
+    wg_text(158, 3, "T:", COL_GRAY);
+    wg_num(174, 3, n_tris, COL_YELLOW);
+    if (wg_w >= 270) {
+        wg_text(204, 3, "ZBUF", COL_GREEN);
+        wg_text(244, 3, "2ZSO", COL_MAGENTA);
+    }
+
+    // Subtle bottom-left library badge inside 3D viewport
+    wg_text(4, wg_h - 10, "LIBGL@2B0000 RO", 0x78C8FF);
+    if (wg_w >= 240) {
+        wg_text(wg_w - 76, wg_h - 10, "CUL:", 0x7898C0);
+        wg_num(wg_w - 42, wg_h - 10, last_culled, COL_ORANGE);
+    }
+
+    wg_present();
+}
+
+func main() {
+    var mx = 0;
+    var my = 0;
+    var flg = 0;
+    var ch = 0;
+    var t1 = 0;
+    var t2 = 0;
+    var w = 0;
+
+    wg_init();
+    build_cyber_texture();
+
+    // Map BOTH Zero-Copy Read-Only Shared Libraries into this process!
+    if (os_zso_map_lib(ZSO_LIB_ZERO, z0_info) == ZSO_VA_BASE) { z0_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_GL,   z1_info) == GL_VA_BASE)  { z1_ok = 1; }
+
+    if (z1_ok == 0) {
+        wg_clear(0x280810);
+        wg_text(8, 20, "FAILED TO MAP /LIB/LIBGL.ZSO!", COL_RED);
+        wg_present();
+        while (1) {}
+    }
+
+    // Spawn 2 shared-PTBR worker threads on Cores 2 & 3 for 3-Core parallel 3D rasterization!
+    t1 = os_thread_create(0x00334000);
+    if (t1 == 0) { gl_worker_loop(1); os_exit(0); }
+    t2 = os_thread_create(0x0032C000);
+    if (t2 == 0) { gl_worker_loop(2); os_exit(0); }
+
+    if (t1 > 0 && t2 > 0) {
+        for (w = 0; w < 60000 && (w_alive[1] == 0 || w_alive[2] == 0); w++) {}
+        if (w_alive[1] != 0 && w_alive[2] != 0) { active_cores = 3; }
+    }
+
+    while (1) {
+        if (wg_poll(ev_buf) == 0) {
+            mx  = ev_buf[0];
+            my  = ev_buf[1];
+            flg = ev_buf[2];
+            ch  = ev_buf[3];
+
+            if ((flg & 2) != 0 && my >= 0 && my < HUD_H) {
+                if (mx >= 2 && mx < 48) {
+                    scene_id ^= 1;
+                    if (scene_id == 1) { pitch256 = 32; }
+                    else               { pitch256 = 22; }
+                } else if (mx >= 51 && mx < 91) {
+                    shade_mode = (shade_mode + 1) % 3;
+                } else if (mx >= 94 && mx < 116) {
+                    auto_spin ^= 1;
+                }
+            } else if ((flg & 1) != 0 && my >= HUD_H) {
+                if (prev_mx >= 0) {
+                    yaw256   = (yaw256   + (mx - prev_mx) * 2) & 255;
+                    pitch256 = (pitch256 + (my - prev_my) * 2) & 255;
+                    auto_spin = 0;
+                }
+                prev_mx = mx;
+                prev_my = my;
+            } else {
+                prev_mx = -1;
+                prev_my = -1;
+            }
+
+            if (ch == ' ') { auto_spin ^= 1; }
+            if (ch == 's' || ch == 'S') { scene_id ^= 1; }
+            if (ch == 'm' || ch == 'M') { shade_mode = (shade_mode + 1) % 3; }
+        }
+
+        if (auto_spin != 0) {
+            yaw256   = (yaw256 + 2) & 255;
+            orbit256 = (orbit256 + 4) & 255;
+        } else {
+            orbit256 = (orbit256 + 2) & 255;
+        }
+
+        render_frame();
+    }
+    return 0;
+}

@@ -77,6 +77,9 @@ const SIG_IGN           = 1;
 const SIG_CATCH         = 2;
 
 const ZSO_VA_BASE       = 0x002A0000;
+const GL_VA_BASE        = 0x002B0000;
+const ZSO_LIB_ZERO      = 0;
+const ZSO_LIB_GL        = 1;
 const ZSO_MAGIC         = 0x4F535A01;
 
 const ZNET_PING      = 1;
@@ -170,6 +173,7 @@ func os_signal(sig, action)               { return os_syscall(SYS_SIGNAL, sig, a
 func os_signal_poll()                     { return os_syscall(SYS_SIGNAL, 0, 0, 0, 0); }
 func os_kill_sig(pid, sig)                { return os_syscall(SYS_KILL_SIG, pid, sig, 0, 0); }
 func os_zso_map(out_16b)                  { return os_syscall(SYS_ZSO_MAP, out_16b, 0, 0, 0); }
+func os_zso_map_lib(lib_id, out_16b)      { return os_syscall(SYS_ZSO_MAP, out_16b, lib_id, 0, 0); }
 
 // --- Dynamic PLT Call Wrappers into Zero-Copy RO /lib/libzero.zso (0x002A0000) ---
 func zso_version() {
@@ -203,6 +207,48 @@ func zso_draw_grad_rect(canvas, cw, ch, x, y, rw, rh, c1, c2) {
 func zso_draw_zspr(canvas, cw, ch, dx, dy, zspr_buf, scale) {
     var fn = ZSO_VA_BASE + 36;
     return fn(canvas, cw, ch, dx, dy, zspr_buf, scale);
+}
+
+// --- Dynamic PLT Call Wrappers into Zero-Copy RO /lib/libgl.zso (0x002B0000) ---
+func gl_version() {
+    var fn = GL_VA_BASE + 8;
+    return fn();
+}
+func gl_init(ctx, fb, zb, w, h) {
+    var fn = GL_VA_BASE + 12;
+    return fn(ctx, fb, zb, w, h);
+}
+func gl_clear(ctx, rgb_top, rgb_bot) {
+    var fn = GL_VA_BASE + 16;
+    return fn(ctx, rgb_top, rgb_bot);
+}
+func gl_mat4_identity(m) {
+    var fn = GL_VA_BASE + 20;
+    return fn(m);
+}
+func gl_mat4_mul(out, a, b) {
+    var fn = GL_VA_BASE + 24;
+    return fn(out, a, b);
+}
+func gl_mat4_rot_y(m, ang256) {
+    var fn = GL_VA_BASE + 28;
+    return fn(m, ang256);
+}
+func gl_mat4_rot_x(m, ang256) {
+    var fn = GL_VA_BASE + 32;
+    return fn(m, ang256);
+}
+func gl_mat4_persp(m, fov, aspect, znear, zfar) {
+    var fn = GL_VA_BASE + 36;
+    return fn(m, fov, aspect, znear, zfar);
+}
+func gl_project_vtx(ctx, v_in, v_out) {
+    var fn = GL_VA_BASE + 40;
+    return fn(ctx, v_in, v_out);
+}
+func gl_draw_tri(ctx, v0, v1, v2, mode) {
+    var fn = GL_VA_BASE + 44;
+    return fn(ctx, v0, v1, v2, mode);
 }
 
 // --- ZSPR Binary Sprite Format Helpers ---

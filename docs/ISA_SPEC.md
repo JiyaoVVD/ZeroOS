@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v10.0 / ZeroOS 17.0) 640×400 Hi-Res, Blitter DMA, TCP Client, User Threads & Mutexes, 16MB RAM, Dual-Core SMP, IEEE-754 FPU & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v11.0 / ZeroOS 21.0) Quad-Core SMP, Multi-.zso (`/lib/libgl.zso` 3D Engine), ZeroWM 2.0 Alpha Compositor, Blitter DMA, POSIX Signals, 16MB RAM, IEEE-754 FPU & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v10.0 Dual-Mode 640×400 Hi-Res + Blitter DMA + 16 MB RAM + 4 MB Disk + Dual-Core SMP + IEEE-754 FPU)
 
@@ -62,7 +62,7 @@
 | `0x003F0058` | `MMIO_EPC`         | R/W    | Saved Exception / Interrupt PC |
 | `0x003F005C` | `MMIO_IRQ_VEC`     | R/W    | Hardware Timer IRQ handler PC |
 | `0x003F0060` | `MMIO_MOUSE_BTN`   | R      | Mouse buttons (`bit0`=Left, `bit1`=Right) |
-| `0x003F0064` | `MMIO_CHAR_IN`     | R      | Pop ASCII/Nav key FIFO (`0x80..83`=Arrows, `0x85`=F5) |
+| `0x003F0064` | `MMIO_CHAR_IN`     | R      | Pop ASCII/Nav key FIFO (`0x03`=Ctrl+C, `0x80..83`=Arrows, `0x85`=F5, `0x86`=Alt+Tab/F6) |
 | `0x003F0068` | `MMIO_IRQ_EN`      | R/W    | Global Interrupt Enable (`0`/`1`) |
 | `0x003F006C` | `MMIO_IRQ_PERIOD`  | R/W    | Timer IRQ period in CPU cycles (`0`=off) |
 | `0x003F0070` | `MMIO_PIPE_MODE`   | R/W    | `bit0`=redirect `SER_IN`, `bit1`=redirect `SER_OUT` |
@@ -102,7 +102,7 @@
 | `0x003F0164` | `MMIO_DISP_W`      | R      | Active display width (`320` or `640`) |
 | `0x003F0168` | `MMIO_DISP_H`      | R      | Active display height (`200` or `400`) |
 | `0x003F016C` | `MMIO_RAM_MB`      | R      | Physical RAM size in MB (`16`) |
-| `0x003F0170`–`7C` | `MMIO_BLIT_*` | R/W    | Hardware 2D Blitter DMA (`DST`, `SRC`/fill-val, `CNT` 32-bit words, `CMD`: `1=FILL32`, `2=COPY32`) |
+| `0x003F0170`–`7C` | `MMIO_BLIT_*` | R/W    | Hardware 2D Blitter DMA (`DST`, `SRC`/fill-val, `CNT` 32-bit words, `CMD`: `1=FILL32`, `2=COPY32`, `3=ALPHA_FILL32` `(alpha<<24)\|RGB`) |
 | `0x003F0180` | `MMIO_TCPC_STATUS` | R      | Outbound TCP Client status (`bit0`=connected, `bit2`=RX bytes ready, `bit3`=connect error) |
 | `0x003F0184` | `MMIO_TCPC_ADDR`   | R/W    | TCP Client DMA RAM physical address |
 | `0x003F0188` | `MMIO_TCPC_LEN`    | R/W    | TCP Client TX/RX byte count (max 4096 B; `-1` on EOF/error) |
@@ -186,7 +186,7 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `60` | `SYS_SMP_INFO` | `(out_80b)` | Quad-Core SMP telemetry (`20 × u32`: `num_cores`, `active_mask`, `cyc[0..3]`, `cur_pid[0..3]`, `proc_last_core[0..8]`, `total_irqs`) |
 | `61` | `SYS_SIGNAL` | `(sig, action)` | Register POSIX signal action (`SIGINT=2`, `SIGUSR1=10`, `SIGTERM=15`; `0=DFL`, `1=IGN`, `2=CATCH`) or `sig=0` to atomically poll & clear pending signal bitmask |
 | `62` | `SYS_KILL_SIG` | `(pid, sig)` | Deliver POSIX signal (`SIGKILL=9` uncatchable kill; `SIGINT`/`SIGTERM` default kill unless caught; `Ctrl+C` (`0x03`) delivers `SIGINT` to focused window) |
-| `63` | `SYS_ZSO_MAP` | `(out_16b)` | Zero-copy map `/lib/libzero.zso` Read-Only W^X at `0x002A0000` (shared physical PMM frames + refcount); returns `0x002A0000` & `{va, pa, npages, refcnt}` |
+| `63` | `SYS_ZSO_MAP` | `(out_16b, lib_id)` | Multi-library zero-copy RO W^X mapper (`lib_id=0`: `/lib/libzero.zso` @ `0x002A0000`; `lib_id=1`: `/lib/libgl.zso` @ `0x002B0000`, up to 64 KB/slot with shared PMM frames & refcount) |
 
 ## 4. Binary & Protocol Formats
 
@@ -208,5 +208,8 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 - **Persistent Desktop Configuration & Boot Autostart (`ZeroOS 18.0`)**:
   - `/home/sys.cfg`: key-value text persisted across cold reboots (`theme=0..2` = Cyber Blue / Matrix Green / Synthwave Purple; `grid=0..2` = Blueprint Grid / Matrix Dots / Retro Horizon; `ws=0..1` = Boot Workspace WS1 / WS2).
   - `/home/init.sh`: UNIX-style boot script parsed & executed on Core 0 cold boot (`#` comments, `ws <1|2>`, `theme <0..2>`, `grid <0..2>`, `spawn <alias_or_path>`, `toast <msg>`), editable via `SETTINGS [USR]` (`/bin/zsettings.app`) or `ZIDE 4.0`.
-- **`.zso` Zero-Copy System Shared Library Format (`ZeroOS 20.0`, `/lib/libzero.zso` @ `0x002A0000` RO)**:
-  - 8-byte Header: `magic=0x4F535A01 ("ZSO\x01")`, `export_count=8`, followed by 4-byte PLT `JMP` trampolines at `0x002A0008 + slot×4`: `0=zso_version`, `1=zso_crc16`, `2=zso_fnv1a`, `3=zso_lz77_compress`, `4=zso_lz77_decompress`, `5=zso_lerp_rgb`, `6=zso_draw_grad_rect`, `7=zso_draw_zspr`. 100% pure/stateless code shared Read-Only W^X across all user processes & all 4 CPU cores.
+- **`.zso` Multi-Library Zero-Copy System Shared Libraries (`ZeroOS 20.0 / 21.0`, up to 4 × 64 KB slots `0x002A0000..0x002DFFFF` RO)**:
+  - **Slot 0 (`/lib/libzero.zso` @ `0x002A0000`)**: 8-byte Header (`magic=0x4F535A01`, `export_count=8`) + PLT `JMP` slots `0..7`: `zso_version`, `zso_crc16`, `zso_fnv1a`, `zso_lz77_compress`, `zso_lz77_decompress`, `zso_lerp_rgb`, `zso_draw_grad_rect`, `zso_draw_zspr`.
+  - **Slot 1 (`/lib/libgl.zso` @ `0x002B0000`, `12.7 KB`)**: 8-byte Header (`magic=0x4F535A01`, `export_count=10`) + PLT `JMP` slots `0..9`: `gl_version` (`21.0`), `gl_init`, `gl_clear`, `gl_mat4_identity`, `gl_mat4_mul`, `gl_mat4_rot_y`, `gl_mat4_rot_x`, `gl_mat4_persp`, `gl_project_vtx`, `gl_draw_tri` (IEEE-754 FPU 3D matrix pipeline, backface culling, SMP tile clipping, 32-bit Z-Buffer depth test, Gouraud RGB / 32×32 Lit Texture / Wireframe modes). 100% stateless/re-entrant Read-Only W^X shared across all processes & all 4 CPU cores.
+- **ZeroWM 2.0 Alpha-Composited Desktop (`ZeroOS 21.0`)**:
+  - Uses hardware `MMIO_BLIT_CMD = 3` (`ALPHA_FILL32`) for translucent frosted taskbar, dock, `[OS21]` 19-app Start Menu, multi-layer soft window drop shadows, centered frosted `Alt+Tab` visual window switcher (`CH_ALTTAB = 0x86`), and top-right System Tray (live 4-Core mini CPU bars, clickable `[SND]`/`[MUT]` hardware audio mute toggle, `NET` LED, live `MM:SS` uptime clock).
