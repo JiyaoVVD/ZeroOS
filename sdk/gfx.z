@@ -491,6 +491,40 @@ func gfx_text(x, y, str, col, scale) {
     }
 }
 
+// Crisp 8x16 High-Resolution Tall Font for 1280x720 AURA Headings & UI
+func gfx_char16(x, y, ch, col) {
+    var row = 0;
+    var bit = 0;
+    var bits = 0;
+    var base = 0;
+    var yoff = 0;
+    if (ch == 'g' || ch == 'j' || ch == 'p' || ch == 'q' || ch == 'y') { yoff = 2; }
+    if (ch >= 'a' && ch <= 'z') { ch = ch - 97 + 100; }
+    else if (ch >= 123 && ch <= 126) { ch = ch - 123 + 96; }
+    if (ch < 32 || ch > 125) { return; }
+    base = (ch - 32) << 3;
+    for (row = 0; row < 8; row++) {
+        bits = font8x8[base + row];
+        if (bits == 0) { continue; }
+        for (bit = 0; bit < 8; bit++) {
+            if ((bits & (128 >> bit)) != 0) {
+                gfx_pixel(x + bit, y + yoff + (row << 1), col);
+                gfx_pixel(x + bit, y + yoff + (row << 1) + 1, col);
+            }
+        }
+    }
+}
+
+func gfx_text16(x, y, str, col) {
+    var i = 0;
+    var c = r8(str);
+    while (c != 0) {
+        gfx_char16(x + (i << 3), y, c, col);
+        i++;
+        c = r8(str + i);
+    }
+}
+
 func gfx_text_shadow(x, y, str, col, shadow, scale) {
     gfx_text(x + scale, y + scale, str, shadow, scale);
     gfx_text(x, y, str, col, scale);

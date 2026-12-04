@@ -19,6 +19,7 @@ const ICO_STORE = 11;
 const ICO_GEAR  = 12;
 const ICO_LOCK  = 13;
 const ICO_GAME  = 14;
+const ICO_FLUID = 15;
 
 byte aura_tip_buf[80];
 var  aura_tip_on = 0;
@@ -179,6 +180,17 @@ func aura_icon(x, y, id, accent) {
         gfx_fill_rect(x + 3, y + 6, 10, 8, 0x2A1A4A);
         gfx_rect(x + 3, y + 6, 10, 8, accent);
         gfx_fill_rect(x + 7, y + 9, 2, 3, COL_YELLOW);
+        return;
+    }
+    if (id == ICO_FLUID) {
+        // VORTEX Glowing Swirling Fluid Vortex + Particles
+        gfx_circle(x + 8, y + 8, 6, COL_CYAN);
+        gfx_circle(x + 8, y + 8, 4, COL_MAGENTA);
+        gfx_circle(x + 8, y + 8, 2, COL_YELLOW);
+        gfx_pixel(x + 3, y + 4, COL_WHITE);
+        gfx_pixel(x + 13, y + 12, COL_GREEN);
+        gfx_pixel(x + 12, y + 3, COL_CYAN);
+        gfx_fill_rect(x + 7, y + 7, 2, 2, COL_WHITE);
         return;
     }
     // ICO_GAME: Arcade Starship

@@ -130,6 +130,40 @@ func wg_text(x, y, s, col) {
     }
 }
 
+// Crisp 8x16 High-Resolution Tall Font for AURA HD Window Headers & Sections
+func wg_char16(x, y, ch, col) {
+    var row = 0;
+    var bit = 0;
+    var bits = 0;
+    var base = 0;
+    var yoff = 0;
+    if (ch == 'g' || ch == 'j' || ch == 'p' || ch == 'q' || ch == 'y') { yoff = 2; }
+    if (ch >= 'a' && ch <= 'z') { ch = ch - 97 + 100; }
+    else if (ch >= 123 && ch <= 126) { ch = ch - 123 + 96; }
+    if (ch < 32 || ch > 125) { return; }
+    base = (ch - 32) << 3;
+    for (row = 0; row < 8; row++) {
+        bits = font8x8[base + row];
+        if (bits == 0) { continue; }
+        for (bit = 0; bit < 8; bit++) {
+            if ((bits & (128 >> bit)) != 0) {
+                wg_pixel(x + bit, y + yoff + (row << 1), col);
+                wg_pixel(x + bit, y + yoff + (row << 1) + 1, col);
+            }
+        }
+    }
+}
+
+func wg_text16(x, y, s, col) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) {
+        wg_char16(x + (i << 3), y, c, col);
+        i++;
+        c = r8(s + i);
+    }
+}
+
 func wg_num(x, y, val, col) {
     byte nb[16];
     int_to_str(val, nb);

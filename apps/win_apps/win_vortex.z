@@ -1,0 +1,962 @@
+// =============================================================================
+// VORTEX — Multi-Core IEEE-754 FPU Navier-Stokes Fluid & Particle Physics Lab
+// (apps/win_apps/win_vortex.z -> /bin/vortex.app) — ZeroOS 25.1 AURA
+// 100% Clean-Room First-Principles Implementation:
+//   - 2D Eulerian Incompressible Navier-Stokes Solver (64x48 float32 Grid):
+//       1) Vorticity Confinement (curl & eddy amplification)
+//       2) Divergence & Multi-Core Jacobi Pressure Projection (6 iters)
+//       3) Velocity Projection (divergence-free enforcement + solid obstacles)
+//       4) Semi-Lagrangian Bilinear Advection (Velocity + RGB Tri-Channel Dye)
+//   - Multi-Core Row-Striped Parallel Solver (up to 5 Cores via os_thread_create!)
+//   - 48 Elastic Physical Particles coupled to Fluid Flow + Wall/Pair Collisions
+//   - 4 Live Scientific Visualizations: Dye | Velocity | Vorticity | Pressure
+//   - Interactive Tools: Stir Fluid Jet | Sculpt Obstacles | Twin Kármán Emitters
+// =============================================================================
+
+const GW        = 64;
+const GH        = 48;
+const GSIZE     = 3072; // 64 * 48 cells (12,288 bytes per float32 field)
+const MAX_CORES = 5;
+const NUM_PARTS = 48;
+
+// Demand-Paged Float32 Field Buffers in User Heap (0x00200000..0x0022CFFF = 180 KB)
+const FLD_U0    = 0x00200000;
+const FLD_V0    = 0x00203000;
+const FLD_U1    = 0x00206000;
+const FLD_V1    = 0x00209000;
+const FLD_DIV   = 0x0020C000;
+const FLD_P0    = 0x0020F000;
+const FLD_P1    = 0x00212000;
+const FLD_CURL  = 0x00215000;
+const FLD_DR0   = 0x00218000;
+const FLD_DG0   = 0x0021B000;
+const FLD_DB0   = 0x0021E000;
+const FLD_DR1   = 0x00221000;
+const FLD_DG1   = 0x00224000;
+const FLD_DB1   = 0x00227000;
+const FLD_WALL  = 0x0022A000;
+
+// Shared Multi-Core Synchronization State
+var ev_buf[4];
+var active_cores = 1;
+var w_alive[5];
+var w_done[5];
+var job_gen      = 0;
+var job_phase    = 0; // 1=curl, 2=vort_force, 3=div, 4=jacobi_01, 5=jacobi_10, 6=proj, 7=advect, 8=render
+
+// Active Ping-Pong Pointers (swapped cleanly after advection)
+var cur_u0  = FLD_U0;
+var cur_v0  = FLD_V0;
+var cur_u1  = FLD_U1;
+var cur_v1  = FLD_V1;
+var cur_dr0 = FLD_DR0;
+var cur_dg0 = FLD_DG0;
+var cur_db0 = FLD_DB0;
+var cur_dr1 = FLD_DR1;
+var cur_dg1 = FLD_DG1;
+var cur_db1 = FLD_DB1;
+
+// Simulation & UI State
+var view_mode    = 0; // 0=Dye, 1=Velocity, 2=Vorticity, 3=Pressure
+var tool_mode    = 0; // 0=Stir, 1=Wall
+var emit_on      = 1;
+var parts_on     = 1;
+var grav_on      = 0;
+var sim_steps    = 0;
+var energy_int   = 0;
+var max_curl_int = 0;
+var prev_mx      = -1;
+var prev_my      = -1;
+var hue_tick     = 0;
+var rng_state    = 0x51A7F3C9;
+
+// Viewport layout (computed per frame for adaptive HD / legacy rendering)
+var vp_x0        = 6;
+var vp_y0        = 26;
+var cell_w       = 6;
+var cell_h       = 6;
+
+// 48 Elastic Particles (float32 x, y, vx, vy + RGB color)
+var part_x[48];
+var part_y[48];
+var part_vx[48];
+var part_vy[48];
+var part_col[48];
+
+// =============================================================================
+// Fast Helper Primitives (IEEE-754 FPU + Inline Field Access)
+// =============================================================================
+func next_rand() {
+    rng_state = rng_state * 1664525 + 1013904223;
+    return (rng_state >>> 8) & 0xFFFF;
+}
+
+func f_abs(x) {
+    return x & 0x7FFFFFFF;
+}
+
+func f_clamp(x, lo, hi) {
+    if (flt(x, lo)) { return lo; }
+    if (flt(hi, x)) { return hi; }
+    return x;
+}
+
+func fr(base, idx) {
+    return r32(base + (idx << 2));
+}
+
+func fw(base, idx, val) {
+    w32(base + (idx << 2), val);
+}
+
+func pack_rgb(r, g, b) {
+    if (r < 0) { r = 0; }
+    if (r > 255) { r = 255; }
+    if (g < 0) { g = 0; }
+    if (g > 255) { g = 255; }
+    if (b < 0) { b = 0; }
+    if (b > 255) { b = 255; }
+    return (r << 16) | (g << 8) | b;
+}
+
+// Vivid rainbow color wheel (0..255) -> 0x00RRGGBB
+func wheel_rgb(pos) {
+    var p = pos & 255;
+    if (p < 85) {
+        return pack_rgb(255 - p * 3, p * 3, 220);
+    }
+    p -= 85;
+    if (p < 85) {
+        return pack_rgb(40, 255 - p * 3, 220 + (p >> 1));
+    }
+    p -= 85;
+    return pack_rgb(40 + p * 3, 80 + p * 2, 255 - p * 3);
+}
+
+// =============================================================================
+// Scene Initialization (Karman Vortex Cylinder + 48 Elastic Particles)
+// =============================================================================
+func init_particles() {
+    var i = 0;
+    var rx = 0;
+    var ry = 0;
+    for (i = 0; i < NUM_PARTS; i++) {
+        rx = 8 + (next_rand() % 48);
+        ry = 6 + (next_rand() % 36);
+        if (r32(FLD_WALL + (((ry << 6) + rx) << 2)) != 0) { rx = 10; }
+        part_x[i] = itof(rx);
+        part_y[i] = itof(ry);
+        part_vx[i] = 0.0f;
+        part_vy[i] = 0.0f;
+        part_col[i] = wheel_rgb((i * 19) & 255);
+    }
+}
+
+func clear_fluid_fields(keep_walls) {
+    var i = 0;
+    var dx = 0;
+    var dy = 0;
+    var x = 0;
+    var y = 0;
+    fast_memset32(FLD_U0, 0, GSIZE);
+    fast_memset32(FLD_V0, 0, GSIZE);
+    fast_memset32(FLD_U1, 0, GSIZE);
+    fast_memset32(FLD_V1, 0, GSIZE);
+    fast_memset32(FLD_DIV, 0, GSIZE);
+    fast_memset32(FLD_P0, 0, GSIZE);
+    fast_memset32(FLD_P1, 0, GSIZE);
+    fast_memset32(FLD_CURL, 0, GSIZE);
+    fast_memset32(FLD_DR0, 0, GSIZE);
+    fast_memset32(FLD_DG0, 0, GSIZE);
+    fast_memset32(FLD_DB0, 0, GSIZE);
+    fast_memset32(FLD_DR1, 0, GSIZE);
+    fast_memset32(FLD_DG1, 0, GSIZE);
+    fast_memset32(FLD_DB1, 0, GSIZE);
+    cur_u0 = FLD_U0; cur_v0 = FLD_V0; cur_u1 = FLD_U1; cur_v1 = FLD_V1;
+    cur_dr0 = FLD_DR0; cur_dg0 = FLD_DG0; cur_db0 = FLD_DB0;
+    cur_dr1 = FLD_DR1; cur_dg1 = FLD_DG1; cur_db1 = FLD_DB1;
+
+    if (keep_walls == 0) {
+        fast_memset32(FLD_WALL, 0, GSIZE);
+        // Place solid boundary walls on outer frame
+        for (x = 0; x < GW; x++) {
+            fw(FLD_WALL, x, 1);
+            fw(FLD_WALL, (GH - 1) * GW + x, 1);
+        }
+        for (y = 0; y < GH; y++) {
+            fw(FLD_WALL, y * GW, 1);
+            fw(FLD_WALL, y * GW + (GW - 1), 1);
+        }
+        // Central Circular Cylinder Obstacle for Karman Vortex Shedding!
+        for (y = 18; y <= 30; y++) {
+            for (x = 20; x <= 32; x++) {
+                dx = x - 26;
+                dy = y - 24;
+                if (dx * dx + dy * dy <= 20) {
+                    fw(FLD_WALL, (y << 6) + x, 1);
+                }
+            }
+        }
+    }
+    sim_steps = 0;
+}
+
+// Inject continuous colorful swirling jet impulses (Karman wind-tunnel emitters)
+func inject_emitters() {
+    var y = 0;
+    var x = 0;
+    var idx = 0;
+    var sway = 0;
+    var wy = 0;
+    var vy_jet = 0;
+    var phase = (sim_steps * 9) & 63;
+
+    if (emit_on == 0) { return; }
+
+    // Oscillating transverse perturbation triggers lush Karman vortex streets!
+    if (phase < 32) { sway = phase - 16; }
+    else            { sway = 48 - phase; }
+    vy_jet = fmul(itof(sway), 0.045f);
+
+    // Upper Cyan-Blue Jet (x=3..5, y=16..22)
+    for (y = 17; y <= 21; y++) {
+        for (x = 3; x <= 5; x++) {
+            idx = (y << 6) + x;
+            if (r32(FLD_WALL + (idx << 2)) == 0) {
+                fw(cur_u0, idx, fadd(fr(cur_u0, idx), 1.45f));
+                fw(cur_v0, idx, fadd(fr(cur_v0, idx), vy_jet));
+                fw(cur_dr0, idx, 0.08f);
+                fw(cur_dg0, idx, 0.92f);
+                fw(cur_db0, idx, 1.00f);
+            }
+        }
+    }
+    // Lower Magenta-Gold Jet (x=3..5, y=26..31)
+    for (y = 26; y <= 30; y++) {
+        for (x = 3; x <= 5; x++) {
+            idx = (y << 6) + x;
+            if (r32(FLD_WALL + (idx << 2)) == 0) {
+                fw(cur_u0, idx, fadd(fr(cur_u0, idx), 1.45f));
+                fw(cur_v0, idx, fsub(fr(cur_v0, idx), vy_jet));
+                fw(cur_dr0, idx, 1.00f);
+                fw(cur_dg0, idx, 0.22f);
+                fw(cur_db0, idx, 0.88f);
+            }
+        }
+    }
+    // Right counter-vortex emerald wisp (x=57..59, y=22..25)
+    wy = 22 + ((sim_steps >> 3) & 3);
+    for (y = wy; y <= wy + 2; y++) {
+        idx = (y << 6) + 58;
+        if (r32(FLD_WALL + (idx << 2)) == 0) {
+            fw(cur_u0, idx, fsub(fr(cur_u0, idx), 0.75f));
+            fw(cur_v0, idx, fadd(fr(cur_v0, idx), fmul(vy_jet, 1.4f)));
+            fw(cur_dr0, idx, 0.95f);
+            fw(cur_dg0, idx, 0.85f);
+            fw(cur_db0, idx, 0.15f);
+        }
+    }
+}
+
+func splat_fluid(gx, gy, fx, fy, rgb) {
+    var dy = 0;
+    var dx = 0;
+    var x = 0;
+    var y = 0;
+    var idx = 0;
+    var r_f = fdiv(itof((rgb >>> 16) & 255), 255.0f);
+    var g_f = fdiv(itof((rgb >>> 8) & 255), 255.0f);
+    var b_f = fdiv(itof(rgb & 255), 255.0f);
+
+    for (dy = -2; dy <= 2; dy++) {
+        for (dx = -2; dx <= 2; dx++) {
+            if (dx * dx + dy * dy > 5) { continue; }
+            x = gx + dx;
+            y = gy + dy;
+            if (x <= 1 || x >= GW - 2 || y <= 1 || y >= GH - 2) { continue; }
+            idx = (y << 6) + x;
+            if (r32(FLD_WALL + (idx << 2)) != 0) { continue; }
+            fw(cur_u0, idx, fadd(fr(cur_u0, idx), fx));
+            fw(cur_v0, idx, fadd(fr(cur_v0, idx), fy));
+            fw(cur_dr0, idx, f_clamp(fadd(fr(cur_dr0, idx), r_f), 0.0f, 1.4f));
+            fw(cur_dg0, idx, f_clamp(fadd(fr(cur_dg0, idx), g_f), 0.0f, 1.4f));
+            fw(cur_db0, idx, f_clamp(fadd(fr(cur_db0, idx), b_f), 0.0f, 1.4f));
+        }
+    }
+}
+
+func paint_wall(gx, gy, solid) {
+    var dy = 0;
+    var dx = 0;
+    var x = 0;
+    var y = 0;
+    var idx = 0;
+    for (dy = -1; dy <= 1; dy++) {
+        for (dx = -1; dx <= 1; dx++) {
+            x = gx + dx;
+            y = gy + dy;
+            if (x <= 1 || x >= GW - 2 || y <= 1 || y >= GH - 2) { continue; }
+            idx = (y << 6) + x;
+            fw(FLD_WALL, idx, solid);
+            if (solid != 0) {
+                fw(cur_u0, idx, 0.0f);
+                fw(cur_v0, idx, 0.0f);
+                fw(cur_dr0, idx, 0.0f);
+                fw(cur_dg0, idx, 0.0f);
+                fw(cur_db0, idx, 0.0f);
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Multi-Core Parallel Row-Striped Navier-Stokes Kernels (Cores 1..5!)
+// =============================================================================
+func bilinear_sample(fld, fx, fy) {
+    var ix = 0;
+    var iy = 0;
+    var tx = 0;
+    var ty = 0;
+    var omt_x = 0;
+    var omt_y = 0;
+    var idx = 0;
+    var v00 = 0;
+    var v10 = 0;
+    var v01 = 0;
+    var v11 = 0;
+    var top = 0;
+    var bot = 0;
+
+    fx = f_clamp(fx, 1.0f, 61.99f);
+    fy = f_clamp(fy, 1.0f, 45.99f);
+    ix = ftoi(fx);
+    iy = ftoi(fy);
+    tx = fsub(fx, itof(ix));
+    ty = fsub(fy, itof(iy));
+    omt_x = fsub(1.0f, tx);
+    omt_y = fsub(1.0f, ty);
+
+    idx = (iy << 6) + ix;
+    v00 = fr(fld, idx);
+    v10 = fr(fld, idx + 1);
+    v01 = fr(fld, idx + GW);
+    v11 = fr(fld, idx + GW + 1);
+
+    top = fadd(fmul(omt_x, v00), fmul(tx, v10));
+    bot = fadd(fmul(omt_x, v01), fmul(tx, v11));
+    return fadd(fmul(omt_y, top), fmul(ty, bot));
+}
+
+func run_worker_strip(tid) {
+    var y0 = 1 + ((tid * (GH - 2)) / active_cores);
+    var y1 = 1 + (((tid + 1) * (GH - 2)) / active_cores);
+    var y = 0;
+    var x = 0;
+    var idx = 0;
+    var w = 0;
+    var dv = 0;
+    var du = 0;
+    var cL = 0; var cR = 0; var cT = 0; var cB = 0;
+    var nx = 0; var ny = 0; var mag = 0; var curl = 0;
+    var pL = 0; var pR = 0; var pT = 0; var pB = 0; var pc = 0;
+    var psrc = FLD_P0;
+    var pdst = FLD_P1;
+    var bx = 0; var by = 0;
+    var u = 0; var v = 0;
+    var r_f = 0; var g_f = 0; var b_f = 0;
+    var ri = 0; var gi = 0; var bi = 0;
+    var col = 0; var sy = 0; var sx = 0; var py = 0; var px = 0;
+    var spd = 0;
+
+    if (tid >= active_cores) { return; }
+
+    if (job_phase == 1) {
+        // Phase 1: Compute Curl (Vorticity)
+        for (y = y0; y < y1; y++) {
+            for (x = 1; x < GW - 1; x++) {
+                idx = (y << 6) + x;
+                if (r32(FLD_WALL + (idx << 2)) != 0) {
+                    fw(FLD_CURL, idx, 0.0f);
+                } else {
+                    dv = fsub(fr(cur_v0, idx + 1), fr(cur_v0, idx - 1));
+                    du = fsub(fr(cur_u0, idx + GW), fr(cur_u0, idx - GW));
+                    fw(FLD_CURL, idx, fmul(0.5f, fsub(dv, du)));
+                }
+            }
+        }
+        return;
+    }
+
+    if (job_phase == 2) {
+        // Phase 2: Vorticity Confinement Force (amplifies swirling eddies!)
+        for (y = y0; y < y1; y++) {
+            for (x = 1; x < GW - 1; x++) {
+                idx = (y << 6) + x;
+                if (r32(FLD_WALL + (idx << 2)) != 0) { continue; }
+                cL = f_abs(fr(FLD_CURL, idx - 1));
+                cR = f_abs(fr(FLD_CURL, idx + 1));
+                cT = f_abs(fr(FLD_CURL, idx - GW));
+                cB = f_abs(fr(FLD_CURL, idx + GW));
+                nx = fsub(cR, cL);
+                ny = fsub(cB, cT);
+                mag = fadd(fsqrt(fadd(fmul(nx, nx), fmul(ny, ny))), 0.0001f);
+                nx = fdiv(nx, mag);
+                ny = fdiv(ny, mag);
+                curl = fr(FLD_CURL, idx);
+                fw(cur_u0, idx, fadd(fr(cur_u0, idx), fmul(0.28f, fmul(ny, curl))));
+                fw(cur_v0, idx, fsub(fr(cur_v0, idx), fmul(0.28f, fmul(nx, curl))));
+            }
+        }
+        return;
+    }
+
+    if (job_phase == 3) {
+        // Phase 3: Velocity Divergence + Reset Pressure
+        for (y = y0; y < y1; y++) {
+            for (x = 1; x < GW - 1; x++) {
+                idx = (y << 6) + x;
+                fw(FLD_P0, idx, 0.0f);
+                fw(FLD_P1, idx, 0.0f);
+                if (r32(FLD_WALL + (idx << 2)) != 0) {
+                    fw(FLD_DIV, idx, 0.0f);
+                } else {
+                    du = fsub(fr(cur_u0, idx + 1), fr(cur_u0, idx - 1));
+                    dv = fsub(fr(cur_v0, idx + GW), fr(cur_v0, idx - GW));
+                    fw(FLD_DIV, idx, fmul(fneg(0.5f), fadd(du, dv)));
+                }
+            }
+        }
+        return;
+    }
+
+    if (job_phase == 4 || job_phase == 5) {
+        // Phase 4/5: Jacobi Pressure Poisson Relaxation (ping-pong P0 <-> P1)
+        if (job_phase == 5) { psrc = FLD_P1; pdst = FLD_P0; }
+        for (y = y0; y < y1; y++) {
+            for (x = 1; x < GW - 1; x++) {
+                idx = (y << 6) + x;
+                if (r32(FLD_WALL + (idx << 2)) != 0) {
+                    fw(pdst, idx, 0.0f);
+                    continue;
+                }
+                pc = fr(psrc, idx);
+                if (r32(FLD_WALL + ((idx - 1) << 2)) != 0)  { pL = pc; } else { pL = fr(psrc, idx - 1); }
+                if (r32(FLD_WALL + ((idx + 1) << 2)) != 0)  { pR = pc; } else { pR = fr(psrc, idx + 1); }
+                if (r32(FLD_WALL + ((idx - GW) << 2)) != 0) { pT = pc; } else { pT = fr(psrc, idx - GW); }
+                if (r32(FLD_WALL + ((idx + GW) << 2)) != 0) { pB = pc; } else { pB = fr(psrc, idx + GW); }
+                fw(pdst, idx, fmul(0.25f, fadd(fr(FLD_DIV, idx), fadd(fadd(pL, pR), fadd(pT, pB)))));
+            }
+        }
+        return;
+    }
+
+    if (job_phase == 6) {
+        // Phase 6: Subtract Pressure Gradient -> Divergence-Free Velocity
+        for (y = y0; y < y1; y++) {
+            for (x = 1; x < GW - 1; x++) {
+                idx = (y << 6) + x;
+                if (r32(FLD_WALL + (idx << 2)) != 0) {
+                    fw(cur_u0, idx, 0.0f);
+                    fw(cur_v0, idx, 0.0f);
+                    continue;
+                }
+                pc = fr(FLD_P0, idx);
+                if (r32(FLD_WALL + ((idx - 1) << 2)) != 0)  { pL = pc; } else { pL = fr(FLD_P0, idx - 1); }
+                if (r32(FLD_WALL + ((idx + 1) << 2)) != 0)  { pR = pc; } else { pR = fr(FLD_P0, idx + 1); }
+                if (r32(FLD_WALL + ((idx - GW) << 2)) != 0) { pT = pc; } else { pT = fr(FLD_P0, idx - GW); }
+                if (r32(FLD_WALL + ((idx + GW) << 2)) != 0) { pB = pc; } else { pB = fr(FLD_P0, idx + GW); }
+                fw(cur_u0, idx, fsub(fr(cur_u0, idx), fmul(0.5f, fsub(pR, pL))));
+                fw(cur_v0, idx, fsub(fr(cur_v0, idx), fmul(0.5f, fsub(pB, pT))));
+            }
+        }
+        return;
+    }
+
+    if (job_phase == 7) {
+        // Phase 7: Semi-Lagrangian Bilinear Advection (Velocity + RGB Dye)
+        for (y = y0; y < y1; y++) {
+            for (x = 1; x < GW - 1; x++) {
+                idx = (y << 6) + x;
+                if (r32(FLD_WALL + (idx << 2)) != 0) {
+                    fw(cur_u1, idx, 0.0f); fw(cur_v1, idx, 0.0f);
+                    fw(cur_dr1, idx, 0.0f); fw(cur_dg1, idx, 0.0f); fw(cur_db1, idx, 0.0f);
+                    continue;
+                }
+                u = fr(cur_u0, idx);
+                v = fr(cur_v0, idx);
+                bx = fsub(itof(x), fmul(0.85f, u));
+                by = fsub(itof(y), fmul(0.85f, v));
+                fw(cur_u1, idx, fmul(0.994f, bilinear_sample(cur_u0, bx, by)));
+                fw(cur_v1, idx, fmul(0.994f, bilinear_sample(cur_v0, bx, by)));
+                fw(cur_dr1, idx, fmul(0.986f, bilinear_sample(cur_dr0, bx, by)));
+                fw(cur_dg1, idx, fmul(0.986f, bilinear_sample(cur_dg0, bx, by)));
+                fw(cur_db1, idx, fmul(0.986f, bilinear_sample(cur_db0, bx, by)));
+            }
+        }
+        return;
+    }
+
+    if (job_phase == 8) {
+        // Phase 8: Parallel Multi-Core Scientific Canvas Renderer!
+        if (tid == 0) { y0 = 0; }
+        if (tid == active_cores - 1) { y1 = GH; }
+        for (y = y0; y < y1; y++) {
+            for (x = 0; x < GW; x++) {
+                idx = (y << 6) + x;
+                w = r32(FLD_WALL + (idx << 2));
+                if (w != 0) {
+                    if (x == 0 || x == GW - 1 || y == 0 || y == GH - 1) {
+                        col = 0x1A2E4C;
+                    } else {
+                        col = 0x3A5E8E;
+                    }
+                } else if (view_mode == 0) {
+                    // Vivid Glowing RGB Fluid Dye + Subtle Deep-Space Backdrop
+                    r_f = fr(cur_dr0, idx);
+                    g_f = fr(cur_dg0, idx);
+                    b_f = fr(cur_db0, idx);
+                    ri = 6 + ftoi(fmul(r_f, 245.0f));
+                    gi = 11 + ftoi(fmul(g_f, 242.0f));
+                    bi = 24 + ftoi(fmul(b_f, 232.0f));
+                    col = pack_rgb(ri, gi, bi);
+                } else if (view_mode == 1) {
+                    // Velocity Speed Heatmap (Navy -> Cyan -> Emerald -> Gold -> White)
+                    u = fr(cur_u0, idx);
+                    v = fr(cur_v0, idx);
+                    spd = fsqrt(fadd(fmul(u, u), fmul(v, v)));
+                    ri = ftoi(fmul(spd, 145.0f));
+                    if (ri > 255) { ri = 255; }
+                    if (ri < 85) {
+                        col = pack_rgb(8, 18 + ri * 2, 42 + ri * 2);
+                    } else if (ri < 170) {
+                        gi = ri - 85;
+                        col = pack_rgb(8 + gi * 3, 188 + (gi >> 1), 212 - gi * 2);
+                    } else {
+                        bi = ri - 170;
+                        col = pack_rgb(255, 230 - bi, 42 + bi * 2);
+                    }
+                } else if (view_mode == 2) {
+                    // Vorticity (Cyan = CCW Eddy, Magenta/Gold = CW Eddy)
+                    curl = fr(FLD_CURL, idx);
+                    ri = ftoi(fmul(curl, 240.0f));
+                    if (ri >= 0) {
+                        if (ri > 255) { ri = 255; }
+                        col = pack_rgb(10 + (ri >> 2), 20 + ri, 38 + ri);
+                    } else {
+                        ri = 0 - ri;
+                        if (ri > 255) { ri = 255; }
+                        col = pack_rgb(16 + ri, 14 + (ri >> 1), 36 + ri);
+                    }
+                } else {
+                    // Pressure Field (Blue = Low Vortex Core, Amber/Red = High Stagnation)
+                    pc = fr(FLD_P0, idx);
+                    ri = ftoi(fmul(pc, 260.0f));
+                    if (ri >= 0) {
+                        if (ri > 255) { ri = 255; }
+                        col = pack_rgb(24 + ri, 18 + (ri >> 1), 30);
+                    } else {
+                        ri = 0 - ri;
+                        if (ri > 255) { ri = 255; }
+                        col = pack_rgb(12, 24 + (ri >> 1), 40 + ri);
+                    }
+                }
+                py = vp_y0 + y * cell_h;
+                px = vp_x0 + x * cell_w;
+                for (sy = 0; sy < cell_h; sy++) {
+                    wg_hline(px, py + sy, cell_w, col);
+                }
+            }
+        }
+    }
+}
+
+func dispatch_parallel(phase) {
+    var spin = 0;
+    var i = 0;
+    var done_all = 0;
+    job_phase = phase;
+    job_gen++;
+    run_worker_strip(0);
+    if (active_cores > 1) {
+        while (spin < 300000) {
+            done_all = 1;
+            for (i = 1; i < active_cores; i++) {
+                if (w_done[i] != job_gen) { done_all = 0; break; }
+            }
+            if (done_all != 0) { break; }
+            spin++;
+        }
+    }
+}
+
+func vortex_worker_loop(tid) {
+    var seen = 0;
+    w_alive[tid] = 1;
+    while (1) {
+        if (job_gen != seen) {
+            seen = job_gen;
+            run_worker_strip(tid);
+            w_done[tid] = seen;
+        }
+    }
+}
+
+// =============================================================================
+// Elastic Particle Physics Coupled to Fluid Velocity + Obstacle/Pair Collisions
+// =============================================================================
+func step_particles() {
+    var i = 0;
+    var j = 0;
+    var px = 0; var py = 0;
+    var vx = 0; var vy = 0;
+    var u = 0;  var v = 0;
+    var nx = 0; var ny = 0;
+    var ix = 0; var iy = 0;
+    var dx = 0; var dy = 0; var d2 = 0;
+    var ke = 0.0f;
+
+    if (parts_on == 0) { return; }
+
+    for (i = 0; i < NUM_PARTS; i++) {
+        px = part_x[i];
+        py = part_y[i];
+        vx = part_vx[i];
+        vy = part_vy[i];
+
+        // Couple velocity to live Eulerian fluid field
+        u = bilinear_sample(cur_u0, px, py);
+        v = bilinear_sample(cur_v0, px, py);
+        vx = fadd(fmul(0.84f, vx), fmul(0.32f, u));
+        vy = fadd(fmul(0.84f, vy), fmul(0.32f, v));
+        if (grav_on != 0) { vy = fadd(vy, 0.14f); }
+
+        nx = fadd(px, vx);
+        ny = fadd(py, vy);
+
+        // Bounce cleanly off outer walls
+        if (flt(nx, 2.0f))  { nx = 2.0f;  vx = f_abs(vx); }
+        if (flt(61.5f, nx)) { nx = 61.5f; vx = fmul(fneg(0.85f), f_abs(vx)); }
+        if (flt(ny, 2.0f))  { ny = 2.0f;  vy = f_abs(vy); }
+        if (flt(45.5f, ny)) { ny = 45.5f; vy = fmul(fneg(0.85f), f_abs(vy)); }
+
+        // Bounce off solid internal obstacles!
+        ix = ftoi(nx);
+        iy = ftoi(ny);
+        if (r32(FLD_WALL + (((iy << 6) + ix) << 2)) != 0) {
+            vx = fmul(fneg(0.80f), vx);
+            vy = fmul(fneg(0.80f), vy);
+            nx = fadd(px, vx);
+            ny = fadd(py, vy);
+            ix = ftoi(nx); iy = ftoi(ny);
+            if (r32(FLD_WALL + (((iy << 6) + ix) << 2)) != 0) { nx = px; ny = py; }
+        }
+
+        part_x[i]  = nx;
+        part_y[i]  = ny;
+        part_vx[i] = vx;
+        part_vy[i] = vy;
+        ke = fadd(ke, fadd(fmul(vx, vx), fmul(vy, vy)));
+    }
+
+    // Light pairwise elastic separation so particles scatter organically
+    for (i = 0; i < NUM_PARTS; i++) {
+        for (j = i + 1; j < NUM_PARTS; j++) {
+            dx = fsub(part_x[j], part_x[i]);
+            dy = fsub(part_y[j], part_y[i]);
+            d2 = fadd(fmul(dx, dx), fmul(dy, dy));
+            if (flt(d2, 2.25f) && flt(0.01f, d2)) {
+                part_vx[i] = fsub(part_vx[i], fmul(0.08f, dx));
+                part_vy[i] = fsub(part_vy[i], fmul(0.08f, dy));
+                part_vx[j] = fadd(part_vx[j], fmul(0.08f, dx));
+                part_vy[j] = fadd(part_vy[j], fmul(0.08f, dy));
+            }
+        }
+    }
+    energy_int = ftoi(fmul(ke, 10.0f));
+}
+
+func step_simulation() {
+    var iter = 0;
+    var tmp = 0;
+    var i = 0;
+    var c = 0;
+    var mc = 0.0f;
+
+    inject_emitters();
+
+    // 1. Curl & Vorticity Confinement
+    dispatch_parallel(1);
+    dispatch_parallel(2);
+
+    // 2. Divergence + 6-Iteration Parallel Jacobi Pressure Projection
+    dispatch_parallel(3);
+    for (iter = 0; iter < 3; iter++) {
+        dispatch_parallel(4); // P0 -> P1
+        dispatch_parallel(5); // P1 -> P0
+    }
+    dispatch_parallel(6); // Project Velocity
+
+    // 3. Semi-Lagrangian Advection (Velocity + RGB Dye)
+    dispatch_parallel(7);
+
+    // Swap ping-pong buffers cleanly
+    tmp = cur_u0;  cur_u0  = cur_u1;  cur_u1  = tmp;
+    tmp = cur_v0;  cur_v0  = cur_v1;  cur_v1  = tmp;
+    tmp = cur_dr0; cur_dr0 = cur_dr1; cur_dr1 = tmp;
+    tmp = cur_dg0; cur_dg0 = cur_dg1; cur_dg1 = tmp;
+    tmp = cur_db0; cur_db0 = cur_db1; cur_db1 = tmp;
+
+    // 4. Advance 48 Coupled Elastic Particles
+    step_particles();
+
+    // Sample peak vorticity for telemetry
+    for (i = 128; i < GSIZE - 128; i += 17) {
+        c = f_abs(fr(FLD_CURL, i));
+        if (flt(mc, c)) { mc = c; }
+    }
+    max_curl_int = ftoi(fmul(mc, 100.0f));
+    sim_steps++;
+}
+
+// =============================================================================
+// Adaptive HD & Legacy UI Renderer
+// =============================================================================
+func draw_btn(x, y, w, h, label, active, acc) {
+    var bg = 0x101C34;
+    var fg = 0x90B0D4;
+    var bd = 0x264068;
+    if (active != 0) {
+        bg = 0x163858;
+        fg = COL_YELLOW;
+        bd = acc;
+    }
+    wg_fill_rect(x, y, w, h, bg);
+    wg_rect(x, y, w, h, bd);
+    wg_text(x + ((w - (strlen(label) << 3)) >> 1), y + ((h - 8) >> 1), label, fg);
+}
+
+func render_ui() {
+    var is_hd = 0;
+    var i = 0;
+    var sx = 0;
+    var sy = 0;
+    var rx = 0;
+    var rw = 0;
+
+    if (wg_w >= 460) {
+        is_hd = 1;
+        vp_x0 = 6; vp_y0 = 26;
+        cell_w = 6; cell_h = 6; // 64*6 = 384, 48*6 = 288 -> (6..390, 26..314)
+    } else {
+        is_hd = 0;
+        vp_x0 = 4; vp_y0 = 16;
+        cell_w = 4; cell_h = 3; // 64*4 = 256, 48*3 = 144 -> (4..260, 16..160)
+    }
+
+    wg_clear(0x060A16);
+
+    // Parallel Multi-Core Fluid Field Render directly into wg_canvas!
+    dispatch_parallel(8);
+    wg_rect(vp_x0 - 1, vp_y0 - 1, GW * cell_w + 2, GH * cell_h + 2, 0x2A5894);
+
+    // Overlay 48 Glowing Elastic Particles
+    if (parts_on != 0) {
+        for (i = 0; i < NUM_PARTS; i++) {
+            sx = vp_x0 + ftoi(fmul(part_x[i], itof(cell_w)));
+            sy = vp_y0 + ftoi(fmul(part_y[i], itof(cell_h)));
+            if (is_hd != 0) {
+                wg_fill_rect(sx - 2, sy - 2, 5, 5, part_col[i]);
+                wg_pixel(sx - 1, sy - 1, COL_WHITE);
+            } else {
+                wg_fill_rect(sx - 1, sy - 1, 3, 3, part_col[i]);
+            }
+        }
+    }
+
+    if (is_hd != 0) {
+        // AURA HD Top Full-Word Toolbar (y=0..22)
+        wg_fill_rect(0, 0, wg_w, 22, 0x0C162C);
+        wg_hline(0, 21, wg_w, 0x265488);
+        draw_btn(4,   3, 44, 16, "Dye",      view_mode == 0, COL_CYAN);
+        draw_btn(52,  3, 74, 16, "Velocity", view_mode == 1, COL_GREEN);
+        draw_btn(130, 3, 48, 16, "Curl",     view_mode == 2, COL_MAGENTA);
+        draw_btn(182, 3, 56, 16, "Press",    view_mode == 3, COL_ORANGE);
+
+        if (tool_mode == 0) { draw_btn(244, 3, 52, 16, "Stir", 1, COL_YELLOW); }
+        else                { draw_btn(244, 3, 52, 16, "Wall", 1, COL_ORANGE); }
+
+        draw_btn(300, 3, 68, 16, "Emitter", emit_on,  COL_CYAN);
+        draw_btn(372, 3, 56, 16, "Parts",   parts_on, COL_GREEN);
+        draw_btn(432, 3, 50, 16, "Grav",    grav_on,  COL_MAGENTA);
+        draw_btn(486, 3, 66, 16, "Reset",   0,        COL_RED);
+
+        // Right-Side HD Physics Telemetry & Guide Panel (x=396..554)
+        rx = 396;
+        rw = wg_w - 402;
+        wg_fill_rect(rx, 26, rw, 288, 0x091124);
+        wg_rect(rx, 26, rw, 288, 0x264878);
+        wg_text16(rx + 8, 32, "VORTEX Lab", COL_CYAN);
+        wg_hline(rx + 8, 52, rw - 16, 0x203C68);
+
+        wg_text(rx + 8, 60,  "Solver: N-S 2D", COL_WHITE);
+        wg_text(rx + 8, 76,  "Cores : ", COL_GRAY); wg_num(rx + 72, 76, active_cores, COL_GREEN); wg_text(rx + 86, 76, " SMP", COL_GREEN);
+        wg_text(rx + 8, 92,  "Grid  : 64x48 FPU", COL_CYAN);
+        wg_text(rx + 8, 108, "Step  : ", COL_GRAY); wg_num(rx + 72, 108, sim_steps, COL_YELLOW);
+        wg_text(rx + 8, 124, "Energy: ", COL_GRAY); wg_num(rx + 72, 124, energy_int, COL_MAGENTA);
+        wg_text(rx + 8, 140, "Curl  : ", COL_GRAY); wg_num(rx + 72, 140, max_curl_int, COL_ORANGE);
+        wg_text(rx + 8, 156, "Parts : 48 Rigid", COL_GREEN);
+
+        wg_hline(rx + 8, 174, rw - 16, 0x203C68);
+        wg_text(rx + 8, 182, "Interactive Guide:", COL_MAGENTA);
+        wg_text(rx + 8, 198, "- Left Drag: Stir", 0xA0C4E8);
+        wg_text(rx + 8, 214, "- Right Drag: Wall", 0xA0C4E8);
+        wg_text(rx + 8, 230, "- Keys 1-4: Views", 0xA0C4E8);
+        wg_text(rx + 8, 246, "- E: Jet  G: Grav", 0xA0C4E8);
+        wg_text(rx + 8, 262, "- R: Reset Tunnel", 0xA0C4E8);
+        wg_hline(rx + 8, 280, rw - 16, 0x1A3256);
+        wg_text(rx + 8, 290, "ZeroOS 25.1 AURA", 0x6088B8);
+
+        // Bottom Telemetry Bar (y=318..336)
+        wg_fill_rect(0, 318, wg_w, 18, 0x0A1326);
+        wg_hline(0, 318, wg_w, 0x203C68);
+        wg_text(8, 323, "VORTEX 5-Core IEEE-754 FPU Navier-Stokes + Karman Vortex Tunnel", 0x80B0E0);
+    } else {
+        // Legacy 640x400 Compact Toolbar
+        wg_fill_rect(0, 0, wg_w, 14, 0x0C162C);
+        draw_btn(2, 1, 36, 12, "DYE", view_mode == 0, COL_CYAN);
+        draw_btn(40, 1, 36, 12, "VEL", view_mode == 1, COL_GREEN);
+        draw_btn(78, 1, 36, 12, "CRL", view_mode == 2, COL_MAGENTA);
+        draw_btn(116, 1, 36, 12, "PRS", view_mode == 3, COL_ORANGE);
+        draw_btn(156, 1, 44, 12, "EMIT", emit_on, COL_CYAN);
+        draw_btn(204, 1, 44, 12, "RST", 0, COL_RED);
+        wg_text(266, 20, "VORTX", COL_CYAN);
+        wg_text(266, 36, "CORES:", COL_GRAY); wg_num(266, 48, active_cores, COL_GREEN);
+        wg_text(266, 66, "STEP:", COL_GRAY);  wg_num(266, 78, sim_steps, COL_YELLOW);
+    }
+
+    wg_present();
+}
+
+// =============================================================================
+// Main Entry — Spawn Multi-Core Workers & Run Live Fluid/Particle Loop!
+// =============================================================================
+func main() {
+    var i = 0;
+    var t = 0;
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var gx = 0; var gy = 0;
+    var fx = 0; var fy = 0;
+    var sp = 0;
+    var w = 0;
+
+    wg_init();
+    wg_clear(0x060A16); // Pre-fault entire HD canvas before spawning worker threads!
+
+    // 1. Pre-touch all 180 KB demand-paged float32 heap pages before spawning workers!
+    for (i = 0; i < 184320; i += 4096) {
+        w8(FLD_U0 + i, 0);
+    }
+    // Pre-touch worker stack top pages in lazy stack region
+    w8(0x0032F000, 0); w8(0x0032E000, 0);
+    w8(0x00327000, 0); w8(0x00326000, 0);
+    w8(0x0031F000, 0); w8(0x0031E000, 0);
+    w8(0x00317000, 0); w8(0x00316000, 0);
+
+    clear_fluid_fields(0);
+    init_particles();
+
+    // 2. Spawn up to 4 Persistent Worker Threads (5-Core Parallel Navier-Stokes!)
+    w_alive[0] = 1;
+    for (i = 1; i < MAX_CORES; i++) { w_alive[i] = 0; w_done[i] = 0; }
+    active_cores = 1;
+
+    for (i = 1; i < MAX_CORES; i++) {
+        sp = 0x0032FFF0 - ((i - 1) * 0x8000);
+        t = os_thread_create(sp);
+        if (t == 0) { vortex_worker_loop(i); os_exit(0); }
+        if (t > 0)  { active_cores++; }
+        else        { break; }
+    }
+    // Wait briefly for spawned worker cores to enter ready loop
+    for (w = 0; w < 60000; w++) {
+        t = 1;
+        for (i = 1; i < active_cores; i++) {
+            if (w_alive[i] == 0) { t = 0; break; }
+        }
+        if (t != 0) { break; }
+    }
+
+    while (1) {
+        if (wg_poll(ev_buf) == 0) {
+            mx  = ev_buf[0];
+            my  = ev_buf[1];
+            flg = ev_buf[2];
+            ch  = ev_buf[3];
+
+            if ((flg & 2) != 0) {
+                if (wg_w >= 460 && my >= 0 && my < 22) {
+                    if (mx >= 4 && mx < 48)        { view_mode = 0; }
+                    else if (mx >= 52 && mx < 126) { view_mode = 1; }
+                    else if (mx >= 130 && mx < 178){ view_mode = 2; }
+                    else if (mx >= 182 && mx < 238){ view_mode = 3; }
+                    else if (mx >= 244 && mx < 296){ tool_mode ^= 1; }
+                    else if (mx >= 300 && mx < 368){ emit_on ^= 1; }
+                    else if (mx >= 372 && mx < 428){ parts_on ^= 1; }
+                    else if (mx >= 432 && mx < 482){ grav_on ^= 1; }
+                    else if (mx >= 486 && mx < 552){ clear_fluid_fields(0); init_particles(); }
+                } else if (wg_w < 460 && my >= 0 && my < 14) {
+                    if (mx >= 2 && mx < 38)        { view_mode = 0; }
+                    else if (mx >= 40 && mx < 76)  { view_mode = 1; }
+                    else if (mx >= 78 && mx < 114) { view_mode = 2; }
+                    else if (mx >= 116 && mx < 152){ view_mode = 3; }
+                    else if (mx >= 156 && mx < 200){ emit_on ^= 1; }
+                    else if (mx >= 204 && mx < 248){ clear_fluid_fields(0); init_particles(); }
+                }
+            }
+
+            // Mouse Drag Interaction on Fluid Canvas
+            if (mx >= vp_x0 && mx < vp_x0 + GW * cell_w && my >= vp_y0 && my < vp_y0 + GH * cell_h) {
+                gx = (mx - vp_x0) / cell_w;
+                gy = (my - vp_y0) / cell_h;
+                if ((flg & 1) != 0) {
+                    if (tool_mode == 1) {
+                        paint_wall(gx, gy, 1);
+                    } else {
+                        if (prev_mx >= 0) {
+                            fx = f_clamp(fmul(itof(mx - prev_mx), 0.35f), fneg(4.0f), 4.0f);
+                            fy = f_clamp(fmul(itof(my - prev_my), 0.35f), fneg(4.0f), 4.0f);
+                        } else {
+                            fx = 2.0f; fy = 0.0f;
+                        }
+                        hue_tick = (hue_tick + 7) & 255;
+                        splat_fluid(gx, gy, fx, fy, wheel_rgb(hue_tick));
+                    }
+                    prev_mx = mx; prev_my = my;
+                } else if ((flg & 4) != 0) {
+                    if (tool_mode == 1) { paint_wall(gx, gy, 0); }
+                    else                { paint_wall(gx, gy, 1); }
+                    prev_mx = -1; prev_my = -1;
+                } else {
+                    prev_mx = -1; prev_my = -1;
+                }
+            } else {
+                prev_mx = -1; prev_my = -1;
+            }
+
+            if (ch == '1') { view_mode = 0; }
+            else if (ch == '2') { view_mode = 1; }
+            else if (ch == '3') { view_mode = 2; }
+            else if (ch == '4') { view_mode = 3; }
+            else if (ch == 'e' || ch == 'E') { emit_on ^= 1; }
+            else if (ch == 'p' || ch == 'P') { parts_on ^= 1; }
+            else if (ch == 'g' || ch == 'G') { grav_on ^= 1; }
+            else if (ch == 'w' || ch == 'W') { tool_mode ^= 1; }
+            else if (ch == 'c' || ch == 'C') { clear_fluid_fields(1); }
+            else if (ch == 'r' || ch == 'R') { clear_fluid_fields(0); init_particles(); }
+        }
+
+        step_simulation();
+        render_ui();
+    }
+    return 0;
+}

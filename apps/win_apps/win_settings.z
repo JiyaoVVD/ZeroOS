@@ -141,6 +141,59 @@ func draw_checkbox(x, y, w, h, label, checked) {
 
 func render_ui() {
     var bot_y = wg_h - 14;
+    if (wg_w >= 440) {
+        bot_y = wg_h - 20;
+        wg_clear(0x09101E);
+
+        // AURA HD Top Header Bar (y=0..30) with crisp 8x16 title
+        wg_fill_rect(0, 0, wg_w, 30, 0x0F1C34);
+        wg_hline(0, 29, wg_w, 0x2A5898);
+        wg_text16(10, 6, "ZeroOS 25.1 Settings", COL_CYAN);
+
+        // [Save & Apply] Persist Button
+        wg_fill_rect(wg_w - 134, 5, 124, 20, 0x144C28);
+        wg_rect(wg_w - 134, 5, 124, 20, COL_GREEN);
+        wg_text(wg_w - 120, 11, "Save & Apply", COL_YELLOW);
+
+        // Section 1: Theme Cards (Instant Live Preview)
+        wg_text(10, 38, "Desktop Theme (Live Preview):", COL_WHITE);
+        draw_theme_card(10,  52, 152, 54, 0, 0x0E1A36, 0x3090FF, "Cyber Blue",     "AURA Default");
+        draw_theme_card(172, 52, 152, 54, 1, 0x0A2616, 0x30E070, "Matrix Green",   "Terminal Neo");
+        draw_theme_card(334, 52, 152, 54, 2, 0x260C38, 0xE048F0, "Synth Purple",   "Retro Cyber");
+
+        // Section 2: Wallpaper Pattern + Default Boot Workspace
+        wg_text(10, 118, "Wallpaper Style:", COL_WHITE);
+        wg_text(320, 118, "Boot Workspace:", COL_WHITE);
+        draw_pill(10,  132, 96,  20, "Blueprint", sel_grid == 0);
+        draw_pill(112, 132, 96,  20, "MatrixDot", sel_grid == 1);
+        draw_pill(214, 132, 96,  20, "Horizon",   sel_grid == 2);
+        draw_pill(320, 132, 80,  20, "WS 1",      sel_ws == 0);
+        draw_pill(406, 132, 80,  20, "WS 2",      sel_ws == 1);
+
+        // Section 3: /home/init.sh Boot Autostart Checkboxes
+        wg_text(10, 166, "Boot Autostart Apps (/home/init.sh):", COL_WHITE);
+        draw_checkbox(10,  182, 152, 22, "System Monitor", auto_on[0]);
+        draw_checkbox(172, 182, 152, 22, "Physics Bounce", auto_on[1]);
+        draw_checkbox(334, 182, 152, 22, "Terminal Shell", auto_on[2]);
+        draw_checkbox(10,  212, 152, 22, "Code IDE 4.5",   auto_on[3]);
+        draw_checkbox(172, 212, 152, 22, "FPU Raytracer",  auto_on[4]);
+        draw_checkbox(334, 212, 152, 22, "HTTP Server",    auto_on[5]);
+
+        // Info note
+        wg_fill_rect(10, 246, wg_w - 20, 40, 0x0B1528);
+        wg_rect(10, 246, wg_w - 20, 40, 0x1E385C);
+        wg_text(18, 254, "Settings persist to /home/sys.cfg & /home/init.sh", 0x80A8D0);
+        wg_text(18, 270, "Shortcuts: Keys 1/2/3 switch Theme | S saves to Disk", 0x6088B0);
+
+        // Bottom Status Strip
+        wg_fill_rect(0, bot_y, wg_w, 20, 0x0C1528);
+        wg_hline(0, bot_y, wg_w, 0x244270);
+        wg_text(10, bot_y + 6, status_msg, status_col);
+
+        wg_present();
+        return;
+    }
+
     wg_clear(0x09101E);
 
     // Top Header Bar
@@ -213,85 +266,111 @@ func main() {
         changed = 0;
 
         if ((flg & 2) != 0) {
-            // [SAVE] Button
-            if (mx >= 222 && mx < 281 && my >= 2 && my < 15) {
-                save_all_settings();
-                changed = 1;
-            }
-            // Theme Cards (y=30..62)
-            else if (my >= 30 && my < 62) {
-                if (mx >= 6 && mx < 94) {
-                    sel_theme = 0;
-                    os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                    strcpy(status_msg, "PREVIEW: CYBER BLUE");
-                    status_col = COL_CYAN;
-                    changed = 1;
-                } else if (mx >= 99 && mx < 187) {
-                    sel_theme = 1;
-                    os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                    strcpy(status_msg, "PREVIEW: MATRIX GREEN");
-                    status_col = COL_GREEN;
-                    changed = 1;
-                } else if (mx >= 192 && mx < 280) {
-                    sel_theme = 2;
-                    os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                    strcpy(status_msg, "PREVIEW: SYNTHWAVE PURPLE");
-                    status_col = COL_MAGENTA;
+            if (wg_w >= 440) {
+                if (mx >= wg_w - 134 && mx < wg_w - 10 && my >= 5 && my < 26) {
+                    save_all_settings(); changed = 1;
+                } else if (my >= 52 && my < 106) {
+                    if (mx >= 10 && mx < 162)       { sel_theme = 0; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Preview: Cyber Blue"); status_col = COL_CYAN; changed = 1; }
+                    else if (mx >= 172 && mx < 324) { sel_theme = 1; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Preview: Matrix Green"); status_col = COL_GREEN; changed = 1; }
+                    else if (mx >= 334 && mx < 486) { sel_theme = 2; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Preview: Synthwave Purple"); status_col = COL_MAGENTA; changed = 1; }
+                } else if (my >= 132 && my < 152) {
+                    if (mx >= 10 && mx < 106)       { sel_grid = 0; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Wallpaper: Blueprint Grid"); status_col = COL_CYAN; changed = 1; }
+                    else if (mx >= 112 && mx < 208) { sel_grid = 1; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Wallpaper: Matrix Dots"); status_col = COL_CYAN; changed = 1; }
+                    else if (mx >= 214 && mx < 310) { sel_grid = 2; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Wallpaper: Retro Horizon"); status_col = COL_YELLOW; changed = 1; }
+                    else if (mx >= 320 && mx < 400) { sel_ws = 0;   os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Boot Workspace: WS 1"); status_col = COL_CYAN; changed = 1; }
+                    else if (mx >= 406 && mx < 486) { sel_ws = 1;   os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Boot Workspace: WS 2"); status_col = COL_GREEN; changed = 1; }
+                } else if (my >= 182 && my < 204) {
+                    if (mx >= 10 && mx < 162)       { auto_on[0] ^= 1; changed = 1; }
+                    else if (mx >= 172 && mx < 324) { auto_on[1] ^= 1; changed = 1; }
+                    else if (mx >= 334 && mx < 486) { auto_on[2] ^= 1; changed = 1; }
+                    if (changed != 0) { strcpy(status_msg, "Autostart changed - click Save & Apply"); status_col = COL_YELLOW; }
+                } else if (my >= 212 && my < 234) {
+                    if (mx >= 10 && mx < 162)       { auto_on[3] ^= 1; changed = 1; }
+                    else if (mx >= 172 && mx < 324) { auto_on[4] ^= 1; changed = 1; }
+                    else if (mx >= 334 && mx < 486) { auto_on[5] ^= 1; changed = 1; }
+                    if (changed != 0) { strcpy(status_msg, "Autostart changed - click Save & Apply"); status_col = COL_YELLOW; }
+                }
+            } else {
+                // [SAVE] Button
+                if (mx >= 222 && mx < 281 && my >= 2 && my < 15) {
+                    save_all_settings();
                     changed = 1;
                 }
-            }
-            // Wallpaper & Boot WS Pills (y=78..92)
-            else if (my >= 78 && my < 93) {
-                if (mx >= 6 && mx < 61) {
-                    sel_grid = 0;
-                    os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                    strcpy(status_msg, "WALLPAPER: BLUEPRINT GRID");
-                    status_col = COL_CYAN;
-                    changed = 1;
-                } else if (mx >= 66 && mx < 121) {
-                    sel_grid = 1;
-                    os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                    strcpy(status_msg, "WALLPAPER: MATRIX DOTS");
-                    status_col = COL_CYAN;
-                    changed = 1;
-                } else if (mx >= 126 && mx < 189) {
-                    sel_grid = 2;
-                    os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                    strcpy(status_msg, "WALLPAPER: RETRO HORIZON");
-                    status_col = COL_YELLOW;
-                    changed = 1;
-                } else if (mx >= 196 && mx < 234) {
-                    sel_ws = 0;
-                    os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                    strcpy(status_msg, "BOOT WORKSPACE: WS1");
-                    status_col = COL_CYAN;
-                    changed = 1;
-                } else if (mx >= 238 && mx < 279) {
-                    sel_ws = 1;
-                    os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                    strcpy(status_msg, "BOOT WORKSPACE: WS2");
-                    status_col = COL_GREEN;
-                    changed = 1;
+                // Theme Cards (y=30..62)
+                else if (my >= 30 && my < 62) {
+                    if (mx >= 6 && mx < 94) {
+                        sel_theme = 0;
+                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
+                        strcpy(status_msg, "PREVIEW: CYBER BLUE");
+                        status_col = COL_CYAN;
+                        changed = 1;
+                    } else if (mx >= 99 && mx < 187) {
+                        sel_theme = 1;
+                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
+                        strcpy(status_msg, "PREVIEW: MATRIX GREEN");
+                        status_col = COL_GREEN;
+                        changed = 1;
+                    } else if (mx >= 192 && mx < 280) {
+                        sel_theme = 2;
+                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
+                        strcpy(status_msg, "PREVIEW: SYNTHWAVE PURPLE");
+                        status_col = COL_MAGENTA;
+                        changed = 1;
+                    }
                 }
-            }
-            // Autostart Row 0 (y=110..126)
-            else if (my >= 110 && my < 126) {
-                if (mx >= 6 && mx < 94)        { auto_on[0] ^= 1; changed = 1; }
-                else if (mx >= 99 && mx < 187) { auto_on[1] ^= 1; changed = 1; }
-                else if (mx >= 192 && mx < 280){ auto_on[2] ^= 1; changed = 1; }
-                if (changed != 0) {
-                    strcpy(status_msg, "AUTOSTART MODIFIED -> SAVE");
-                    status_col = COL_YELLOW;
+                // Wallpaper & Boot WS Pills (y=78..92)
+                else if (my >= 78 && my < 93) {
+                    if (mx >= 6 && mx < 61) {
+                        sel_grid = 0;
+                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
+                        strcpy(status_msg, "WALLPAPER: BLUEPRINT GRID");
+                        status_col = COL_CYAN;
+                        changed = 1;
+                    } else if (mx >= 66 && mx < 121) {
+                        sel_grid = 1;
+                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
+                        strcpy(status_msg, "WALLPAPER: MATRIX DOTS");
+                        status_col = COL_CYAN;
+                        changed = 1;
+                    } else if (mx >= 126 && mx < 189) {
+                        sel_grid = 2;
+                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
+                        strcpy(status_msg, "WALLPAPER: RETRO HORIZON");
+                        status_col = COL_YELLOW;
+                        changed = 1;
+                    } else if (mx >= 196 && mx < 234) {
+                        sel_ws = 0;
+                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
+                        strcpy(status_msg, "BOOT WORKSPACE: WS1");
+                        status_col = COL_CYAN;
+                        changed = 1;
+                    } else if (mx >= 238 && mx < 279) {
+                        sel_ws = 1;
+                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
+                        strcpy(status_msg, "BOOT WORKSPACE: WS2");
+                        status_col = COL_GREEN;
+                        changed = 1;
+                    }
                 }
-            }
-            // Autostart Row 1 (y=130..146)
-            else if (my >= 130 && my < 146) {
-                if (mx >= 6 && mx < 94)        { auto_on[3] ^= 1; changed = 1; }
-                else if (mx >= 99 && mx < 187) { auto_on[4] ^= 1; changed = 1; }
-                else if (mx >= 192 && mx < 280){ auto_on[5] ^= 1; changed = 1; }
-                if (changed != 0) {
-                    strcpy(status_msg, "AUTOSTART MODIFIED -> SAVE");
-                    status_col = COL_YELLOW;
+                // Autostart Row 0 (y=110..126)
+                else if (my >= 110 && my < 126) {
+                    if (mx >= 6 && mx < 94)        { auto_on[0] ^= 1; changed = 1; }
+                    else if (mx >= 99 && mx < 187) { auto_on[1] ^= 1; changed = 1; }
+                    else if (mx >= 192 && mx < 280){ auto_on[2] ^= 1; changed = 1; }
+                    if (changed != 0) {
+                        strcpy(status_msg, "AUTOSTART MODIFIED -> SAVE");
+                        status_col = COL_YELLOW;
+                    }
+                }
+                // Autostart Row 1 (y=130..146)
+                else if (my >= 130 && my < 146) {
+                    if (mx >= 6 && mx < 94)        { auto_on[3] ^= 1; changed = 1; }
+                    else if (mx >= 99 && mx < 187) { auto_on[4] ^= 1; changed = 1; }
+                    else if (mx >= 192 && mx < 280){ auto_on[5] ^= 1; changed = 1; }
+                    if (changed != 0) {
+                        strcpy(status_msg, "AUTOSTART MODIFIED -> SAVE");
+                        status_col = COL_YELLOW;
+                    }
                 }
             }
         }

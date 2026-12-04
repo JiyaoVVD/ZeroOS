@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v13.0) & ZeroOS 25.0.0 — 1280×720 HD `AURA` 桌面 · 8 核对称 SMP · 64 MB 内存 · 16 MB 磁盘 · `SYNAPSE` AI · `STRATA` SQL · `CHRONO` VCS 全自举生态
+# ZeroStack (ZS-32 v13.0) & ZeroOS 25.1.0 — `AURA 1.1` 1280×720 HD 生态 · `VORTEX` 5 核流体物理 · 8 核 SMP · 64 MB 内存 · 16 MB 磁盘 · `SYNAPSE` AI · `STRATA` SQL · `CHRONO` VCS
 
 **ZeroStack** 是一个完全从零造轮子、零第三方库、零现成代码（100% 净室第一性原理独立实现，严格遵循 [工程、命名与 SemVer 版本规范](docs/ENGINEERING.md)）的垂直自举计算机生态：从自定义 32 位 **8 核对称 SMP + 1280×720 HD / 640×400 / 320×200 三模式显示控制器 + 硬件 2D Alpha/渐变 Blitter DMA + 硬件调试单元 + 硬件 IEEE-754 FPU + 64 MB 物理内存 + 16 MB 持久化块磁盘 + 4 通道复音音频 + 双向 UDP/TCP Server/TCP Client 虚拟网卡硬件**（ZS-32 v13.0：**8 个独立 CPU/MMU/中断/调试核心 Core 0..7** + 53 条 ISA 指令 + 8 路硬件原子自旋锁 + **64 MB RAM / 32 MB 8192 帧 PMM** + 4KB 硬件分页 MMU/W^X + **1280×720×32bpp 原生 720p HD** + **16 MB / 512 Inode ZeroFS 2.0 块磁盘**）出发，由 41 条手写机器码五级自举至 **ZLang 4.5 寄存器分配深度优化编译器 `zsc3`**、**汇编器 `zsasm2`** 与 **自托管链接器 `zld`**，最终构建出拥有 **`AURA` 1280×720 高清毛玻璃桌面（完整大小写字库 + 16×16 像素图标 + 四列分类应用启动器 + 全局悬停功能提示）+ `SYNAPSE` 多核神经网络实验室 + `STRATA` 嵌入式 SQL 数据库 + `CHRONO` SHA-256/LZ77 版本控制 + `ZeroDBG` 硬件调试器 + `ZeroAuth` 安全体系 + 多库 `.zso`** 的完整操作系统 **ZeroOS 25.0.0**。
 
@@ -38,6 +38,17 @@ ZeroStack/
 └── boot_zeroos.bat         # 一键启动 ZeroOS 25.0 AURA 1280×720 原生高清桌面 (8 核 64 MB RAM)
 ```
 
+## ZeroOS 25.1.0 核心里程碑（`AURA 1.1` HD 全家桶 + `VORTEX` 5 核流体物理沙盒）
+
+1. **`VORTEX` 5 核 IEEE-754 FPU 实时流体与弹性粒子物理实验室（[win_vortex.z](apps/win_apps/win_vortex.z) → `/bin/vortex.app`）**
+   - 100% 净室第一性原理实现二维不可压缩 **Navier-Stokes 网格流体求解器**（`64×48` float32 网格：涡度约束、散度与 6 轮并行 Jacobi 压力投影、无散度速度投影、半拉格朗日双线性平流与 RGB 三通道彩色染料）+ **48 个耦合弹性刚体粒子**（流体驱动 + 障碍物/边界弹性反弹 + 粒子间碰撞分离）。
+   - 多核并行行带调度（最多同时激活 **5 核 SMP** 并行求解与高清渲染），内置中央圆柱障碍物与双色振荡喷嘴实时生成 **Kármán 涡街**；支持 **Dye / Velocity / Curl (Vorticity) / Pressure** 四种科学视图切换，以及鼠标实时搅动流体与绘制固体障碍物。
+2. **`AURA 1.1` 高清桌面体验与 5 大主力应用 HD 重做**
+   - **8×16 高清清晰标题字库 + 硬件鼠标滚轮 + 左右半屏分屏吸附**：新增 `gfx_text16`/`wg_text16` 8×16 清晰字模（带小写下伸字母基线对齐）、`MMIO_MOUSE_WHEEL (0x003F01E0)` 硬件滚轮事件路由、以及 720p 窗口标题栏 `[<]`/`[>]` 一键左右半屏分屏（`560×336`）。
+   - **五大主力应用全面高清全词化**：`Code IDE 4.5`（顶部全词工具栏 + 5 个可点击源码标签页 + 滚轮滚动）、`File Explorer`（双栏高清目录浏览器 + 6 目录标签含 `/var` + 4× `.zspr` 预览 + 文本预览）、`Web Browser 2.0`（全词导航/书签栏 + HD 内联图片修复 + 滚轮滚动）、`ZeroGL 3D`（全词控制栏 + 底部 3D 管线遥测面板）、`Settings`（8×16 标题 + 高清主题预览卡片 + 全词自启设置），并保持 640×400 旧模式 100% 向后兼容。
+3. **SemVer `25.1.0` 首次小版本迭代 + 全代际回归全绿**
+   - 严格遵循 [ENGINEERING.md](docs/ENGINEERING.md) 语义化版本规范，新增 [verify_os25_1.ps1](tests/verify_os25_1.ps1)（3/3），OS 25.1 ~ 6.0 共 21 套 65 项端到端验收全部通过。
+
 ## ZeroOS 25.0.0 核心里程碑（后续启用 SemVer `MAJOR.MINOR.PATCH` 迭代）
 
 1. **ZS-32 v13.0 硬件配置大换代（[zsvm.c](vm/zsvm.c)、[boot.s](kernel/boot.s)、[fs.z](sdk/fs.z)、[zeroos.z](kernel/zeroos.z)）**
@@ -58,7 +69,8 @@ powershell -ExecutionPolicy Bypass -File D:\ZeroStack\build.ps1
 # 2. 启动 ZeroOS 25.0 AURA 1280×720 原生高清桌面（8 核 / 64 MB RAM / 点击 [Apps] 探索全部 28 款原生应用！）
 D:\ZeroStack\boot_zeroos.bat
 
-# 3. 运行 ZeroOS 25.0 ~ 6.0 全套 20 组 62 项端到端自动化验收
+# 3. 运行 ZeroOS 25.1 ~ 6.0 全套 21 组 65 项端到端自动化验收
+powershell -ExecutionPolicy Bypass -File D:\ZeroStack\tests\verify_os25_1.ps1
 powershell -ExecutionPolicy Bypass -File D:\ZeroStack\tests\verify_os25.ps1
 powershell -ExecutionPolicy Bypass -File D:\ZeroStack\tests\verify_os24.ps1
 powershell -ExecutionPolicy Bypass -File D:\ZeroStack\tests\verify_os23.ps1

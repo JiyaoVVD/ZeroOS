@@ -168,6 +168,7 @@
 #define MMIO_CPU5_CYC     0x003F01D4u /* R: Core 5 cycle counter low 32 bits */
 #define MMIO_CPU6_CYC     0x003F01D8u /* R: Core 6 cycle counter low 32 bits */
 #define MMIO_CPU7_CYC     0x003F01DCu /* R: Core 7 cycle counter low 32 bits */
+#define MMIO_MOUSE_WHEEL  0x003F01E0u /* R: Signed mouse wheel delta (read clears to 0) */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -328,6 +329,7 @@ typedef struct {
     int32_t  mouse_x;
     int32_t  mouse_y;
     uint32_t mouse_btn;
+    int32_t  mouse_wheel;
     MouseScript mouse_scripts[64];
     int      mouse_script_count;
 
@@ -726,6 +728,12 @@ static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             update_mouse_pos(&g_vm, hwnd, lp);
             g_vm.mouse_btn &= ~2u;
             return 0;
+        case WM_MOUSEWHEEL: {
+            int32_t delta = (int32_t)(int16_t)HIWORD(wp);
+            if (delta > 0)      g_vm.mouse_wheel += (delta + 60) / 120;
+            else if (delta < 0) g_vm.mouse_wheel -= (-delta + 60) / 120;
+            return 0;
+        }
         case WM_KILLFOCUS:
             g_vm.key_state = 0;
             g_vm.mouse_btn = 0;
@@ -1256,6 +1264,11 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_BOOT_DISP:
             if (vm->boot_disp_pref != 0u) return vm->boot_disp_pref;
             return vm->headless ? 1u : 2u;
+        case MMIO_MOUSE_WHEEL: {
+            int32_t w = vm->mouse_wheel;
+            vm->mouse_wheel = 0;
+            return (uint32_t)w;
+        }
         default: return 0;
     }
 }

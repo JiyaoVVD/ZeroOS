@@ -8,7 +8,7 @@ $Root  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Build = "$Root\build"
 New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
-Write-Host "=== [1/7] Building ZS-32 v11.0 Quad-Core SMP Virtual Machine (4 Cores, 640x400 Hi-Res, 16MB RAM, Blitter DMA) ===" -ForegroundColor Cyan
+Write-Host "=== [1/7] Building ZS-32 v13.0 Octa-Core SMP Virtual Machine (8 Cores, 1280x720 HD, 64MB RAM, 16MB Disk, Blitter DMA, Mouse Wheel) ===" -ForegroundColor Cyan
 gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm -lws2_32 -lm
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile vm/zsvm.c" }
 $VM = "$Build\zsvm.exe"
@@ -265,6 +265,10 @@ Compile-ZExe "synapse" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\synapse_nn.z", "$Root\apps\win_apps\win_synapse.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\synapse.app"
 
+Compile-ZExe "vortex" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_vortex.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\vortex.app"
+
 # Build Multi-Library Zero-Copy System Shared Libraries (/lib/libzero.zso @ 0x2A0000, /lib/libgl.zso @ 0x2B0000)
 Compile-ZRom "libzero" @(
     "$Root\sdk\libzero_so.z"
@@ -381,6 +385,7 @@ Import-ZeroFS "/bin/zgl3d.app"       "2" "$Build\zgl3d.app"
 Import-ZeroFS "/bin/zdbg.app"        "2" "$Build\zdbg.app"
 Import-ZeroFS "/bin/strata.app"      "2" "$Build\strata.app"
 Import-ZeroFS "/bin/synapse.app"     "2" "$Build\synapse.app"
+Import-ZeroFS "/bin/vortex.app"      "2" "$Build\vortex.app"
 Import-ZeroFS "/lib/libzero.zso"     "1" "$Build\libzero.zso"
 Import-ZeroFS "/lib/libgl.zso"       "1" "$Build\libgl.zso"
 Import-ZeroFS "/bin/zero3d.app"      "2" "$Build\zero3d.app"
@@ -407,4 +412,4 @@ Import-ZeroFS "/home/init.sh"       "1" "$InitShTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 25.0 (ZS-32 v13.0: 8-Core, 64MB RAM, 16MB Disk, 1280x720 HD AURA Desktop & Categorized Launcher) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 25.1.0 (ZS-32 v13.0 + AURA 1.1 HD Suite + VORTEX 5-Core Fluid & Particle Physics Lab) build complete!" -ForegroundColor Yellow

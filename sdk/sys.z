@@ -112,6 +112,7 @@ const MMIO_CPU4_CYC     = 0x003F01D0;
 const MMIO_CPU5_CYC     = 0x003F01D4;
 const MMIO_CPU6_CYC     = 0x003F01D8;
 const MMIO_CPU7_CYC     = 0x003F01DC;
+const MMIO_MOUSE_WHEEL  = 0x003F01E0;
 
 const PTE_V             = 1;
 const PTE_W             = 2;
@@ -137,6 +138,8 @@ const CH_LEFT        = 0x82;
 const CH_RIGHT       = 0x83;
 const CH_F5          = 0x85;
 const CH_ALTTAB      = 0x86;
+const CH_WHEEL_UP    = 0x87;
+const CH_WHEEL_DN    = 0x88;
 
 // --- Hardware Wrappers ---
 func sys_vsync()      { w32(MMIO_VSYNC, 1); }
@@ -146,6 +149,7 @@ func sys_char_in()    { return r32(MMIO_CHAR_IN); }
 func sys_mouse_x()    { return r32(MMIO_MOUSE_X); }
 func sys_mouse_y()    { return r32(MMIO_MOUSE_Y); }
 func sys_mouse_btn()  { return r32(MMIO_MOUSE_BTN); }
+func sys_mouse_wheel(){ return r32(MMIO_MOUSE_WHEEL); }
 func sys_time_ms()    { return r32(MMIO_TIMER_MS); }
 func sys_frames()     { return r32(MMIO_FRAMES); }
 func sys_rand()       { return r32(MMIO_RAND) & 0x7FFFFFFF; }

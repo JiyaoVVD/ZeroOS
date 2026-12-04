@@ -144,6 +144,7 @@ flowchart LR
 | **ZeroOS 23.0** | `e7123e4` | 确立净室独立原创命名与工程规范；发布 **`STRATA`**（嵌入式关系型 SQL 引擎、`SDB1` 持久化格式、图形化 SQL Studio 与实时 HTTP `/api/sql` 接口）与 **`CHRONO`**（基于 SHA-256 + LZ77 内容寻址的版本控制系统，支持 `snap`/`diff`/`log`/`rewind` 时光倒流）。 |
 | **ZeroOS 24.0** | `c46d472` | 发布 **`SYNAPSE`**（3 核并行 IEEE-754 FPU 神经网络引擎与 AI 实验室）：完全净室实现前向传播、反向传播、动量 SGD 与硬件 FPU `exp`/`tanh`/`ln`/`Softmax`，支持 `64-24-10` 手写数字识别（100% 准确率）与 `2-12-8-2` 双螺旋非线性决策边界（100% 准确率），以及 `SYN1` 权重文件持久化与 Shell CLI。 |
 | **ZeroOS 25.0.0** | `d06539e` | **`ZS-32 v13.0` 硬件大换代 + `AURA` 1280×720 HD 桌面 + SemVer 制度**：原生 **1280×720×32bpp HD**、**8 核对称 SMP（Core 0..7）**、**64 MB RAM（32 MB / 8,192 帧 PMM）**、**16 MB / 512 Inode ZeroFS 2.0**、硬件水平渐变 DMA；补齐真大小写字库与 15 套 16×16 像素图标，重做智能侧边栏 Dock、四列分类应用启动器与全局悬停 Tooltip，彻底告别晦涩字母缩写；正式启用 `MAJOR.MINOR.PATCH` 语义化版本迭代。 |
+| **ZeroOS 25.1.0** | *(HEAD)* | **`AURA 1.1` HD 全家桶补完 + `VORTEX` 5 核流体物理沙盒**：新增 8×16 清晰高分标题字库、硬件鼠标滚轮（`MMIO_MOUSE_WHEEL`）与窗口 `[<]`/`[>]` 左右半屏分屏；将 `Code IDE`、`Files`、`Web Browser`、`ZeroGL 3D`、`Settings` 全部升级为高清全词布局；发布净室 **5 核并行 IEEE-754 FPU Navier-Stokes 流体与 48 弹性粒子物理实验室 `VORTEX`**（Kármán 涡街 + Dye/Velocity/Curl/Pressure 四视图 + 交互搅动与障碍物雕塑），开启 SemVer 首个小版本里程碑。 |
 
 ---
 
