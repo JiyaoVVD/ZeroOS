@@ -98,10 +98,14 @@ const SYS_THREAD_JOIN   = 56;
 const SYS_MUTEX_LOCK    = 57;
 const SYS_MUTEX_UNLOCK  = 58;
 const SYS_THEME_CFG     = 59;
+const SYS_SMP_INFO      = 60;
 const SHM_VA_BASE       = 0x00280000; // 4 x 16 KB POSIX Zero-Copy SHM Segments (VPN 0x280..0x28F)
 const MAX_SHM           = 4;
 const SHM_PAGES         = 4;
+const TRAP_SAVE_C0      = 0x00182000;
 const TRAP_SAVE_C1      = 0x00182100;
+const TRAP_SAVE_C2      = 0x00182200;
+const TRAP_SAVE_C3      = 0x00182300;
 const MAX_PIPES         = 4;
 const KPIPE_SZ          = 512;
 const TCP_DMA_BUF       = 0x00186000; // 4 KB physical TCP Server DMA buffer
@@ -166,7 +170,10 @@ struct PCB procs[MAX_PROCS];
 struct Win wins[MAX_WINS];
 struct IpcMsg ipc_q[72]; // 9 * 8
 
-var cur_pid_c1      = 0;
+var cur_pid_core[4];
+var proc_last_core[12];
+var smp_rr_cursor   = 1;
+var smp_info_tmp[20];
 var total_irqs      = 0;
 var total_faults    = 0;
 var total_dp_faults = 0; // Hardware Demand Paging faults transparently resolved!
@@ -280,15 +287,34 @@ func spin_unlock() {
     w32(MMIO_LOCK0, 0);
 }
 
+func ap_pcb_slot_addr(cid) {
+    if (cid == 1) { return 12; }
+    if (cid == 2) { return 28; }
+    if (cid == 3) { return 44; }
+    return 12;
+}
+
+func cur_trap_save() {
+    var cid = r32(MMIO_CORE_ID);
+    if (cid == 1) { return TRAP_SAVE_C1; }
+    if (cid == 2) { return TRAP_SAVE_C2; }
+    if (cid == 3) { return TRAP_SAVE_C3; }
+    return TRAP_SAVE_C0;
+}
+
 func smp_pause_cpu1() {
-    // Acquire spinlock FIRST so Core 1 is guaranteed NOT mid-critical-section!
+    // Acquire spinlock FIRST so AP Cores 1..3 are guaranteed NOT mid-critical-section!
     spin_lock();
-    w32(MMIO_CPU1_START, 0);
+    w32(MMIO_SMP_SEL, 1); w32(MMIO_SMP_START, 0);
+    w32(MMIO_SMP_SEL, 2); w32(MMIO_SMP_START, 0);
+    w32(MMIO_SMP_SEL, 3); w32(MMIO_SMP_START, 0);
     spin_unlock();
 }
 
 func smp_resume_cpu1() {
-    w32(MMIO_CPU1_START, 2);
+    w32(MMIO_SMP_SEL, 1); w32(MMIO_SMP_START, 2);
+    w32(MMIO_SMP_SEL, 2); w32(MMIO_SMP_START, 2);
+    w32(MMIO_SMP_SEL, 3); w32(MMIO_SMP_START, 2);
 }
 
 func set_toast(s) {
@@ -586,10 +612,11 @@ func load_zexe_or_raw(filename, dst_phys, out_ro_pages) {
 
 func mmu_xlat_cur(va) {
     var pa = 0;
+    var cid = r32(MMIO_CORE_ID);
     w32(MMIO_XLAT_VA, va);
     pa = r32(MMIO_XLAT_VA);
-    if (pa == -1 && r32(MMIO_CORE_ID) == 1) {
-        if (try_demand_page_locked(cur_pid_c1, va) != 0) {
+    if (pa == -1 && cid >= 1 && cid < 4) {
+        if (try_demand_page_locked(cur_pid_core[cid], va) != 0) {
             w32(MMIO_XLAT_VA, va);
             pa = r32(MMIO_XLAT_VA);
         }
@@ -604,23 +631,28 @@ func mmu_xlat_cur(va) {
 func mmu_xlat_cur_write(va) {
     var pt_phys = 0;
     var pte = 0;
-    if (r32(MMIO_CORE_ID) == 1 && cur_pid_c1 > 0 && cur_pid_c1 < MAX_PROCS) {
-        if (va < 0 || va >= 0x00400000) { return -1; }
-        pt_phys = procs[cur_pid_c1].ptbr;
-        if (pt_phys == 0) { return -1; }
-        pte = r32(pt_phys + ((va >>> 12) << 2));
-        if ((pte & PTE_V) == 0) {
-            if (try_demand_page_locked(cur_pid_c1, va) == 0) { return -1; }
+    var cid = r32(MMIO_CORE_ID);
+    var cpid = 0;
+    if (cid >= 1 && cid < 4) {
+        cpid = cur_pid_core[cid];
+        if (cpid > 0 && cpid < MAX_PROCS) {
+            if (va < 0 || va >= 0x00400000) { return -1; }
+            pt_phys = procs[cpid].ptbr;
+            if (pt_phys == 0) { return -1; }
             pte = r32(pt_phys + ((va >>> 12) << 2));
-        } else if ((pte & PTE_W) == 0) {
-            if ((pte & PTE_COW) != 0) {
-                if (try_cow_fault_locked(cur_pid_c1, va) == 0) { return -1; }
+            if ((pte & PTE_V) == 0) {
+                if (try_demand_page_locked(cpid, va) == 0) { return -1; }
                 pte = r32(pt_phys + ((va >>> 12) << 2));
-            } else {
-                return -1; // W^X Read-Only .text protection!
+            } else if ((pte & PTE_W) == 0) {
+                if ((pte & PTE_COW) != 0) {
+                    if (try_cow_fault_locked(cpid, va) == 0) { return -1; }
+                    pte = r32(pt_phys + ((va >>> 12) << 2));
+                } else {
+                    return -1; // W^X Read-Only .text protection!
+                }
             }
+            return (pte & -4096) | (va & 4095);
         }
-        return (pte & -4096) | (va & 4095);
     }
     return mmu_xlat_cur(va);
 }
@@ -719,32 +751,50 @@ func copy_str_from_user(dst_pa, src_va, max_len) {
 }
 
 // =============================================================================
-// Core 1 Preemptive Round-Robin User Scheduler, Fault Isolation & IPC
+// Quad-Core Symmetric SMP Ready-Queue Scheduler (Cores 1, 2, 3), Faults & Exit
 // =============================================================================
-func pick_next_c1_locked() {
+func clear_pid_from_cores_locked(pid) {
+    var c = 1;
+    for (c = 1; c < 4; c++) {
+        if (cur_pid_core[c] == pid) {
+            cur_pid_core[c] = 0;
+            w32(ap_pcb_slot_addr(c), 0);
+        }
+    }
+}
+
+func pick_next_ap_locked(cid) {
     var i = 0;
     var nxt = 0;
-    var base = cur_pid_c1;
+    var base = smp_rr_cursor;
+    cur_pid_core[cid] = 0;
     if (base < 1 || base >= MAX_PROCS) { base = 1; }
     for (i = 1; i <= MAX_PROCS - 1; i++) {
         nxt = ((base - 1 + i) % (MAX_PROCS - 1)) + 1;
-        if (procs[nxt].state == 1) {
-            cur_pid_c1 = nxt;
-            w32(12, &procs[nxt]);
+        if (procs[nxt].state == 1 &&
+            nxt != cur_pid_core[1] && nxt != cur_pid_core[2] && nxt != cur_pid_core[3]) {
+            cur_pid_core[cid] = nxt;
+            proc_last_core[nxt] = cid;
+            smp_rr_cursor = nxt;
+            w32(ap_pcb_slot_addr(cid), &procs[nxt]);
             return;
         }
     }
-    cur_pid_c1 = 0;
-    w32(12, 0);
+    cur_pid_core[cid] = 0;
+    w32(ap_pcb_slot_addr(cid), 0);
 }
 
 func kernel_schedule_c1() {
+    var cid = r32(MMIO_CORE_ID);
+    var cpid = 0;
+    if (cid < 1 || cid >= 4) { return; }
     spin_lock();
     total_irqs++;
-    if (cur_pid_c1 >= 1 && cur_pid_c1 < MAX_PROCS && procs[cur_pid_c1].state == 1) {
-        procs[cur_pid_c1].ticks++;
+    cpid = cur_pid_core[cid];
+    if (cpid >= 1 && cpid < MAX_PROCS && procs[cpid].state == 1) {
+        procs[cpid].ticks++;
     }
-    pick_next_c1_locked();
+    pick_next_ap_locked(cid);
     spin_unlock();
 }
 
@@ -787,7 +837,7 @@ func kill_pid_locked(pid) {
                 procs[i].arena_phys = 0;
                 proc_tgid[i]        = 0;
                 proc_ppid[i]        = 0;
-                if (cur_pid_c1 == i) { cur_pid_c1 = 0; w32(12, 0); }
+                clear_pid_from_cores_locked(i);
             }
         }
         shm_detach_pid_locked(pid);
@@ -821,10 +871,7 @@ func kill_pid_locked(pid) {
             if (procs[i].state == 2) { procs[i].state = 0; }
         }
     }
-    if (cur_pid_c1 == pid) {
-        cur_pid_c1 = 0;
-        w32(12, 0);
-    }
+    clear_pid_from_cores_locked(pid);
     return 0;
 }
 
@@ -837,11 +884,20 @@ func kill_pid(pid) {
 }
 
 func kernel_on_fault(fault_addr, cause, epc) {
+    var cid = r32(MMIO_CORE_ID);
     var bad_pid = 0;
     byte msg[48];
 
+    if (cid < 1 || cid >= 4) { return; }
     spin_lock();
-    bad_pid = cur_pid_c1;
+    bad_pid = cur_pid_core[cid];
+
+    // If PID was already asynchronously killed on another core, just reschedule cleanly!
+    if (bad_pid <= 0 || bad_pid >= MAX_PROCS || procs[bad_pid].state != 1) {
+        pick_next_ap_locked(cid);
+        spin_unlock();
+        return;
+    }
 
     // 1. Hardware Demand Paging (unmapped Heap/Lazy Stack) OR
     // 2. Hardware Copy-on-Write (shared COW writable page split)!
@@ -868,7 +924,7 @@ func kernel_on_fault(fault_addr, cause, epc) {
     str_append(msg, " KILLED!", 48);
     set_err_toast(msg);
 
-    dbg_puts("[ZeroOS 7.0 PMM] MMU ISOLATION: ");
+    dbg_puts("[ZeroOS 19.0 SMP] MMU ISOLATION: ");
     dbg_puts(msg);
     dbg_puts(" (EPC=0x");
     fmt_hex6(epc, flt_hex);
@@ -876,17 +932,19 @@ func kernel_on_fault(fault_addr, cause, epc) {
     dbg_puts(")\n");
 
     kill_pid_locked(bad_pid);
-    pick_next_c1_locked();
+    pick_next_ap_locked(cid);
     spin_unlock();
 }
 
 func kernel_user_exit(code) {
+    var cid = r32(MMIO_CORE_ID);
     var pid = 0;
     var pp = 0;
     var slot = 0;
     var i = 0;
+    if (cid < 1 || cid >= 4) { return; }
     spin_lock();
-    pid = cur_pid_c1;
+    pid = cur_pid_core[cid];
     if (pid > 0 && pid < MAX_PROCS && procs[pid].state == 1) {
         mutex_release_pid_locked(pid);
         if (proc_tgid[pid] > 0) {
@@ -898,8 +956,7 @@ func kernel_user_exit(code) {
                 procs[pid].arena_phys = 0;
                 procs[pid].state      = 2; // ZOMBIE for SYS_THREAD_JOIN
                 proc_exit_code[pid]   = code;
-                cur_pid_c1 = 0;
-                w32(12, 0);
+                clear_pid_from_cores_locked(pid);
             } else {
                 kill_pid_locked(pid);
             }
@@ -912,6 +969,7 @@ func kernel_user_exit(code) {
                     if (proc_tgid[i] == pid) {
                         mutex_release_pid_locked(i);
                         procs[i].state = 0; procs[i].ptbr = 0; proc_tgid[i] = 0; proc_ppid[i] = 0;
+                        clear_pid_from_cores_locked(i);
                     }
                 }
                 shm_detach_pid_locked(pid);
@@ -933,14 +991,13 @@ func kernel_user_exit(code) {
                         if (procs[i].state == 2) { procs[i].state = 0; }
                     }
                 }
-                cur_pid_c1 = 0;
-                w32(12, 0);
+                clear_pid_from_cores_locked(pid);
             } else {
                 kill_pid_locked(pid);
             }
         }
     }
-    pick_next_c1_locked();
+    pick_next_ap_locked(cid);
     spin_unlock();
 }
 
@@ -1418,20 +1475,21 @@ func kernel_fork_locked(parent_pid) {
     ipc_tail[child_pid] = 0;
     hw_blit_fill(wins[slot].fb, 0x0A1020, ww * wh);
 
-    // Clone exact user-mode register state from TRAP_SAVE_C1 (except R1 = 0!)
+    // Clone exact user-mode register state from calling AP core's TRAP_SAVE (except R1 = 0!)
+    p_slot = cur_trap_save();
     memset8(&procs[child_pid], 0, sizeof(PCB));
     procs[child_pid].regs[1]  = 0; // Child receives 0 from os_fork()!
-    procs[child_pid].regs[6]  = r32(TRAP_SAVE_C1 + 12);
-    procs[child_pid].regs[7]  = r32(TRAP_SAVE_C1 + 16);
-    procs[child_pid].regs[8]  = r32(TRAP_SAVE_C1 + 20);
-    procs[child_pid].regs[9]  = r32(TRAP_SAVE_C1 + 24);
-    procs[child_pid].regs[10] = r32(TRAP_SAVE_C1 + 28);
-    procs[child_pid].regs[11] = r32(TRAP_SAVE_C1 + 44);
-    procs[child_pid].regs[12] = r32(TRAP_SAVE_C1 + 32);
-    procs[child_pid].regs[13] = r32(TRAP_SAVE_C1 + 4);  // FP
-    procs[child_pid].regs[14] = r32(TRAP_SAVE_C1 + 0);  // SP
-    procs[child_pid].regs[15] = r32(TRAP_SAVE_C1 + 8);  // LR
-    procs[child_pid].pc       = r32(TRAP_SAVE_C1 + 8);  // Resume right after ECALL!
+    procs[child_pid].regs[6]  = r32(p_slot + 12);
+    procs[child_pid].regs[7]  = r32(p_slot + 16);
+    procs[child_pid].regs[8]  = r32(p_slot + 20);
+    procs[child_pid].regs[9]  = r32(p_slot + 24);
+    procs[child_pid].regs[10] = r32(p_slot + 28);
+    procs[child_pid].regs[11] = r32(p_slot + 44);
+    procs[child_pid].regs[12] = r32(p_slot + 32);
+    procs[child_pid].regs[13] = r32(p_slot + 4);  // FP
+    procs[child_pid].regs[14] = r32(p_slot + 0);  // SP
+    procs[child_pid].regs[15] = r32(p_slot + 8);  // LR
+    procs[child_pid].pc       = r32(p_slot + 8);  // Resume right after ECALL!
     procs[child_pid].ptbr     = c_pt;
     procs[child_pid].priv     = PRIV_USER;
     procs[child_pid].pid      = child_pid;
@@ -1492,19 +1550,20 @@ func kernel_exec_locked(caller, app_path, arg0) {
         strcpy(wins[slot].title, procs[caller].name);
     }
 
-    // Rewrite TRAP_SAVE_C1 so boot.s ERETs directly into _app_start (0x00080000)
+    // Rewrite calling AP core's TRAP_SAVE so boot.s ERETs directly into _app_start (0x00080000)
     // with LR=0 (so returning from main() triggers SYS_EXIT!) and fresh User SP!
-    w32(TRAP_SAVE_C1 + 0,  0x0033FFF0); // SP
-    w32(TRAP_SAVE_C1 + 4,  0x0033FFF0); // FP
-    w32(TRAP_SAVE_C1 + 8,  0);          // LR = 0 -> _app_do_exit on main() return!
-    w32(TRAP_SAVE_C1 + 12, 0);
-    w32(TRAP_SAVE_C1 + 16, 0);
-    w32(TRAP_SAVE_C1 + 20, 0);
-    w32(TRAP_SAVE_C1 + 24, 0);
-    w32(TRAP_SAVE_C1 + 28, 0);
-    w32(TRAP_SAVE_C1 + 32, 0);
-    w32(TRAP_SAVE_C1 + 36, USER_LOAD_ADDR); // ERET EPC = 0x00080000!
-    w32(TRAP_SAVE_C1 + 44, 0);
+    slot = cur_trap_save();
+    w32(slot + 0,  0x0033FFF0); // SP
+    w32(slot + 4,  0x0033FFF0); // FP
+    w32(slot + 8,  0);          // LR = 0 -> _app_do_exit on main() return!
+    w32(slot + 12, 0);
+    w32(slot + 16, 0);
+    w32(slot + 20, 0);
+    w32(slot + 24, 0);
+    w32(slot + 28, 0);
+    w32(slot + 32, 0);
+    w32(slot + 36, USER_LOAD_ADDR); // ERET EPC = 0x00080000!
+    w32(slot + 44, 0);
 
     total_execs++;
     return 0;
@@ -1641,8 +1700,9 @@ func kernel_thread_create_locked(caller, stack_top) {
     if (tg == 0) { tg = caller; }
 
     // Copy active stack frames (up to 512 B) to new isolated stack & relocate FP chain!
-    p_sp = r32(TRAP_SAVE_C1 + 0);
-    p_fp = r32(TRAP_SAVE_C1 + 4);
+    i = cur_trap_save();
+    p_sp = r32(i + 0);
+    p_fp = r32(i + 4);
     if (p_sp < 0x00300000 || p_sp >= 0x00340000) { return -1; }
     slen = 0x00340000 - p_sp;
     if (slen > 512) { slen = 512; }
@@ -1670,17 +1730,17 @@ func kernel_thread_create_locked(caller, stack_top) {
 
     memset8(&procs[tid], 0, sizeof(PCB));
     procs[tid].regs[1]    = 0; // Child thread receives 0 from os_thread_create()!
-    procs[tid].regs[6]    = r32(TRAP_SAVE_C1 + 12);
-    procs[tid].regs[7]    = r32(TRAP_SAVE_C1 + 16);
-    procs[tid].regs[8]    = r32(TRAP_SAVE_C1 + 20);
-    procs[tid].regs[9]    = r32(TRAP_SAVE_C1 + 24);
-    procs[tid].regs[10]   = r32(TRAP_SAVE_C1 + 28);
-    procs[tid].regs[11]   = r32(TRAP_SAVE_C1 + 44);
-    procs[tid].regs[12]   = r32(TRAP_SAVE_C1 + 32);
+    procs[tid].regs[6]    = r32(i + 12);
+    procs[tid].regs[7]    = r32(i + 16);
+    procs[tid].regs[8]    = r32(i + 20);
+    procs[tid].regs[9]    = r32(i + 24);
+    procs[tid].regs[10]   = r32(i + 28);
+    procs[tid].regs[11]   = r32(i + 44);
+    procs[tid].regs[12]   = r32(i + 32);
     procs[tid].regs[13]   = p_fp + delta; // Relocated FP on private stack!
     procs[tid].regs[14]   = c_sp;         // Private SP!
-    procs[tid].regs[15]   = r32(TRAP_SAVE_C1 + 8);
-    procs[tid].pc         = r32(TRAP_SAVE_C1 + 8);
+    procs[tid].regs[15]   = r32(i + 8);
+    procs[tid].pc         = r32(i + 8);
     procs[tid].ptbr       = procs[caller].ptbr; // SHARED 4 KB Page Table (Zero-Copy Address Space!)
     procs[tid].priv       = PRIV_USER;
     procs[tid].pid        = tid;
@@ -1821,7 +1881,8 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     var val = 0;
     var e = 0;
 
-    if (r32(MMIO_CORE_ID) == 1) { caller = cur_pid_c1; }
+    e = r32(MMIO_CORE_ID);
+    if (e >= 1 && e < 4) { caller = cur_pid_core[e]; }
 
     // --- Windowed User-Space Graphics & Event Syscalls ---
     if (num == SYS_WIN_INFO) {
@@ -2025,7 +2086,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     }
     if (num == SYS_EXEC_NEXT) {
         if (copy_str_from_user(u_arg1, a1, 38) < 0) { return -1; }
-        if (r32(MMIO_CORE_ID) == 1) { strcpy(pending_fs_app, u_arg1); }
+        if (r32(MMIO_CORE_ID) >= 1) { strcpy(pending_fs_app, u_arg1); }
         else                        { strcpy(pending_exec, u_arg1); }
         return 0;
     }
@@ -2099,7 +2160,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         return 0;
     }
     if (num == SYS_FORK) {
-        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        if (r32(MMIO_CORE_ID) < 1) { return -1; }
         return kernel_fork_locked(caller);
     }
     if (num == SYS_GETPID) {
@@ -2114,12 +2175,12 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         return 0;
     }
     if (num == SYS_EXEC) {
-        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        if (r32(MMIO_CORE_ID) < 1) { return -1; }
         if (copy_str_from_user(u_arg1, a1, 48) < 0) { return -1; }
         return kernel_exec_locked(caller, u_arg1, a2);
     }
     if (num == SYS_WAITPID) {
-        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        if (r32(MMIO_CORE_ID) < 1) { return -1; }
         return kernel_waitpid_locked(caller, a1, a2);
     }
     if (num == SYS_PIPE) {
@@ -2357,13 +2418,13 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         w32(MMIO_TCPC_CMD, 4);
         return 0;
     }
-    // --- Native User-Space Multithreading & Kernel Mutex Syscalls (ZeroOS 17.0) ---
+    // --- Native User-Space Multithreading & Kernel Mutex Syscalls (ZeroOS 17.0/19.0 4-Core SMP) ---
     if (num == SYS_THREAD_CREATE) {
-        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        if (r32(MMIO_CORE_ID) < 1) { return -1; }
         return kernel_thread_create_locked(caller, a1);
     }
     if (num == SYS_THREAD_JOIN) {
-        if (r32(MMIO_CORE_ID) != 1) { return -1; }
+        if (r32(MMIO_CORE_ID) < 1) { return -1; }
         return kernel_thread_join_locked(caller, a1, a2);
     }
     if (num == SYS_MUTEX_LOCK) {
@@ -2391,6 +2452,23 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
             if (a1 == 2) { save_sys_cfg_locked(); }
         }
         return cfg_theme | (cfg_grid << 8) | (cfg_boot_ws << 16);
+    }
+    // --- Quad-Core Symmetric SMP Telemetry Syscall (ZeroOS 19.0) ---
+    if (num == SYS_SMP_INFO) {
+        smp_info_tmp[0] = r32(MMIO_NUM_CORES);
+        smp_info_tmp[1] = r32(MMIO_SMP_START);
+        smp_info_tmp[2] = r32(MMIO_CPU0_CYC);
+        smp_info_tmp[3] = r32(MMIO_CPU1_CYC);
+        smp_info_tmp[4] = r32(MMIO_CPU2_CYC);
+        smp_info_tmp[5] = r32(MMIO_CPU3_CYC);
+        smp_info_tmp[6] = 0;
+        smp_info_tmp[7] = cur_pid_core[1];
+        smp_info_tmp[8] = cur_pid_core[2];
+        smp_info_tmp[9] = cur_pid_core[3];
+        for (e = 0; e < 9; e++) { smp_info_tmp[10 + e] = proc_last_core[e]; }
+        smp_info_tmp[19] = total_irqs;
+        if (a1 != 0 && copy_to_user(a1, smp_info_tmp, 80) < 0) { return -1; }
+        return 0;
     }
     return -1;
 }
@@ -2853,10 +2931,10 @@ func draw_desktop_and_composite() {
         if (ui_button(49, 209, 88, 11, "SETTINGS",   0x183848, COL_YELLOW))  { start_menu_open = 0; spawn_user_app("/bin/zsettings.app", 300, 168, 286, 174, COL_YELLOW, "SETTINGS [USR]", "zcfg"); }
     }
 
-    // Top Taskbar (y=0..13): [OS18] Start + Active Workspace Tabs + [W1][W2] + Telemetry!
+    // Top Taskbar (y=0..13): [OS19] Start + Active Workspace Tabs + [W1][W2] + 4C Telemetry!
     gfx_fill_rect(0, 0, gfx_w, 14, bar_bg);
     gfx_hline(0, 13, gfx_w, bar_line);
-    if (ui_button(2, 1, 44, 11, "OS18", 0x143860, COL_YELLOW)) {
+    if (ui_button(2, 1, 44, 11, "OS19", 0x143860, COL_YELLOW)) {
         start_menu_open ^= 1;
     }
 
@@ -2896,7 +2974,7 @@ func draw_desktop_and_composite() {
     }
 
     gfx_text(480, 3, "640x400", COL_CYAN, 1);
-    gfx_text(542, 3, "2C", COL_YELLOW, 1);
+    gfx_text(542, 3, "4C", COL_YELLOW, 1);
     gfx_text(564, 3, "Q:", COL_GRAY, 1);
     gfx_num(580,  3, total_irqs, COL_GREEN, 1);
 
@@ -2945,7 +3023,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (4096 KB)");
     } else {
-        set_toast("ZEROOS 18.0 THEMES + INIT.SH");
+        set_toast("ZEROOS 19.0 4-CORE SMP + ZLANG 4.5");
     }
     load_sys_cfg();
 

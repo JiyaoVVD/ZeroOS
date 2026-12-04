@@ -1,7 +1,7 @@
 // =============================================================================
-// ZeroOS 5.0 Pure User-Space Dual-Core SMP Process Monitor (wprocmon.app)
-// Runs 100% in PRIV_USER with Hardware W^X Read-Only .text on Core 1!
-// Queries kernel PCBs & CPU0/CPU1 cycle counters exclusively via ECALL!
+// ZeroOS 19.0 Pure User-Space Quad-Core SMP Process Monitor (wprocmon.app)
+// Runs 100% in PRIV_USER with Hardware W^X Read-Only .text on Cores 1..3!
+// Queries kernel PCBs & 4-Core SMP Telemetry via ECALL (SYS_SMP_INFO = 60)!
 // =============================================================================
 
 struct PCB {
@@ -20,11 +20,13 @@ struct PCB {
 
 struct PCB pm_pcb;
 var stats[6];     // { irqs, faults, ipcs, cpu0_cyc, cpu1_cyc, cpu1_active }
+var smp_st[20];   // { ncores, mask, c0..c3_cyc, cur_pid[0..3], last_core[0..8], irqs }
 var pmm_st[4];    // { total, free, used, dp_faults }
-var c0_hist[22];
-var c1_hist[22];
-var last_c0 = 0;
-var last_c1 = 0;
+var c0_hist[13];
+var c1_hist[10];
+var c2_hist[10];
+var c3_hist[10];
+var last_c[4];
 byte pm_name[10];
 byte pm_hex[8];
 
@@ -39,58 +41,82 @@ func fmt_hex6(val, dst) {
     w8(dst + 6, 0);
 }
 
+func core_color(cid) {
+    if (cid == 0) { return COL_CYAN; }
+    if (cid == 1) { return COL_GREEN; }
+    if (cid == 2) { return COL_YELLOW; }
+    return COL_MAGENTA;
+}
+
 func main() {
     var i = 0;
     var k = 0;
     var y = 0;
-    var d0 = 0;
-    var d1 = 0;
+    var d0 = 0; var d1 = 0; var d2 = 0; var d3 = 0;
     var bar = 0;
+    var cid = 0;
     var spin = 0;
+    byte cid_str[2];
 
     wg_init();
-    os_sys_stats(stats);
-    last_c0 = stats[3];
-    last_c1 = stats[4];
+    os_smp_info(smp_st);
+    for (i = 0; i < 4; i++) { last_c[i] = smp_st[2 + i]; }
+    for (i = 0; i < 13; i++) { c0_hist[i] = 10; }
+    for (i = 0; i < 10; i++) { c1_hist[i] = 6; c2_hist[i] = 5; c3_hist[i] = 4; }
 
     while (1) {
         os_sys_stats(stats);
+        os_smp_info(smp_st);
         os_pmm_info(pmm_st, 0);
-        d0 = (stats[3] - last_c0) >>> 11;
-        d1 = (stats[4] - last_c1) >>> 11;
-        last_c0 = stats[3];
-        last_c1 = stats[4];
 
-        for (i = 0; i < 21; i++) {
-            c0_hist[i] = c0_hist[i + 1];
+        d0 = (smp_st[2] - last_c[0]) >>> 11;
+        d1 = (smp_st[3] - last_c[1]) >>> 11;
+        d2 = (smp_st[4] - last_c[2]) >>> 11;
+        d3 = (smp_st[5] - last_c[3]) >>> 11;
+        for (i = 0; i < 4; i++) { last_c[i] = smp_st[2 + i]; }
+
+        for (i = 0; i < 12; i++) { c0_hist[i] = c0_hist[i + 1]; }
+        c0_hist[12] = clamp(d0, 9, 20);
+        for (i = 0; i < 9; i++) {
             c1_hist[i] = c1_hist[i + 1];
+            c2_hist[i] = c2_hist[i + 1];
+            c3_hist[i] = c3_hist[i + 1];
         }
-        c0_hist[21] = clamp(d0, 3, 20);
-        c1_hist[21] = clamp(d1, 3, 20);
+        // Highlight active AP core load vs idle core clearly!
+        if (smp_st[7] > 0) { c1_hist[9] = clamp(d1, 10, 20); } else { c1_hist[9] = 3; }
+        if (smp_st[8] > 0) { c2_hist[9] = clamp(d2, 10, 20); } else { c2_hist[9] = 3; }
+        if (smp_st[9] > 0) { c3_hist[9] = clamp(d3, 10, 20); } else { c3_hist[9] = 3; }
 
         wg_clear(0x091022);
 
-        // Header: Dual-Core SMP + 8MB PMM/Demand-Paging telemetry
-        wg_text(3, 2, "C0", COL_CYAN);
-        wg_text(22, 2, "C1", COL_GREEN);
-        wg_text(44, 2, "PMM:", COL_GRAY);
-        wg_num(76, 2, pmm_st[2], COL_CYAN);
-        wg_text(104, 2, "/", COL_GRAY);
-        wg_num(112, 2, pmm_st[0], COL_GRAY);
-        wg_text(152, 2, "DP:", COL_GRAY);
-        wg_num(176, 2, pmm_st[3], COL_YELLOW);
-        wg_text(204, 2, "F:", COL_GRAY);
-        if (stats[1] > 0) { wg_num(220, 2, stats[1], COL_RED); }
-        else              { wg_num(220, 2, 0, COL_GREEN); }
+        // Header: 4-Core SMP + 8MB PMM/Demand-Paging telemetry
+        wg_text(3, 2, "4C", COL_YELLOW);
+        wg_text(22, 2, "PMM:", COL_GRAY);
+        wg_num(54, 2, pmm_st[2], COL_CYAN);
+        wg_text(82, 2, "/", COL_GRAY);
+        wg_num(90, 2, pmm_st[0], COL_GRAY);
+        wg_text(132, 2, "DP:", COL_GRAY);
+        wg_num(156, 2, pmm_st[3], COL_YELLOW);
+        wg_text(196, 2, "F:", COL_GRAY);
+        if (stats[1] > 0) { wg_num(212, 2, stats[1], COL_RED); }
+        else              { wg_num(212, 2, 0, COL_GREEN); }
 
-        // Dual-Core Split Sparklines (Left: CPU0 Cyan | Right: CPU1 Green)
-        wg_fill_rect(3,   12, 111, 22, 0x050A18);
-        wg_fill_rect(118, 12, 111, 22, 0x050A18);
-        for (i = 0; i < 22; i++) {
+        // 4-Core Split Sparklines (C0 Cyan | C1 Green | C2 Yellow | C3 Magenta)
+        wg_fill_rect(3,   12, 68, 22, 0x050A18);
+        wg_fill_rect(73,  12, 50, 22, 0x050A18);
+        wg_fill_rect(126, 12, 50, 22, 0x050A18);
+        wg_fill_rect(179, 12, 50, 22, 0x050A18);
+        for (i = 0; i < 13; i++) {
             bar = c0_hist[i];
             wg_fill_rect(5 + i * 5, 33 - bar, 3, bar, COL_CYAN);
+        }
+        for (i = 0; i < 10; i++) {
             bar = c1_hist[i];
-            wg_fill_rect(120 + i * 5, 33 - bar, 3, bar, COL_GREEN);
+            wg_fill_rect(75 + i * 5, 33 - bar, 3, bar, COL_GREEN);
+            bar = c2_hist[i];
+            wg_fill_rect(128 + i * 5, 33 - bar, 3, bar, COL_YELLOW);
+            bar = c3_hist[i];
+            wg_fill_rect(181 + i * 5, 33 - bar, 3, bar, COL_MAGENTA);
         }
 
         // Live PCB Table (all 9 PIDs: ID NAME C M TICKS PTBR)
@@ -112,9 +138,13 @@ func main() {
                     wg_num(110, y, pm_pcb.ticks, COL_CYAN);
                     wg_text(168, y, "DIRECT", 0x5078A8);
                 } else {
-                    wg_text(82, y, "1", COL_GREEN);
+                    cid = smp_st[10 + i];
+                    if (cid < 1 || cid > 3) { cid = 1; }
+                    w8(cid_str, '0' + cid);
+                    w8(cid_str + 1, 0);
+                    wg_text(82, y, cid_str, core_color(cid));
                     wg_text(96, y, "U", COL_YELLOW);
-                    wg_num(110, y, pm_pcb.ticks, COL_GREEN);
+                    wg_num(110, y, pm_pcb.ticks, core_color(cid));
                     fmt_hex6(pm_pcb.ptbr, pm_hex);
                     wg_text(168, y, pm_hex, COL_ORANGE);
                 }

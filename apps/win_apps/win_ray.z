@@ -1,9 +1,9 @@
 // =============================================================================
-// ZeroOS 13.0 Hardware IEEE-754 FPU 3D Raytracer & Mandelbrot Explorer (zray.app)
-// Runs 100% in PRIV_USER W^X on Core 1 (174 x 92) using native ZS-32 v9.0
-// hardware FPU opcodes: FADD, FSUB, FMUL, FDIV, FSQRT, ITOF, FTOI, FLT, FNEG!
-//   - Mode 0 (RAY3D): 3 reflective metallic spheres + infinite checkerboard
-//     floor + true raytraced hard shadows + 1-bounce mirror reflections + Phong!
+// ZeroOS 19.0 3-Core Parallel IEEE-754 FPU 3D Raytracer & Mandelbrot (zray.app)
+// Runs 100% in PRIV_USER W^X across Cores 1, 2 & 3 simultaneously!
+//   - Spawns 2 shared-PTBR worker threads (3 threads total across 3 AP cores!)
+//   - Lock-free interleaved scanline rendering (tid=0,1,2 -> disjoint rows!)
+//   - Mode 0 (RAY3D): 3 metallic spheres + checkerboard + shadows + reflections
 //   - Mode 1 (FRACT): Interactive zoomable IEEE-754 Mandelbrot Fractal!
 // =============================================================================
 
@@ -33,6 +33,15 @@ var frame_n   = 0;
 var cur_row   = 0;
 var dirty     = 1;
 
+// 3-Core Parallel SMP Thread Synchronization (Zero-Mutex Barrier!)
+var job_gen   = 0;
+var job_mode  = 0;
+var job_y0    = 0;
+var job_rows  = 0;
+var w_alive[3];
+var w_done[3];
+var active_cores = 1;
+
 // Scene sphere parameters (3 spheres in IEEE-754 float)
 var sp_x[3]; var sp_y[3]; var sp_z[3]; var sp_r[3]; var sp_r2[3];
 var sp_cr[3]; var sp_cg[3]; var sp_cb[3]; var sp_ref[3];
@@ -40,12 +49,12 @@ var sp_cr[3]; var sp_cg[3]; var sp_cb[3]; var sp_ref[3];
 // Normalized directional light vector (IEEE-754 float)
 var lx = 0; var ly = 0; var lz = 0;
 
-// Ray intersection output registers (avoids struct overhead in tight ray loop!)
-var hit_t   = 0;
-var hit_obj = -1; // -1=sky, 0..2=sphere, 3=floor
-var hx = 0; var hy = 0; var hz = 0;
-var nx = 0; var ny = 0; var nz = 0;
-var out_r = 0; var out_g = 0; var out_b = 0;
+// Per-Thread Ray Intersection Scratch (3 disjoint slots -> 100% Race-Free!)
+var rt_hit_t[3];
+var rt_hit_obj[3];
+var rt_hx[3]; var rt_hy[3]; var rt_hz[3];
+var rt_nx[3]; var rt_ny[3]; var rt_nz[3];
+var rt_or[3]; var rt_og[3]; var rt_ob[3];
 
 // Mandelbrot viewport in IEEE-754 float
 var mb_cx = 0;
@@ -84,20 +93,17 @@ func init_scene(ang) {
     var ca = fdiv(itof(cos256(ang)), itof(256));
     var sa = fdiv(itof(sin256(ang)), itof(256));
 
-    // Normalized directional sunlight L = normalize(0.65, 0.90, -0.55)
     lx = f_frac(65, 100);
     ly = f_frac(90, 100);
     lz = f_frac(-55, 100);
     inv_l = fdiv(F_1, fsqrt(fadd(fadd(fmul(lx, lx), fmul(ly, ly)), fmul(lz, lz))));
     lx = fmul(lx, inv_l); ly = fmul(ly, inv_l); lz = fmul(lz, inv_l);
 
-    // Sphere 0: Large Chrome-Cyan Hero Sphere (center)
     sp_x[0] = F_0;          sp_y[0] = F_085;       sp_z[0] = f_frac(30, 100);
     sp_r[0] = F_085;        sp_r2[0] = fmul(F_085, F_085);
     sp_cr[0] = F_035;       sp_cg[0] = f_frac(90, 100); sp_cb[0] = F_1;
     sp_ref[0] = F_055;
 
-    // Sphere 1: Orbiting Metallic Gold-Orange Sphere
     sp_x[1] = fmul(f_frac(140, 100), ca);
     sp_y[1] = F_055;
     sp_z[1] = fadd(f_frac(30, 100), fmul(f_frac(110, 100), sa));
@@ -105,7 +111,6 @@ func init_scene(ang) {
     sp_cr[1] = F_1;         sp_cg[1] = F_055;       sp_cb[1] = f_frac(18, 100);
     sp_ref[1] = F_045;
 
-    // Sphere 2: Left Emerald Metallic Sphere
     sp_x[2] = f_frac(-125, 100);
     sp_y[2] = F_045;
     sp_z[2] = f_frac(-45, 100);
@@ -115,22 +120,21 @@ func init_scene(ang) {
 }
 
 func reset_mandelbrot() {
-    mb_cx = f_frac(-55, 100); // -0.55
+    mb_cx = f_frac(-55, 100);
     mb_cy = F_0;
-    mb_sc = f_frac(290, 100); // width = 2.90
+    mb_sc = f_frac(290, 100);
     cur_row = 0;
     dirty = 1;
 }
 
-// Intersect ray (ox,oy,oz) + t*(dx,dy,dz) with all 3 spheres & y=0 floor plane
-func trace_scene(ox, oy, oz, dx, dy, dz) {
+func trace_scene(tid, ox, oy, oz, dx, dy, dz) {
     var i = 0;
     var ocx = 0; var ocy = 0; var ocz = 0;
     var b = 0; var c = 0; var disc = 0; var t = 0;
     var inv_r = 0;
-
-    hit_t = F_BIG;
-    hit_obj = -1;
+    var ht = F_BIG;
+    var ho = -1;
+    var px = 0; var py = 0; var pz = 0;
 
     for (i = 0; i < 3; i++) {
         ocx = fsub(ox, sp_x[i]);
@@ -141,39 +145,40 @@ func trace_scene(ox, oy, oz, dx, dy, dz) {
         disc = fsub(fmul(b, b), c);
         if (flt(F_0, disc)) {
             t = fsub(fneg(b), fsqrt(disc));
-            if (flt(F_001, t) && flt(t, hit_t)) {
-                hit_t = t;
-                hit_obj = i;
+            if (flt(F_001, t) && flt(t, ht)) {
+                ht = t;
+                ho = i;
             }
         }
     }
 
-    // Infinite y=0 checkerboard plane
     if (flt(dy, fneg(F_001))) {
         t = fdiv(fneg(oy), dy);
-        if (flt(F_001, t) && flt(t, hit_t) && flt(t, F_40)) {
-            hit_t = t;
-            hit_obj = 3;
+        if (flt(F_001, t) && flt(t, ht) && flt(t, F_40)) {
+            ht = t;
+            ho = 3;
         }
     }
 
-    if (hit_obj < 0) { return; }
+    rt_hit_t[tid]   = ht;
+    rt_hit_obj[tid] = ho;
+    if (ho < 0) { return; }
 
-    hx = fadd(ox, fmul(dx, hit_t));
-    hy = fadd(oy, fmul(dy, hit_t));
-    hz = fadd(oz, fmul(dz, hit_t));
+    px = fadd(ox, fmul(dx, ht));
+    py = fadd(oy, fmul(dy, ht));
+    pz = fadd(oz, fmul(dz, ht));
+    rt_hx[tid] = px; rt_hy[tid] = py; rt_hz[tid] = pz;
 
-    if (hit_obj == 3) {
-        nx = F_0; ny = F_1; nz = F_0;
+    if (ho == 3) {
+        rt_nx[tid] = F_0; rt_ny[tid] = F_1; rt_nz[tid] = F_0;
     } else {
-        inv_r = fdiv(F_1, sp_r[hit_obj]);
-        nx = fmul(fsub(hx, sp_x[hit_obj]), inv_r);
-        ny = fmul(fsub(hy, sp_y[hit_obj]), inv_r);
-        nz = fmul(fsub(hz, sp_z[hit_obj]), inv_r);
+        inv_r = fdiv(F_1, sp_r[ho]);
+        rt_nx[tid] = fmul(fsub(px, sp_x[ho]), inv_r);
+        rt_ny[tid] = fmul(fsub(py, sp_y[ho]), inv_r);
+        rt_nz[tid] = fmul(fsub(pz, sp_z[ho]), inv_r);
     }
 }
 
-// Fast boolean shadow ray toward directional light (lx, ly, lz)
 func in_shadow(px, py, pz) {
     var i = 0;
     var ocx = 0; var ocy = 0; var ocz = 0;
@@ -193,22 +198,21 @@ func in_shadow(px, py, pz) {
     return 0;
 }
 
-// Compute sky gradient RGB into out_r, out_g, out_b
-func shade_sky(dy) {
+func shade_sky(tid, dy) {
     var t = f_clamp01(fadd(fmul(dy, F_145), F_015));
     var it = fsub(F_1, t);
-    out_r = fadd(fmul(f_frac(22, 100), it), fmul(f_frac(4, 100), t));
-    out_g = fadd(fmul(f_frac(16, 100), it), fmul(f_frac(8, 100), t));
-    out_b = fadd(fmul(f_frac(44, 100), it), fmul(f_frac(22, 100), t));
+    rt_or[tid] = fadd(fmul(f_frac(22, 100), it), fmul(f_frac(4, 100), t));
+    rt_og[tid] = fadd(fmul(f_frac(16, 100), it), fmul(f_frac(8, 100), t));
+    rt_ob[tid] = fadd(fmul(f_frac(44, 100), it), fmul(f_frac(22, 100), t));
 }
 
-// Shade a surface hit point (non-recursive base shading) into out_r, out_g, out_b
-func shade_hit(obj, px, py, pz, snx, sny, snz, dx, dy, dz) {
-    var diff = 0; var amb = F_015; var lit = 0;
+func shade_hit(tid, obj, px, py, pz, snx, sny, snz, dx, dy, dz) {
+    var diff = 0; var lit = 0;
     var br = 0; var bg = 0; var bb = 0;
     var ix = 0; var iz = 0; var chk = 0;
     var dot2 = 0; var rx = 0; var ry = 0; var rz = 0;
     var spec = 0; var s2 = 0; var fog = 0;
+    var cr = 0; var cg = 0; var cb = 0;
 
     if (obj == 3) {
         ix = ftoi(fadd(px, F_40));
@@ -226,7 +230,6 @@ func shade_hit(obj, px, py, pz, snx, sny, snz, dx, dy, dz) {
     if (in_shadow(fadd(px, fmul(snx, F_001)), fadd(py, fmul(sny, F_001)), fadd(pz, fmul(snz, F_001))) != 0) {
         diff = fmul(diff, F_015);
     } else if (obj < 3 && flt(F_0, diff)) {
-        // Phong specular highlight (R . L)^16 via 4 squarings!
         dot2 = fmul(F_2, fadd(fadd(fmul(dx, snx), fmul(dy, sny)), fmul(dz, snz)));
         rx = fsub(dx, fmul(snx, dot2));
         ry = fsub(dy, fmul(sny, dot2));
@@ -242,22 +245,21 @@ func shade_hit(obj, px, py, pz, snx, sny, snz, dx, dy, dz) {
         }
     }
 
-    lit = fadd(amb, fmul(diff, F_085));
-    out_r = fadd(fmul(br, lit), spec);
-    out_g = fadd(fmul(bg, lit), spec);
-    out_b = fadd(fmul(bb, lit), spec);
+    lit = fadd(F_015, fmul(diff, F_085));
+    cr = fadd(fmul(br, lit), spec);
+    cg = fadd(fmul(bg, lit), spec);
+    cb = fadd(fmul(bb, lit), spec);
 
-    // Subtle distance fog on floor
     if (obj == 3) {
-        fog = f_clamp01(fdiv(hit_t, f_frac(22, 1)));
-        out_r = fadd(fmul(out_r, fsub(F_1, fog)), fmul(f_frac(12, 100), fog));
-        out_g = fadd(fmul(out_g, fsub(F_1, fog)), fmul(f_frac(12, 100), fog));
-        out_b = fadd(fmul(out_b, fsub(F_1, fog)), fmul(f_frac(28, 100), fog));
+        fog = f_clamp01(fdiv(rt_hit_t[tid], f_frac(22, 1)));
+        cr = fadd(fmul(cr, fsub(F_1, fog)), fmul(f_frac(12, 100), fog));
+        cg = fadd(fmul(cg, fsub(F_1, fog)), fmul(f_frac(12, 100), fog));
+        cb = fadd(fmul(cb, fsub(F_1, fog)), fmul(f_frac(28, 100), fog));
     }
+    rt_or[tid] = cr; rt_og[tid] = cg; rt_ob[tid] = cb;
 }
 
-// Primary ray + 1-bounce hardware FPU reflection!
-func ray_color(dx, dy, dz) {
+func ray_color(tid, dx, dy, dz) {
     var obj0 = 0;
     var p0x = 0; var p0y = 0; var p0z = 0;
     var n0x = 0; var n0y = 0; var n0z = 0;
@@ -265,70 +267,73 @@ func ray_color(dx, dy, dz) {
     var refl = 0; var inv_rf = 0;
     var dot2 = 0; var rdx = 0; var rdy = 0; var rdz = 0;
 
-    trace_scene(F_0, F_1, f_frac(-330, 100), dx, dy, dz);
-    if (hit_obj < 0) {
-        shade_sky(dy);
-        return pack_rgb(out_r, out_g, out_b);
+    trace_scene(tid, F_0, F_1, f_frac(-330, 100), dx, dy, dz);
+    if (rt_hit_obj[tid] < 0) {
+        shade_sky(tid, dy);
+        return pack_rgb(rt_or[tid], rt_og[tid], rt_ob[tid]);
     }
 
-    obj0 = hit_obj;
-    p0x = hx; p0y = hy; p0z = hz;
-    n0x = nx; n0y = ny; n0z = nz;
-    shade_hit(obj0, p0x, p0y, p0z, n0x, n0y, n0z, dx, dy, dz);
-    r0 = out_r; g0 = out_g; b0 = out_b;
+    obj0 = rt_hit_obj[tid];
+    p0x = rt_hx[tid]; p0y = rt_hy[tid]; p0z = rt_hz[tid];
+    n0x = rt_nx[tid]; n0y = rt_ny[tid]; n0z = rt_nz[tid];
+    shade_hit(tid, obj0, p0x, p0y, p0z, n0x, n0y, n0z, dx, dy, dz);
+    r0 = rt_or[tid]; g0 = rt_og[tid]; b0 = rt_ob[tid];
 
     if (obj0 == 3) { refl = F_028; }
     else           { refl = sp_ref[obj0]; }
 
-    // 1-bounce mirror reflection ray!
     dot2 = fmul(F_2, fadd(fadd(fmul(dx, n0x), fmul(dy, n0y)), fmul(dz, n0z)));
     rdx = fsub(dx, fmul(n0x, dot2));
     rdy = fsub(dy, fmul(n0y, dot2));
     rdz = fsub(dz, fmul(n0z, dot2));
 
-    trace_scene(fadd(p0x, fmul(n0x, F_001)), fadd(p0y, fmul(n0y, F_001)), fadd(p0z, fmul(n0z, F_001)), rdx, rdy, rdz);
-    if (hit_obj < 0) { shade_sky(rdy); }
-    else             { shade_hit(hit_obj, hx, hy, hz, nx, ny, nz, rdx, rdy, rdz); }
+    trace_scene(tid, fadd(p0x, fmul(n0x, F_001)), fadd(p0y, fmul(n0y, F_001)), fadd(p0z, fmul(n0z, F_001)), rdx, rdy, rdz);
+    if (rt_hit_obj[tid] < 0) { shade_sky(tid, rdy); }
+    else                     { shade_hit(tid, rt_hit_obj[tid], rt_hx[tid], rt_hy[tid], rt_hz[tid], rt_nx[tid], rt_ny[tid], rt_nz[tid], rdx, rdy, rdz); }
 
     inv_rf = fsub(F_1, refl);
     return pack_rgb(
-        fadd(fmul(r0, inv_rf), fmul(out_r, refl)),
-        fadd(fmul(g0, inv_rf), fmul(out_g, refl)),
-        fadd(fmul(b0, inv_rf), fmul(out_b, refl))
+        fadd(fmul(r0, inv_rf), fmul(rt_or[tid], refl)),
+        fadd(fmul(g0, inv_rf), fmul(rt_og[tid], refl)),
+        fadd(fmul(b0, inv_rf), fmul(rt_ob[tid], refl))
     );
 }
 
-func render_ray_band(y_start, rows) {
+func render_ray_slice(tid, y_start, rows) {
     var y = 0; var x = 0;
     var fy = 0; var fx = 0; var fz = F_145;
     var inv_len = 0; var col = 0;
     var vh = wg_h - 13;
+    var y_end = y_start + rows;
     var half_w = itof(wg_w >> 1);
     var half_h = itof(vh >> 1);
     var inv_h  = fdiv(F_1, itof((vh >> 1) + 4));
 
-    for (y = y_start; y < y_start + rows && y < vh; y += 2) {
+    if (y_end > vh) { y_end = vh; }
+    for (y = y_start + (tid << 1); y < y_end; y += 6) {
         fy = fmul(fsub(half_h, itof(y)), inv_h);
         for (x = 0; x < wg_w; x += 2) {
             fx = fmul(fsub(itof(x), half_w), inv_h);
             inv_len = fdiv(F_1, fsqrt(fadd(fadd(fmul(fx, fx), fmul(fy, fy)), fmul(fz, fz))));
-            col = ray_color(fmul(fx, inv_len), fmul(fy, inv_len), fmul(fz, inv_len));
+            col = ray_color(tid, fmul(fx, inv_len), fmul(fy, inv_len), fmul(fz, inv_len));
             wg_fill_rect(x, 13 + y, 2, 2, col);
         }
     }
 }
 
-func render_mandel_band(y_start, rows) {
+func render_mandel_slice(tid, y_start, rows) {
     var y = 0; var x = 0; var it = 0;
     var cr = 0; var ci = 0; var zr = 0; var zi = 0;
     var zr2 = 0; var zi2 = 0; var tmp = 0;
     var vh = wg_h - 13;
+    var y_end = y_start + rows;
     var step = fdiv(mb_sc, itof(wg_w));
     var x0 = fsub(mb_cx, fmul(mb_sc, F_05));
     var y0 = fsub(mb_cy, fmul(step, itof(vh >> 1)));
     var col = 0;
 
-    for (y = y_start; y < y_start + rows && y < vh; y++) {
+    if (y_end > vh) { y_end = vh; }
+    for (y = y_start + tid; y < y_end; y += 3) {
         ci = fadd(y0, fmul(step, itof(y)));
         for (x = 0; x < wg_w; x++) {
             cr = fadd(x0, fmul(step, itof(x)));
@@ -345,6 +350,17 @@ func render_mandel_band(y_start, rows) {
             else          { col = mb_pal[it & 15]; }
             wg_pixel(x, 13 + y, col);
         }
+    }
+}
+
+func ray_worker_loop(tid) {
+    var seen = 0;
+    while (1) {
+        while (job_gen == seen) {}
+        seen = job_gen;
+        if (job_mode == 0) { render_ray_slice(tid, job_y0, job_rows); }
+        else               { render_mandel_slice(tid, job_y0, job_rows); }
+        w_done[tid] = seen;
     }
 }
 
@@ -378,11 +394,12 @@ func draw_topbar() {
     }
 
     if (wg_w >= 240) {
-        wg_text(wg_w - 118, 2, "HI-RES FPU#", COL_CYAN);
+        if (active_cores >= 3) { wg_text(wg_w - 118, 2, "3C SMP FPU#", COL_GREEN); }
+        else                   { wg_text(wg_w - 118, 2, "HI-RES FPU#", COL_CYAN); }
         wg_num(wg_w - 28, 2, frame_n & 99, COL_YELLOW);
     } else {
-        wg_text(136, 2, "FPU", COL_CYAN);
-        wg_num(160, 2, frame_n & 9, COL_YELLOW);
+        wg_text(136, 2, "3C", COL_GREEN);
+        wg_num(156, 2, frame_n & 9, COL_YELLOW);
     }
 }
 
@@ -393,6 +410,8 @@ func main() {
     var vh = 0;
     var prev_w = 0;
     var prev_h = 0;
+    var t1 = 0;
+    var t2 = 0;
 
     wg_init();
     prev_w = wg_w; prev_h = wg_h;
@@ -403,6 +422,19 @@ func main() {
     mode = 0;
     cur_row = 0;
     dirty = 1;
+
+    // Spawn 2 Persistent Worker Threads for 3-Core Parallel Raytracing!
+    w_alive[0] = 1; w_alive[1] = 0; w_alive[2] = 0;
+    w_done[1]  = 0; w_done[2]  = 0;
+    active_cores = 1;
+
+    t1 = os_thread_create(0x0032FFF0);
+    if (t1 == 0) { ray_worker_loop(1); os_exit(0); }
+    if (t1 > 0)  { w_alive[1] = 1; active_cores++; }
+
+    t2 = os_thread_create(0x0031FFF0);
+    if (t2 == 0) { ray_worker_loop(2); os_exit(0); }
+    if (t2 > 0)  { w_alive[2] = 1; active_cores++; }
 
     while (1) {
         wg_poll(ev_buf);
@@ -418,7 +450,6 @@ func main() {
         flg = ev_buf[2];
         ch  = ev_buf[3];
 
-        // Keyboard shortcuts: 'm'=toggle mode, 'z'=zoom, 'r'=reset, Space=anim
         if (ch == 'm' || ch == 'M') { mode ^= 1; cur_row = 0; dirty = 1; }
         if (ch == ' ')              { anim_on ^= 1; }
         if (ch == 'r' || ch == 'R') { reset_mandelbrot(); ang = 6; init_scene(ang); cur_row = 0; dirty = 1; }
@@ -427,7 +458,6 @@ func main() {
             cur_row = 0; dirty = 1;
         }
 
-        // Mouse clicks
         if ((flg & 2) != 0) {
             if (my >= 0 && my < 13) {
                 if (mx >= 2 && mx < 46) {
@@ -443,7 +473,6 @@ func main() {
                     }
                 }
             } else if (mode == 1 && my >= 13 && my < wg_h) {
-                // Click anywhere on Mandelbrot to center & zoom 2x!
                 step = fdiv(mb_sc, itof(wg_w));
                 mb_cx = fadd(mb_cx, fmul(step, itof(mx - (wg_w >> 1))));
                 mb_cy = fadd(mb_cy, fmul(step, itof((my - 13) - (vh >> 1))));
@@ -453,25 +482,34 @@ func main() {
         }
 
         if (dirty != 0) {
+            job_mode = mode;
+            job_y0   = cur_row;
+            if (mode == 0) { job_rows = 48; }
+            else           { job_rows = 30; }
+
+            // Dispatch parallel work to Core 2 & Core 3!
+            job_gen++;
             if (mode == 0) {
-                render_ray_band(cur_row, 28);
-                cur_row += 28;
-                if (cur_row >= vh) {
-                    frame_n++;
-                    cur_row = 0;
-                    if (anim_on != 0) {
-                        ang = (ang + 3) & 63;
-                        init_scene(ang);
-                    } else {
-                        dirty = 0;
-                    }
-                }
+                render_ray_slice(0, job_y0, job_rows);
+                if (w_alive[1] == 0) { render_ray_slice(1, job_y0, job_rows); }
+                if (w_alive[2] == 0) { render_ray_slice(2, job_y0, job_rows); }
             } else {
-                render_mandel_band(cur_row, 20);
-                cur_row += 20;
-                if (cur_row >= vh) {
-                    frame_n++;
-                    cur_row = 0;
+                render_mandel_slice(0, job_y0, job_rows);
+                if (w_alive[1] == 0) { render_mandel_slice(1, job_y0, job_rows); }
+                if (w_alive[2] == 0) { render_mandel_slice(2, job_y0, job_rows); }
+            }
+            // Wait for Workers 1 & 2 to finish their disjoint scanlines
+            while ((w_alive[1] != 0 && w_done[1] != job_gen) ||
+                   (w_alive[2] != 0 && w_done[2] != job_gen)) {}
+
+            cur_row += job_rows;
+            if (cur_row >= vh) {
+                frame_n++;
+                cur_row = 0;
+                if (mode == 0 && anim_on != 0) {
+                    ang = (ang + 3) & 63;
+                    init_scene(ang);
+                } else {
                     dirty = 0;
                 }
             }

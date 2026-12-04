@@ -78,7 +78,7 @@
 | `0x003F00AC` | `MMIO_CUR_PRIV`    | R      | Current CPU privilege (`0`=Kern, `1`=User) |
 | `0x003F00B0` | `MMIO_PREV_PRIV`   | R      | Privilege level prior to last trap/IRQ/fault |
 | `0x003F00B4` | `MMIO_XLAT_VA`     | R/W    | Hardware VA→PA lookup via per-core `MMIO_PTBR` (`-1` if unmapped/non-user) |
-| `0x003F00B8` | `MMIO_CORE_ID`     | R      | Hardware core ID (`0` on Core 0 BSP, `1` on Core 1 AP) |
+| `0x003F00B8` | `MMIO_CORE_ID`     | R      | Hardware core ID (`0` on Core 0 BSP, `1..3` on Symmetric AP Cores 1..3) |
 | `0x003F00BC` | `MMIO_CPU1_ENTRY`  | R/W    | Core 1 cold-boot entry PC |
 | `0x003F00C0` | `MMIO_CPU1_SP`     | R/W    | Core 1 cold-boot initial SP |
 | `0x003F00C4` | `MMIO_CPU1_START`  | R/W    | W: `1`=cold-boot Core 1, `0`=pause in place, `2`=resume; R: active state |
@@ -109,8 +109,15 @@
 | `0x003F018C` | `MMIO_TCPC_CMD`    | W      | `1`=CONNECT (400 ms non-blocking timeout), `2`=SEND, `3`=RECV, `4`=CLOSE |
 | `0x003F0190` | `MMIO_TCPC_PORT`   | R/W    | Remote TCP port (default `8080`) |
 | `0x003F0194` | `MMIO_TCPC_IP`     | R/W    | Remote IPv4 address big-endian (`0x7F000001` = `127.0.0.1`) |
+| `0x003F01A0` | `MMIO_NUM_CORES`   | R      | Installed CPU core count (`4` on ZS-32 v11.0 Quad-Core SMP) |
+| `0x003F01A4` | `MMIO_SMP_SEL`     | R/W    | Selected AP core index (`1..3`) for SMP control registers |
+| `0x003F01A8` | `MMIO_SMP_ENTRY`   | R/W    | Cold-boot entry PC for selected AP core (`1..3`) |
+| `0x003F01AC` | `MMIO_SMP_SP`      | R/W    | Initial stack pointer for selected AP core (`1..3`) |
+| `0x003F01B0` | `MMIO_SMP_START`   | R/W    | W: `1`=cold boot, `0`=pause, `2`=resume selected AP; R: 4-bit active core mask (`0xF`) |
+| `0x003F01B4` | `MMIO_CPU2_CYC`    | R      | Core 2 cycle counter low 32 bits |
+| `0x003F01B8` | `MMIO_CPU3_CYC`    | R      | Core 3 cycle counter low 32 bits |
 
-## 3. ZeroOS 17.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 19.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 
@@ -176,6 +183,7 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `57` | `SYS_MUTEX_LOCK` | `(mid)` | Non-blocking kernel-synchronized try-lock on mutex `0..7` (`1`=acquired, `0`=busy; `os_mutex_lock` spins cooperatively) |
 | `58` | `SYS_MUTEX_UNLOCK`| `(mid)` | Release mutex `0..7` owned by caller (auto-released on thread exit/kill) |
 | `59` | `SYS_THEME_CFG` | `(op, theme, grid, bws)` | Live desktop theme/wallpaper/boot-WS config (`op=0` query, `op=1` live preview, `op=2` set & persist `/home/sys.cfg`); returns `theme \| (grid<<8) \| (bws<<16)` |
+| `60` | `SYS_SMP_INFO` | `(out_80b)` | Quad-Core SMP telemetry (`20 × u32`: `num_cores`, `active_mask`, `cyc[0..3]`, `cur_pid[0..3]`, `proc_last_core[0..8]`, `total_irqs`) |
 
 ## 4. Binary & Protocol Formats
 

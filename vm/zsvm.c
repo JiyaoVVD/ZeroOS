@@ -96,7 +96,7 @@
 #define MMIO_CPU0_CYC     0x003F00CCu /* R: Core 0 cycle counter low 32 bits */
 #define MMIO_LOCK_BASE    0x003F00D0u /* 8 Hardware Test-And-Set Spinlocks (0xD0..0xEC) */
 #define MMIO_LOCK_END     0x003F00F0u
-#define MAX_CORES         2
+#define MAX_CORES         4
 #define MAX_HW_LOCKS      8
 /* Virtual Network Interface Card (NIC) MMIO (v6.0 - Winsock2 UDP / Loopback) */
 #define MMIO_NET_STATUS   0x003F0100u /* R: bit0=link_up, bit1=rx_ready, [15:8]=rx_cnt */
@@ -144,6 +144,15 @@
 #define MMIO_TCPC_CMD     0x003F018Cu /* W: 1=CONNECT, 2=SEND, 3=RECV, 4=CLOSE */
 #define MMIO_TCPC_PORT    0x003F0190u /* R/W: Remote TCP port (default 8080) */
 #define MMIO_TCPC_IP      0x003F0194u /* R/W: Remote IPv4 big-endian (0x7F000001) */
+
+/* Quad-Core Symmetric SMP Controller (v11.0 - Cores 0..3) */
+#define MMIO_NUM_CORES    0x003F01A0u /* R: installed CPU core count (4) */
+#define MMIO_SMP_SEL      0x003F01A4u /* R/W: selected AP core index (1..3) */
+#define MMIO_SMP_ENTRY    0x003F01A8u /* R/W: entry PC for selected AP core */
+#define MMIO_SMP_SP       0x003F01ACu /* R/W: initial SP for selected AP core */
+#define MMIO_SMP_START    0x003F01B0u /* W: 1=cold boot, 0=pause, 2=resume; R: active mask */
+#define MMIO_CPU2_CYC     0x003F01B4u /* R: Core 2 cycle counter low 32 bits */
+#define MMIO_CPU3_CYC     0x003F01B8u /* R: Core 3 cycle counter low 32 bits */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -256,12 +265,15 @@ typedef struct {
     uint64_t cycles;
 } Core;
 
-/* Virtual Machine State (Shared RAM, Disk, Devices, Spinlocks + 2 SMP Cores) */
+/* Virtual Machine State (Shared RAM, Disk, Devices, Spinlocks + 4 SMP Cores) */
 typedef struct {
     uint8_t  ram[RAM_SIZE];
     Core     cores[MAX_CORES];
     uint32_t cpu1_entry;
     uint32_t cpu1_sp;
+    uint32_t smp_sel;
+    uint32_t ap_entry[MAX_CORES];
+    uint32_t ap_sp[MAX_CORES];
     uint32_t hw_locks[MAX_HW_LOCKS];
     int      halted;
     int      exit_code;
@@ -1181,6 +1193,19 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_TCPC_LEN:     return vm->tcpc_len;
         case MMIO_TCPC_PORT:    return vm->tcpc_port;
         case MMIO_TCPC_IP:      return vm->tcpc_ip;
+        case MMIO_NUM_CORES:    return (uint32_t)MAX_CORES;
+        case MMIO_SMP_SEL:      return vm->smp_sel;
+        case MMIO_SMP_ENTRY:    return (vm->smp_sel < MAX_CORES) ? vm->ap_entry[vm->smp_sel] : 0u;
+        case MMIO_SMP_SP:       return (vm->smp_sel < MAX_CORES) ? vm->ap_sp[vm->smp_sel] : 0u;
+        case MMIO_SMP_START: {
+            uint32_t mask = 0;
+            for (int c = 0; c < MAX_CORES; c++) {
+                if (vm->cores[c].active) mask |= (1u << c);
+            }
+            return mask;
+        }
+        case MMIO_CPU2_CYC:     return (uint32_t)(vm->cores[2].cycles & 0xFFFFFFFFu);
+        case MMIO_CPU3_CYC:     return (uint32_t)(vm->cores[3].cycles & 0xFFFFFFFFu);
         default: return 0;
     }
 }
@@ -1302,8 +1327,8 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
             }
             break;
         }
-        case MMIO_CPU1_ENTRY:   vm->cpu1_entry = val; break;
-        case MMIO_CPU1_SP:      vm->cpu1_sp = val; break;
+        case MMIO_CPU1_ENTRY:   vm->cpu1_entry = val; vm->ap_entry[1] = val; break;
+        case MMIO_CPU1_SP:      vm->cpu1_sp = val; vm->ap_sp[1] = val; break;
         case MMIO_CPU1_START:
             if (val == 1u) {
                 /* Cold-boot Core 1 at cpu1_entry / cpu1_sp */
@@ -1320,6 +1345,38 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
             } else {
                 /* Pause Core 1 cleanly in place */
                 vm->cores[1].active = 0;
+            }
+            break;
+        case MMIO_SMP_SEL:
+            if (val >= 1u && val < (uint32_t)MAX_CORES) vm->smp_sel = val;
+            break;
+        case MMIO_SMP_ENTRY:
+            if (vm->smp_sel >= 1u && vm->smp_sel < (uint32_t)MAX_CORES) {
+                vm->ap_entry[vm->smp_sel] = val;
+                if (vm->smp_sel == 1u) vm->cpu1_entry = val;
+            }
+            break;
+        case MMIO_SMP_SP:
+            if (vm->smp_sel >= 1u && vm->smp_sel < (uint32_t)MAX_CORES) {
+                vm->ap_sp[vm->smp_sel] = val;
+                if (vm->smp_sel == 1u) vm->cpu1_sp = val;
+            }
+            break;
+        case MMIO_SMP_START:
+            if (vm->smp_sel >= 1u && vm->smp_sel < (uint32_t)MAX_CORES) {
+                Core *ap = &vm->cores[vm->smp_sel];
+                if (val == 1u) {
+                    memset(ap, 0, sizeof(*ap));
+                    ap->id = vm->smp_sel;
+                    ap->active = 1;
+                    ap->pc = vm->ap_entry[vm->smp_sel];
+                    ap->r[14] = vm->ap_sp[vm->smp_sel];
+                    ap->priv_mode = PRIV_KERN;
+                } else if (val == 2u) {
+                    ap->active = 1;
+                } else {
+                    ap->active = 0;
+                }
             }
             break;
         case MMIO_PIPE_MODE:    vm->pipe_mode = val; break;
@@ -1777,14 +1834,17 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
     }
 }
 
-/* --- Dual-Core Interleaved SMP Execution Loop --- */
+/* --- Quad-Core Symmetric Interleaved SMP Execution Loop (ZS-32 v11.0) --- */
 static void vm_run(VM *vm) {
     while (!vm->halted) {
-        if (vm->cores[1].active) {
-            /* Interleave Core 0 and Core 1 in fine-grained 64-cycle SMP quanta! */
+        int any_ap = vm->cores[1].active || vm->cores[2].active || vm->cores[3].active;
+        if (any_ap) {
+            /* Interleave Core 0 and active AP Cores 1..3 in fine-grained 64-cycle SMP quanta! */
             step_core(vm, &vm->cores[0], 64);
-            if (!vm->halted && vm->cores[1].active) {
-                step_core(vm, &vm->cores[1], 64);
+            for (int c = 1; c < MAX_CORES && !vm->halted; c++) {
+                if (vm->cores[c].active) {
+                    step_core(vm, &vm->cores[c], 64);
+                }
             }
         } else {
             /* Single-core fast path (legacy tools/ROMs run at full speed) */
@@ -1891,11 +1951,12 @@ int main(int argc, char **argv) {
     VM *vm = &g_vm;
     memset(vm, 0, sizeof(*vm));
     vm->scale = 3;
-    vm->cores[0].id = 0;
-    vm->cores[0].active = 1;
+    for (int c = 0; c < MAX_CORES; c++) {
+        vm->cores[c].id = (uint32_t)c;
+        vm->cores[c].active = (c == 0) ? 1 : 0;
+    }
     vm->cores[0].r[14] = INITIAL_SP;
-    vm->cores[1].id = 1;
-    vm->cores[1].active = 0;
+    vm->smp_sel = 1u;
     vm->prng = 0x2468ACE1u;
     vm->mouse_x = 160;
     vm->mouse_y = 100;

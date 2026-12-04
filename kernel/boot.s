@@ -1,13 +1,20 @@
 ; =============================================================================
-; ZeroOS 5.0 Dual-Core SMP Microkernel Boot, MMU W^X Context Switcher & Traps
+; ZeroOS 19.0 Quad-Core Symmetric SMP Microkernel Boot, MMU W^X & Traps
 ;
-; Core 0 (BSP): Runs PID 0 (Desktop & Window Compositor) + Fullscreen Launcher.
+; Core 0 (BSP): Runs PID 0 (640x400 Compositor) + Fullscreen Launcher.
 ;   Trap Save: 0x00182000 | Trap SP: 0x00377FF0 | Main SP: 0x0037FFF0
 ;
-; Core 1 (AP) : Runs Preemptive Round-Robin User-Space Processes (PID 1..4)
-;               in Hardware User Mode (PRIV_USER) with 4KB W^X Page Tables!
-;   Trap Save: 0x00182100 | Trap SP: 0x00367FF0 | IRQ SP:  0x0036FFF0
-;   Low scratch (Core 1 ONLY): 0x0004=r1, 0x0008=r2, 0x000C=_cur_pcb_c1
+; Core 1 (AP1): Symmetric User-Space Worker Core (Global SMP Ready Queue)
+;   Trap Save: 0x00182100 | IRQ SP: 0x0036FFF0 | IDLE: 0x0036DFF0 | TRAP: 0x00367FF0
+;   Low scratch: 0x0004=r1, 0x0008=r2, 0x000C=_cur_pcb_c1
+;
+; Core 2 (AP2): Symmetric User-Space Worker Core (Global SMP Ready Queue)
+;   Trap Save: 0x00182200 | IRQ SP: 0x00355FF0 | IDLE: 0x00353FF0 | TRAP: 0x00351FF0
+;   Low scratch: 0x0014=r1, 0x0018=r2, 0x001C=_cur_pcb_c2
+;
+; Core 3 (AP3): Symmetric User-Space Worker Core (Global SMP Ready Queue)
+;   Trap Save: 0x00182300 | IRQ SP: 0x0034FFF0 | IDLE: 0x0034DFF0 | TRAP: 0x0034BFF0
+;   Low scratch: 0x0024=r1, 0x0028=r2, 0x002C=_cur_pcb_c3
 ;
 ; PCB offsets (must match struct PCB in kernel/zeroos.z!):
 ;   0..63 : regs[0..15]
@@ -30,28 +37,49 @@
 .equ MMIO_FAULT_VEC   0x003F00A4
 .equ MMIO_FAULT_ADDR  0x003F00A8
 .equ MMIO_PREV_PRIV   0x003F00B0
-.equ MMIO_CPU1_ENTRY  0x003F00BC
-.equ MMIO_CPU1_SP     0x003F00C0
-.equ MMIO_CPU1_START  0x003F00C4
+.equ MMIO_SMP_SEL     0x003F01A4
+.equ MMIO_SMP_ENTRY   0x003F01A8
+.equ MMIO_SMP_SP      0x003F01AC
+.equ MMIO_SMP_START   0x003F01B0
 
 .equ TRAP_SAVE_C0     0x00182000
 .equ APP_CTX_SAVE     0x00182040
 .equ TOOL_CTX_SAVE    0x00182080
 .equ TRAP_SAVE_C1     0x00182100
+.equ TRAP_SAVE_C2     0x00182200
+.equ TRAP_SAVE_C3     0x00182300
+
 .equ KERN_TRAP_SP_C0  0x00377FF0
 .equ KERN_IRQ_SP_C1   0x0036FFF0
 .equ KERN_IDLE_SP_C1  0x0036DFF0
 .equ KERN_TRAP_SP_C1  0x00367FF0
 .equ TOOL_SP          0x0035FFF0
+.equ KERN_IRQ_SP_C2   0x00355FF0
+.equ KERN_IDLE_SP_C2  0x00353FF0
+.equ KERN_TRAP_SP_C2  0x00351FF0
+.equ KERN_IRQ_SP_C3   0x0034FFF0
+.equ KERN_IDLE_SP_C3  0x0034DFF0
+.equ KERN_TRAP_SP_C3  0x0034BFF0
 .equ USER_SP          0x0033FFF0
 .equ USER_ENTRY       0x00080000
 .equ TOOL_ENTRY       0x000C0000
-.equ IRQ_SLICE_CYC    25000
+
+.equ IRQ_SLICE_C1     25000
+.equ IRQ_SLICE_C2     26000
+.equ IRQ_SLICE_C3     27000
 
     JMP  _start
     .word 0             ; 0x0004: _c1_save_r1
     .word 0             ; 0x0008: _c1_save_r2
-    .word 0             ; 0x000C: _cur_pcb_c1 (0 = Core 1 idle!)
+    .word 0             ; 0x000C: _cur_pcb_c1
+    .word 0             ; 0x0010: pad
+    .word 0             ; 0x0014: _c2_save_r1
+    .word 0             ; 0x0018: _c2_save_r2
+    .word 0             ; 0x001C: _cur_pcb_c2
+    .word 0             ; 0x0020: pad
+    .word 0             ; 0x0024: _c3_save_r1
+    .word 0             ; 0x0028: _c3_save_r2
+    .word 0             ; 0x002C: _cur_pcb_c3
 
 ; =============================================================================
 ; Core 0 (BSP) Entry Point
@@ -67,68 +95,93 @@ _start:
     STW  R1, R2, 0
     HALT
 
-; smp_boot_cpu1() -> Cold-boots Core 1 (AP) into _cpu1_boot!
+; smp_boot_cpu1() -> Cold-boots ALL 3 Symmetric AP Cores (Core 1, Core 2, Core 3)!
 _F_smp_boot_cpu1:
     PUSH LR
     PUSH FP
     MOV  FP, SP
-    STW  R0, R0, 12         ; _cur_pcb_c1 = 0 (idle until first IRQ)
+    STW  R0, R0, 12         ; _cur_pcb_c1 = 0
+    STW  R0, R0, 28         ; _cur_pcb_c2 = 0
+    STW  R0, R0, 44         ; _cur_pcb_c3 = 0
+
+    ; Boot Core 1 (AP1)
+    LI   R1, 1
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
     LA   R1, _cpu1_boot
-    LI   R2, MMIO_CPU1_ENTRY
+    LI   R2, MMIO_SMP_ENTRY
     STW  R1, R2, 0
     LI   R1, KERN_IDLE_SP_C1
-    LI   R2, MMIO_CPU1_SP
+    LI   R2, MMIO_SMP_SP
     STW  R1, R2, 0
     LI   R1, 1
-    LI   R2, MMIO_CPU1_START
+    LI   R2, MMIO_SMP_START
     STW  R1, R2, 0
+
+    ; Boot Core 2 (AP2)
+    LI   R1, 2
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu2_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, KERN_IDLE_SP_C2
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    ; Boot Core 3 (AP3)
+    LI   R1, 3
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu3_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, KERN_IDLE_SP_C3
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
     MOV  SP, FP
     POP  FP
     POP  LR
     RET
 
 ; =============================================================================
-; Core 1 (AP) Entry Point — Dedicated Preemptive User-Space MMU Worker Core!
+; Core 1 (AP1) Boot, Preemptive IRQ, Fault & ECALL Handlers
 ; =============================================================================
 _cpu1_boot:
     LA   R1, _kernel_trap_c1
     LI   R2, MMIO_TRAP_VEC
     STW  R1, R2, 0
-
     LA   R1, _irq_handler_c1
     LI   R2, MMIO_IRQ_VEC
     STW  R1, R2, 0
-
     LA   R1, _fault_handler_c1
     LI   R2, MMIO_FAULT_VEC
     STW  R1, R2, 0
-
-    ; Enable Hardware 4KB MMU & Preemptive Timer IRQ on Core 1!
     LI   R1, 1
     LI   R2, MMIO_MMU_EN
     STW  R1, R2, 0
-
-    LI   R1, IRQ_SLICE_CYC
+    LI   R1, IRQ_SLICE_C1
     LI   R2, MMIO_IRQ_PERIOD
     STW  R1, R2, 0
-
     LI   R1, 1
     LI   R2, MMIO_IRQ_EN
     STW  R1, R2, 0
-
 _cpu1_idle:
     NOP
     JMP  _cpu1_idle
 
-; =============================================================================
-; Core 1 Hardware Preemptive Timer IRQ Context Switcher (PID 1..4 in PRIV_USER)
-; =============================================================================
 _irq_handler_c1:
     STW  R1, R0, 4
     STW  R2, R0, 8
-    LDW  R1, R0, 12         ; R1 = _cur_pcb_c1 (0 if Core 1 was in _cpu1_idle)
+    LDW  R1, R0, 12
     BEQ  R1, R0, _c1_sched_only
-
     LDW  R2, R0, 4
     STW  R2, R1, 4
     LDW  R2, R0, 8
@@ -149,25 +202,21 @@ _irq_handler_c1:
     LI   R2, MMIO_EPC
     LDW  R2, R2, 0
     STW  R2, R1, 64
-
 _c1_sched_only:
     LI   SP, KERN_IRQ_SP_C1
     CALL _F_kernel_schedule_c1
-
 _restore_cur_pcb_c1:
-    LDW  R1, R0, 12         ; R1 = next user PCB (or 0 if none runnable)
+    LDW  R1, R0, 12
     BEQ  R1, R0, _c1_eret_idle
-
-    LDW  R2, R1, 64         ; next.pc
+    LDW  R2, R1, 64
     LI   R3, MMIO_EPC
     STW  R2, R3, 0
-    LDW  R2, R1, 68         ; next.ptbr (4KB W^X Page Table)
+    LDW  R2, R1, 68
     LI   R3, MMIO_PTBR
     STW  R2, R3, 0
-    LDW  R2, R1, 72         ; next.priv (1=PRIV_USER)
+    LDW  R2, R1, 72
     LI   R3, MMIO_NEXT_PRIV
     STW  R2, R3, 0
-
     LDW  R3, R1, 12
     LDW  R4, R1, 16
     LDW  R5, R1, 20
@@ -184,7 +233,6 @@ _restore_cur_pcb_c1:
     LDW  R2, R1, 8
     LDW  R1, R1, 4
     ERET
-
 _c1_eret_idle:
     LI   R2, MMIO_NEXT_PRIV
     STW  R0, R2, 0
@@ -194,17 +242,11 @@ _c1_eret_idle:
     LI   SP, KERN_IDLE_SP_C1
     ERET
 
-; =============================================================================
-; Core 1 Hardware Demand Paging & Page/W^X Fault Isolation Handler (ZeroOS 7.0)
-; Saves ALL 16 user regs + exact faulting EPC so Demand Paging faults can ERET
-; and transparently restart the faulting instruction!
-; =============================================================================
 _fault_handler_c1:
     STW  R1, R0, 4
     STW  R2, R0, 8
-    LDW  R1, R0, 12         ; R1 = _cur_pcb_c1
+    LDW  R1, R0, 12
     BEQ  R1, R0, _c1_fault_call
-
     LDW  R2, R0, 4
     STW  R2, R1, 4
     LDW  R2, R0, 8
@@ -225,7 +267,6 @@ _fault_handler_c1:
     LI   R2, MMIO_EPC
     LDW  R2, R2, 0
     STW  R2, R1, 64
-
 _c1_fault_call:
     LI   SP, KERN_IRQ_SP_C1
     LI   R1, MMIO_FAULT_ADDR
@@ -241,11 +282,8 @@ _c1_fault_call:
     ADDI SP, SP, 12
     JMP  _restore_cur_pcb_c1
 
-; =============================================================================
-; Core 1 Hardware ECALL Syscall Handler (MMU User-Space Processes PID 1..4)
-; =============================================================================
 _kernel_trap_c1:
-    STW  R11, R0, 4         ; Core 1 private scratch (never touch user VA stack!)
+    STW  R11, R0, 4
     LI   R11, TRAP_SAVE_C1
     STW  SP,  R11, 0
     STW  FP,  R11, 4
@@ -256,13 +294,10 @@ _kernel_trap_c1:
     STW  R9,  R11, 24
     STW  R10, R11, 28
     STW  R12, R11, 32
-    STW  LR,  R11, 36       ; default ERET EPC = post-ECALL LR (overridden by SYS_EXEC!)
+    STW  LR,  R11, 36
     LDW  R6,  R0,  4
-    STW  R6,  R11, 44       ; original R11
-
-    ; Check SYS_EXIT (num == 0)
+    STW  R6,  R11, 44
     BEQ  R1, R0, _c1_sys_exit
-
     LI   SP, KERN_TRAP_SP_C1
     PUSH R1
     PUSH R2
@@ -271,8 +306,6 @@ _kernel_trap_c1:
     PUSH R5
     CALL _F_kernel_syscall
     ADDI SP, SP, 20
-
-    ; Restore User Process registers (result in R1) & ERET back to PRIV_USER!
     LI   R11, TRAP_SAVE_C1
     LDW  SP,  R11, 0
     LDW  FP,  R11, 4
@@ -284,20 +317,379 @@ _kernel_trap_c1:
     LI   R6, MMIO_NEXT_PRIV
     LI   R7, 1
     STW  R7, R6, 0
-    LDW  R7,  R11, 36       ; ERET target EPC (LR normally, or 0x00080000 after SYS_EXEC!)
+    LDW  R7,  R11, 36
     LI   R6, MMIO_EPC
     STW  R7, R6, 0
     LDW  R6,  R11, 12
     LDW  R7,  R11, 16
     LDW  R11, R11, 44
     ERET
-
 _c1_sys_exit:
     LI   SP, KERN_IRQ_SP_C1
     PUSH R2
     CALL _F_kernel_user_exit
     ADDI SP, SP, 4
     JMP  _restore_cur_pcb_c1
+
+; =============================================================================
+; Core 2 (AP2) Boot, Preemptive IRQ, Fault & ECALL Handlers
+; =============================================================================
+_cpu2_boot:
+    LA   R1, _kernel_trap_c2
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_handler_c2
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_handler_c2
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_MMU_EN
+    STW  R1, R2, 0
+    LI   R1, IRQ_SLICE_C2
+    LI   R2, MMIO_IRQ_PERIOD
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_IRQ_EN
+    STW  R1, R2, 0
+_cpu2_idle:
+    NOP
+    JMP  _cpu2_idle
+
+_irq_handler_c2:
+    STW  R1, R0, 20
+    STW  R2, R0, 24
+    LDW  R1, R0, 28
+    BEQ  R1, R0, _c2_sched_only
+    LDW  R2, R0, 20
+    STW  R2, R1, 4
+    LDW  R2, R0, 24
+    STW  R2, R1, 8
+    STW  R3, R1, 12
+    STW  R4, R1, 16
+    STW  R5, R1, 20
+    STW  R6, R1, 24
+    STW  R7, R1, 28
+    STW  R8, R1, 32
+    STW  R9, R1, 36
+    STW  R10, R1, 40
+    STW  R11, R1, 44
+    STW  R12, R1, 48
+    STW  R13, R1, 52
+    STW  R14, R1, 56
+    STW  R15, R1, 60
+    LI   R2, MMIO_EPC
+    LDW  R2, R2, 0
+    STW  R2, R1, 64
+_c2_sched_only:
+    LI   SP, KERN_IRQ_SP_C2
+    CALL _F_kernel_schedule_c1
+_restore_cur_pcb_c2:
+    LDW  R1, R0, 28
+    BEQ  R1, R0, _c2_eret_idle
+    LDW  R2, R1, 64
+    LI   R3, MMIO_EPC
+    STW  R2, R3, 0
+    LDW  R2, R1, 68
+    LI   R3, MMIO_PTBR
+    STW  R2, R3, 0
+    LDW  R2, R1, 72
+    LI   R3, MMIO_NEXT_PRIV
+    STW  R2, R3, 0
+    LDW  R3, R1, 12
+    LDW  R4, R1, 16
+    LDW  R5, R1, 20
+    LDW  R6, R1, 24
+    LDW  R7, R1, 28
+    LDW  R8, R1, 32
+    LDW  R9, R1, 36
+    LDW  R10, R1, 40
+    LDW  R11, R1, 44
+    LDW  R12, R1, 48
+    LDW  R13, R1, 52
+    LDW  R14, R1, 56
+    LDW  R15, R1, 60
+    LDW  R2, R1, 8
+    LDW  R1, R1, 4
+    ERET
+_c2_eret_idle:
+    LI   R2, MMIO_NEXT_PRIV
+    STW  R0, R2, 0
+    LA   R2, _cpu2_idle
+    LI   R3, MMIO_EPC
+    STW  R2, R3, 0
+    LI   SP, KERN_IDLE_SP_C2
+    ERET
+
+_fault_handler_c2:
+    STW  R1, R0, 20
+    STW  R2, R0, 24
+    LDW  R1, R0, 28
+    BEQ  R1, R0, _c2_fault_call
+    LDW  R2, R0, 20
+    STW  R2, R1, 4
+    LDW  R2, R0, 24
+    STW  R2, R1, 8
+    STW  R3, R1, 12
+    STW  R4, R1, 16
+    STW  R5, R1, 20
+    STW  R6, R1, 24
+    STW  R7, R1, 28
+    STW  R8, R1, 32
+    STW  R9, R1, 36
+    STW  R10, R1, 40
+    STW  R11, R1, 44
+    STW  R12, R1, 48
+    STW  R13, R1, 52
+    STW  R14, R1, 56
+    STW  R15, R1, 60
+    LI   R2, MMIO_EPC
+    LDW  R2, R2, 0
+    STW  R2, R1, 64
+_c2_fault_call:
+    LI   SP, KERN_IRQ_SP_C2
+    LI   R1, MMIO_FAULT_ADDR
+    LDW  R1, R1, 0
+    LI   R2, MMIO_IRQ_CAUSE
+    LDW  R2, R2, 0
+    LI   R3, MMIO_EPC
+    LDW  R3, R3, 0
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    CALL _F_kernel_on_fault
+    ADDI SP, SP, 12
+    JMP  _restore_cur_pcb_c2
+
+_kernel_trap_c2:
+    STW  R11, R0, 20
+    LI   R11, TRAP_SAVE_C2
+    STW  SP,  R11, 0
+    STW  FP,  R11, 4
+    STW  LR,  R11, 8
+    STW  R6,  R11, 12
+    STW  R7,  R11, 16
+    STW  R8,  R11, 20
+    STW  R9,  R11, 24
+    STW  R10, R11, 28
+    STW  R12, R11, 32
+    STW  LR,  R11, 36
+    LDW  R6,  R0,  20
+    STW  R6,  R11, 44
+    BEQ  R1, R0, _c2_sys_exit
+    LI   SP, KERN_TRAP_SP_C2
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    CALL _F_kernel_syscall
+    ADDI SP, SP, 20
+    LI   R11, TRAP_SAVE_C2
+    LDW  SP,  R11, 0
+    LDW  FP,  R11, 4
+    LDW  LR,  R11, 8
+    LDW  R8,  R11, 20
+    LDW  R9,  R11, 24
+    LDW  R10, R11, 28
+    LDW  R12, R11, 32
+    LI   R6, MMIO_NEXT_PRIV
+    LI   R7, 1
+    STW  R7, R6, 0
+    LDW  R7,  R11, 36
+    LI   R6, MMIO_EPC
+    STW  R7, R6, 0
+    LDW  R6,  R11, 12
+    LDW  R7,  R11, 16
+    LDW  R11, R11, 44
+    ERET
+_c2_sys_exit:
+    LI   SP, KERN_IRQ_SP_C2
+    PUSH R2
+    CALL _F_kernel_user_exit
+    ADDI SP, SP, 4
+    JMP  _restore_cur_pcb_c2
+
+; =============================================================================
+; Core 3 (AP3) Boot, Preemptive IRQ, Fault & ECALL Handlers
+; =============================================================================
+_cpu3_boot:
+    LA   R1, _kernel_trap_c3
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_handler_c3
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_handler_c3
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_MMU_EN
+    STW  R1, R2, 0
+    LI   R1, IRQ_SLICE_C3
+    LI   R2, MMIO_IRQ_PERIOD
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_IRQ_EN
+    STW  R1, R2, 0
+_cpu3_idle:
+    NOP
+    JMP  _cpu3_idle
+
+_irq_handler_c3:
+    STW  R1, R0, 36
+    STW  R2, R0, 40
+    LDW  R1, R0, 44
+    BEQ  R1, R0, _c3_sched_only
+    LDW  R2, R0, 36
+    STW  R2, R1, 4
+    LDW  R2, R0, 40
+    STW  R2, R1, 8
+    STW  R3, R1, 12
+    STW  R4, R1, 16
+    STW  R5, R1, 20
+    STW  R6, R1, 24
+    STW  R7, R1, 28
+    STW  R8, R1, 32
+    STW  R9, R1, 36
+    STW  R10, R1, 40
+    STW  R11, R1, 44
+    STW  R12, R1, 48
+    STW  R13, R1, 52
+    STW  R14, R1, 56
+    STW  R15, R1, 60
+    LI   R2, MMIO_EPC
+    LDW  R2, R2, 0
+    STW  R2, R1, 64
+_c3_sched_only:
+    LI   SP, KERN_IRQ_SP_C3
+    CALL _F_kernel_schedule_c1
+_restore_cur_pcb_c3:
+    LDW  R1, R0, 44
+    BEQ  R1, R0, _c3_eret_idle
+    LDW  R2, R1, 64
+    LI   R3, MMIO_EPC
+    STW  R2, R3, 0
+    LDW  R2, R1, 68
+    LI   R3, MMIO_PTBR
+    STW  R2, R3, 0
+    LDW  R2, R1, 72
+    LI   R3, MMIO_NEXT_PRIV
+    STW  R2, R3, 0
+    LDW  R3, R1, 12
+    LDW  R4, R1, 16
+    LDW  R5, R1, 20
+    LDW  R6, R1, 24
+    LDW  R7, R1, 28
+    LDW  R8, R1, 32
+    LDW  R9, R1, 36
+    LDW  R10, R1, 40
+    LDW  R11, R1, 44
+    LDW  R12, R1, 48
+    LDW  R13, R1, 52
+    LDW  R14, R1, 56
+    LDW  R15, R1, 60
+    LDW  R2, R1, 8
+    LDW  R1, R1, 4
+    ERET
+_c3_eret_idle:
+    LI   R2, MMIO_NEXT_PRIV
+    STW  R0, R2, 0
+    LA   R2, _cpu3_idle
+    LI   R3, MMIO_EPC
+    STW  R2, R3, 0
+    LI   SP, KERN_IDLE_SP_C3
+    ERET
+
+_fault_handler_c3:
+    STW  R1, R0, 36
+    STW  R2, R0, 40
+    LDW  R1, R0, 44
+    BEQ  R1, R0, _c3_fault_call
+    LDW  R2, R0, 36
+    STW  R2, R1, 4
+    LDW  R2, R0, 40
+    STW  R2, R1, 8
+    STW  R3, R1, 12
+    STW  R4, R1, 16
+    STW  R5, R1, 20
+    STW  R6, R1, 24
+    STW  R7, R1, 28
+    STW  R8, R1, 32
+    STW  R9, R1, 36
+    STW  R10, R1, 40
+    STW  R11, R1, 44
+    STW  R12, R1, 48
+    STW  R13, R1, 52
+    STW  R14, R1, 56
+    STW  R15, R1, 60
+    LI   R2, MMIO_EPC
+    LDW  R2, R2, 0
+    STW  R2, R1, 64
+_c3_fault_call:
+    LI   SP, KERN_IRQ_SP_C3
+    LI   R1, MMIO_FAULT_ADDR
+    LDW  R1, R1, 0
+    LI   R2, MMIO_IRQ_CAUSE
+    LDW  R2, R2, 0
+    LI   R3, MMIO_EPC
+    LDW  R3, R3, 0
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    CALL _F_kernel_on_fault
+    ADDI SP, SP, 12
+    JMP  _restore_cur_pcb_c3
+
+_kernel_trap_c3:
+    STW  R11, R0, 36
+    LI   R11, TRAP_SAVE_C3
+    STW  SP,  R11, 0
+    STW  FP,  R11, 4
+    STW  LR,  R11, 8
+    STW  R6,  R11, 12
+    STW  R7,  R11, 16
+    STW  R8,  R11, 20
+    STW  R9,  R11, 24
+    STW  R10, R11, 28
+    STW  R12, R11, 32
+    STW  LR,  R11, 36
+    LDW  R6,  R0,  36
+    STW  R6,  R11, 44
+    BEQ  R1, R0, _c3_sys_exit
+    LI   SP, KERN_TRAP_SP_C3
+    PUSH R1
+    PUSH R2
+    PUSH R3
+    PUSH R4
+    PUSH R5
+    CALL _F_kernel_syscall
+    ADDI SP, SP, 20
+    LI   R11, TRAP_SAVE_C3
+    LDW  SP,  R11, 0
+    LDW  FP,  R11, 4
+    LDW  LR,  R11, 8
+    LDW  R8,  R11, 20
+    LDW  R9,  R11, 24
+    LDW  R10, R11, 28
+    LDW  R12, R11, 32
+    LI   R6, MMIO_NEXT_PRIV
+    LI   R7, 1
+    STW  R7, R6, 0
+    LDW  R7,  R11, 36
+    LI   R6, MMIO_EPC
+    STW  R7, R6, 0
+    LDW  R6,  R11, 12
+    LDW  R7,  R11, 16
+    LDW  R11, R11, 44
+    ERET
+_c3_sys_exit:
+    LI   SP, KERN_IRQ_SP_C3
+    PUSH R2
+    CALL _F_kernel_user_exit
+    ADDI SP, SP, 4
+    JMP  _restore_cur_pcb_c3
 
 ; =============================================================================
 ; Core 0 Hardware ECALL Syscall Handler (Fullscreen Apps: ZDB/SysMon/Game/IDE)

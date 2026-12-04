@@ -8,7 +8,7 @@ $Root  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Build = "$Root\build"
 New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
-Write-Host "=== [1/7] Building ZS-32 v10.0 Virtual Machine (640x400 Hi-Res, 16MB RAM, Blitter DMA, 4MB Disk) ===" -ForegroundColor Cyan
+Write-Host "=== [1/7] Building ZS-32 v11.0 Quad-Core SMP Virtual Machine (4 Cores, 640x400 Hi-Res, 16MB RAM, Blitter DMA) ===" -ForegroundColor Cyan
 gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm -lws2_32 -lm
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile vm/zsvm.c" }
 $VM = "$Build\zsvm.exe"
@@ -47,7 +47,7 @@ $tnet = & $VM --headless "$Build\test_net.bin" --max-cycles 2000000
 if ($tnet.Trim() -ne "VIRTUAL NIC LOOPBACK PASS!") { throw "NIC test failed: $tnet" }
 Write-Host "  [PASS] asm0 + zsasm + IRQ + MMU + Dual-Core SMP + Virtual NIC ($tnet)" -ForegroundColor Green
 
-Write-Host "=== [4/7] Self-Hosted ZLang 3.5 Optimizing Compiler (zsc3) & Assembler (zsasm2) ===" -ForegroundColor Cyan
+Write-Host "=== [4/7] Self-Hosted ZLang 4.5 RegAlloc Optimizing Compiler (zsc3) & Assembler (zsasm2) ===" -ForegroundColor Cyan
 & $VM --headless "$Build\zsasm.bin" --in "$Root\bootstrap\stage3_zsc\zsc.s" --out "$Build\zsc.bin"
 & $VM --headless "$Build\zsc.bin" --in "$Root\bootstrap\stage3_zsc\zsc2.z" --out "$Build\zsc2.s"
 & $VM --headless "$Build\zsasm.bin" --in "$Root\sdk\crt\crt0.s" --in "$Build\zsc2.s" --out "$Build\zsc2.bin"
@@ -107,7 +107,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 18.0 Customizable Desktop (Themes + Wallpapers + /home/init.sh) Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 19.0 Quad-Core Symmetric SMP + ZLang 4.5 Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -262,7 +262,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 18.0 THEMES+INIT.SH`n640x400 | 16MB | 4MB ZFS2`nPERSISTENT /home/sys.cfg`nEDIT /home/init.sh OR SETTINGS`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 19.0 4-CORE SMP+ZL4.5`n640x400 | 4C | 16MB | 4MB FS`nZLANG 4.5 REGALLOC R6..R10`n3-CORE PARALLEL FPU RAY3D!`n")
 
 $SysCfgTmp = "$Build\_syscfg.tmp"
 [IO.File]::WriteAllText($SysCfgTmp, "theme=0`ngrid=0`nws=0`n")
@@ -342,4 +342,4 @@ Import-ZeroFS "/home/init.sh"       "1" "$InitShTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 18.0 (ZeroOS 18.0: Customizable Desktop Themes + Wallpapers + Persistent /home/sys.cfg + UNIX /home/init.sh + Graphical Settings Center) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 19.0 (ZS-32 v11.0 Quad-Core Symmetric SMP + ZLang 4.5 RegAlloc Optimizing Compiler + 3-Core Parallel FPU Ray3D + 4-Core PROCMON) build complete!" -ForegroundColor Yellow

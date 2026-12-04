@@ -95,6 +95,13 @@ const MMIO_TCPC_LEN     = 0x003F0188;
 const MMIO_TCPC_CMD     = 0x003F018C;
 const MMIO_TCPC_PORT    = 0x003F0190;
 const MMIO_TCPC_IP      = 0x003F0194;
+const MMIO_NUM_CORES    = 0x003F01A0;
+const MMIO_SMP_SEL      = 0x003F01A4;
+const MMIO_SMP_ENTRY    = 0x003F01A8;
+const MMIO_SMP_SP       = 0x003F01AC;
+const MMIO_SMP_START    = 0x003F01B0;
+const MMIO_CPU2_CYC     = 0x003F01B4;
+const MMIO_CPU3_CYC     = 0x003F01B8;
 
 const PTE_V             = 1;
 const PTE_W             = 2;
