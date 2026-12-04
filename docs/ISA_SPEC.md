@@ -117,7 +117,7 @@
 | `0x003F01B4` | `MMIO_CPU2_CYC`    | R      | Core 2 cycle counter low 32 bits |
 | `0x003F01B8` | `MMIO_CPU3_CYC`    | R      | Core 3 cycle counter low 32 bits |
 
-## 3. ZeroOS 19.0 Syscall ABI (`ECALL`)
+## 3. ZeroOS 20.0 Syscall ABI (`ECALL`)
 
 Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All user pointers are safely translated page-by-page via `MMIO_XLAT_VA`.
 
@@ -184,6 +184,9 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `58` | `SYS_MUTEX_UNLOCK`| `(mid)` | Release mutex `0..7` owned by caller (auto-released on thread exit/kill) |
 | `59` | `SYS_THEME_CFG` | `(op, theme, grid, bws)` | Live desktop theme/wallpaper/boot-WS config (`op=0` query, `op=1` live preview, `op=2` set & persist `/home/sys.cfg`); returns `theme \| (grid<<8) \| (bws<<16)` |
 | `60` | `SYS_SMP_INFO` | `(out_80b)` | Quad-Core SMP telemetry (`20 × u32`: `num_cores`, `active_mask`, `cyc[0..3]`, `cur_pid[0..3]`, `proc_last_core[0..8]`, `total_irqs`) |
+| `61` | `SYS_SIGNAL` | `(sig, action)` | Register POSIX signal action (`SIGINT=2`, `SIGUSR1=10`, `SIGTERM=15`; `0=DFL`, `1=IGN`, `2=CATCH`) or `sig=0` to atomically poll & clear pending signal bitmask |
+| `62` | `SYS_KILL_SIG` | `(pid, sig)` | Deliver POSIX signal (`SIGKILL=9` uncatchable kill; `SIGINT`/`SIGTERM` default kill unless caught; `Ctrl+C` (`0x03`) delivers `SIGINT` to focused window) |
+| `63` | `SYS_ZSO_MAP` | `(out_16b)` | Zero-copy map `/lib/libzero.zso` Read-Only W^X at `0x002A0000` (shared physical PMM frames + refcount); returns `0x002A0000` & `{va, pa, npages, refcnt}` |
 
 ## 4. Binary & Protocol Formats
 
@@ -205,3 +208,5 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 - **Persistent Desktop Configuration & Boot Autostart (`ZeroOS 18.0`)**:
   - `/home/sys.cfg`: key-value text persisted across cold reboots (`theme=0..2` = Cyber Blue / Matrix Green / Synthwave Purple; `grid=0..2` = Blueprint Grid / Matrix Dots / Retro Horizon; `ws=0..1` = Boot Workspace WS1 / WS2).
   - `/home/init.sh`: UNIX-style boot script parsed & executed on Core 0 cold boot (`#` comments, `ws <1|2>`, `theme <0..2>`, `grid <0..2>`, `spawn <alias_or_path>`, `toast <msg>`), editable via `SETTINGS [USR]` (`/bin/zsettings.app`) or `ZIDE 4.0`.
+- **`.zso` Zero-Copy System Shared Library Format (`ZeroOS 20.0`, `/lib/libzero.zso` @ `0x002A0000` RO)**:
+  - 8-byte Header: `magic=0x4F535A01 ("ZSO\x01")`, `export_count=8`, followed by 4-byte PLT `JMP` trampolines at `0x002A0008 + slot×4`: `0=zso_version`, `1=zso_crc16`, `2=zso_fnv1a`, `3=zso_lz77_compress`, `4=zso_lz77_decompress`, `5=zso_lerp_rgb`, `6=zso_draw_grad_rect`, `7=zso_draw_zspr`. 100% pure/stateless code shared Read-Only W^X across all user processes & all 4 CPU cores.

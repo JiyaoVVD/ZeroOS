@@ -600,6 +600,117 @@ func sh_exec_single(line) {
         }
         return;
     }
+    if (str_eq(cmd, "zso")) {
+        byte zinfo[16];
+        rc = os_zso_map(zinfo);
+        if (rc == ZSO_VA_BASE) {
+            strcpy(out, "ZSO VA:2A0000 PA:");
+            fmt_hex6(r32(zinfo + 4), hx); s_append(out, hx, 38);
+            s_append(out, " R:", 38);
+            int_to_str(r32(zinfo + 12), num_s); s_append(out, num_s, 38);
+            sh_print(out, COL_CYAN);
+
+            strcpy(out, "VER:20.0 CRC:");
+            fmt_hex6(zso_crc16("ZeroOS20", 8), hx); s_append(out, hx + 2, 38);
+            s_append(out, " RO:OK", 38);
+            sh_print(out, COL_GREEN);
+        } else {
+            sh_print("ZSO MAP FAILED!", COL_RED);
+        }
+        return;
+    }
+    if (str_eq(cmd, "sig")) {
+        p = sh_tok(p, arg1, 16);
+        p = sh_tok(p, arg2, 16);
+        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: SIG <PID> <2|9|10|15>", COL_ORANGE); return; }
+        i = r8(arg1) - '0';
+        e = 0; rc = 0;
+        while (r8(arg2 + rc) >= '0' && r8(arg2 + rc) <= '9') {
+            e = e * 10 + (r8(arg2 + rc) - '0'); rc++;
+        }
+        if (os_kill_sig(i, e) == 0) {
+            strcpy(out, "SIG "); int_to_str(e, num_s); s_append(out, num_s, 36);
+            s_append(out, " -> PID ", 36); int_to_str(i, num_s); s_append(out, num_s, 36);
+            sh_print(out, COL_GREEN);
+        } else {
+            sh_print("SIG FAILED", COL_RED);
+        }
+        return;
+    }
+    if (str_eq(cmd, "spin")) {
+        sh_print("SPINNING (CTRL+C TO STOP)...", COL_YELLOW);
+        wg_clear(0x060C18);
+        for (i = 0; i < line_n && i < vis_rows; i++) {
+            wg_text(4, 3 + i * 10, lines + i * 40, lcols[i]);
+        }
+        wg_present();
+        rc = 0;
+        while (rc < 2000) {
+            e = os_signal_poll();
+            if ((e & (1 << SIGINT)) != 0) {
+                sh_print("^C SIGINT CAUGHT!", COL_GREEN);
+                return;
+            }
+            if ((e & (1 << SIGUSR1)) != 0) {
+                sh_print("SIGUSR1 CAUGHT!", COL_CYAN);
+                return;
+            }
+            for (i = 0; i < 600; i++) {}
+            rc++;
+        }
+        sh_print("SPIN TIMEOUT", COL_GRAY);
+        return;
+    }
+    if (str_eq(cmd, "zpkg")) {
+        p = sh_tok(p, arg1, 16);
+        if (str_eq(arg1, "remove")) {
+            p = sh_tok(p, arg2, 24);
+            if (r8(arg2) == 0) { sh_print("USE: ZPKG REMOVE <NAME>", COL_ORANGE); return; }
+            strcpy(out, "/bin/"); s_append(out, arg2, 34); s_append(out, ".app", 38);
+            if (os_fs_delete(out) >= 0) { sh_print("PKG REMOVED OK!", COL_GREEN); }
+            else                        { sh_print("PKG NOT FOUND", COL_RED); }
+            return;
+        }
+        if (str_eq(arg1, "install")) {
+            p = sh_tok(p, arg2, 16);
+            p = sh_tok(p, sh_pbuf, 24);
+            if (r8(arg2) == 0 || r8(sh_pbuf) == 0) { sh_print("USE: ZPKG INSTALL <PORT> <NAME>", COL_ORANGE); return; }
+            e = 0; i = 0;
+            while (r8(arg2 + i) >= '0' && r8(arg2 + i) <= '9') { e = e * 10 + (r8(arg2 + i) - '0'); i++; }
+            if (os_tcpc_connect(0, e) < 0) { sh_print("ZPKG: REPO OFFLINE", COL_RED); return; }
+            strcpy(net_pkt, "GET /pkg/"); s_append(net_pkt, sh_pbuf, 120);
+            s_append(net_pkt, ".z HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 240);
+            os_tcpc_send(net_pkt, strlen(net_pkt));
+            for (i = 0; i < 16384; i += 4096) { w8(0x00210000 + i, 0); }
+            rc = 0; fcnt = os_time_ms();
+            while (rc < 15800) {
+                used_s = os_tcpc_recv(0x00210000 + rc, 15800 - rc);
+                if (used_s > 0) { rc += used_s; fcnt = os_time_ms(); }
+                else if (used_s < 0) { break; }
+                else { if (os_time_ms() - fcnt > 1200) { break; } for (i = 0; i < 200; i++) {} }
+            }
+            os_tcpc_close();
+            if (rc <= 0) { sh_print("ZPKG: EMPTY RESP", COL_RED); return; }
+            e = 0;
+            for (i = 0; i + 3 < rc; i++) {
+                if (r8(0x00210000 + i) == 13 && r8(0x00210000 + i + 1) == 10 &&
+                    r8(0x00210000 + i + 2) == 13 && r8(0x00210000 + i + 3) == 10) { e = i + 4; break; }
+            }
+            strcpy(arg1, "/src/pkg_"); s_append(arg1, sh_pbuf, 34); s_append(arg1, ".z", 38);
+            strcpy(arg2, "/bin/"); s_append(arg2, sh_pbuf, 34); s_append(arg2, ".app", 38);
+            if (os_fs_write(arg1, 0x00210000 + e, rc - e, FS_FLAG_SRC) < 0) { sh_print("ZPKG: WRITE ERR", COL_RED); return; }
+            rc = os_build(arg1, arg2);
+            if (rc > 0) {
+                strcpy(out, "ZPKG INSTALLED "); s_append(out, sh_pbuf, 38);
+                sh_print(out, COL_GREEN);
+            } else {
+                sh_print("ZPKG: BUILD ERR", COL_RED);
+            }
+            return;
+        }
+        sh_print("ZPKG: INSTALL <PORT> <NAME> | REMOVE", COL_CYAN);
+        return;
+    }
     sh_print("UNKNOWN CMD (HELP)", COL_RED);
 }
 
@@ -613,6 +724,8 @@ func main() {
     var cn = 0;
 
     wg_init();
+    os_signal(SIGINT, SIG_CATCH);
+    os_signal(SIGUSR1, SIG_CATCH);
     vis_rows = (wg_h - 16) / 10;
     if (vis_rows > WTERM_ROWS) { vis_rows = WTERM_ROWS; }
     if (vis_rows < 4) { vis_rows = 4; }
@@ -626,6 +739,16 @@ func main() {
         wg_poll(ev_buf);
         flg = ev_buf[2];
         ch  = ev_buf[3];
+        if ((flg & 32) != 0) {
+            cn = os_signal_poll();
+            if ((cn & (1 << SIGINT)) != 0) {
+                in_n = 0; w8(in_buf, 0);
+                sh_print("^C (SIGINT)", COL_YELLOW);
+            }
+            if ((cn & (1 << SIGUSR1)) != 0) {
+                sh_print("[SIGUSR1 RECEIVED]", COL_CYAN);
+            }
+        }
         vis_rows = (wg_h - 16) / 10;
         if (vis_rows > WTERM_ROWS) { vis_rows = WTERM_ROWS; }
         if (vis_rows < 4) { vis_rows = 4; }

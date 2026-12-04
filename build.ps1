@@ -107,7 +107,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 19.0 Quad-Core Symmetric SMP + ZLang 4.5 Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 20.0 Shared Libs (.zso) + POSIX Signals + ZeroStore Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -245,6 +245,15 @@ Compile-ZExe "zsettings" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_settings.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zsettings.app"
 
+Compile-ZExe "zstore" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_store.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\zstore.app"
+
+# Build Zero-Copy System Shared Library /lib/libzero.zso (mapped RO at VA 0x002A0000)
+Compile-ZRom "libzero" @(
+    "$Root\sdk\libzero_so.z"
+) "$Root\sdk\crt\zso_crt0.s" "$Build\libzero.zso"
+
 Compile-ZExe "zero3d" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\audio.z", "$Root\sdk\os_api.z", "$Root\sdk\gfx3d.z", "$Root\apps\zero3d\zero3d.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zero3d.app"
@@ -262,7 +271,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 19.0 4-CORE SMP+ZL4.5`n640x400 | 4C | 16MB | 4MB FS`nZLANG 4.5 REGALLOC R6..R10`n3-CORE PARALLEL FPU RAY3D!`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 20.0 ZSO+SIG+STORE`n4-CORE SMP | ZLANG 4.5 REG`n/LIB/LIBZERO.ZSO 0-COPY RO`nCLICK [OS20] STORE OR +BRW`n")
 
 $SysCfgTmp = "$Build\_syscfg.tmp"
 [IO.File]::WriteAllText($SysCfgTmp, "theme=0`ngrid=0`nws=0`n")
@@ -289,6 +298,7 @@ function Import-ZeroFS($fsName, $flagChar, $hostPath) {
 [IO.File]::WriteAllText("$Build\_fs_f.tmp", "F")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_f.tmp" | Out-Null
 Mkdir-ZeroFS "/bin"
+Mkdir-ZeroFS "/lib"
 Mkdir-ZeroFS "/sys"
 Mkdir-ZeroFS "/src"
 Mkdir-ZeroFS "/home"
@@ -325,6 +335,8 @@ Import-ZeroFS "/bin/zide.app"        "2" "$Build\zide.app"
 Import-ZeroFS "/bin/zbrowser.app"    "2" "$Build\zbrowser.app"
 Import-ZeroFS "/bin/wthread.app"     "2" "$Build\wthread.app"
 Import-ZeroFS "/bin/zsettings.app"   "2" "$Build\zsettings.app"
+Import-ZeroFS "/bin/zstore.app"      "2" "$Build\zstore.app"
+Import-ZeroFS "/lib/libzero.zso"     "1" "$Build\libzero.zso"
 Import-ZeroFS "/bin/zero3d.app"      "2" "$Build\zero3d.app"
 Import-ZeroFS "/sys/zsc3.tool"      "1" "$Build\zsc3.tool"
 Import-ZeroFS "/sys/zsasm2.tool"    "1" "$Build\zsasm2.tool"
@@ -342,4 +354,4 @@ Import-ZeroFS "/home/init.sh"       "1" "$InitShTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 19.0 (ZS-32 v11.0 Quad-Core Symmetric SMP + ZLang 4.5 RegAlloc Optimizing Compiler + 3-Core Parallel FPU Ray3D + 4-Core PROCMON) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 20.0 (ZeroOS 20.0: Zero-Copy /lib/libzero.zso Shared Library + POSIX Signals/Ctrl+C + ZeroStore zpkg + ZeroBrowser 2.0 <img>/History/Scroll) build complete!" -ForegroundColor Yellow

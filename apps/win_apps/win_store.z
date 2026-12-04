@@ -1,0 +1,369 @@
+// =============================================================================
+// ZeroOS 20.0 ZeroStore Online Package Manager (apps/win_apps/win_store.z)
+// Runs 100% in PRIV_USER W^X (/bin/zstore.app) on Cores 1..3!
+//   - Dynamically maps /lib/libzero.zso (0x002A0000 RO Zero-Copy Shared Lib)
+//   - Uses zso_draw_grad_rect & zso_draw_zspr directly via PLT!
+//   - Connects over real Outbound TCP Client to package repo (/pkg/index.txt)
+//   - 1-Click [INST]: Downloads .z -> ZLang 4.5 In-OS Compile -> /bin/<pkg>.app
+//   - 1-Click [RUN] / [DEL]: Spawns or removes installed packages live!
+// =============================================================================
+
+#define ST_NET_BUF   0x00200000 // 12 KB HTTP download buffer
+
+var  ev_buf[4];
+var  zso_info[4];
+var  zso_ok      = 0;
+byte icon_buf[512];
+var  icon_ok     = 0;
+
+byte port_buf[12];
+var  port_n      = 0;
+var  repo_port   = 18095;
+byte req_buf[200];
+byte status_msg[44];
+var  status_col  = COL_CYAN;
+byte num_s[16];
+byte tmp_path[48];
+byte tmp_app[48];
+
+// Up to 4 catalog packages
+var  pkg_cnt     = 0;
+byte pkg_name[96];   // 4 * 24
+byte pkg_ver[48];    // 4 * 12
+byte pkg_desc[128];  // 4 * 32
+byte pkg_url[192];   // 4 * 48
+var  pkg_inst[4];    // 1 if /bin/<name>.app exists on ZeroFS 2.0!
+
+func s_cat(dst, src, mx) {
+    var n = strlen(dst); var i = 0; var c = r8(src);
+    while (c != 0 && n + i < mx - 1) { w8(dst + n + i, c); i++; c = r8(src + i); }
+    w8(dst + n + i, 0);
+}
+
+func parse_port() {
+    var i = 0; var p = 0; var c = 0;
+    while (r8(port_buf + i) != 0) {
+        c = r8(port_buf + i);
+        if (c >= '0' && c <= '9') { p = p * 10 + (c - '0'); }
+        i++;
+    }
+    if (p > 0 && p < 65536) { repo_port = p; }
+}
+
+func check_installed(idx) {
+    byte st_buf[64];
+    strcpy(tmp_app, "/bin/");
+    s_cat(tmp_app, pkg_name + idx * 24, 42);
+    s_cat(tmp_app, ".app", 46);
+    if (os_fs_cmd(FSCMD_STAT, tmp_app, 0, st_buf) == 0) { pkg_inst[idx] = 1; }
+    else                                                 { pkg_inst[idx] = 0; }
+}
+
+func refresh_installed() {
+    var i = 0;
+    for (i = 0; i < pkg_cnt; i++) { check_installed(i); }
+}
+
+func http_get_body(port, path, out_body_off) {
+    var got = 0; var n = 0; var t0 = 0; var dt = 0; var spin = 0;
+    var sep = -1; var i = 0;
+    if (os_tcpc_connect(0, port) < 0) { return -1; }
+    strcpy(req_buf, "GET ");
+    s_cat(req_buf, path, 120);
+    s_cat(req_buf, " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 196);
+    os_tcpc_send(req_buf, strlen(req_buf));
+
+    t0 = os_time_ms();
+    got = 0;
+    while (got < 11800) {
+        n = os_tcpc_recv(ST_NET_BUF + got, 11800 - got);
+        if (n > 0) { got += n; t0 = os_time_ms(); }
+        else if (n < 0) { break; }
+        else {
+            dt = os_time_ms() - t0;
+            if (dt < 0 || dt > 1200) { break; }
+            for (spin = 0; spin < 200; spin++) {}
+        }
+    }
+    os_tcpc_close();
+    if (got <= 0) { return -1; }
+    w8(ST_NET_BUF + got, 0);
+
+    for (i = 0; i + 3 < got; i++) {
+        if (r8(ST_NET_BUF + i) == 13 && r8(ST_NET_BUF + i + 1) == 10 &&
+            r8(ST_NET_BUF + i + 2) == 13 && r8(ST_NET_BUF + i + 3) == 10) {
+            sep = i + 4; break;
+        }
+    }
+    if (sep < 0) { sep = 0; }
+    w32(out_body_off, sep);
+    return got - sep;
+}
+
+func sync_catalog() {
+    var sep = 0;
+    var blen = 0;
+    var i = 0; var p = 0; var f = 0; var j = 0; var c = 0;
+    var dst = 0; var cap = 0;
+
+    parse_port();
+    strcpy(status_msg, "SYNCING :");
+    int_to_str(repo_port, num_s); s_cat(status_msg, num_s, 42);
+    status_col = COL_YELLOW;
+
+    blen = http_get_body(repo_port, "/pkg/index.txt", &sep);
+    if (blen <= 0) {
+        strcpy(status_msg, "REPO OFFLINE :");
+        int_to_str(repo_port, num_s); s_cat(status_msg, num_s, 42);
+        status_col = COL_RED;
+        return;
+    }
+
+    pkg_cnt = 0;
+    p = ST_NET_BUF + sep;
+    i = 0;
+    while (i < blen && pkg_cnt < 4) {
+        while (i < blen && (r8(p + i) == 10 || r8(p + i) == 13 || r8(p + i) == ' ')) { i++; }
+        if (i >= blen) { break; }
+        if (r8(p + i) == '#') {
+            while (i < blen && r8(p + i) != 10) { i++; }
+            continue;
+        }
+        // Parse 4 pipe-separated fields: name|ver|desc|url
+        for (f = 0; f < 4; f++) {
+            if (f == 0)      { dst = pkg_name + pkg_cnt * 24; cap = 22; }
+            else if (f == 1) { dst = pkg_ver  + pkg_cnt * 12; cap = 10; }
+            else if (f == 2) { dst = pkg_desc + pkg_cnt * 32; cap = 30; }
+            else             { dst = pkg_url  + pkg_cnt * 48; cap = 46; }
+            j = 0;
+            while (i < blen) {
+                c = r8(p + i);
+                if (c == '|' || c == 10 || c == 13 || c == 0) { break; }
+                if (j < cap) { w8(dst + j, c); j++; }
+                i++;
+            }
+            w8(dst + j, 0);
+            if (i < blen && r8(p + i) == '|') { i++; }
+        }
+        while (i < blen && r8(p + i) != 10) { i++; }
+        if (r8(pkg_name + pkg_cnt * 24) != 0 && r8(pkg_url + pkg_cnt * 48) != 0) {
+            pkg_cnt++;
+        }
+    }
+    refresh_installed();
+    strcpy(status_msg, "SYNCED ");
+    int_to_str(pkg_cnt, num_s); s_cat(status_msg, num_s, 42);
+    s_cat(status_msg, " PKGS FROM :", 42);
+    int_to_str(repo_port, num_s); s_cat(status_msg, num_s, 42);
+    status_col = COL_GREEN;
+}
+
+func install_pkg(idx) {
+    var sep = 0; var blen = 0; var rc = 0;
+    var nm = pkg_name + idx * 24;
+    var ul = pkg_url + idx * 48;
+
+    parse_port();
+    strcpy(status_msg, "FETCHING "); s_cat(status_msg, nm, 42);
+    status_col = COL_YELLOW;
+
+    blen = http_get_body(repo_port, ul, &sep);
+    if (blen <= 0) {
+        strcpy(status_msg, "DOWNLOAD FAILED!");
+        status_col = COL_RED;
+        return;
+    }
+
+    strcpy(tmp_path, "/src/pkg_"); s_cat(tmp_path, nm, 40); s_cat(tmp_path, ".z", 46);
+    strcpy(tmp_app, "/bin/"); s_cat(tmp_app, nm, 40); s_cat(tmp_app, ".app", 46);
+
+    if (os_fs_write(tmp_path, ST_NET_BUF + sep, blen, FS_FLAG_SRC) < 0) {
+        strcpy(status_msg, "ZEROFS WRITE ERR!");
+        status_col = COL_RED;
+        return;
+    }
+
+    strcpy(status_msg, "BUILDING "); s_cat(status_msg, nm, 42);
+    status_col = COL_CYAN;
+    rc = os_build(tmp_path, tmp_app);
+    if (rc > 0) {
+        pkg_inst[idx] = 1;
+        strcpy(status_msg, "INSTALLED "); s_cat(status_msg, nm, 34);
+        s_cat(status_msg, " (", 38);
+        int_to_str(rc, num_s); s_cat(status_msg, num_s, 42);
+        s_cat(status_msg, "B)", 44);
+        status_col = COL_GREEN;
+    } else {
+        strcpy(status_msg, "BUILD FAILED!");
+        status_col = COL_RED;
+    }
+}
+
+func render_ui() {
+    var i = 0; var cy = 0; var bot_y = wg_h - 14;
+    wg_clear(0x070E1C);
+
+    // Sleek Header rendered via Zero-Copy Shared Library /lib/libzero.zso!
+    if (zso_ok != 0) {
+        zso_draw_grad_rect(WIN_CANVAS, wg_w, wg_h, 0, 0, wg_w, 16, 0x0C2244, 0x164666);
+    } else {
+        wg_fill_rect(0, 0, wg_w, 16, 0x102444);
+    }
+    wg_hline(0, 16, wg_w, 0x3080C0);
+    wg_text(5, 4, "ZEROSTORE 20", COL_YELLOW);
+
+    // Port edit box + [SYNC] + ZSO indicator
+    wg_fill_rect(114, 2, 72, 12, 0x061020);
+    wg_rect(114, 2, 72, 12, 0x2C5890);
+    wg_text(118, 4, ":", COL_GRAY);
+    wg_text(126, 4, port_buf, COL_WHITE);
+
+    wg_fill_rect(192, 2, 50, 12, 0x144830);
+    wg_rect(192, 2, 50, 12, COL_GREEN);
+    wg_text(201, 4, "SYNC", COL_YELLOW);
+
+    if (zso_ok != 0) {
+        wg_fill_rect(246, 2, 46, 12, 0x103848);
+        wg_text(250, 4, "ZSO+", COL_CYAN);
+    }
+
+    // Package Cards (4 slots max)
+    if (pkg_cnt == 0) {
+        wg_text(12, 34, "ONLINE PKG MANAGER (TCP+ZSC3)", COL_CYAN);
+        wg_text(12, 50, "1. SET REPO PORT ABOVE", COL_WHITE);
+        wg_text(12, 64, "2. CLICK [SYNC] TO FETCH LIST", COL_GREEN);
+        wg_text(12, 78, "3. CLICK [INST] TO BUILD .APP", COL_YELLOW);
+        wg_text(12, 92, "4. CLICK [RUN] ON CORES 1..3!", COL_MAGENTA);
+        if (zso_ok != 0) {
+            wg_text(12, 116, "LIBZERO.ZSO SHARED RO: 0x2A0000", COL_GREEN);
+            wg_text(12, 130, "REFCOUNT:", COL_GRAY);
+            wg_num(90, 130, zso_info[3], COL_YELLOW);
+            wg_text(122, 130, "PAGES:", COL_GRAY);
+            wg_num(174, 130, zso_info[2], COL_CYAN);
+        }
+    } else {
+        for (i = 0; i < pkg_cnt; i++) {
+            cy = 20 + i * 36;
+            if (cy + 33 >= bot_y) { break; }
+            wg_fill_rect(6, cy, wg_w - 12, 33, 0x0C182E);
+            if (pkg_inst[i] != 0) { wg_rect(6, cy, wg_w - 12, 33, 0x246848); }
+            else                  { wg_rect(6, cy, wg_w - 12, 33, 0x243E68); }
+
+            if (zso_ok != 0 && icon_ok != 0) {
+                zso_draw_zspr(WIN_CANVAS, wg_w, wg_h, 11, cy + 8, icon_buf, 1);
+            } else {
+                wg_fill_rect(11, cy + 8, 14, 14, 0x2060A0);
+            }
+
+            wg_text(32, cy + 5,  pkg_name + i * 24, COL_CYAN);
+            wg_text(124, cy + 5, "v", COL_GRAY);
+            wg_text(132, cy + 5, pkg_ver + i * 12, COL_YELLOW);
+            wg_text(32, cy + 18, pkg_desc + i * 32, 0xA0B8D8);
+
+            if (pkg_inst[i] != 0) {
+                wg_fill_rect(196, cy + 8, 44, 16, 0x104460);
+                wg_rect(196, cy + 8, 44, 16, COL_CYAN);
+                wg_text(206, cy + 12, "RUN", COL_YELLOW);
+
+                wg_fill_rect(244, cy + 8, 40, 16, 0x541824);
+                wg_rect(244, cy + 8, 40, 16, COL_RED);
+                wg_text(252, cy + 12, "DEL", COL_WHITE);
+            } else {
+                wg_fill_rect(224, cy + 8, 60, 16, 0x124C28);
+                wg_rect(224, cy + 8, 60, 16, COL_GREEN);
+                wg_text(238, cy + 12, "INST", COL_YELLOW);
+            }
+        }
+    }
+
+    // Bottom Status Bar
+    wg_fill_rect(0, bot_y, wg_w, 14, 0x0A1424);
+    wg_hline(0, bot_y, wg_w, 0x244270);
+    wg_text(5, bot_y + 3, status_msg, status_col);
+
+    wg_present();
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var i = 0; var cy = 0; var spin = 0;
+
+    wg_init();
+    // Fault in download buffer pages
+    w8(ST_NET_BUF, 0); w8(ST_NET_BUF + 4096, 0); w8(ST_NET_BUF + 8192, 0);
+
+    // Map Zero-Copy Read-Only System Shared Library /lib/libzero.zso!
+    if (os_zso_map(zso_info) == ZSO_VA_BASE && zso_version() == 0x00140000) {
+        zso_ok = 1;
+    }
+    if (os_fs_read("/assets/hero.zspr", icon_buf, 500) > 16) {
+        icon_ok = 1;
+    }
+
+    strcpy(port_buf, "18095");
+    port_n = 5;
+    strcpy(status_msg, "READY | CLICK [SYNC] TO FETCH");
+    status_col = COL_CYAN;
+
+    while (1) {
+        wg_poll(ev_buf);
+        mx  = ev_buf[0];
+        my  = ev_buf[1];
+        flg = ev_buf[2];
+        ch  = ev_buf[3];
+
+        if ((flg & 2) != 0) {
+            // [SYNC] button
+            if (mx >= 192 && mx < 242 && my >= 2 && my < 15) {
+                sync_catalog();
+            } else {
+                for (i = 0; i < pkg_cnt; i++) {
+                    cy = 20 + i * 36;
+                    if (my >= cy + 6 && my < cy + 26) {
+                        if (pkg_inst[i] != 0) {
+                            if (mx >= 196 && mx < 240) {
+                                strcpy(tmp_app, "/bin/");
+                                s_cat(tmp_app, pkg_name + i * 24, 40);
+                                s_cat(tmp_app, ".app", 46);
+                                if (os_spawn(tmp_app, pkg_name + i * 24) > 0) {
+                                    strcpy(status_msg, "LAUNCHED ");
+                                    s_cat(status_msg, pkg_name + i * 24, 42);
+                                    status_col = COL_GREEN;
+                                }
+                            } else if (mx >= 244 && mx < 284) {
+                                strcpy(tmp_app, "/bin/");
+                                s_cat(tmp_app, pkg_name + i * 24, 40);
+                                s_cat(tmp_app, ".app", 46);
+                                os_fs_delete(tmp_app);
+                                pkg_inst[i] = 0;
+                                strcpy(status_msg, "REMOVED ");
+                                s_cat(status_msg, pkg_name + i * 24, 42);
+                                status_col = COL_ORANGE;
+                            }
+                        } else {
+                            if (mx >= 224 && mx < 284) {
+                                install_pkg(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        while (ch != 0) {
+            if (ch == 13 || ch == 10) {
+                sync_catalog();
+            } else if (ch == 8) {
+                if (port_n > 0) { port_n--; w8(port_buf + port_n, 0); }
+            } else if (ch >= '0' && ch <= '9' && port_n < 6) {
+                w8(port_buf + port_n, ch); port_n++; w8(port_buf + port_n, 0);
+            }
+            wg_poll(ev_buf);
+            ch = ev_buf[3];
+        }
+
+        render_ui();
+        for (spin = 0; spin < 450; spin++) {}
+    }
+    return 0;
+}

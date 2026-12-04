@@ -639,7 +639,7 @@ static void gui_apply_mode_size(VM *vm) {
     SetWindowPos(vm->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                  SWP_NOMOVE | SWP_NOZORDER);
     char title[128];
-    snprintf(title, sizeof(title), "ZeroStack ZS-32 v10.0 / ZeroOS 17.0 (%ux%u @ 60Hz, 16MB RAM)",
+    snprintf(title, sizeof(title), "ZeroStack ZS-32 v11.0 / ZeroOS 20.0 (%ux%u @ 60Hz, 4-Core SMP, 16MB RAM)",
              vm->disp_w, vm->disp_h);
     SetWindowTextA(vm->hwnd, title);
 }
@@ -740,7 +740,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 v10.0 / ZeroOS 15.0 (16MB RAM)",
+                               "ZeroStack ZS-32 v11.0 / ZeroOS 20.0 (4-Core SMP, 16MB RAM)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -873,6 +873,15 @@ static void update_headless_inputs(VM *vm) {
                     s++;
                 } else if (s[0] == '\\' && s[1] == '5') {
                     push_char_event(vm, CH_F5);
+                    s++;
+                } else if (s[0] == '\\' && s[1] == 'c') {
+                    push_char_event(vm, 3); /* Ctrl+C -> SIGINT! */
+                    s++;
+                } else if (s[0] == '\\' && s[1] == 'u') {
+                    push_char_event(vm, CH_UP);
+                    s++;
+                } else if (s[0] == '\\' && s[1] == 'd') {
+                    push_char_event(vm, CH_DOWN);
                     s++;
                 } else {
                     push_char_event(vm, (uint8_t)*s);

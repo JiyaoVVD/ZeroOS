@@ -1,0 +1,206 @@
+// =============================================================================
+// ZeroOS 20.0 System Shared Library (/lib/libzero.zso -> VA 0x002A0000 RO)
+// 100% Pure, Stateless, Re-Entrant, Hardware W^X Read-Only Shared Code!
+// ZERO mutable globals: safe for simultaneous execution across Cores 1, 2 & 3!
+// =============================================================================
+
+const ZLZ_MAGIC_SO = 0x315A4C5A; // "ZLZ1"
+const ZSPR_MAG_SO  = 0x5A535052; // "ZSPR"
+
+// Slot 0: Library version (0x00140000 = ZeroOS 20.0)
+func zso_version() {
+    return 0x00140000;
+}
+
+// Slot 1: CRC-16/CCITT checksum
+func zso_crc16(buf, len) {
+    var crc = 0xFFFF;
+    var i = 0;
+    var b = 0;
+    for (i = 0; i < len; i++) {
+        crc = crc ^ (r8(buf + i) << 8);
+        for (b = 0; b < 8; b++) {
+            if ((crc & 0x8000) != 0) { crc = ((crc << 1) ^ 0x1021) & 0xFFFF; }
+            else                     { crc = (crc << 1) & 0xFFFF; }
+        }
+    }
+    return crc;
+}
+
+// Slot 2: 32-bit FNV-1a fast non-cryptographic hash
+func zso_fnv1a(buf, len) {
+    var h = 0x811C9DC5;
+    var i = 0;
+    for (i = 0; i < len; i++) {
+        h = (h ^ r8(buf + i)) * 16777619;
+    }
+    return h;
+}
+
+// Slot 3: Shared LZ77 compressor (ZLZ1 format with CRC-16 integrity header)
+func zso_lz77_compress(src, slen, dst, dcap) {
+    var sp = 0;
+    var dp = 12;
+    var flag_pos = 0;
+    var flag_byte = 0;
+    var bit = 0;
+    var best_len = 0;
+    var best_dist = 0;
+    var start_j = 0;
+    var j = 0;
+    var k = 0;
+    var max_l = 0;
+    var dist = 0;
+    var crc = 0;
+
+    if (slen < 0 || dcap < 16) { return -1; }
+    crc = zso_crc16(src, slen);
+    w32(dst + 0, ZLZ_MAGIC_SO);
+    w32(dst + 4, slen);
+    w32(dst + 8, crc);
+
+    while (sp < slen) {
+        if (dp + 18 > dcap) { return -1; }
+        flag_pos = dp;
+        dp++;
+        flag_byte = 0;
+        for (bit = 0; bit < 8 && sp < slen; bit++) {
+            best_len = 0;
+            best_dist = 0;
+            start_j = sp - 512;
+            if (start_j < 0) { start_j = 0; }
+            max_l = slen - sp;
+            if (max_l > 18) { max_l = 18; }
+            for (j = sp - 1; j >= start_j; j--) {
+                if (r8(src + j) == r8(src + sp)) {
+                    k = 1;
+                    while (k < max_l && r8(src + j + k) == r8(src + sp + k)) { k++; }
+                    if (k > best_len) {
+                        best_len = k;
+                        best_dist = sp - j;
+                        if (best_len == max_l) { break; }
+                    }
+                }
+            }
+            if (best_len >= 3) {
+                flag_byte = flag_byte | (1 << bit);
+                dist = best_dist - 1;
+                w8(dst + dp, dist & 255); dp++;
+                w8(dst + dp, (((dist >>> 8) & 15) << 4) | ((best_len - 3) & 15)); dp++;
+                sp += best_len;
+            } else {
+                w8(dst + dp, r8(src + sp)); dp++;
+                sp++;
+            }
+        }
+        w8(dst + flag_pos, flag_byte);
+    }
+    return dp;
+}
+
+// Slot 4: Shared LZ77 decompressor with CRC-16 check
+func zso_lz77_decompress(src, slen, dst, dcap) {
+    var orig_len = 0;
+    var exp_crc = 0;
+    var sp = 12;
+    var dp = 0;
+    var flags = 0;
+    var bit = 0;
+    var b0 = 0;
+    var b1 = 0;
+    var dist = 0;
+    var mlen = 0;
+    var k = 0;
+
+    if (slen < 12) { return -1; }
+    if (r32(src + 0) != ZLZ_MAGIC_SO) { return -1; }
+    orig_len = r32(src + 4);
+    exp_crc  = r32(src + 8);
+    if (orig_len < 0 || orig_len > dcap) { return -1; }
+
+    while (dp < orig_len && sp < slen) {
+        flags = r8(src + sp); sp++;
+        for (bit = 0; bit < 8 && dp < orig_len && sp < slen; bit++) {
+            if ((flags & (1 << bit)) != 0) {
+                if (sp + 1 >= slen) { return -1; }
+                b0 = r8(src + sp); sp++;
+                b1 = r8(src + sp); sp++;
+                dist = (b0 | (((b1 >>> 4) & 15) << 8)) + 1;
+                mlen = (b1 & 15) + 3;
+                if (dist > dp || dp + mlen > orig_len) { return -1; }
+                for (k = 0; k < mlen; k++) {
+                    w8(dst + dp, r8(dst + dp - dist));
+                    dp++;
+                }
+            } else {
+                w8(dst + dp, r8(src + sp));
+                dp++; sp++;
+            }
+        }
+    }
+    if (dp != orig_len) { return -1; }
+    if (zso_crc16(dst, orig_len) != exp_crc) { return -1; }
+    return orig_len;
+}
+
+// Slot 5: Smooth 32-bit RGB color linear interpolation (t256 = 0..256)
+func zso_lerp_rgb(c1, c2, t256) {
+    var r1 = (c1 >>> 16) & 255; var g1 = (c1 >>> 8) & 255; var b1 = c1 & 255;
+    var r2 = (c2 >>> 16) & 255; var g2 = (c2 >>> 8) & 255; var b2 = c2 & 255;
+    var r = r1 + (((r2 - r1) * t256) >> 8);
+    var g = g1 + (((g2 - g1) * t256) >> 8);
+    var b = b1 + (((b2 - b1) * t256) >> 8);
+    return ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+}
+
+// Slot 6: Shared horizontal-gradient rectangle renderer into any user canvas
+func zso_draw_grad_rect(canvas, cw, ch, x, y, rw, rh, c1, c2) {
+    var ix = 0; var iy = 0;
+    var px = 0; var py = 0;
+    var col = 0;
+    if (rw <= 0 || rh <= 0) { return; }
+    for (ix = 0; ix < rw; ix++) {
+        px = x + ix;
+        if (px < 0 || px >= cw) { continue; }
+        col = zso_lerp_rgb(c1, c2, (ix << 8) / rw);
+        for (iy = 0; iy < rh; iy++) {
+            py = y + iy;
+            if (py >= 0 && py < ch) {
+                w32(canvas + ((py * cw + px) << 2), col);
+            }
+        }
+    }
+}
+
+// Slot 7: Shared .zspr sprite renderer directly into any user canvas!
+func zso_draw_zspr(canvas, cw, ch, dx, dy, zspr_buf, scale) {
+    var sw = 0; var sh = 0; var pn = 0;
+    var pal = 0; var pix = 0;
+    var sx = 0; var sy = 0; var idx = 0; var col = 0;
+    var ox = 0; var oy = 0; var rx = 0; var ry = 0;
+    if (r32(zspr_buf) != ZSPR_MAG_SO) { return -1; }
+    sw  = r8(zspr_buf + 4);
+    sh  = r8(zspr_buf + 5);
+    pn  = r8(zspr_buf + 6);
+    pal = zspr_buf + 16;
+    pix = pal + (pn << 2);
+    if (scale <= 0) { scale = 1; }
+    for (sy = 0; sy < sh; sy++) {
+        for (sx = 0; sx < sw; sx++) {
+            idx = r8(pix + sy * sw + sx);
+            if (idx == 0) { continue; }
+            col = r32(pal + (idx << 2));
+            for (oy = 0; oy < scale; oy++) {
+                ry = dy + sy * scale + oy;
+                if (ry < 0 || ry >= ch) { continue; }
+                for (ox = 0; ox < scale; ox++) {
+                    rx = dx + sx * scale + ox;
+                    if (rx >= 0 && rx < cw) {
+                        w32(canvas + ((ry * cw + rx) << 2), col);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}

@@ -64,6 +64,20 @@ const SYS_MUTEX_LOCK    = 57;
 const SYS_MUTEX_UNLOCK  = 58;
 const SYS_THEME_CFG     = 59;
 const SYS_SMP_INFO      = 60;
+const SYS_SIGNAL        = 61;
+const SYS_KILL_SIG      = 62;
+const SYS_ZSO_MAP       = 63;
+
+const SIGINT            = 2;
+const SIGKILL           = 9;
+const SIGUSR1           = 10;
+const SIGTERM           = 15;
+const SIG_DFL           = 0;
+const SIG_IGN           = 1;
+const SIG_CATCH         = 2;
+
+const ZSO_VA_BASE       = 0x002A0000;
+const ZSO_MAGIC         = 0x4F535A01;
 
 const ZNET_PING      = 1;
 const ZNET_PONG      = 2;
@@ -152,6 +166,44 @@ func os_mutex_lock(mid) {
 func os_mutex_unlock(mid)                 { return os_syscall(SYS_MUTEX_UNLOCK, mid, 0, 0, 0); }
 func os_theme_cfg(op, theme, grid, bws)   { return os_syscall(SYS_THEME_CFG, op, theme, grid, bws); }
 func os_smp_info(out_80b)                 { return os_syscall(SYS_SMP_INFO, out_80b, 0, 0, 0); }
+func os_signal(sig, action)               { return os_syscall(SYS_SIGNAL, sig, action, 0, 0); }
+func os_signal_poll()                     { return os_syscall(SYS_SIGNAL, 0, 0, 0, 0); }
+func os_kill_sig(pid, sig)                { return os_syscall(SYS_KILL_SIG, pid, sig, 0, 0); }
+func os_zso_map(out_16b)                  { return os_syscall(SYS_ZSO_MAP, out_16b, 0, 0, 0); }
+
+// --- Dynamic PLT Call Wrappers into Zero-Copy RO /lib/libzero.zso (0x002A0000) ---
+func zso_version() {
+    var fn = ZSO_VA_BASE + 8;
+    return fn();
+}
+func zso_crc16(buf, len) {
+    var fn = ZSO_VA_BASE + 12;
+    return fn(buf, len);
+}
+func zso_fnv1a(buf, len) {
+    var fn = ZSO_VA_BASE + 16;
+    return fn(buf, len);
+}
+func zso_lz77_compress(src, slen, dst, dcap) {
+    var fn = ZSO_VA_BASE + 20;
+    return fn(src, slen, dst, dcap);
+}
+func zso_lz77_decompress(src, slen, dst, dcap) {
+    var fn = ZSO_VA_BASE + 24;
+    return fn(src, slen, dst, dcap);
+}
+func zso_lerp_rgb(c1, c2, t256) {
+    var fn = ZSO_VA_BASE + 28;
+    return fn(c1, c2, t256);
+}
+func zso_draw_grad_rect(canvas, cw, ch, x, y, rw, rh, c1, c2) {
+    var fn = ZSO_VA_BASE + 32;
+    return fn(canvas, cw, ch, x, y, rw, rh, c1, c2);
+}
+func zso_draw_zspr(canvas, cw, ch, dx, dy, zspr_buf, scale) {
+    var fn = ZSO_VA_BASE + 36;
+    return fn(canvas, cw, ch, dx, dy, zspr_buf, scale);
+}
 
 // --- ZSPR Binary Sprite Format Helpers ---
 func zspr_valid(buf)   { return r32(buf) == ZSPR_MAGIC; }
