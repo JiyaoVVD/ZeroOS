@@ -97,6 +97,7 @@ const SYS_THREAD_CREATE = 55;
 const SYS_THREAD_JOIN   = 56;
 const SYS_MUTEX_LOCK    = 57;
 const SYS_MUTEX_UNLOCK  = 58;
+const SYS_THEME_CFG     = 59;
 const SHM_VA_BASE       = 0x00280000; // 4 x 16 KB POSIX Zero-Copy SHM Segments (VPN 0x280..0x28F)
 const MAX_SHM           = 4;
 const SHM_PAGES         = 4;
@@ -219,6 +220,12 @@ var net_hdr_tmp[4];
 var net_info_tmp[4];
 var top_z           = 1;
 var cur_ws          = 0;  // Active Virtual Workspace: 0 = WS1, 1 = WS2
+var cfg_theme       = 0;  // Desktop Theme: 0=Cyber Blue, 1=Matrix Green, 2=Synthwave Purple
+var cfg_grid        = 0;  // Wallpaper Pattern: 0=Grid, 1=Dots, 2=Horizon
+var cfg_boot_ws     = 0;  // Boot starting workspace (0=WS1, 1=WS2)
+byte cfg_io_buf[512];
+byte init_cmd[24];
+byte init_arg[48];
 var focused_win     = -1;
 var drag_win        = -1;
 var drag_ox         = 0;
@@ -1089,7 +1096,7 @@ func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
 
 func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "bounce") || str_eq(arg, "wbounce")) {
-        return spawn_user_app_locked("/bin/wbounce.app", 176, 22, 132, 92, COL_ORANGE, "BOUNCE [USR]", "wbounce");
+        return spawn_user_app_locked("/bin/wbounce.app", 464, 20, 158, 120, COL_ORANGE, "BOUNCE [USR]", "wbounce");
     }
     if (str_eq(arg, "wave") || str_eq(arg, "wwave")) {
         return spawn_user_app_locked("/bin/wwave.app", 140, 72, 132, 84, COL_MAGENTA, "WAVE [USR]", "wwave");
@@ -1162,6 +1169,9 @@ func spawn_by_alias_locked(arg, custom_title) {
     }
     if (str_eq(arg, "thread") || str_eq(arg, "wthread") || str_eq(arg, "pthread")) {
         return spawn_user_app_locked("/bin/wthread.app", 300, 174, 260, 152, COL_MAGENTA, "THREADS [USR]", "wthr");
+    }
+    if (str_eq(arg, "settings") || str_eq(arg, "zsettings") || str_eq(arg, "cfg")) {
+        return spawn_user_app_locked("/bin/zsettings.app", 300, 168, 286, 174, COL_YELLOW, "SETTINGS [USR]", "zcfg");
     }
     if (r8(custom_title) != 0) {
         return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, custom_title, custom_title);
@@ -1705,6 +1715,102 @@ func kernel_thread_join_locked(caller, tid, out_code_va) {
     }
     if (procs[tid].state == 1) { return 0; }
     return -1;
+}
+
+// =============================================================================
+// Persistent System Config (/home/sys.cfg) & UNIX Boot Script (/home/init.sh)
+// =============================================================================
+func save_sys_cfg_locked() {
+    strcpy(cfg_io_buf, "theme=");
+    int_to_str(cfg_theme, u_num_tmp); str_append(cfg_io_buf, u_num_tmp, 120);
+    str_append(cfg_io_buf, "\ngrid=", 120);
+    int_to_str(cfg_grid, u_num_tmp); str_append(cfg_io_buf, u_num_tmp, 120);
+    str_append(cfg_io_buf, "\nws=", 120);
+    int_to_str(cfg_boot_ws, u_num_tmp); str_append(cfg_io_buf, u_num_tmp, 120);
+    str_append(cfg_io_buf, "\n", 120);
+    return fs_write("/home/sys.cfg", cfg_io_buf, strlen(cfg_io_buf), FS_FLAG_FILE);
+}
+
+func load_sys_cfg() {
+    var sz = fs_read("/home/sys.cfg", cfg_io_buf, 500);
+    var i = 0; var c = 0; var v = 0;
+    if (sz <= 0) { return; }
+    w8(cfg_io_buf + sz, 0);
+    while (i < sz) {
+        if (i + 6 < sz && r8(cfg_io_buf + i) == 't' && r8(cfg_io_buf + i + 1) == 'h' &&
+            r8(cfg_io_buf + i + 5) == '=') {
+            v = r8(cfg_io_buf + i + 6) - '0';
+            if (v >= 0 && v <= 2) { cfg_theme = v; }
+        } else if (i + 5 < sz && r8(cfg_io_buf + i) == 'g' && r8(cfg_io_buf + i + 1) == 'r' &&
+                   r8(cfg_io_buf + i + 4) == '=') {
+            v = r8(cfg_io_buf + i + 5) - '0';
+            if (v >= 0 && v <= 2) { cfg_grid = v; }
+        } else if (i + 3 < sz && r8(cfg_io_buf + i) == 'w' && r8(cfg_io_buf + i + 1) == 's' &&
+                   r8(cfg_io_buf + i + 2) == '=') {
+            v = r8(cfg_io_buf + i + 3) - '0';
+            if (v >= 0 && v <= 1) { cfg_boot_ws = v; }
+        }
+        while (i < sz && r8(cfg_io_buf + i) != 10) { i++; }
+        if (i < sz) { i++; }
+    }
+}
+
+func run_init_script() {
+    var sz = fs_read("/home/init.sh", cfg_io_buf, 500);
+    var i = 0; var j = 0; var c = 0; var spawned = 0; var v = 0;
+    if (sz <= 0) { return 0; }
+    w8(cfg_io_buf + sz, 0);
+    while (i < sz) {
+        while (i < sz && (r8(cfg_io_buf + i) == ' ' || r8(cfg_io_buf + i) == 9 || r8(cfg_io_buf + i) == 13)) { i++; }
+        if (i >= sz) { break; }
+        c = r8(cfg_io_buf + i);
+        if (c == '#' || c == 10) {
+            while (i < sz && r8(cfg_io_buf + i) != 10) { i++; }
+            if (i < sz) { i++; }
+            continue;
+        }
+        // Parse command word
+        j = 0;
+        while (i < sz && j < 20) {
+            c = r8(cfg_io_buf + i);
+            if (c == ' ' || c == 9 || c == 10 || c == 13 || c == 0) { break; }
+            if (c >= 'A' && c <= 'Z') { c += 32; }
+            w8(init_cmd + j, c); j++; i++;
+        }
+        w8(init_cmd + j, 0);
+        while (i < sz && (r8(cfg_io_buf + i) == ' ' || r8(cfg_io_buf + i) == 9)) { i++; }
+        // Parse argument (rest of line, trimmed)
+        j = 0;
+        while (i < sz && j < 44) {
+            c = r8(cfg_io_buf + i);
+            if (c == 10 || c == 13 || c == 0) { break; }
+            w8(init_arg + j, c); j++; i++;
+        }
+        while (j > 0 && (r8(init_arg + j - 1) == ' ' || r8(init_arg + j - 1) == 9)) { j--; }
+        w8(init_arg + j, 0);
+        while (i < sz && r8(cfg_io_buf + i) != 10) { i++; }
+        if (i < sz) { i++; }
+
+        if (str_eq(init_cmd, "ws")) {
+            v = r8(init_arg) - '1';
+            if (v >= 0 && v <= 1) { cur_ws = v; }
+        } else if (str_eq(init_cmd, "theme")) {
+            v = r8(init_arg) - '0';
+            if (v >= 0 && v <= 2) { cfg_theme = v; }
+        } else if (str_eq(init_cmd, "grid")) {
+            v = r8(init_arg) - '0';
+            if (v >= 0 && v <= 2) { cfg_grid = v; }
+        } else if (str_eq(init_cmd, "toast")) {
+            if (r8(init_arg) != 0) { set_toast(init_arg); }
+        } else if (str_eq(init_cmd, "spawn")) {
+            if (r8(init_arg) != 0) {
+                spin_lock();
+                if (spawn_by_alias_locked(init_arg, "") > 0) { spawned++; }
+                spin_unlock();
+            }
+        }
+    }
+    return spawned;
 }
 
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
@@ -2276,6 +2382,16 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         }
         return -1;
     }
+    // --- Desktop Theme & Wallpaper Config Syscall (ZeroOS 18.0) ---
+    if (num == SYS_THEME_CFG) {
+        if (a1 == 1 || a1 == 2) {
+            if (a2 >= 0 && a2 <= 2) { cfg_theme = a2; }
+            if (a3 >= 0 && a3 <= 2) { cfg_grid  = a3; }
+            if (a4 >= 0 && a4 <= 1) { cfg_boot_ws = a4; }
+            if (a1 == 2) { save_sys_cfg_locked(); }
+        }
+        return cfg_theme | (cfg_grid << 8) | (cfg_boot_ws << 16);
+    }
     return -1;
 }
 
@@ -2366,9 +2482,16 @@ func blit_window(struct Win* win, is_focused) {
     if (fw <= 0) { fw = ww; }
     if (fh <= 0) { fh = wh; }
 
-    if (is_focused) {
-        bar_col = 0x1C3258;
-        bd_col  = win->accent;
+    if (cfg_theme == 1) {
+        bar_col = 0x0B2C18;
+        bd_col  = 0x24643C;
+        if (is_focused) { bar_col = 0x124A28; bd_col = win->accent; }
+    } else if (cfg_theme == 2) {
+        bar_col = 0x2C103C;
+        bd_col  = 0x6A2880;
+        if (is_focused) { bar_col = 0x4C1864; bd_col = win->accent; }
+    } else {
+        if (is_focused) { bar_col = 0x1C3258; bd_col = win->accent; }
     }
 
     gfx_fill_rect(wx + 2, wy + 2, ww + 2, wh + WIN_BAR_H + 2, 0x04060E);
@@ -2459,7 +2582,7 @@ func handle_window_mouse() {
     if (!ui_mclick) { return 0; }
 
     // If Start Menu popup is open and click is inside it, let menu handle click!
-    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 214) {
+    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 226) {
         return 0;
     }
     if (start_menu_open != 0 && ui_my >= 14) { start_menu_open = 0; }
@@ -2568,14 +2691,70 @@ func draw_desktop_and_composite() {
     var k = 0;
     var work_h = gfx_h - 28;
     var bot_y  = gfx_h - 14;
+    var grid_col  = 0x111A36;
+    var dot_col   = 0x243868;
+    var bar_bg    = 0x0A1024;
+    var dock_bg   = 0x0B1224;
+    var bar_line  = 0x2870D0;
+    var dock_line = 0x244278;
+    var menu_bg   = 0x0C1830;
+    var mid_y     = 204;
+    var step      = 4;
 
-    gfx_vgrad(46, 14, gfx_w - 46, work_h, 8, 14, 30, 14, 10, 34);
-    for (i = 64; i < gfx_w; i += 32) { gfx_vline(i, 14, work_h, 0x111A36); }
-    for (i = 34; i < bot_y; i += 32) { gfx_hline(46, i, gfx_w - 46, 0x111A36); }
+    if (cfg_theme == 1) {
+        grid_col  = 0x0F3A20;
+        dot_col   = 0x227840;
+        bar_bg    = 0x06160C;
+        dock_bg   = 0x071A0E;
+        bar_line  = 0x28D068;
+        dock_line = 0x1E6838;
+        menu_bg   = 0x0A2414;
+        gfx_vgrad(46, 14, gfx_w - 46, work_h, 4, 22, 10, 6, 40, 16);
+    } else if (cfg_theme == 2) {
+        grid_col  = 0x481A60;
+        dot_col   = 0x9038A8;
+        bar_bg    = 0x1A082A;
+        dock_bg   = 0x1E0A32;
+        bar_line  = 0xE048F0;
+        dock_line = 0x702888;
+        menu_bg   = 0x240C3C;
+        gfx_vgrad(46, 14, gfx_w - 46, work_h, 30, 8, 46, 72, 16, 56);
+    } else {
+        gfx_vgrad(46, 14, gfx_w - 46, work_h, 8, 14, 30, 14, 10, 34);
+    }
+
+    if (cfg_grid == 1) {
+        // Wallpaper Style 1: Glowing Matrix Dots
+        for (j = 26; j < bot_y - 6; j += 24) {
+            for (i = 60; i < gfx_w - 6; i += 24) {
+                gfx_fill_rect(i, j, 2, 2, dot_col);
+            }
+        }
+    } else if (cfg_grid == 2) {
+        // Wallpaper Style 2: Retro Synthwave Perspective Horizon
+        for (i = 0; i < 24; i++) {
+            gfx_pixel(54 + ((i * 73) % 576), 20 + ((i * 41) % 172), dot_col);
+        }
+        gfx_hline(46, mid_y, gfx_w - 46, bar_line);
+        j = mid_y + 5;
+        step = 5;
+        while (j < bot_y) {
+            gfx_hline(46, j, gfx_w - 46, dot_col);
+            j += step;
+            step += 4;
+        }
+        for (i = 0; i <= 8; i++) {
+            gfx_line(343, mid_y, 46 + i * 74, bot_y - 1, grid_col);
+        }
+    } else {
+        // Wallpaper Style 0: Classic Blueprint Grid
+        for (i = 64; i < gfx_w; i += 32) { gfx_vline(i, 14, work_h, grid_col); }
+        for (i = 34; i < bot_y; i += 32) { gfx_hline(46, i, gfx_w - 46, grid_col); }
+    }
 
     // Left App & Pure User-Space Dock (x=0..45, y=14..bot_y-1)
-    gfx_fill_rect(0, 14, 46, work_h, 0x0B1224);
-    gfx_vline(45, 14, work_h, 0x244278);
+    gfx_fill_rect(0, 14, 46, work_h, dock_bg);
+    gfx_vline(45, 14, work_h, dock_line);
     if (ui_button(3, 16,  40, 13, "PLAY", 0x162C58, COL_CYAN))    { launch_fullscreen_app("/bin/vanguard.app"); return; }
     if (ui_button(3, 30,  40, 13, "3D",   0x361448, COL_MAGENTA)) { launch_fullscreen_app("/bin/zero3d.app"); return; }
     if (ui_button(3, 44,  40, 13, "SPR",  0x261848, COL_ORANGE))  { launch_fullscreen_app("/bin/spredit.app"); return; }
@@ -2650,11 +2829,11 @@ func draw_desktop_and_composite() {
         blit_window(&wins[win_order[i]], win_order[i] == focused_win);
     }
 
-    // Floating Start Launcher Menu (toggled via [OS17] taskbar button — 16 W^X apps!)
+    // Floating Start Launcher Menu (toggled via [OS18] taskbar button — 17 W^X apps!)
     if (start_menu_open != 0) {
-        gfx_fill_rect(48, 16, 94, 198, 0x040812);
-        gfx_fill_rect(46, 14, 94, 198, 0x0C1830);
-        gfx_rect(46, 14, 94, 198, COL_CYAN);
+        gfx_fill_rect(48, 16, 94, 210, 0x040812);
+        gfx_fill_rect(46, 14, 94, 210, menu_bg);
+        gfx_rect(46, 14, 94, 210, bar_line);
         if (ui_button(49, 17,  88, 11, "HTTPD WEB",  0x103828, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp"); }
         if (ui_button(49, 29,  88, 11, "FILES EXP",  0x102C48, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile"); }
         if (ui_button(49, 41,  88, 11, "ZEROSCRIPT", 0x2A1448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr"); }
@@ -2671,12 +2850,13 @@ func draw_desktop_and_composite() {
         if (ui_button(49, 173, 88, 11, "ZIDE 4.0",   0x143858, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zide.app", 300, 168, 328, 196, COL_CYAN, "ZIDE 4.0 [USR]", "zide"); }
         if (ui_button(49, 185, 88, 11, "BROWSER",    0x103452, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zbrowser.app", 298, 20, 326, 184, COL_CYAN, "ZEROBROWSER [USR]", "zbrw"); }
         if (ui_button(49, 197, 88, 11, "THREADS",    0x361448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/wthread.app", 300, 174, 260, 152, COL_MAGENTA, "THREADS [USR]", "wthr"); }
+        if (ui_button(49, 209, 88, 11, "SETTINGS",   0x183848, COL_YELLOW))  { start_menu_open = 0; spawn_user_app("/bin/zsettings.app", 300, 168, 286, 174, COL_YELLOW, "SETTINGS [USR]", "zcfg"); }
     }
 
-    // Top Taskbar (y=0..13): [OS17] Start + Active Workspace Tabs + [W1][W2] + Telemetry!
-    gfx_fill_rect(0, 0, gfx_w, 14, 0x0A1024);
-    gfx_hline(0, 13, gfx_w, 0x2870D0);
-    if (ui_button(2, 1, 44, 11, "OS17", 0x143860, COL_YELLOW)) {
+    // Top Taskbar (y=0..13): [OS18] Start + Active Workspace Tabs + [W1][W2] + Telemetry!
+    gfx_fill_rect(0, 0, gfx_w, 14, bar_bg);
+    gfx_hline(0, 13, gfx_w, bar_line);
+    if (ui_button(2, 1, 44, 11, "OS18", 0x143860, COL_YELLOW)) {
         start_menu_open ^= 1;
     }
 
@@ -2727,8 +2907,8 @@ func draw_desktop_and_composite() {
         toast_timer--;
         gfx_text(6, bot_y + 3, toast_msg, COL_YELLOW, 1);
     } else {
-        gfx_fill_rect(0, bot_y, gfx_w, 14, 0x0A1024);
-        gfx_hline(0, bot_y, gfx_w, 0x203868);
+        gfx_fill_rect(0, bot_y, gfx_w, 14, bar_bg);
+        gfx_hline(0, bot_y, gfx_w, dock_line);
         if (toast_timer > 0) {
             toast_timer--;
             gfx_text(6, bot_y + 3, toast_msg, COL_YELLOW, 1);
@@ -2752,7 +2932,7 @@ func draw_desktop_and_composite() {
 }
 
 // =============================================================================
-// ZeroOS 16.0 Core 0 (BSP) Main — Hi-Res 640x400 + Workspaces + Resize + ZIDE!
+// ZeroOS 18.0 Core 0 (BSP) Main — Themes, Wallpapers & UNIX /home/init.sh!
 // =============================================================================
 func main() {
     var ch = 0;
@@ -2765,8 +2945,9 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (4096 KB)");
     } else {
-        set_toast("ZEROOS 17.0 BROWSER + THREADS");
+        set_toast("ZEROOS 18.0 THEMES + INIT.SH");
     }
+    load_sys_cfg();
 
     // Initialize PID 0 (Desktop/Compositor on Core 0, Kernel Mode)
     memset8(&procs[0], 0, sizeof(PCB));
@@ -2777,9 +2958,12 @@ func main() {
     procs[0].win_slot = -1;
     strcpy(procs[0].name, "desktop");
 
-    // Spawn 2 Pure User-Space W^X Windows (PROCMON + BOUNCE — spacious non-overlapping Hi-Res layout!)
-    spawn_user_app("/bin/wprocmon.app", 52, 20, 232, 132, COL_YELLOW, "PROCMON [USR]", "wprocmon");
-    spawn_user_app("/bin/wbounce.app", 464, 20, 158, 120, COL_ORANGE, "BOUNCE [USR]", "wbounce");
+    // Execute persistent UNIX boot script /home/init.sh (fallback to PROCMON + BOUNCE!)
+    if (run_init_script() == 0) {
+        spawn_user_app("/bin/wprocmon.app", 52, 20, 232, 132, COL_YELLOW, "PROCMON [USR]", "wprocmon");
+        spawn_user_app("/bin/wbounce.app", 464, 20, 158, 120, COL_ORANGE, "BOUNCE [USR]", "wbounce");
+    }
+    cur_ws = cfg_boot_ws;
 
     // Cold-Boot Core 1 (AP) to run Preemptive User-Space MMU Processes in parallel!
     smp_boot_cpu1();

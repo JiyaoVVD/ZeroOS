@@ -175,6 +175,7 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `56` | `SYS_THREAD_JOIN` | `(tid, out_code)` | Reap `ZOMBIE` worker thread `tid` & copy exit code (`>0`=reaped, `0`=running, `-1`=invalid) |
 | `57` | `SYS_MUTEX_LOCK` | `(mid)` | Non-blocking kernel-synchronized try-lock on mutex `0..7` (`1`=acquired, `0`=busy; `os_mutex_lock` spins cooperatively) |
 | `58` | `SYS_MUTEX_UNLOCK`| `(mid)` | Release mutex `0..7` owned by caller (auto-released on thread exit/kill) |
+| `59` | `SYS_THEME_CFG` | `(op, theme, grid, bws)` | Live desktop theme/wallpaper/boot-WS config (`op=0` query, `op=1` live preview, `op=2` set & persist `/home/sys.cfg`); returns `theme \| (grid<<8) \| (bws<<16)` |
 
 ## 4. Binary & Protocol Formats
 
@@ -193,3 +194,6 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
   - 8-byte header (`magic=0x444F4D5A ("ZMOD")`, `bpm`, `playing`, `mute_mask`, `tracks=4`) + 64-byte `4 × 16` step-activation matrix (`/assets/cyber.zmod`).
 - **`.zlz` Native LZ77 Compressed Archive Format (`sdk/lz77.z`)**:
   - 12-byte header (`magic=0x315A4C5A ("ZLZ1")`, `orig_len`, `crc16`) + 8-token flag-byte stream (`bit=0`: literal byte; `bit=1`: 2-byte `{ dist[7:0], (dist[11:8]<<4)|(len-3) }` sliding-window match, distance `1..1024`, length `3..18`, supports RLE overlap).
+- **Persistent Desktop Configuration & Boot Autostart (`ZeroOS 18.0`)**:
+  - `/home/sys.cfg`: key-value text persisted across cold reboots (`theme=0..2` = Cyber Blue / Matrix Green / Synthwave Purple; `grid=0..2` = Blueprint Grid / Matrix Dots / Retro Horizon; `ws=0..1` = Boot Workspace WS1 / WS2).
+  - `/home/init.sh`: UNIX-style boot script parsed & executed on Core 0 cold boot (`#` comments, `ws <1|2>`, `theme <0..2>`, `grid <0..2>`, `spawn <alias_or_path>`, `toast <msg>`), editable via `SETTINGS [USR]` (`/bin/zsettings.app`) or `ZIDE 4.0`.

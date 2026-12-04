@@ -550,6 +550,30 @@ func sh_exec_single(line) {
         sh_print(out, COL_GREEN);
         return;
     }
+    if (str_eq(cmd, "theme")) {
+        p = sh_tok(p, arg1, 16);
+        p = sh_tok(p, arg2, 16);
+        if (r8(arg1) == 0) {
+            rc = os_theme_cfg(0, 0, 0, 0);
+            strcpy(out, "THEME=");
+            int_to_str(rc & 255, num_s); s_append(out, num_s, 36);
+            s_append(out, " GRID=", 36);
+            int_to_str((rc >>> 8) & 255, num_s); s_append(out, num_s, 36);
+            sh_print(out, COL_CYAN);
+            return;
+        }
+        i = r8(arg1) - '0';
+        e = -1;
+        if (r8(arg2) >= '0' && r8(arg2) <= '2') { e = r8(arg2) - '0'; }
+        if (i < 0 || i > 2) { sh_print("USE: THEME <0|1|2> [GRID]", COL_ORANGE); return; }
+        rc = os_theme_cfg(2, i, e, -1);
+        strcpy(out, "THEME SAVED T=");
+        int_to_str(rc & 255, num_s); s_append(out, num_s, 36);
+        s_append(out, " G=", 36);
+        int_to_str((rc >>> 8) & 255, num_s); s_append(out, num_s, 36);
+        sh_print(out, COL_GREEN);
+        return;
+    }
     if (str_eq(cmd, "clip")) {
         while (r8(p) == ' ') { p++; }
         if (r8(p) == 0) {

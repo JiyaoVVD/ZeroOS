@@ -64,6 +64,17 @@ func wg_fill_rect(x, y, rw, rh, col) {
     }
 }
 
+func wg_rect(x, y, rw, rh, col) {
+    var r = 0;
+    if (rw <= 0 || rh <= 0) { return; }
+    wg_hline(x, y, rw, col);
+    wg_hline(x, y + rh - 1, rw, col);
+    for (r = 0; r < rh; r++) {
+        wg_pixel(x, y + r, col);
+        wg_pixel(x + rw - 1, y + r, col);
+    }
+}
+
 func wg_fill_circle(cx, cy, r, col) {
     var x = r;
     var y = 0;
