@@ -82,5 +82,6 @@ powershell -ExecutionPolicy Bypass -File D:\ZeroStack\tests\verify_os6.ps1
 ```
 
 ## 更多文档
+- [ZeroStack 演化编年史：从 164 B 手写机器码到 ZeroOS 25.0.0 AURA（全 25 代完整复盘）](docs/EVOLUTION.md)
 - [ZeroStack 工程规范、独立原创命名原则与 SemVer 版本制度](docs/ENGINEERING.md)
 - [ZS-32 v13.0 / ZeroOS 25.0 完整规范（1280×720 HD AURA、8 核 SMP、64 MB RAM、16 MB ZeroFS 2.0、SYNAPSE AI、STRATA SQL、CHRONO VCS、HW-DBG 与多 .zso）](docs/ISA_SPEC.md)
