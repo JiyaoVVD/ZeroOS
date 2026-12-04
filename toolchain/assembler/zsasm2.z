@@ -10,7 +10,7 @@ const SER_OUT     = 0x003F0024;
 const DBG_OUT     = 0x003F0028;
 
 const A2_SRC_BUF  = 0x001C0000;
-const A2_SRC_MAX  = 524280;
+const A2_SRC_MAX  = 983040;
 const A2_SYMTAB   = 0x002C0000;
 
 var a_src_p  = 0;

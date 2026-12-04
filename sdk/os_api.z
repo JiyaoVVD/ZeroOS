@@ -67,6 +67,25 @@ const SYS_SMP_INFO      = 60;
 const SYS_SIGNAL        = 61;
 const SYS_KILL_SIG      = 62;
 const SYS_ZSO_MAP       = 63;
+const SYS_AUTH          = 64;
+const SYS_CHMOD         = 65;
+const SYS_FS_PERM       = 66;
+const SYS_PTRACE        = 67;
+
+const AUTH_GETUID       = 0;
+const AUTH_SU           = 1;
+const AUTH_PASSWD       = 2;
+const AUTH_LOCK         = 3;
+
+const PT_ATTACH         = 1;
+const PT_STOP           = 2;
+const PT_STEP           = 3;
+const PT_CONT           = 4;
+const PT_GETREGS        = 5;
+const PT_PEEK           = 6;
+const PT_SETBP          = 7;
+const PT_DETACH         = 8;
+const PT_LAST_CRASH     = 9;
 
 const SIGINT            = 2;
 const SIGKILL           = 9;
@@ -174,6 +193,13 @@ func os_signal_poll()                     { return os_syscall(SYS_SIGNAL, 0, 0, 
 func os_kill_sig(pid, sig)                { return os_syscall(SYS_KILL_SIG, pid, sig, 0, 0); }
 func os_zso_map(out_16b)                  { return os_syscall(SYS_ZSO_MAP, out_16b, 0, 0, 0); }
 func os_zso_map_lib(lib_id, out_16b)      { return os_syscall(SYS_ZSO_MAP, out_16b, lib_id, 0, 0); }
+func os_getuid()                          { return os_syscall(SYS_AUTH, AUTH_GETUID, 0, 0, 0); }
+func os_su(uid, pw_str)                   { return os_syscall(SYS_AUTH, AUTH_SU, uid, pw_str, 0); }
+func os_passwd(old_pw, new_pw)            { return os_syscall(SYS_AUTH, AUTH_PASSWD, old_pw, new_pw, 0); }
+func os_lock_screen()                     { return os_syscall(SYS_AUTH, AUTH_LOCK, 0, 0, 0); }
+func os_chmod(path, mode, new_uid)        { return os_syscall(SYS_CHMOD, path, mode, new_uid, 0); }
+func os_fs_perm(path, out_8b)             { return os_syscall(SYS_FS_PERM, path, out_8b, 0, 0); }
+func os_ptrace(op, pid, a1, a2)           { return os_syscall(SYS_PTRACE, op, pid, a1, a2); }
 
 // --- Dynamic PLT Call Wrappers into Zero-Copy RO /lib/libzero.zso (0x002A0000) ---
 func zso_version() {
@@ -207,6 +233,10 @@ func zso_draw_grad_rect(canvas, cw, ch, x, y, rw, rh, c1, c2) {
 func zso_draw_zspr(canvas, cw, ch, dx, dy, zspr_buf, scale) {
     var fn = ZSO_VA_BASE + 36;
     return fn(canvas, cw, ch, dx, dy, zspr_buf, scale);
+}
+func zso_sha256(src, len, out_32b) {
+    var fn = ZSO_VA_BASE + 40;
+    return fn(src, len, out_32b);
 }
 
 // --- Dynamic PLT Call Wrappers into Zero-Copy RO /lib/libgl.zso (0x002B0000) ---

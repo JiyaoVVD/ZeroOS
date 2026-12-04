@@ -9,7 +9,7 @@
 
 _zso_header:
     .word 0x4F535A01
-    .word 8
+    .word 9
 
 _zso_plt:
     JMP _F_zso_version          ; Slot 0 (0x002A0008)
@@ -20,3 +20,4 @@ _zso_plt:
     JMP _F_zso_lerp_rgb         ; Slot 5 (0x002A001C)
     JMP _F_zso_draw_grad_rect   ; Slot 6 (0x002A0020)
     JMP _F_zso_draw_zspr        ; Slot 7 (0x002A0024)
+    JMP _F_zso_sha256           ; Slot 8 (0x002A0028)

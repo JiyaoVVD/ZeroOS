@@ -102,6 +102,8 @@ const MMIO_SMP_SP       = 0x003F01AC;
 const MMIO_SMP_START    = 0x003F01B0;
 const MMIO_CPU2_CYC     = 0x003F01B4;
 const MMIO_CPU3_CYC     = 0x003F01B8;
+const MMIO_DBG_BP       = 0x003F01C0;
+const MMIO_DBG_STEP     = 0x003F01C4;
 
 const PTE_V             = 1;
 const PTE_W             = 2;

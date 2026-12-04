@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v11.0 / ZeroOS 21.0) Quad-Core SMP, Multi-.zso (`/lib/libgl.zso` 3D Engine), ZeroWM 2.0 Alpha Compositor, Blitter DMA, POSIX Signals, 16MB RAM, IEEE-754 FPU & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v12.0 / ZeroOS 22.0) Quad-Core SMP, HW Debugger (`ZeroDBG`/`SYS_PTRACE`), `ZeroAuth` (SHA-256 + UNIX `rwx`), Multi-`.zso`, ZeroWM 2.0, IEEE-754 FPU & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v10.0 Dual-Mode 640×400 Hi-Res + Blitter DMA + 16 MB RAM + 4 MB Disk + Dual-Core SMP + IEEE-754 FPU)
 
@@ -113,6 +113,8 @@
 | `0x003F01A4` | `MMIO_SMP_SEL`     | R/W    | Selected AP core index (`1..3`) for SMP control registers |
 | `0x003F01A8` | `MMIO_SMP_ENTRY`   | R/W    | Cold-boot entry PC for selected AP core (`1..3`) |
 | `0x003F01AC` | `MMIO_SMP_SP`      | R/W    | Initial stack pointer for selected AP core (`1..3`) |
+| `0x003F01C0` | `MMIO_DBG_BP`      | R/W    | Per-core Hardware Instruction Breakpoint VA (`0`=off; traps `PRIV_USER` with `cause=6`) |
+| `0x003F01C4` | `MMIO_DBG_STEP`    | R/W    | Per-core Hardware Single-Step (`bit0`=trap `cause=5` after 1 user inst; `bit1`=skip BP once) |
 | `0x003F01B0` | `MMIO_SMP_START`   | R/W    | W: `1`=cold boot, `0`=pause, `2`=resume selected AP; R: 4-bit active core mask (`0xF`) |
 | `0x003F01B4` | `MMIO_CPU2_CYC`    | R      | Core 2 cycle counter low 32 bits |
 | `0x003F01B8` | `MMIO_CPU3_CYC`    | R      | Core 3 cycle counter low 32 bits |
@@ -187,6 +189,10 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 | `61` | `SYS_SIGNAL` | `(sig, action)` | Register POSIX signal action (`SIGINT=2`, `SIGUSR1=10`, `SIGTERM=15`; `0=DFL`, `1=IGN`, `2=CATCH`) or `sig=0` to atomically poll & clear pending signal bitmask |
 | `62` | `SYS_KILL_SIG` | `(pid, sig)` | Deliver POSIX signal (`SIGKILL=9` uncatchable kill; `SIGINT`/`SIGTERM` default kill unless caught; `Ctrl+C` (`0x03`) delivers `SIGINT` to focused window) |
 | `63` | `SYS_ZSO_MAP` | `(out_16b, lib_id)` | Multi-library zero-copy RO W^X mapper (`lib_id=0`: `/lib/libzero.zso` @ `0x002A0000`; `lib_id=1`: `/lib/libgl.zso` @ `0x002B0000`, up to 64 KB/slot with shared PMM frames & refcount) |
+| `64` | `SYS_AUTH` | `(op, a1, a2)` | ZeroAuth multi-user security (`0=GETUID`, `1=SU(uid,pw)` SHA-256 verified against `/etc/passwd`, `2=PASSWD(old,new)`, `3=LOCK` screen) |
+| `65` | `SYS_CHMOD` | `(path, mode, uid)` | Set ZeroFS 2.0 Inode `+60` UNIX 9-bit `rwx` mode (`0000..0777`) and optional owner `uid` (enforced by kernel on `READ/WRITE/DELETE`, returns `-2 / EACCES` on violation) |
+| `66` | `SYS_FS_PERM` | `(path, out_8b)` | Query `{ uid, mode }` UNIX ownership and permission bits for `path` |
+| `67` | `SYS_PTRACE` | `(op, pid, a1, a2)` | Hardware-assisted symbolic debugger (`1=ATTACH`, `2=STOP`, `3=STEP` 1-inst HW trap, `4=CONT`, `5=GETREGS+BT`, `6=PEEK` 32B via target PTBR, `7=SETBP`, `8=DETACH`, `9=LAST_CRASH` post-mortem) |
 
 ## 4. Binary & Protocol Formats
 
@@ -208,8 +214,11 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 - **Persistent Desktop Configuration & Boot Autostart (`ZeroOS 18.0`)**:
   - `/home/sys.cfg`: key-value text persisted across cold reboots (`theme=0..2` = Cyber Blue / Matrix Green / Synthwave Purple; `grid=0..2` = Blueprint Grid / Matrix Dots / Retro Horizon; `ws=0..1` = Boot Workspace WS1 / WS2).
   - `/home/init.sh`: UNIX-style boot script parsed & executed on Core 0 cold boot (`#` comments, `ws <1|2>`, `theme <0..2>`, `grid <0..2>`, `spawn <alias_or_path>`, `toast <msg>`), editable via `SETTINGS [USR]` (`/bin/zsettings.app`) or `ZIDE 4.0`.
-- **`.zso` Multi-Library Zero-Copy System Shared Libraries (`ZeroOS 20.0 / 21.0`, up to 4 × 64 KB slots `0x002A0000..0x002DFFFF` RO)**:
-  - **Slot 0 (`/lib/libzero.zso` @ `0x002A0000`)**: 8-byte Header (`magic=0x4F535A01`, `export_count=8`) + PLT `JMP` slots `0..7`: `zso_version`, `zso_crc16`, `zso_fnv1a`, `zso_lz77_compress`, `zso_lz77_decompress`, `zso_lerp_rgb`, `zso_draw_grad_rect`, `zso_draw_zspr`.
-  - **Slot 1 (`/lib/libgl.zso` @ `0x002B0000`, `12.7 KB`)**: 8-byte Header (`magic=0x4F535A01`, `export_count=10`) + PLT `JMP` slots `0..9`: `gl_version` (`21.0`), `gl_init`, `gl_clear`, `gl_mat4_identity`, `gl_mat4_mul`, `gl_mat4_rot_y`, `gl_mat4_rot_x`, `gl_mat4_persp`, `gl_project_vtx`, `gl_draw_tri` (IEEE-754 FPU 3D matrix pipeline, backface culling, SMP tile clipping, 32-bit Z-Buffer depth test, Gouraud RGB / 32×32 Lit Texture / Wireframe modes). 100% stateless/re-entrant Read-Only W^X shared across all processes & all 4 CPU cores.
+- **`.zso` Multi-Library Zero-Copy System Shared Libraries (`ZeroOS 20.0–22.0`, up to 4 × 64 KB slots `0x002A0000..0x002DFFFF` RO)**:
+  - **Slot 0 (`/lib/libzero.zso` @ `0x002A0000`, `9.4 KB`)**: 8-byte Header (`magic=0x4F535A01`, `export_count=9`) + PLT `JMP` slots `0..8`: `zso_version`, `zso_crc16`, `zso_fnv1a`, `zso_lz77_compress`, `zso_lz77_decompress`, `zso_lerp_rgb`, `zso_draw_grad_rect`, `zso_draw_zspr`, **`zso_sha256` (FIPS 180-4 SHA-256)**.
+  - **Slot 1 (`/lib/libgl.zso` @ `0x002B0000`, `12.7 KB`)**: 8-byte Header (`magic=0x4F535A01`, `export_count=10`) + PLT `JMP` slots `0..9`: `gl_version` (`21.0`), `gl_init`, `gl_clear`, `gl_mat4_identity`, `gl_mat4_mul`, `gl_mat4_rot_y`, `gl_mat4_rot_x`, `gl_mat4_persp`, `gl_project_vtx`, `gl_draw_tri`.
+- **ZeroAuth Multi-User Security & ZeroFS 2.0 UNIX `rwx` Permissions (`ZeroOS 22.0`)**:
+  - Inode `+60` word: `0x80000000 | ((mode & 0x1FF) << 16) | (uid & 0xFFFF)` (`0`=root, `1000`=zero; legacy inodes default to `uid=0, 0755/0644`).
+  - `/etc/passwd` stores salted FIPS 180-4 SHA-256 hex digests (`"zs22:<pw>"`), verified in-kernel for `su`, `passwd`, and the ZeroWM 2.0 Frosted-Glass Lock/Login Screen (`[LCK]`).
 - **ZeroWM 2.0 Alpha-Composited Desktop (`ZeroOS 21.0`)**:
   - Uses hardware `MMIO_BLIT_CMD = 3` (`ALPHA_FILL32`) for translucent frosted taskbar, dock, `[OS21]` 19-app Start Menu, multi-layer soft window drop shadows, centered frosted `Alt+Tab` visual window switcher (`CH_ALTTAB = 0x86`), and top-right System Tray (live 4-Core mini CPU bars, clickable `[SND]`/`[MUT]` hardware audio mute toggle, `NET` LED, live `MM:SS` uptime clock).

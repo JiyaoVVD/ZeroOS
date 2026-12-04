@@ -154,6 +154,10 @@
 #define MMIO_CPU2_CYC     0x003F01B4u /* R: Core 2 cycle counter low 32 bits */
 #define MMIO_CPU3_CYC     0x003F01B8u /* R: Core 3 cycle counter low 32 bits */
 
+/* Hardware Debugger Unit (v12.0 - Per-Core Breakpoint & Single-Step Trap) */
+#define MMIO_DBG_BP       0x003F01C0u /* R/W: User VA instruction breakpoint (0=off) */
+#define MMIO_DBG_STEP     0x003F01C4u /* R/W: bit0=single-step trap(cause=5), bit1=skip-bp-once */
+
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
 #define KEY_DOWN   (1u << 1)
@@ -262,6 +266,8 @@ typedef struct {
     uint32_t fault_vec;
     uint32_t fault_addr;
     uint32_t xlat_res;
+    uint32_t dbg_bp;
+    uint32_t dbg_step;
     int      trapped_inst;
     uint64_t cycles;
 } Core;
@@ -640,7 +646,7 @@ static void gui_apply_mode_size(VM *vm) {
     SetWindowPos(vm->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                  SWP_NOMOVE | SWP_NOZORDER);
     char title[128];
-    snprintf(title, sizeof(title), "ZeroStack ZS-32 v11.0 / ZeroOS 21.0 (%ux%u @ 60Hz, 4-Core SMP, 16MB RAM)",
+    snprintf(title, sizeof(title), "ZeroStack ZS-32 v12.0 / ZeroOS 22.0 (%ux%u @ 60Hz, 4-Core SMP, HW-DBG, 16MB RAM)",
              vm->disp_w, vm->disp_h);
     SetWindowTextA(vm->hwnd, title);
 }
@@ -749,7 +755,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 v11.0 / ZeroOS 21.0 (4-Core SMP, 16MB RAM)",
+                               "ZeroStack ZS-32 v12.0 / ZeroOS 22.0 (4-Core SMP, HW-DBG, 16MB RAM)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -1227,6 +1233,8 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         }
         case MMIO_CPU2_CYC:     return (uint32_t)(vm->cores[2].cycles & 0xFFFFFFFFu);
         case MMIO_CPU3_CYC:     return (uint32_t)(vm->cores[3].cycles & 0xFFFFFFFFu);
+        case MMIO_DBG_BP:       return cpu->dbg_bp;
+        case MMIO_DBG_STEP:     return cpu->dbg_step;
         default: return 0;
     }
 }
@@ -1550,6 +1558,8 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 tcpc_close(vm);
             }
             break;
+        case MMIO_DBG_BP:       cpu->dbg_bp   = val; break;
+        case MMIO_DBG_STEP:     cpu->dbg_step = val; break;
         case MMIO_EXIT:
             vm->exit_code = (int)val;
             vm->halted = 1;
@@ -1677,6 +1687,14 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
         if (cpu->pc & 3u) {
             if (!raise_user_fault(cpu, 3u, cpu->pc)) vm_fault(vm, cpu, "Unaligned PC", cpu->pc);
             continue;
+        }
+        /* Hardware Breakpoint Trap check (PRIV_USER only, cause=6) */
+        if (cpu->priv_mode == PRIV_USER && cpu->dbg_bp != 0 && cpu->pc == cpu->dbg_bp) {
+            if (cpu->dbg_step & 2u) {
+                cpu->dbg_step &= ~2u; /* Execute this instruction once without re-trapping */
+            } else if (raise_user_fault(cpu, 6u, cpu->pc)) {
+                continue;
+            }
         }
         uint32_t pc_pa = 0;
         cpu->trapped_inst = 0;
@@ -1865,6 +1883,11 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
             if (write_rd && rd != 0) cpu->r[rd] = res;
             cpu->r[0] = 0;
             cpu->pc = next_pc;
+            /* Hardware Single-Step Trap check (PRIV_USER only, cause=5 after 1 inst!) */
+            if (cpu->priv_mode == PRIV_USER && (cpu->dbg_step & 1u)) {
+                cpu->dbg_step = 0u;
+                raise_user_fault(cpu, 5u, cpu->pc);
+            }
         }
         cpu->cycles++;
         vm->total_cycles++;

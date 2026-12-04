@@ -99,6 +99,29 @@ func main() {
         return 0;
     }
 
+    if (cmd == 'P') {
+        var ino = 0;
+        var p_uid = 0;
+        var p_mod = 0;
+        var p_pos = 0;
+        read_line(fname_buf, 60);
+        read_line(stat_buf, 32);
+        while (r8(stat_buf + p_pos) >= '0' && r8(stat_buf + p_pos) <= '9') {
+            p_uid = p_uid * 10 + (r8(stat_buf + p_pos) - '0');
+            p_pos++;
+        }
+        while (r8(stat_buf + p_pos) == ' ') { p_pos++; }
+        while (r8(stat_buf + p_pos) >= '0' && r8(stat_buf + p_pos) <= '7') {
+            p_mod = (p_mod << 3) | (r8(stat_buf + p_pos) - '0');
+            p_pos++;
+        }
+        ino = fs_resolve(fname_buf);
+        if (ino < 0) { puts("CHMOD NOT FOUND: "); puts(fname_buf); putc(10); return 1; }
+        fs_set_perm(ino, p_uid, p_mod);
+        puts("Chmod "); puts(fname_buf); putc(10);
+        return 0;
+    }
+
     if (cmd == 'L') {
         puts("=== ZeroFS 2.0 Hierarchical Inode Tree ===\n");
         for (i = 1; i < FS_MAX_INODES; i++) {

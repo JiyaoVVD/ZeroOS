@@ -676,3 +676,54 @@ func fs_dir_entry_at(dir_ino, idx, out_64b) {
     }
     return 0;
 }
+
+// =============================================================================
+// ZeroFS 2.0 UNIX Multi-User Ownership & rwx Permissions (Inode +60 word)
+//   bit 31     : PERM_SET (0 = legacy default uid=0, 0755 dir/app or 0644 file)
+//   bits 24..16: 9-bit UNIX mode (rwxrwxrwx, octal 0000..0777)
+//   bits 15..0 : owner uid (0=root, 1000=zero)
+// =============================================================================
+func fs_resolve(path) { return fs_resolve_compat(path, fs_cwd_ino); }
+
+func fs_get_uid(ino) {
+    var v = 0;
+    if (ino < 0 || ino >= FS_MAX_INODES) { return 0; }
+    v = r32(fs_inode_ptr(ino) + 60);
+    if ((v & 0x80000000) == 0) { return 0; }
+    return v & 0xFFFF;
+}
+
+func fs_get_mode(ino) {
+    var p = 0;
+    var v = 0;
+    var flg = 0;
+    if (ino < 0 || ino >= FS_MAX_INODES) { return 0; }
+    p = fs_inode_ptr(ino);
+    v = r32(p + 60);
+    if ((v & 0x80000000) != 0) { return (v >>> 16) & 0x1FF; }
+    flg = r32(p);
+    if (flg == FS_FLAG_DIR || flg == FS_FLAG_APP) { return 493; } // 0755
+    return 420; // 0644
+}
+
+func fs_set_perm(ino, uid, mode) {
+    var p = 0;
+    if (ino < 0 || ino >= FS_MAX_INODES) { return -1; }
+    p = fs_inode_ptr(ino);
+    if (r32(p) == FS_FLAG_FREE) { return -1; }
+    w32(p + 60, 0x80000000 | ((mode & 0x1FF) << 16) | (uid & 0xFFFF));
+    fs_sync_meta();
+    return 0;
+}
+
+// need_bit: 4 = read (r), 2 = write (w), 1 = exec (x)
+func fs_check_access(ino, uid, need_bit) {
+    var mode = 0;
+    if (uid == 0) { return 1; } // root superuser bypass
+    if (ino < 0 || ino >= FS_MAX_INODES) { return 0; }
+    mode = fs_get_mode(ino);
+    if (fs_get_uid(ino) == uid) {
+        return (((mode >>> 6) & need_bit) != 0);
+    }
+    return ((mode & need_bit) != 0);
+}

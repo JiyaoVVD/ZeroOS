@@ -107,7 +107,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 21.0 Multi-ZSO (/lib/libgl.zso) + ZeroWM 2.0 Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 22.0 ZeroDBG (SYS_PTRACE) + ZeroAuth (SHA-256/rwx) Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -253,6 +253,10 @@ Compile-ZExe "zgl3d" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_zgl3d.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zgl3d.app"
 
+Compile-ZExe "zdbg" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_dbg.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\zdbg.app"
+
 # Build Multi-Library Zero-Copy System Shared Libraries (/lib/libzero.zso @ 0x2A0000, /lib/libgl.zso @ 0x2B0000)
 Compile-ZRom "libzero" @(
     "$Root\sdk\libzero_so.z"
@@ -279,7 +283,15 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 21.0 LIBGL+ZEROWM2`n4-CORE SMP | ZLANG 4.5 REG`nMULTI-.ZSO RO 2A0000/2B0000`nCLICK [OS21] ZEROGL 3D!`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 22.0 ZERODBG+AUTH`n4-CORE SMP | HW-DBG STEP/BP`nFIPS SHA-256 + UNIX RWX ACL`nCLICK [OS22] ZERODBG OR LCK`n")
+
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$hRoot = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("zs22:root"))) -replace '-','').ToLower()
+$hZero = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("zs22:zero"))) -replace '-','').ToLower()
+$PasswdTmp = "$Build\_passwd.tmp"
+[IO.File]::WriteAllText($PasswdTmp, "root:0:$hRoot`nzero:1000:$hZero`n")
+$SecretTmp = "$Build\_secret.tmp"
+[IO.File]::WriteAllText($SecretTmp, "TOP SECRET: ZEROOS 22.0`nROOT VAULT MODE 0600`n")
 
 $SysCfgTmp = "$Build\_syscfg.tmp"
 [IO.File]::WriteAllText($SysCfgTmp, "theme=0`ngrid=0`nws=0`n")
@@ -303,10 +315,19 @@ function Import-ZeroFS($fsName, $flagChar, $hostPath) {
     Write-Host "  $out"
 }
 
+function Chmod-ZeroFS($fsPath, $uid, $octMode) {
+    $cmd = "$Build\_fs_p.tmp"
+    [IO.File]::WriteAllText($cmd, "P$fsPath`n$uid $octMode`n")
+    $out = & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in $cmd
+    if ($LASTEXITCODE -ne 0) { throw "fs_tool chmod failed for $fsPath : $out" }
+    Write-Host "  $out"
+}
+
 [IO.File]::WriteAllText("$Build\_fs_f.tmp", "F")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_f.tmp" | Out-Null
 Mkdir-ZeroFS "/bin"
 Mkdir-ZeroFS "/lib"
+Mkdir-ZeroFS "/etc"
 Mkdir-ZeroFS "/sys"
 Mkdir-ZeroFS "/src"
 Mkdir-ZeroFS "/home"
@@ -345,6 +366,7 @@ Import-ZeroFS "/bin/wthread.app"     "2" "$Build\wthread.app"
 Import-ZeroFS "/bin/zsettings.app"   "2" "$Build\zsettings.app"
 Import-ZeroFS "/bin/zstore.app"      "2" "$Build\zstore.app"
 Import-ZeroFS "/bin/zgl3d.app"       "2" "$Build\zgl3d.app"
+Import-ZeroFS "/bin/zdbg.app"        "2" "$Build\zdbg.app"
 Import-ZeroFS "/lib/libzero.zso"     "1" "$Build\libzero.zso"
 Import-ZeroFS "/lib/libgl.zso"       "1" "$Build\libgl.zso"
 Import-ZeroFS "/bin/zero3d.app"      "2" "$Build\zero3d.app"
@@ -358,10 +380,14 @@ Import-ZeroFS "/src/demo_bounce.z"  "4" "$Root\apps\demos\demo_bounce.z"
 Import-ZeroFS "/src/inc_math.z"     "4" "$Root\apps\demos\inc_math.z"
 Import-ZeroFS "/src/demo_inc.z"     "4" "$Root\apps\demos\demo_inc.z"
 Import-ZeroFS "/src/hello.zs"       "4" "$Root\apps\demos\hello.zs"
+Import-ZeroFS "/etc/passwd"          "1" "$PasswdTmp"
+Import-ZeroFS "/etc/secret.txt"      "1" "$SecretTmp"
+Chmod-ZeroFS  "/etc/secret.txt"      0   "600"
+Chmod-ZeroFS  "/home"                1000 "777"
 Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 Import-ZeroFS "/home/sys.cfg"       "1" "$SysCfgTmp"
 Import-ZeroFS "/home/init.sh"       "1" "$InitShTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 21.0 (ZeroOS 21.0: Multi-.zso Loader + /lib/libgl.zso 3D Z-Buffer Engine + 3-Core ZeroGL 3D + ZeroWM 2.0 Alpha Compositor, Alt+Tab & System Tray) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 22.0 (ZeroOS 22.0: Hardware-Assisted Symbolic Debugger ZeroDBG + SYS_PTRACE + ZeroAuth FIPS SHA-256 + UNIX rwx ACL + Lock Screen) build complete!" -ForegroundColor Yellow

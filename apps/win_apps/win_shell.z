@@ -43,6 +43,11 @@ var  sh_pipe_out = -1;
 byte sh_pbuf[64];
 byte sh_plhs[64];
 byte sh_prhs[64];
+byte sh_perm_b[8];
+byte sh_dig_b[32];
+byte sh_zinfo_b[16];
+byte sh_cr_b[28];
+byte sh_cr_p[32];
 
 func s_append(dst, src, max_len) {
     var n = strlen(dst);
@@ -253,14 +258,17 @@ func sh_exec_single(line) {
     }
     if (str_eq(cmd, "rm")) {
         p = sh_tok(p, arg1, 38);
-        if (os_fs_delete(arg1) == 0) { sh_print("REMOVED", COL_YELLOW); }
-        else { sh_print("NOT FOUND", COL_RED); }
+        rc = os_fs_delete(arg1);
+        if (rc == 0)       { sh_print("REMOVED", COL_YELLOW); }
+        else if (rc == -2) { sh_print("EACCES: PERMISSION DENIED!", COL_RED); }
+        else               { sh_print("NOT FOUND", COL_RED); }
         return;
     }
     if (str_eq(cmd, "cat")) {
         p = sh_tok(p, arg1, 38);
         rc = os_fs_read(arg1, cat_buf, 220);
-        if (rc < 0) { sh_print("FILE NOT FOUND", COL_RED); return; }
+        if (rc == -2) { sh_print("EACCES: PERMISSION DENIED!", COL_RED); return; }
+        if (rc < 0)   { sh_print("FILE NOT FOUND", COL_RED); return; }
         w8(cat_buf + rc, 0);
         e = 0; i = 0;
         while (e < rc && i < 4) {
@@ -600,14 +608,105 @@ func sh_exec_single(line) {
         }
         return;
     }
+    if (str_eq(cmd, "whoami") || str_eq(cmd, "id")) {
+        rc = os_getuid();
+        if (rc == 0) { sh_print("ROOT (UID=0 GID=0)", COL_YELLOW); }
+        else         { sh_print("ZERO (UID=1000 GID=1000)", COL_GREEN); }
+        return;
+    }
+    if (str_eq(cmd, "su")) {
+        p = sh_tok(p, arg1, 16);
+        p = sh_tok(p, arg2, 24);
+        if (str_eq(arg1, "zero"))      { i = 1000; }
+        else if (str_eq(arg1, "root")) { i = 0; }
+        else { sh_print("USE: SU <ROOT|ZERO> [PW]", COL_ORANGE); return; }
+        if (os_su(i, arg2) == 0) {
+            if (i == 0) { sh_print("AUTH OK: ROOT (UID=0)", COL_YELLOW); }
+            else        { sh_print("AUTH OK: ZERO (UID=1000)", COL_GREEN); }
+        } else {
+            sh_print("SU: AUTH FAILED (SHA-256)!", COL_RED);
+        }
+        return;
+    }
+    if (str_eq(cmd, "chmod")) {
+        p = sh_tok(p, arg1, 12);
+        p = sh_tok(p, arg2, 38);
+        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: CHMOD <OCT> <PATH>", COL_ORANGE); return; }
+        e = 0; i = 0;
+        while (r8(arg1 + i) >= '0' && r8(arg1 + i) <= '7') {
+            e = (e << 3) | (r8(arg1 + i) - '0'); i++;
+        }
+        rc = os_chmod(arg2, e, -1);
+        if (rc == 0)       { sh_print("CHMOD OK", COL_GREEN); }
+        else if (rc == -2) { sh_print("EACCES: PERMISSION DENIED!", COL_RED); }
+        else               { sh_print("CHMOD: FILE NOT FOUND", COL_RED); }
+        return;
+    }
+    if (str_eq(cmd, "stat")) {
+        p = sh_tok(p, arg1, 38);
+        if (r8(arg1) == 0 || os_fs_perm(arg1, sh_perm_b) < 0) { sh_print("STAT: NOT FOUND", COL_RED); return; }
+        e = r32(sh_perm_b + 4);
+        strcpy(out, "UID:"); int_to_str(r32(sh_perm_b), num_s); s_append(out, num_s, 38);
+        s_append(out, " ", 38);
+        strcpy(hx, "---------");
+        if ((e & 256) != 0) { w8(hx + 0, 'r'); }
+        if ((e & 128) != 0) { w8(hx + 1, 'w'); }
+        if ((e & 64)  != 0) { w8(hx + 2, 'x'); }
+        if ((e & 32)  != 0) { w8(hx + 3, 'r'); }
+        if ((e & 16)  != 0) { w8(hx + 4, 'w'); }
+        if ((e & 8)   != 0) { w8(hx + 5, 'x'); }
+        if ((e & 4)   != 0) { w8(hx + 6, 'r'); }
+        if ((e & 2)   != 0) { w8(hx + 7, 'w'); }
+        if ((e & 1)   != 0) { w8(hx + 8, 'x'); }
+        s_append(out, hx, 38);
+        sh_print(out, COL_CYAN);
+        return;
+    }
+    if (str_eq(cmd, "passwd")) {
+        p = sh_tok(p, arg1, 24);
+        p = sh_tok(p, arg2, 24);
+        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: PASSWD <OLD> <NEW>", COL_ORANGE); return; }
+        if (os_passwd(arg1, arg2) == 0) { sh_print("PASSWD UPDATED (SHA-256)!", COL_GREEN); }
+        else                            { sh_print("PASSWD FAILED!", COL_RED); }
+        return;
+    }
+    if (str_eq(cmd, "lock")) {
+        os_lock_screen();
+        return;
+    }
+    if (str_eq(cmd, "sha256")) {
+        p = sh_tok(p, arg1, 38);
+        if (os_zso_map_lib(ZSO_LIB_ZERO, sh_zinfo_b) != ZSO_VA_BASE) { sh_print("ZSO ERR", COL_RED); return; }
+        zso_sha256(arg1, strlen(arg1), sh_dig_b);
+        strcpy(out, "SHA256:");
+        for (i = 0; i < 8; i++) {
+            e = r8(sh_dig_b + i);
+            rc = e >>> 4;
+            if (rc < 10) { w8(hx + 0, 48 + rc); } else { w8(hx + 0, 55 + rc); }
+            rc = e & 15;
+            if (rc < 10) { w8(hx + 1, 48 + rc); } else { w8(hx + 1, 55 + rc); }
+            w8(hx + 2, 0);
+            s_append(out, hx, 38);
+        }
+        sh_print(out, COL_CYAN);
+        return;
+    }
+    if (str_eq(cmd, "bt")) {
+        rc = os_ptrace(PT_LAST_CRASH, 0, sh_cr_b, sh_cr_p);
+        if (rc <= 0) { sh_print("NO CRASH RECORDED", COL_GRAY); return; }
+        strcpy(out, "CRASH PID:"); int_to_str(rc, num_s); s_append(out, num_s, 36);
+        s_append(out, " EPC:", 36); fmt_hex6(r32(sh_cr_b + 4), hx); s_append(out, hx, 36);
+        sh_print(out, COL_RED);
+        sh_print(sh_cr_p, COL_YELLOW);
+        return;
+    }
     if (str_eq(cmd, "zso")) {
-        byte zinfo[16];
-        rc = os_zso_map_lib(ZSO_LIB_ZERO, zinfo);
+        rc = os_zso_map_lib(ZSO_LIB_ZERO, sh_zinfo_b);
         if (rc == ZSO_VA_BASE) {
             strcpy(out, "ZSO VA:2A0000 PA:");
-            fmt_hex6(r32(zinfo + 4), hx); s_append(out, hx, 38);
+            fmt_hex6(r32(sh_zinfo_b + 4), hx); s_append(out, hx, 38);
             s_append(out, " R:", 38);
-            int_to_str(r32(zinfo + 12), num_s); s_append(out, num_s, 38);
+            int_to_str(r32(sh_zinfo_b + 12), num_s); s_append(out, num_s, 38);
             sh_print(out, COL_CYAN);
 
             strcpy(out, "VER:20.0 CRC:");
@@ -617,12 +716,12 @@ func sh_exec_single(line) {
         } else {
             sh_print("ZSO MAP FAILED!", COL_RED);
         }
-        rc = os_zso_map_lib(ZSO_LIB_GL, zinfo);
+        rc = os_zso_map_lib(ZSO_LIB_GL, sh_zinfo_b);
         if (rc == GL_VA_BASE && gl_version() == 0x00150000) {
             strcpy(out, "GL  VA:2B0000 PA:");
-            fmt_hex6(r32(zinfo + 4), hx); s_append(out, hx, 38);
+            fmt_hex6(r32(sh_zinfo_b + 4), hx); s_append(out, hx, 38);
             s_append(out, " R:", 38);
-            int_to_str(r32(zinfo + 12), num_s); s_append(out, num_s, 38);
+            int_to_str(r32(sh_zinfo_b + 12), num_s); s_append(out, num_s, 38);
             sh_print(out, COL_MAGENTA);
             strcpy(out, "LIBGL VER:21.0 3D+ZBUF RO:OK");
             sh_print(out, COL_YELLOW);

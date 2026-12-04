@@ -1,0 +1,472 @@
+// =============================================================================
+// ZeroOS 22.0 Hardware-Assisted Live Symbolic Debugger (apps/win_apps/win_dbg.z)
+// Runs in PRIV_USER W^X! Communicates with Kernel SYS_PTRACE (67) & HW-DBG:
+//   - Live Attach / Freeze (PROC_STOPPED) on any running user PID (Cores 1..3)
+//   - True Hardware Single-Step (MMIO_DBG_STEP -> cause=5, +1 exact instruction!)
+//   - True Hardware Instruction Breakpoint (MMIO_DBG_BP -> cause=6)
+//   - Full R0..R15 + PC + SP + FP + LR + Changed-Register Highlighting
+//   - Live ZS-32 Opcode Disassembly + 4-Level Symbolic FP-Chain Backtrace
+//     (resolved directly against target's .zexe Symbol Table!)
+//   - Live Stack Memory Hex Dump (PT_PEEK) + Post-Mortem Crash Backtrace ([CR])!
+// =============================================================================
+
+const ZEXE_MAGIC   = 0x4558455A;
+const DBG_ZEXE_BUF = 0x00210000; // 64 KB Demand-Paged Scratch for .zexe symtab
+const HUD_H        = 15;
+
+var ev_buf[4];
+var z0_info[4];
+var z0_ok          = 0;
+
+var target_pid     = 2;     // Default target: PID 2 (BOUNCE [USR])
+var crash_mode     = 0;     // 0 = Live Process, 1 = Last Crash Backtrace
+var regs[28];               // 112 B from PT_GETREGS (R0..15, PC, PTBR, st, cause, bp, ticks, uid, crpid, bt[0..3])
+var prev_regs[17];          // Previous R0..15 + PC for diff highlight
+var have_prev      = 0;
+var step_cnt       = 0;
+var bp_hits        = 0;
+
+byte target_path[32];
+byte loaded_path[32];
+var  sym_base      = 0;
+var  sym_cnt       = 0;
+
+var  crash_info[8];
+byte crash_path[32];
+byte code_buf[32];
+byte mem_buf[32];
+byte tmp_s[48];
+byte hx_s[12];
+byte sym_s[24];
+
+func hex_ch(n) {
+    n = n & 15;
+    if (n < 10) { return 48 + n; }
+    return 55 + n;
+}
+
+func fmt_hex2(v, dst) {
+    w8(dst + 0, hex_ch(v >>> 4));
+    w8(dst + 1, hex_ch(v));
+    w8(dst + 2, 0);
+}
+
+func fmt_hex6(v, dst) {
+    w8(dst + 0, hex_ch(v >>> 20));
+    w8(dst + 1, hex_ch(v >>> 16));
+    w8(dst + 2, hex_ch(v >>> 12));
+    w8(dst + 3, hex_ch(v >>> 8));
+    w8(dst + 4, hex_ch(v >>> 4));
+    w8(dst + 5, hex_ch(v));
+    w8(dst + 6, 0);
+}
+
+func fmt_hex8(v, dst) {
+    w8(dst + 0, hex_ch(v >>> 28));
+    w8(dst + 1, hex_ch(v >>> 24));
+    fmt_hex6(v, dst + 2);
+}
+
+func str_app(dst, src, cap) {
+    var i = strlen(dst);
+    var j = 0;
+    while (i < cap - 1 && r8(src + j) != 0) {
+        w8(dst + i, r8(src + j));
+        i++; j++;
+    }
+    w8(dst + i, 0);
+}
+
+func ensure_symtab(path) {
+    var sz = 0;
+    var text_sz = 0;
+    var data_sz = 0;
+    var sc = 0;
+    var i = 0;
+    if (r8(path) == 0) { sym_cnt = 0; return; }
+    if (str_eq(path, loaded_path)) { return; }
+    for (i = 0; i < 65536; i += 4096) { w8(DBG_ZEXE_BUF + i, 0); }
+    sz = os_fs_read(path, DBG_ZEXE_BUF, 65000);
+    strcpy(loaded_path, path);
+    sym_cnt = 0;
+    sym_base = 0;
+    if (sz < 32 || r32(DBG_ZEXE_BUF) != ZEXE_MAGIC) { return; }
+    text_sz = r32(DBG_ZEXE_BUF + 16);
+    data_sz = r32(DBG_ZEXE_BUF + 24);
+    sc      = r32(DBG_ZEXE_BUF + 28);
+    if (32 + text_sz + data_sz + sc * 24 <= sz) {
+        sym_base = DBG_ZEXE_BUF + 32 + text_sz + data_sz;
+        sym_cnt  = sc;
+    }
+}
+
+// Resolve VA to closest .zexe function symbol name (strips leading "_F_")
+func sym_lookup(addr, out_name, max_len) {
+    var i = 0;
+    var best_a = 0;
+    var best_p = 0;
+    var a = 0;
+    var p = 0;
+    var k = 0;
+    var off = 0;
+
+    if (sym_cnt <= 0 || sym_base == 0 || addr < 0x00080000) {
+        strcpy(out_name, "??");
+        return 0;
+    }
+    for (i = 0; i < sym_cnt; i++) {
+        p = sym_base + i * 24;
+        a = r32(p);
+        if (a <= addr && a >= best_a) {
+            best_a = a;
+            best_p = p + 4;
+        }
+    }
+    if (best_p == 0) {
+        strcpy(out_name, "??");
+        return 0;
+    }
+    // Strip "_F_" prefix if present for clean compact display
+    if (r8(best_p) == '_' && r8(best_p + 1) == 'F' && r8(best_p + 2) == '_') {
+        best_p += 3;
+    }
+    for (k = 0; k < max_len - 1 && r8(best_p + k) != 0; k++) {
+        w8(out_name + k, r8(best_p + k));
+    }
+    w8(out_name + k, 0);
+    off = addr - best_a;
+    return off;
+}
+
+func op_mnem(op, dst) {
+    if (op == 0)       { strcpy(dst, "HALT"); }
+    else if (op == 1)  { strcpy(dst, "ADD "); }
+    else if (op == 2)  { strcpy(dst, "SUB "); }
+    else if (op == 3)  { strcpy(dst, "MUL "); }
+    else if (op == 4)  { strcpy(dst, "DIV "); }
+    else if (op == 5)  { strcpy(dst, "MOD "); }
+    else if (op == 6)  { strcpy(dst, "AND "); }
+    else if (op == 7)  { strcpy(dst, "OR  "); }
+    else if (op == 8)  { strcpy(dst, "XOR "); }
+    else if (op == 9)  { strcpy(dst, "SHL "); }
+    else if (op == 10) { strcpy(dst, "SHR "); }
+    else if (op == 11) { strcpy(dst, "SAR "); }
+    else if (op == 12) { strcpy(dst, "SLT "); }
+    else if (op == 13) { strcpy(dst, "SLTU"); }
+    else if (op == 14) { strcpy(dst, "SEQ "); }
+    else if (op == 15) { strcpy(dst, "SNE "); }
+    else if (op == 16) { strcpy(dst, "ADDI"); }
+    else if (op == 17) { strcpy(dst, "ANDI"); }
+    else if (op == 18) { strcpy(dst, "ORI "); }
+    else if (op == 19) { strcpy(dst, "XORI"); }
+    else if (op == 20) { strcpy(dst, "SHLI"); }
+    else if (op == 21) { strcpy(dst, "SHRI"); }
+    else if (op == 22) { strcpy(dst, "SARI"); }
+    else if (op == 23) { strcpy(dst, "SLTI"); }
+    else if (op == 24) { strcpy(dst, "LUI "); }
+    else if (op == 25) { strcpy(dst, "LDW "); }
+    else if (op == 26) { strcpy(dst, "LDH "); }
+    else if (op == 27) { strcpy(dst, "LDHU"); }
+    else if (op == 28) { strcpy(dst, "LDB "); }
+    else if (op == 29) { strcpy(dst, "LDBU"); }
+    else if (op == 30) { strcpy(dst, "STW "); }
+    else if (op == 31) { strcpy(dst, "STH "); }
+    else if (op == 32) { strcpy(dst, "STB "); }
+    else if (op == 33) { strcpy(dst, "BEQ "); }
+    else if (op == 34) { strcpy(dst, "BNE "); }
+    else if (op == 35) { strcpy(dst, "BLT "); }
+    else if (op == 36) { strcpy(dst, "BGE "); }
+    else if (op == 37) { strcpy(dst, "BLTU"); }
+    else if (op == 38) { strcpy(dst, "BGEU"); }
+    else if (op == 39) { strcpy(dst, "JAL "); }
+    else if (op == 40) { strcpy(dst, "JALR"); }
+    else if (op == 41) { strcpy(dst, "UDIV"); }
+    else if (op == 42) { strcpy(dst, "UMOD"); }
+    else if (op == 43) { strcpy(dst, "ECAL"); }
+    else if (op == 44) { strcpy(dst, "ERET"); }
+    else if (op == 45) { strcpy(dst, "FADD"); }
+    else if (op == 46) { strcpy(dst, "FSUB"); }
+    else if (op == 47) { strcpy(dst, "FMUL"); }
+    else if (op == 48) { strcpy(dst, "FDIV"); }
+    else if (op == 49) { strcpy(dst, "FSQT"); }
+    else if (op == 50) { strcpy(dst, "ITOF"); }
+    else if (op == 51) { strcpy(dst, "FTOI"); }
+    else if (op == 52) { strcpy(dst, "FLT "); }
+    else               { strcpy(dst, "OP??"); }
+}
+
+func save_prev_regs() {
+    var i = 0;
+    for (i = 0; i < 16; i++) { prev_regs[i] = regs[i]; }
+    prev_regs[16] = regs[16];
+    have_prev = 1;
+}
+
+func draw_ui() {
+    var i = 0;
+    var y = 0;
+    var st = 0;
+    var cause = 0;
+    var bp = 0;
+    var pc = 0;
+    var sp = 0;
+    var inst = 0;
+    var op = 0;
+    var rd = 0;
+    var rs1 = 0;
+    var off = 0;
+    var col = 0;
+    var bta = 0;
+    byte mn[8];
+    byte nb[12];
+
+    wg_clear(0x070B18);
+
+    // Top HUD Gradient Header via /lib/libzero.zso
+    if (z0_ok != 0) {
+        zso_draw_grad_rect(WIN_CANVAS, wg_w, wg_h, 0, 0, wg_w, HUD_H, 0x261B0A, 0x102446);
+    } else {
+        wg_fill_rect(0, 0, wg_w, HUD_H, 0x1C1810);
+    }
+    wg_hline(0, HUD_H - 1, wg_w, COL_YELLOW);
+
+    // Toolbar buttons: [P-] P<n> [P+] [STP] [+1] [GO] [BP] [DT] [CR]
+    wg_fill_rect(2, 2, 16, 11, 0x182848); wg_rect(2, 2, 16, 11, COL_CYAN);    wg_text(6, 4, "-", COL_CYAN);
+    wg_text(21, 4, "P", COL_GRAY); wg_num(29, 4, target_pid, COL_YELLOW);
+    wg_fill_rect(40, 2, 16, 11, 0x182848); wg_rect(40, 2, 16, 11, COL_CYAN);  wg_text(44, 4, "+", COL_CYAN);
+
+    wg_fill_rect(59, 2, 30, 11, 0x481820); wg_rect(59, 2, 30, 11, COL_RED);   wg_text(62, 4, "STP", COL_WHITE);
+    wg_fill_rect(92, 2, 28, 11, 0x143828); wg_rect(92, 2, 28, 11, COL_GREEN); wg_text(96, 4, "+1",  COL_GREEN);
+    wg_fill_rect(123, 2, 24, 11, 0x103050); wg_rect(123, 2, 24, 11, COL_CYAN);wg_text(127, 4, "GO", COL_CYAN);
+    wg_fill_rect(150, 2, 24, 11, 0x482810); wg_rect(150, 2, 24, 11, COL_ORANGE);wg_text(154, 4, "BP", COL_YELLOW);
+    wg_fill_rect(177, 2, 24, 11, 0x202840); wg_rect(177, 2, 24, 11, COL_GRAY);wg_text(181, 4, "DT", COL_WHITE);
+    if (crash_mode != 0) {
+        wg_fill_rect(204, 2, 26, 11, 0x581428); wg_rect(204, 2, 26, 11, COL_YELLOW); wg_text(208, 4, "CR", COL_YELLOW);
+    } else {
+        wg_fill_rect(204, 2, 26, 11, 0x281438); wg_rect(204, 2, 26, 11, COL_MAGENTA); wg_text(208, 4, "CR", COL_MAGENTA);
+    }
+
+    if (crash_mode != 0) {
+        os_ptrace(PT_LAST_CRASH, 0, crash_info, crash_path);
+        wg_text(236, 4, "POSTMORTEM", COL_RED);
+        if (crash_info[0] <= 0) {
+            wg_text(10, 32, "NO FATAL CRASH RECORDED YET.", COL_GRAY);
+            wg_text(10, 48, "CLICK +FLT TO TRIGGER A REAL", COL_CYAN);
+            wg_text(10, 60, "HARDWARE FAULT FOR BACKTRACE!", COL_CYAN);
+            wg_present();
+            return;
+        }
+        ensure_symtab(crash_path);
+        wg_text(8, 22, "LAST CRASH PID:", COL_RED);   wg_num(132, 22, crash_info[0], COL_YELLOW);
+        wg_text(8, 34, "BIN:", COL_GRAY);             wg_text(44, 34, crash_path, COL_CYAN);
+        wg_text(8, 46, "EPC:0x", COL_GRAY);           fmt_hex6(crash_info[1], hx_s); wg_text(56, 46, hx_s, COL_YELLOW);
+        wg_text(120, 46, "FAULT:0x", COL_GRAY);       fmt_hex6(crash_info[2], hx_s); wg_text(184, 46, hx_s, COL_RED);
+        wg_hline(4, 60, wg_w - 8, 0x382040);
+        wg_text(8, 66, "SYMBOLIC CRASH BACKTRACE:", COL_ORANGE);
+        for (i = 0; i < 4; i++) {
+            bta = crash_info[3 + i];
+            if (bta == 0) { break; }
+            off = sym_lookup(bta, sym_s, 14);
+            strcpy(tmp_s, "#");
+            int_to_str(i, nb); str_app(tmp_s, nb, 44);
+            str_app(tmp_s, " ", 44);
+            fmt_hex6(bta, hx_s); str_app(tmp_s, hx_s, 44);
+            str_app(tmp_s, " <", 44); str_app(tmp_s, sym_s, 44);
+            str_app(tmp_s, "+0x", 44); fmt_hex2(off & 255, hx_s); str_app(tmp_s, hx_s, 44);
+            str_app(tmp_s, ">", 44);
+            if (i == 0) { wg_text(8, 82 + i * 14, tmp_s, COL_YELLOW); }
+            else        { wg_text(8, 82 + i * 14, tmp_s, COL_GREEN); }
+        }
+        wg_present();
+        return;
+    }
+
+    // Live Target Process Inspection via SYS_PTRACE!
+    st = os_ptrace(PT_GETREGS, target_pid, regs, target_path);
+    if (st < 0) {
+        wg_text(238, 4, "NO TARGET", COL_RED);
+        wg_text(10, 34, "TARGET PID NOT ACTIVE.", COL_ORANGE);
+        wg_text(10, 48, "USE [P-] / [P+] TO SELECT PID", COL_CYAN);
+        wg_present();
+        return;
+    }
+
+    cause = regs[19];
+    bp    = regs[20];
+    pc    = regs[16];
+    sp    = regs[14];
+    ensure_symtab(target_path);
+
+    // Status badge in top-right HUD
+    if (st == 3) {
+        if (cause == 5)      { wg_text(236, 4, "STOP:STEP", COL_GREEN); }
+        else if (cause == 6) { wg_text(236, 4, "STOP:BP!",  COL_RED); }
+        else                 { wg_text(236, 4, "STOPPED",   COL_YELLOW); }
+    } else {
+        wg_text(236, 4, "RUNNING", COL_CYAN);
+    }
+
+    // Vertical divider between Left (Regs) & Right (Disasm/BT/Hex)
+    for (y = HUD_H; y < wg_h; y++) { wg_pixel(146, y, 0x243858); }
+
+    // --- LEFT PANE: Target Bin + Full Register File (R0..R15 + PC + BP) ---
+    wg_text(4, 18, target_path, COL_CYAN);
+    col = COL_WHITE;
+    if (have_prev && pc != prev_regs[16]) { col = COL_YELLOW; }
+    wg_text(4, 30, "PC:", COL_GRAY); fmt_hex6(pc, hx_s); wg_text(28, 30, hx_s, col);
+    wg_text(82, 30, "U:", COL_GRAY); wg_num(98, 30, regs[22], COL_GREEN);
+
+    col = COL_WHITE; if (have_prev && sp != prev_regs[14]) { col = COL_YELLOW; }
+    wg_text(4, 41, "SP:", COL_GRAY); fmt_hex6(sp, hx_s); wg_text(28, 41, hx_s, col);
+    wg_text(82, 41, "S:", COL_GRAY); wg_num(98, 41, step_cnt, COL_CYAN);
+
+    col = COL_WHITE; if (have_prev && regs[13] != prev_regs[13]) { col = COL_YELLOW; }
+    wg_text(4, 52, "FP:", COL_GRAY); fmt_hex6(regs[13], hx_s); wg_text(28, 52, hx_s, col);
+    col = COL_WHITE; if (have_prev && regs[15] != prev_regs[15]) { col = COL_YELLOW; }
+    wg_text(82, 52, "LR:", COL_GRAY); fmt_hex6(regs[15], hx_s); wg_text(106, 52, hx_s, col);
+
+    wg_hline(3, 63, 140, 0x1E3050);
+
+    // R1..R12 in 2 clean columns (with changed-register yellow highlight!)
+    for (i = 0; i < 6; i++) {
+        y = 67 + i * 12;
+        col = 0xA8C8E8;
+        if (have_prev && regs[1 + i] != prev_regs[1 + i]) { col = COL_YELLOW; }
+        strcpy(tmp_s, "R"); int_to_str(1 + i, nb); str_app(tmp_s, nb, 8); str_app(tmp_s, ":", 8);
+        wg_text(4, y, tmp_s, COL_GRAY);
+        fmt_hex6(regs[1 + i], hx_s); wg_text(24, y, hx_s, col);
+
+        col = 0xA8C8E8;
+        if (have_prev && regs[7 + i] != prev_regs[7 + i]) { col = COL_YELLOW; }
+        strcpy(tmp_s, "R"); int_to_str(7 + i, nb); str_app(tmp_s, nb, 8);
+        wg_text(76, y, tmp_s, COL_GRAY);
+        fmt_hex6(regs[7 + i], hx_s); wg_text(98, y, hx_s, col);
+    }
+
+    wg_hline(3, 141, 140, 0x1E3050);
+    wg_text(4, 146, "BP:", COL_ORANGE);
+    if (bp != 0) { fmt_hex6(bp, hx_s); wg_text(28, 146, hx_s, COL_RED); }
+    else         { wg_text(28, 146, "NONE", COL_GRAY); }
+    wg_text(4, 158, "PT:", COL_GRAY); fmt_hex6(regs[17], hx_s); wg_text(28, 158, hx_s, COL_CYAN);
+    wg_text(4, 170, "SYMS:", COL_GRAY); wg_num(46, 170, sym_cnt, COL_GREEN);
+    wg_text(84, 170, "TK:", COL_GRAY); wg_num(108, 170, regs[21] & 999, COL_YELLOW);
+
+    // --- RIGHT PANE: Disassembly + Symbolic FP Backtrace + Stack Hex ---
+    wg_text(151, 18, "DISASM @PC:", COL_YELLOW);
+    os_ptrace(PT_PEEK, target_pid, pc, code_buf);
+    for (i = 0; i < 4; i++) {
+        y = 29 + i * 11;
+        inst = r32(code_buf + (i << 2));
+        op   = (inst >>> 26) & 63;
+        rd   = (inst >>> 22) & 15;
+        rs1  = (inst >>> 18) & 15;
+        op_mnem(op, mn);
+        if (i == 0)                       { wg_text(150, y, ">", COL_YELLOW); }
+        else if (bp != 0 && pc + (i << 2) == bp) { wg_text(150, y, "*", COL_RED); }
+        fmt_hex6(pc + (i << 2), hx_s);
+        wg_text(158, y, hx_s, 0x6088B8);
+        if (i == 0) { wg_text(210, y, mn, COL_YELLOW); }
+        else        { wg_text(210, y, mn, COL_WHITE); }
+        strcpy(tmp_s, "R"); int_to_str(rd, nb); str_app(tmp_s, nb, 12);
+        str_app(tmp_s, ",R", 12); int_to_str(rs1, nb); str_app(tmp_s, nb, 12);
+        wg_text(246, y, tmp_s, COL_CYAN);
+    }
+
+    wg_hline(150, 75, wg_w - 154, 0x1E3050);
+    wg_text(151, 79, "SYMBOLIC BACKTRACE:", COL_GREEN);
+    for (i = 0; i < 4; i++) {
+        bta = regs[24 + i];
+        if (bta == 0) { break; }
+        off = sym_lookup(bta, sym_s, 11);
+        strcpy(tmp_s, "#"); int_to_str(i, nb); str_app(tmp_s, nb, 26);
+        str_app(tmp_s, " ", 26); str_app(tmp_s, sym_s, 26);
+        str_app(tmp_s, "+", 26); fmt_hex2(off & 255, hx_s); str_app(tmp_s, hx_s, 26);
+        if (i == 0) { wg_text(151, 91 + i * 11, tmp_s, COL_YELLOW); }
+        else        { wg_text(151, 91 + i * 11, tmp_s, COL_CYAN); }
+    }
+
+    wg_hline(150, 137, wg_w - 154, 0x1E3050);
+    wg_text(151, 141, "STACK HEX @SP:", COL_MAGENTA);
+    os_ptrace(PT_PEEK, target_pid, sp, mem_buf);
+    for (i = 0; i < 3; i++) {
+        y = 153 + i * 11;
+        strcpy(tmp_s, "");
+        fmt_hex2(r8(mem_buf + i * 8 + 0), hx_s); str_app(tmp_s, hx_s, 30); str_app(tmp_s, " ", 30);
+        fmt_hex2(r8(mem_buf + i * 8 + 1), hx_s); str_app(tmp_s, hx_s, 30); str_app(tmp_s, " ", 30);
+        fmt_hex2(r8(mem_buf + i * 8 + 2), hx_s); str_app(tmp_s, hx_s, 30); str_app(tmp_s, " ", 30);
+        fmt_hex2(r8(mem_buf + i * 8 + 3), hx_s); str_app(tmp_s, hx_s, 30); str_app(tmp_s, " ", 30);
+        fmt_hex2(r8(mem_buf + i * 8 + 4), hx_s); str_app(tmp_s, hx_s, 30); str_app(tmp_s, " ", 30);
+        fmt_hex2(r8(mem_buf + i * 8 + 5), hx_s); str_app(tmp_s, hx_s, 30);
+        wg_text(151, y, tmp_s, 0x90B8E0);
+    }
+
+    wg_present();
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    var my_pid = os_getpid();
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_ZERO, z0_info) == ZSO_VA_BASE) { z0_ok = 1; }
+    if (target_pid == my_pid) { target_pid = 1; }
+
+    while (1) {
+        if (wg_poll(ev_buf) == 0) {
+            mx  = ev_buf[0];
+            my  = ev_buf[1];
+            flg = ev_buf[2];
+            ch  = ev_buf[3];
+
+            if ((flg & 2) != 0 && my >= 0 && my < HUD_H) {
+                if (mx >= 2 && mx < 18) {
+                    target_pid--;
+                    if (target_pid == my_pid) { target_pid--; }
+                    if (target_pid < 1) { target_pid = 8; }
+                    if (target_pid == my_pid) { target_pid--; }
+                    have_prev = 0; step_cnt = 0; crash_mode = 0;
+                } else if (mx >= 40 && mx < 56) {
+                    target_pid++;
+                    if (target_pid == my_pid) { target_pid++; }
+                    if (target_pid > 8) { target_pid = 1; }
+                    if (target_pid == my_pid) { target_pid++; }
+                    have_prev = 0; step_cnt = 0; crash_mode = 0;
+                } else if (mx >= 59 && mx < 89) {
+                    crash_mode = 0;
+                    os_ptrace(PT_ATTACH, target_pid, 0, 0);
+                } else if (mx >= 92 && mx < 120) {
+                    crash_mode = 0;
+                    save_prev_regs();
+                    if (os_ptrace(PT_STEP, target_pid, 0, 0) == 0) { step_cnt++; }
+                } else if (mx >= 123 && mx < 147) {
+                    crash_mode = 0;
+                    os_ptrace(PT_CONT, target_pid, 0, 0);
+                } else if (mx >= 150 && mx < 174) {
+                    crash_mode = 0;
+                    if (regs[20] != 0) { os_ptrace(PT_SETBP, target_pid, 0, 0); }
+                    else               { os_ptrace(PT_SETBP, target_pid, regs[16] + 8, 0); }
+                } else if (mx >= 177 && mx < 201) {
+                    crash_mode = 0;
+                    os_ptrace(PT_DETACH, target_pid, 0, 0);
+                } else if (mx >= 204 && mx < 230) {
+                    crash_mode ^= 1;
+                }
+            }
+
+            if (ch == 's' || ch == 'S') {
+                crash_mode = 0;
+                save_prev_regs();
+                if (os_ptrace(PT_STEP, target_pid, 0, 0) == 0) { step_cnt++; }
+            }
+            if (ch == 'p' || ch == 'P') { crash_mode = 0; os_ptrace(PT_ATTACH, target_pid, 0, 0); }
+            if (ch == 'c' || ch == 'C') { crash_mode = 0; os_ptrace(PT_CONT, target_pid, 0, 0); }
+            if (ch == 'b' || ch == 'B') {
+                crash_mode = 0;
+                if (regs[20] != 0) { os_ptrace(PT_SETBP, target_pid, 0, 0); }
+                else               { os_ptrace(PT_SETBP, target_pid, regs[16] + 8, 0); }
+            }
+        }
+        draw_ui();
+    }
+    return 0;
+}
