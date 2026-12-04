@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v12.0 / ZeroOS 23.0) Quad-Core SMP, `STRATA` SQL Engine, `CHRONO` VCS, HW Debugger (`ZeroDBG`/`SYS_PTRACE`), `ZeroAuth`, Multi-`.zso`, ZeroWM 2.0, IEEE-754 FPU & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v12.0 / ZeroOS 24.0) Quad-Core SMP, `SYNAPSE` Multi-Core FPU AI Engine, `STRATA` SQL Engine, `CHRONO` VCS, HW Debugger (`ZeroDBG`/`SYS_PTRACE`), `ZeroAuth`, Multi-`.zso`, ZeroWM 2.0, IEEE-754 FPU & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v10.0 Dual-Mode 640×400 Hi-Res + Blitter DMA + 16 MB RAM + 4 MB Disk + Dual-Core SMP + IEEE-754 FPU)
 
@@ -233,3 +233,6 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
     - `/var/chrono/log`: immutable newline-separated commit records `<commit8> <parent8> <blob8> <path> <message>`.
     - `/var/chrono/o_<blob8>`: LZ77-compressed (via `/lib/libzero.zso` `zso_lz77_compress`) file blob addressed by the first 8 hex chars of its FIPS 180-4 SHA-256 digest (`zso_sha256`).
   - **Integrity & Time-Travel**: `chrono diff` decompresses the `HEAD` blob and computes line-by-line additions/deletions against the working tree; `chrono rewind <commit8>` (alias `checkout`) decompresses the historical blob, re-verifies its SHA-256 prefix against `<blob8>`, and restores the working file atomically.
+- **`SYNAPSE` Multi-Core IEEE-754 FPU Neural Network Engine & AI Lab (`ZeroOS 24.0`, `sdk/synapse_nn.z`, `/bin/synapse.app`)**:
+  - **Binary Model Format (`SYN1`, persisted at `/var/synapse/*.syn`)**: 36-byte header (`magic=0x314E5953 ("SYN1")`, `mode`, `n_in`, `n_h1`, `n_h2`, `n_out`, `epochs`, `loss_milli`, `acc_pct`) + `n_params × 4 B` raw IEEE-754 float32 weights + 4-byte integrity checksum (`digit.syn` = `7,280 B`, `spiral.syn` = `672 B`).
+  - **3-Core Data-Parallel Training & Inference**: Disjoint gradient accumulators (`SYN_G0..SYN_G2`) in Demand-Paged User Heap (`0x00200000..0x0020FFFF`) allow Cores 1, 2 & 3 to run lock-free parallel backpropagation & 2D decision boundary heatmaps (`64-24-10` handwritten digits + `2-12-8-2` Twin Spiral/Rings/XOR) with clean-room hardware FPU `exp`/`tanh`/`ln`/`Softmax` & Momentum SGD.

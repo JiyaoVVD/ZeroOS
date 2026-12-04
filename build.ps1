@@ -146,7 +146,7 @@ Compile-ZExe "wprocmon" @(
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wprocmon.app"
 
 Compile-ZExe "wshell" @(
-    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\lz77.z", "$Root\sdk\strata_db.z", "$Root\sdk\chrono_vcs.z", "$Root\apps\win_apps\win_shell.z"
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\lz77.z", "$Root\sdk\strata_db.z", "$Root\sdk\chrono_vcs.z", "$Root\sdk\synapse_nn.z", "$Root\apps\win_apps\win_shell.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wshell.app"
 
 Compile-ZExe "wbounce" @(
@@ -261,6 +261,10 @@ Compile-ZExe "strata" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\strata_db.z", "$Root\apps\win_apps\win_strata.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\strata.app"
 
+Compile-ZExe "synapse" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\synapse_nn.z", "$Root\apps\win_apps\win_synapse.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\synapse.app"
+
 # Build Multi-Library Zero-Copy System Shared Libraries (/lib/libzero.zso @ 0x2A0000, /lib/libgl.zso @ 0x2B0000)
 Compile-ZRom "libzero" @(
     "$Root\sdk\libzero_so.z"
@@ -287,7 +291,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 23.0 STRATA+CHRONO`n4-CORE SMP | STRATA SQL DB`nCHRONO SHA-256+LZ77 VCS`nCLICK [OS23] STRATA DB!`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 24.0 SYNAPSE AI`n4-CORE SMP | FPU NEURAL LAB`nSTRATA SQL + CHRONO VCS`nCLICK [OS24] SYNAPSE AI!`n")
 
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $hRoot = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("zs22:root"))) -replace '-','').ToLower()
@@ -335,6 +339,7 @@ Mkdir-ZeroFS "/etc"
 Mkdir-ZeroFS "/var"
 Mkdir-ZeroFS "/var/strata"
 Mkdir-ZeroFS "/var/chrono"
+Mkdir-ZeroFS "/var/synapse"
 Mkdir-ZeroFS "/sys"
 Mkdir-ZeroFS "/src"
 Mkdir-ZeroFS "/home"
@@ -375,6 +380,7 @@ Import-ZeroFS "/bin/zstore.app"      "2" "$Build\zstore.app"
 Import-ZeroFS "/bin/zgl3d.app"       "2" "$Build\zgl3d.app"
 Import-ZeroFS "/bin/zdbg.app"        "2" "$Build\zdbg.app"
 Import-ZeroFS "/bin/strata.app"      "2" "$Build\strata.app"
+Import-ZeroFS "/bin/synapse.app"     "2" "$Build\synapse.app"
 Import-ZeroFS "/lib/libzero.zso"     "1" "$Build\libzero.zso"
 Import-ZeroFS "/lib/libgl.zso"       "1" "$Build\libgl.zso"
 Import-ZeroFS "/bin/zero3d.app"      "2" "$Build\zero3d.app"
@@ -394,10 +400,11 @@ Chmod-ZeroFS  "/etc/secret.txt"      0   "600"
 Chmod-ZeroFS  "/home"                1000 "777"
 Chmod-ZeroFS  "/var/strata"          1000 "777"
 Chmod-ZeroFS  "/var/chrono"          1000 "777"
+Chmod-ZeroFS  "/var/synapse"         1000 "777"
 Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 Import-ZeroFS "/home/sys.cfg"       "1" "$SysCfgTmp"
 Import-ZeroFS "/home/init.sh"       "1" "$InitShTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 23.0 (ZeroOS 23.0: STRATA Native Relational SQL Engine & GUI Studio + /api/sql + CHRONO FIPS SHA-256/LZ77 VCS) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 24.0 (ZeroOS 24.0: SYNAPSE 3-Core FPU Neural Network Engine & AI Lab + STRATA SQL + CHRONO VCS) build complete!" -ForegroundColor Yellow

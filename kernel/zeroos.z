@@ -1415,6 +1415,9 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "strata") || str_eq(arg, "db") || str_eq(arg, "sql")) {
         return spawn_user_app_locked("/bin/strata.app", 290, 168, 320, 192, COL_CYAN, "STRATA [USR]", "strat");
     }
+    if (str_eq(arg, "synapse") || str_eq(arg, "nn") || str_eq(arg, "ai")) {
+        return spawn_user_app_locked("/bin/synapse.app", 290, 168, 320, 192, COL_MAGENTA, "SYNAPSE [USR]", "synap");
+    }
     if (r8(custom_title) != 0) {
         return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, custom_title, custom_title);
     }
@@ -2599,6 +2602,10 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
                         val = fs_resolve("/etc");
                     } else if (r8(u_arg1 + 1) == 'b' && r8(u_arg1 + 2) == 'i' && r8(u_arg1 + 3) == 'n' && r8(u_arg1 + 4) == '/') {
                         val = fs_resolve("/bin");
+                    } else if (r8(u_arg1 + 1) == 'v' && r8(u_arg1 + 2) == 'a' && r8(u_arg1 + 3) == 'r' && r8(u_arg1 + 4) == '/') {
+                        val = fs_resolve("/var/synapse");
+                        if (r8(u_arg1 + 5) == 's' && r8(u_arg1 + 6) == 't') { val = fs_resolve("/var/strata"); }
+                        else if (r8(u_arg1 + 5) == 'c')                     { val = fs_resolve("/var/chrono"); }
                     }
                 }
                 if (val >= 0 && fs_check_access(val, proc_uid[caller], 2) == 0) { return -2; }
@@ -3318,7 +3325,7 @@ func handle_window_mouse() {
 
     // If Lock Screen, Alt+Tab overlay or Start Menu popup is open, let overlay handle clicks!
     if (lock_screen_open != 0 || alttab_open != 0) { return 0; }
-    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 274) {
+    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 286) {
         return 0;
     }
     if (start_menu_open != 0 && ui_my >= 14) { start_menu_open = 0; }
@@ -3781,12 +3788,12 @@ func draw_desktop_and_composite() {
         blit_window(&wins[win_order[i]], win_order[i] == focused_win);
     }
 
-    // Floating Translucent Start Launcher Menu (ZeroWM 2.0 Frosted Glass — 21 W^X apps!)
+    // Floating Translucent Start Launcher Menu (ZeroWM 2.0 Frosted Glass — 22 W^X apps!)
     if (start_menu_open != 0) {
-        gfx_alpha_rect(51, 19, 94, 258, 0x000000, 58);
-        gfx_alpha_rect(48, 16, 94, 258, 0x000000, 118);
-        gfx_alpha_rect(46, 14, 94, 258, menu_bg, 212);
-        gfx_rect(46, 14, 94, 258, bar_line);
+        gfx_alpha_rect(51, 19, 94, 270, 0x000000, 58);
+        gfx_alpha_rect(48, 16, 94, 270, 0x000000, 118);
+        gfx_alpha_rect(46, 14, 94, 270, menu_bg, 212);
+        gfx_rect(46, 14, 94, 270, bar_line);
         if (ui_button(49, 17,  88, 11, "HTTPD WEB",  0x103828, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp"); }
         if (ui_button(49, 29,  88, 11, "FILES EXP",  0x102C48, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile"); }
         if (ui_button(49, 41,  88, 11, "ZEROSCRIPT", 0x2A1448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr"); }
@@ -3808,13 +3815,14 @@ func draw_desktop_and_composite() {
         if (ui_button(49, 233, 88, 11, "ZEROGL 3D",  0x182858, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zgl3d.app", 298, 168, 304, 184, COL_CYAN, "ZEROGL 3D [USR]", "zgl3d"); }
         if (ui_button(49, 245, 88, 11, "ZERODBG",    0x382810, COL_YELLOW))  { start_menu_open = 0; spawn_user_app("/bin/zdbg.app", 290, 168, 320, 192, COL_YELLOW, "ZERODBG [USR]", "zdbg"); }
         if (ui_button(49, 257, 88, 11, "STRATA DB",  0x103840, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/strata.app", 290, 168, 320, 192, COL_CYAN, "STRATA [USR]", "strat"); }
+        if (ui_button(49, 269, 88, 11, "SYNAPSE AI", 0x34144C, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/synapse.app", 290, 168, 320, 192, COL_MAGENTA, "SYNAPSE [USR]", "synap"); }
     }
 
-    // Top Frosted Taskbar (y=0..13): [OS23] Start + Tabs + [W1][W2] + ZeroWM 2.0 System Tray!
+    // Top Frosted Taskbar (y=0..13): [OS24] Start + Tabs + [W1][W2] + ZeroWM 2.0 System Tray!
     gfx_alpha_rect(0, 0, gfx_w, 14, bar_bg, 212);
     gfx_alpha_rect(0, 0, gfx_w, 1, 0xFFFFFF, 26);
     gfx_hline(0, 13, gfx_w, bar_line);
-    if (ui_button(2, 1, 44, 11, "OS23", 0x143860, COL_YELLOW)) {
+    if (ui_button(2, 1, 44, 11, "OS24", 0x143860, COL_YELLOW)) {
         start_menu_open ^= 1;
     }
 
@@ -3954,7 +3962,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (4096 KB)");
     } else {
-        set_toast("ZEROOS 23.0 STRATA + CHRONO");
+        set_toast("ZEROOS 24.0 SYNAPSE AI");
     }
     load_sys_cfg();
 

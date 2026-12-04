@@ -206,7 +206,8 @@ func serve_index() {
     r_puts("<a href='/api/spawn?app=store'>[+Store]</a> ");
     r_puts("<a href='/api/spawn?app=gl'>[+ZeroGL]</a> ");
     r_puts("<a href='/api/spawn?app=dbg'>[+ZeroDBG]</a> ");
-    r_puts("<a href='/api/spawn?app=strata'>[+STRATA]</a>");
+    r_puts("<a href='/api/spawn?app=strata'>[+STRATA]</a> ");
+    r_puts("<a href='/api/spawn?app=synapse'>[+SYNAPSE]</a>");
     r_puts("<a href='/api/spawn?app=settings'>[+Cfg]</a>");
     r_puts("<a href='/api/spawn?app=browser'>[+Browser]</a>");
     r_puts("<a href='/api/spawn?app=thread'>[+Threads]</a>");

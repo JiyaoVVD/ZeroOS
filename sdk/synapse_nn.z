@@ -1,0 +1,832 @@
+// =============================================================================
+// SYNAPSE - Native Multi-Core IEEE-754 FPU Neural Network Engine (sdk/synapse_nn.z)
+// ZeroOS 24.0 | 100% Clean-Room First-Principles Implementation
+//
+// Features:
+//   - Hardware IEEE-754 FPU math (exp via range-reduction + exponent bias, tanh,
+//     ln via mantissa series, Softmax + Cross-Entropy loss)
+//   - Unified 2-layer (In -> H1 -> Out) & 3-layer (In -> H1 -> H2 -> Out) MLP
+//   - 3-Core Data-Parallel Backpropagation (disjoint per-thread gradient buffers
+//     in Demand-Paged User Heap 0x00200000..0x0020FFFF + Momentum SGD reduction)
+//   - Mode 0 (DIGIT): 64 -> 24 -> 10 Handwritten 8x8 Digit Recognizer (1,810 params)
+//   - Mode 1 (2D LAB): 2 -> 16 -> 12 -> 2 Non-Linear Decision Boundary (Spiral/Ring/XOR)
+//   - Binary Model Persistence: SYN1 format (/var/synapse/*.syn) on ZeroFS 2.0
+// =============================================================================
+
+const SYN_MAGIC     = 0x314E5953; // "SYN1"
+
+// Demand-Paged User Heap Layout (64 KB @ 0x00200000..0x0020FFFF)
+// Zero overlap with WIN_CANVAS (0x1C0000), wshell (0x210000), chrono (0x220000)
+const SYN_W         = 0x00200000; // Model weights P[1824] (7,296 B -> 8 KB slot)
+const SYN_V         = 0x00202000; // Momentum velocity V[1824]
+const SYN_G0        = 0x00204000; // Thread 0 gradient accumulator G0[1824]
+const SYN_G1        = 0x00206000; // Thread 1 gradient accumulator G1[1824]
+const SYN_G2        = 0x00208000; // Thread 2 gradient accumulator G2[1824]
+const SYN_DS_X      = 0x0020A000; // Dataset inputs: up to 64 samples x 64 float32 (16 KB)
+const SYN_DS_Y      = 0x0020E000; // Dataset labels: 64 int32 (256 B)
+const SYN_IO_BUF    = 0x0020E100; // SYN1 binary serialization buffer (7,680 B)
+
+const SYN_MAX_SAMP  = 64;
+const SYN_MAX_IN    = 64;
+const SYN_MAX_H1    = 24;
+const SYN_MAX_H2    = 12;
+const SYN_MAX_OUT   = 10;
+const SYN_MAX_P     = 1824;
+
+// Exact IEEE-754 Single-Precision Constants
+const SF_0          = 0x00000000; //  0.0
+const SF_EPS        = 0x3727C5AC; //  0.00001
+const SF_TINY       = 0x38800000; //  0.000061035
+const SF_C5         = 0x3C088889; //  1/120
+const SF_C4         = 0x3D2AAAAB; //  1/24
+const SF_C3         = 0x3E2AAAAB; //  1/6
+const SF_FIFTH      = 0x3E4CCCCD; //  0.2
+const SF_QUARTER    = 0x3E800000; //  0.25
+const SF_THIRD      = 0x3EAAAAAB; //  0.33333334
+const SF_HALF       = 0x3F000000; //  0.5
+const SF_LN2        = 0x3F317218; //  0.69314718
+const SF_085        = 0x3F59999A; //  0.85
+const SF_0999       = 0x3F7FBE77; //  0.999
+const SF_1          = 0x3F800000; //  1.0
+const SF_INV_LN2    = 0x3FB8AA3B; //  1.44269504
+const SF_2          = 0x40000000; //  2.0
+const SF_6          = 0x40C00000; //  6.0
+const SF_12         = 0x41400000; // 12.0
+const SF_100        = 0x42C80000; // 100.0
+const SF_1000       = 0x447A0000; // 1000.0
+const SF_NEG1       = 0xBF800000; // -1.0
+const SF_NEG6       = 0xC0C00000; // -6.0
+const SF_NEG12      = 0xC1400000; // -12.0
+const SF_NEG1000    = 0xC47A0000; // -1000.0
+
+// Network Topology & Training State
+var syn_mode        = 0;  // 0 = DIGIT (64-24-10), 1 = 2D LAB (2-16-12-2)
+var syn_ds_kind     = 0;  // Mode 1 dataset: 0 = SPIRAL, 1 = RINGS, 2 = XOR
+var syn_n_in        = 64;
+var syn_n_h1        = 24;
+var syn_n_h2        = 0;
+var syn_n_out       = 10;
+var syn_n_params    = 0;
+
+// Offsets (in float32 elements) inside SYN_W / SYN_V / SYN_G*
+var syn_off_w1      = 0;
+var syn_off_b1      = 0;
+var syn_off_w2      = 0;
+var syn_off_b2      = 0;
+var syn_off_w3      = 0;
+var syn_off_b3      = 0;
+
+var syn_n_samp      = 0;
+var syn_epochs      = 0;
+var syn_loss_milli  = 2302;
+var syn_acc_pct     = 10;
+var syn_lr          = 0x3E4CCCCD; // 0.20f
+var syn_mom         = 0x3F4CCCCD; // 0.80f
+var syn_rng_state   = 0x59A95E24;
+
+// Loss convergence history (48 points, milli-loss 0..3000)
+var syn_loss_hist[48];
+var syn_loss_cnt    = 0;
+
+// Per-Thread Activation & Delta Scratch (3 threads -> 100% Race-Free!)
+var syn_h1[72];   // 3 * 24
+var syn_h2[36];   // 3 * 12
+var syn_out[30];  // 3 * 10
+var syn_d1[72];   // 3 * 24
+var syn_d2[36];   // 3 * 12
+var syn_do[30];   // 3 * 10
+
+// Per-Thread Epoch Reduction Metrics
+var syn_t_loss[3];
+var syn_t_corr[3];
+
+// Interactive 8x8 Digit Pad Input (float32 0.0..1.0)
+var syn_pad[64];
+
+// Last status message
+byte syn_status_msg[48];
+
+// 10 Canonical 8x8 Handwritten Digit Bitmaps (8 rows per digit)
+table syn_digit_bmp = {
+    // 0
+    0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00,
+    // 1
+    0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00,
+    // 2
+    0x3C, 0x66, 0x06, 0x0C, 0x18, 0x30, 0x7E, 0x00,
+    // 3
+    0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00,
+    // 4
+    0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00,
+    // 5
+    0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00,
+    // 6
+    0x3C, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x3C, 0x00,
+    // 7
+    0x7E, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00,
+    // 8
+    0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00,
+    // 9
+    0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00
+};
+
+// Fault-in all 16 demand-paged 4 KB pages of SYN_HEAP before syscalls/threads!
+func syn_touch_heap() {
+    var i = 0;
+    for (i = 0; i < 65536; i += 4096) {
+        w8(SYN_W + i, r8(SYN_W + i));
+    }
+}
+
+func syn_grad_base(tid) {
+    if (tid == 1) { return SYN_G1; }
+    if (tid == 2) { return SYN_G2; }
+    return SYN_G0;
+}
+
+// =============================================================================
+// Clean-Room IEEE-754 Hardware FPU Transcendental Math
+// =============================================================================
+func syn_exp(x) {
+    var t = 0;
+    var k = 0;
+    var r = 0;
+    var y = 0;
+    if (flt(x, SF_NEG12)) { return SF_TINY; }
+    if (flt(SF_12, x))    { x = SF_12; }
+    t = fmul(x, SF_INV_LN2);
+    if (flt(t, SF_0)) { k = ftoi(fsub(t, SF_HALF)); }
+    else              { k = ftoi(fadd(t, SF_HALF)); }
+    r = fsub(x, fmul(itof(k), SF_LN2));
+    // 5th-order Horner Taylor polynomial on [-0.35, +0.35] (<2.5e-6 error)
+    y = fadd(SF_C4, fmul(r, SF_C5));
+    y = fadd(SF_C3, fmul(r, y));
+    y = fadd(SF_HALF, fmul(r, y));
+    y = fadd(SF_1, fmul(r, y));
+    y = fadd(SF_1, fmul(r, y));
+    // Exact 2^k scaling via IEEE-754 biased exponent field!
+    return y + (k << 23);
+}
+
+func syn_tanh(x) {
+    var e2 = 0;
+    if (flt(x, SF_NEG6)) { return SF_NEG1; }
+    if (flt(SF_6, x))    { return SF_1; }
+    e2 = syn_exp(fmul(SF_2, x));
+    return fdiv(fsub(e2, SF_1), fadd(e2, SF_1));
+}
+
+func syn_ln(x) {
+    var e = 0;
+    var m = 0;
+    var u = 0;
+    var u2 = 0;
+    var lnm = 0;
+    if (flt(x, SF_EPS)) { x = SF_EPS; }
+    e = ((x >>> 23) & 255) - 127;
+    m = (x & 0x007FFFFF) | 0x3F800000;
+    u = fdiv(fsub(m, SF_1), fadd(m, SF_1));
+    u2 = fmul(u, u);
+    lnm = fmul(fmul(SF_2, u), fadd(SF_1, fmul(u2, fadd(SF_THIRD, fmul(u2, SF_FIFTH)))));
+    return fadd(fmul(itof(e), SF_LN2), lnm);
+}
+
+func syn_rand_u() {
+    var x = syn_rng_state;
+    x = x ^ (x << 13);
+    x = x ^ (x >>> 17);
+    x = x ^ (x << 5);
+    if (x == 0) { x = 0x13579BDF; }
+    syn_rng_state = x;
+    return x;
+}
+
+// Uniform float in [-scale, +scale]
+func syn_rand_f(scale) {
+    var u = syn_rand_u() & 1023;
+    var f = fsub(fdiv(itof(u), itof(512)), SF_1);
+    return fmul(f, scale);
+}
+
+// =============================================================================
+// Topology Layout & Weight Initialization
+// =============================================================================
+func syn_compute_layout() {
+    syn_off_w1 = 0;
+    syn_off_b1 = syn_off_w1 + syn_n_h1 * syn_n_in;
+    syn_off_w2 = syn_off_b1 + syn_n_h1;
+    if (syn_n_h2 > 0) {
+        syn_off_b2   = syn_off_w2 + syn_n_h2 * syn_n_h1;
+        syn_off_w3   = syn_off_b2 + syn_n_h2;
+        syn_off_b3   = syn_off_w3 + syn_n_out * syn_n_h2;
+        syn_n_params = syn_off_b3 + syn_n_out;
+    } else {
+        syn_off_b2   = syn_off_w2 + syn_n_out * syn_n_h1;
+        syn_off_w3   = 0;
+        syn_off_b3   = 0;
+        syn_n_params = syn_off_b2 + syn_n_out;
+    }
+}
+
+func syn_reset_weights(seed) {
+    var i = 0;
+    var sc1 = 0;
+    var sc2 = 0;
+    var sc3 = 0;
+    syn_touch_heap();
+    syn_rng_state = seed;
+
+    // Xavier-like initialization scale = sqrt(2 / fan_in)
+    sc1 = fsqrt(fdiv(SF_2, itof(syn_n_in + 1)));
+    sc2 = fsqrt(fdiv(SF_2, itof(syn_n_h1 + 1)));
+    if (syn_n_h2 > 0) { sc3 = fsqrt(fdiv(SF_2, itof(syn_n_h2 + 1))); }
+
+    for (i = 0; i < syn_n_params; i++) {
+        w32(SYN_V + (i << 2), SF_0);
+        if (i < syn_off_b1) {
+            w32(SYN_W + (i << 2), syn_rand_f(sc1));
+        } else if (i < syn_off_w2) {
+            w32(SYN_W + (i << 2), SF_0);
+        } else if (i < syn_off_b2) {
+            w32(SYN_W + (i << 2), syn_rand_f(sc2));
+        } else if (syn_n_h2 > 0 && i < syn_off_w3) {
+            w32(SYN_W + (i << 2), SF_0);
+        } else if (syn_n_h2 > 0 && i < syn_off_b3) {
+            w32(SYN_W + (i << 2), syn_rand_f(sc3));
+        } else {
+            w32(SYN_W + (i << 2), SF_0);
+        }
+    }
+    syn_epochs   = 0;
+    syn_loss_cnt = 0;
+    if (syn_mode == 0) { syn_loss_milli = 2302; syn_acc_pct = 10; }
+    else               { syn_loss_milli = 693;  syn_acc_pct = 50; }
+}
+
+// =============================================================================
+// Built-in Datasets: 8x8 Handwritten Digits (50 samples) & 2D Lab (48 points)
+// =============================================================================
+func syn_fill_digit_sample(dst_ptr, dig, variant) {
+    var r = 0;
+    var c = 0;
+    var sr = 0;
+    var sc = 0;
+    var dx = 0;
+    var dy = 0;
+    var bits = 0;
+    var v = 0;
+    var nsum = 0;
+    if (variant == 1)      { dx = -1; }
+    else if (variant == 2) { dx = 1; }
+    else if (variant == 3) { dy = 1; }
+
+    for (r = 0; r < 8; r++) {
+        for (c = 0; c < 8; c++) {
+            v = SF_0;
+            if (variant == 4) {
+                // Soft-brush augmented sample matching interactive mouse pad
+                bits = syn_digit_bmp[(dig << 3) + r];
+                if ((bits & (128 >> c)) != 0) {
+                    v = SF_085;
+                } else {
+                    nsum = 0;
+                    if (c > 0 && (bits & (128 >> (c - 1))) != 0) { nsum++; }
+                    if (c < 7 && (bits & (128 >> (c + 1))) != 0) { nsum++; }
+                    if (r > 0 && (syn_digit_bmp[(dig << 3) + r - 1] & (128 >> c)) != 0) { nsum++; }
+                    if (r < 7 && (syn_digit_bmp[(dig << 3) + r + 1] & (128 >> c)) != 0) { nsum++; }
+                    if (nsum > 0) { v = SF_QUARTER; }
+                }
+            } else {
+                sr = r - dy;
+                sc = c - dx;
+                if (sr >= 0 && sr < 8 && sc >= 0 && sc < 8) {
+                    bits = syn_digit_bmp[(dig << 3) + sr];
+                    if ((bits & (128 >> sc)) != 0) { v = SF_1; }
+                }
+            }
+            w32(dst_ptr + (((r << 3) + c) << 2), v);
+        }
+    }
+}
+
+func syn_load_pad_digit(dig) {
+    var i = 0;
+    var bits = 0;
+    var r = 0;
+    var c = 0;
+    if (dig < 0 || dig > 9) { return; }
+    for (r = 0; r < 8; r++) {
+        bits = syn_digit_bmp[(dig << 3) + r];
+        for (c = 0; c < 8; c++) {
+            if ((bits & (128 >> c)) != 0) { syn_pad[(r << 3) + c] = SF_1; }
+            else                          { syn_pad[(r << 3) + c] = SF_0; }
+        }
+    }
+}
+
+func syn_clear_pad() {
+    var i = 0;
+    for (i = 0; i < 64; i++) { syn_pad[i] = SF_0; }
+}
+
+func syn_build_digit_dataset() {
+    var d = 0;
+    var v = 0;
+    var idx = 0;
+    syn_touch_heap();
+    for (d = 0; d < 10; d++) {
+        for (v = 0; v < 5; v++) {
+            syn_fill_digit_sample(SYN_DS_X + (idx << 8), d, v);
+            w32(SYN_DS_Y + (idx << 2), d);
+            idx++;
+        }
+    }
+    syn_n_samp = idx; // 50 samples
+}
+
+func syn_add_pad_sample(label) {
+    var i = 0;
+    var idx = syn_n_samp;
+    if (syn_mode != 0 || label < 0 || label > 9) { return -1; }
+    if (idx >= SYN_MAX_SAMP) { idx = 50 + (syn_epochs % 14); }
+    else                     { syn_n_samp++; }
+    for (i = 0; i < 64; i++) {
+        w32(SYN_DS_X + (idx << 8) + (i << 2), syn_pad[i]);
+    }
+    w32(SYN_DS_Y + (idx << 2), label);
+    return idx;
+}
+
+func syn_build_2d_dataset(kind) {
+    var i = 0;
+    var k = 0;
+    var idx = 0;
+    var ang = 0;
+    var r = 0;
+    var fx = 0;
+    var fy = 0;
+    var ca = 0;
+    var sa = 0;
+    syn_touch_heap();
+    syn_ds_kind = kind;
+
+    if (kind == 0) {
+        // Twin Spiral: 24 points per arm (0.66 turns, vivid non-linear S-curve!)
+        for (i = 0; i < 24; i++) {
+            r = fadd(fdiv(itof(18), SF_100), fdiv(itof(i * 70), itof(2300)));
+            ang = (i * 42) / 23;
+            ca = fdiv(itof(cos256(ang)), itof(256));
+            sa = fdiv(itof(sin256(ang)), itof(256));
+            fx = fmul(r, ca);
+            fy = fmul(r, sa);
+
+            w32(SYN_DS_X + (idx << 8),     fx);
+            w32(SYN_DS_X + (idx << 8) + 4, fy);
+            w32(SYN_DS_Y + (idx << 2),     0);
+            idx++;
+
+            w32(SYN_DS_X + (idx << 8),     fneg(fx));
+            w32(SYN_DS_X + (idx << 8) + 4, fneg(fy));
+            w32(SYN_DS_Y + (idx << 2),     1);
+            idx++;
+        }
+    } else if (kind == 1) {
+        // Concentric Rings: 24 inner (class 0) + 24 outer (class 1)
+        for (i = 0; i < 24; i++) {
+            ang = (i * 64) / 24;
+            ca = fdiv(itof(cos256(ang)), itof(256));
+            sa = fdiv(itof(sin256(ang)), itof(256));
+            r = fdiv(itof(26 + (i & 3) * 4), SF_100);
+            w32(SYN_DS_X + (idx << 8),     fmul(r, ca));
+            w32(SYN_DS_X + (idx << 8) + 4, fmul(r, sa));
+            w32(SYN_DS_Y + (idx << 2),     0);
+            idx++;
+
+            r = fdiv(itof(70 + (i & 3) * 4), SF_100);
+            w32(SYN_DS_X + (idx << 8),     fmul(r, ca));
+            w32(SYN_DS_X + (idx << 8) + 4, fmul(r, sa));
+            w32(SYN_DS_Y + (idx << 2),     1);
+            idx++;
+        }
+    } else {
+        // 4-Quadrant Non-Linear XOR (48 points)
+        for (k = 0; k < 4; k++) {
+            for (i = 0; i < 12; i++) {
+                fx = fdiv(itof(18 + (i % 4) * 20), SF_100);
+                fy = fdiv(itof(18 + (i / 4) * 26), SF_100);
+                if (k == 1 || k == 2) { fx = fneg(fx); }
+                if (k == 2 || k == 3) { fy = fneg(fy); }
+                w32(SYN_DS_X + (idx << 8),     fx);
+                w32(SYN_DS_X + (idx << 8) + 4, fy);
+                if (k == 0 || k == 2) { w32(SYN_DS_Y + (idx << 2), 0); }
+                else                  { w32(SYN_DS_Y + (idx << 2), 1); }
+                idx++;
+            }
+        }
+    }
+    syn_n_samp = idx;
+}
+
+func syn_add_2d_point(fx, fy, cls) {
+    var idx = syn_n_samp;
+    if (syn_mode != 1) { return -1; }
+    if (idx >= SYN_MAX_SAMP) { idx = 48 + (syn_epochs & 15); }
+    else                     { syn_n_samp++; }
+    w32(SYN_DS_X + (idx << 8),     fx);
+    w32(SYN_DS_X + (idx << 8) + 4, fy);
+    w32(SYN_DS_Y + (idx << 2),     cls & 1);
+    return idx;
+}
+
+func syn_init_mode(mode, ds_kind) {
+    syn_mode = mode;
+    if (mode == 0) {
+        syn_n_in  = 64;
+        syn_n_h1  = 24;
+        syn_n_h2  = 0;
+        syn_n_out = 10;
+        syn_lr    = 0x3F000000; // 0.50f (fast Momentum SGD convergence!)
+        syn_mom   = 0x3F59999A; // 0.85f
+        syn_compute_layout();
+        syn_build_digit_dataset();
+        syn_reset_weights(0x59A92401);
+        syn_load_pad_digit(7);
+        strcpy(syn_status_msg, "DIGIT 64-24-10 READY");
+    } else {
+        syn_n_in  = 2;
+        syn_n_h1  = 12;
+        syn_n_h2  = 8;
+        syn_n_out = 2;
+        syn_lr    = 0x3F000000; // 0.50f (fast non-linear convergence!)
+        syn_mom   = 0x3F666666; // 0.90f
+        syn_compute_layout();
+        syn_build_2d_dataset(ds_kind);
+        syn_reset_weights(0x59A92402 + ds_kind * 7919);
+        strcpy(syn_status_msg, "2D MLP 2-12-8-2");
+    }
+}
+
+// =============================================================================
+// Forward Pass (Thread-Safe using per-thread activation slot tid = 0..2)
+// Returns argmax predicted class (0..n_out-1)
+// =============================================================================
+func syn_forward_tid(tid, x_ptr) {
+    var i = 0;
+    var j = 0;
+    var k = 0;
+    var s = 0;
+    var max_z = 0;
+    var sum_e = 0;
+    var best_c = 0;
+    var best_p = 0;
+    var h1_off = tid * 24;
+    var h2_off = tid * 12;
+    var o_off  = tid * 10;
+    var w_row  = 0;
+
+    // Layer 1: h1 = tanh(W1 * x + b1) (exact zero-skip accelerates sparse 8x8 inputs ~3.5x!)
+    for (j = 0; j < syn_n_h1; j++) {
+        s = r32(SYN_W + ((syn_off_b1 + j) << 2));
+        w_row = SYN_W + ((syn_off_w1 + j * syn_n_in) << 2);
+        for (i = 0; i < syn_n_in; i++) {
+            k = r32(x_ptr + (i << 2));
+            if (k != 0) {
+                s = fadd(s, fmul(r32(w_row + (i << 2)), k));
+            }
+        }
+        syn_h1[h1_off + j] = syn_tanh(s);
+    }
+
+    if (syn_n_h2 > 0) {
+        // Layer 2: h2 = tanh(W2 * h1 + b2)
+        for (k = 0; k < syn_n_h2; k++) {
+            s = r32(SYN_W + ((syn_off_b2 + k) << 2));
+            w_row = SYN_W + ((syn_off_w2 + k * syn_n_h1) << 2);
+            for (j = 0; j < syn_n_h1; j++) {
+                s = fadd(s, fmul(r32(w_row + (j << 2)), syn_h1[h1_off + j]));
+            }
+            syn_h2[h2_off + k] = syn_tanh(s);
+        }
+        // Layer 3: logits = W3 * h2 + b3
+        max_z = SF_NEG1000;
+        for (i = 0; i < syn_n_out; i++) {
+            s = r32(SYN_W + ((syn_off_b3 + i) << 2));
+            w_row = SYN_W + ((syn_off_w3 + i * syn_n_h2) << 2);
+            for (k = 0; k < syn_n_h2; k++) {
+                s = fadd(s, fmul(r32(w_row + (k << 2)), syn_h2[h2_off + k]));
+            }
+            syn_out[o_off + i] = s;
+            if (flt(max_z, s)) { max_z = s; }
+        }
+    } else {
+        // Layer 2 (Output): logits = W2 * h1 + b2
+        max_z = SF_NEG1000;
+        for (i = 0; i < syn_n_out; i++) {
+            s = r32(SYN_W + ((syn_off_b2 + i) << 2));
+            w_row = SYN_W + ((syn_off_w2 + i * syn_n_h1) << 2);
+            for (j = 0; j < syn_n_h1; j++) {
+                s = fadd(s, fmul(r32(w_row + (j << 2)), syn_h1[h1_off + j]));
+            }
+            syn_out[o_off + i] = s;
+            if (flt(max_z, s)) { max_z = s; }
+        }
+    }
+
+    // Numerically Stable Softmax
+    sum_e = SF_EPS;
+    for (i = 0; i < syn_n_out; i++) {
+        s = syn_exp(fsub(syn_out[o_off + i], max_z));
+        syn_out[o_off + i] = s;
+        sum_e = fadd(sum_e, s);
+    }
+    best_c = 0;
+    best_p = SF_NEG1;
+    for (i = 0; i < syn_n_out; i++) {
+        s = fdiv(syn_out[o_off + i], sum_e);
+        syn_out[o_off + i] = s;
+        if (flt(best_p, s)) {
+            best_p = s;
+            best_c = i;
+        }
+    }
+    return best_c;
+}
+
+// =============================================================================
+// 3-Core Data-Parallel Backpropagation Slice (tid = 0..n_workers-1)
+// Computes exact cross-entropy gradients for samples s = tid, tid+n_workers, ...
+// into disjoint buffer SYN_G0 / SYN_G1 / SYN_G2 (100% Lock-Free!)
+// =============================================================================
+func syn_backprop_slice(tid, n_workers) {
+    var s_idx = 0;
+    var i = 0;
+    var j = 0;
+    var k = 0;
+    var pred = 0;
+    var tgt = 0;
+    var x_ptr = 0;
+    var g_base = syn_grad_base(tid);
+    var h1_off = tid * 24;
+    var h2_off = tid * 12;
+    var o_off  = tid * 10;
+    var acc_loss = SF_0;
+    var acc_corr = 0;
+    var dv = 0;
+    var hv = 0;
+    var sum = 0;
+    var g_ptr = 0;
+    var w_ptr = 0;
+
+    // Zero this thread's gradient buffer
+    fast_memset32(g_base, 0, syn_n_params);
+
+    for (s_idx = tid; s_idx < syn_n_samp; s_idx += n_workers) {
+        x_ptr = SYN_DS_X + (s_idx << 8);
+        tgt   = r32(SYN_DS_Y + (s_idx << 2));
+        pred  = syn_forward_tid(tid, x_ptr);
+        if (pred == tgt) { acc_corr++; }
+        acc_loss = fsub(acc_loss, syn_ln(syn_out[o_off + tgt]));
+
+        // Output delta: d_out[i] = p[i] - (i == tgt ? 1 : 0)
+        for (i = 0; i < syn_n_out; i++) {
+            dv = syn_out[o_off + i];
+            if (i == tgt) { dv = fsub(dv, SF_1); }
+            syn_do[o_off + i] = dv;
+        }
+
+        if (syn_n_h2 > 0) {
+            // Gradients for W3, b3
+            for (i = 0; i < syn_n_out; i++) {
+                dv = syn_do[o_off + i];
+                g_ptr = g_base + ((syn_off_b3 + i) << 2);
+                w32(g_ptr, fadd(r32(g_ptr), dv));
+                g_ptr = g_base + ((syn_off_w3 + i * syn_n_h2) << 2);
+                for (k = 0; k < syn_n_h2; k++) {
+                    w32(g_ptr + (k << 2), fadd(r32(g_ptr + (k << 2)), fmul(dv, syn_h2[h2_off + k])));
+                }
+            }
+            // Backprop to H2: d2[k] = (sum_i W3[i,k]*do[i]) * (1 - h2[k]^2)
+            for (k = 0; k < syn_n_h2; k++) {
+                sum = SF_0;
+                for (i = 0; i < syn_n_out; i++) {
+                    w_ptr = SYN_W + ((syn_off_w3 + i * syn_n_h2 + k) << 2);
+                    sum = fadd(sum, fmul(r32(w_ptr), syn_do[o_off + i]));
+                }
+                hv = syn_h2[h2_off + k];
+                dv = fmul(sum, fsub(SF_1, fmul(hv, hv)));
+                syn_d2[h2_off + k] = dv;
+
+                g_ptr = g_base + ((syn_off_b2 + k) << 2);
+                w32(g_ptr, fadd(r32(g_ptr), dv));
+                g_ptr = g_base + ((syn_off_w2 + k * syn_n_h1) << 2);
+                for (j = 0; j < syn_n_h1; j++) {
+                    w32(g_ptr + (j << 2), fadd(r32(g_ptr + (j << 2)), fmul(dv, syn_h1[h1_off + j])));
+                }
+            }
+            // Backprop to H1: d1[j] = (sum_k W2[k,j]*d2[k]) * (1 - h1[j]^2)
+            for (j = 0; j < syn_n_h1; j++) {
+                sum = SF_0;
+                for (k = 0; k < syn_n_h2; k++) {
+                    w_ptr = SYN_W + ((syn_off_w2 + k * syn_n_h1 + j) << 2);
+                    sum = fadd(sum, fmul(r32(w_ptr), syn_d2[h2_off + k]));
+                }
+                hv = syn_h1[h1_off + j];
+                dv = fmul(sum, fsub(SF_1, fmul(hv, hv)));
+                syn_d1[h1_off + j] = dv;
+
+                g_ptr = g_base + ((syn_off_b1 + j) << 2);
+                w32(g_ptr, fadd(r32(g_ptr), dv));
+                g_ptr = g_base + ((syn_off_w1 + j * syn_n_in) << 2);
+                for (i = 0; i < syn_n_in; i++) {
+                    hv = r32(x_ptr + (i << 2));
+                    if (hv != 0) {
+                        w32(g_ptr + (i << 2), fadd(r32(g_ptr + (i << 2)), fmul(dv, hv)));
+                    }
+                }
+            }
+        } else {
+            // 2-Layer MLP: Gradients for W2, b2
+            for (i = 0; i < syn_n_out; i++) {
+                dv = syn_do[o_off + i];
+                g_ptr = g_base + ((syn_off_b2 + i) << 2);
+                w32(g_ptr, fadd(r32(g_ptr), dv));
+                g_ptr = g_base + ((syn_off_w2 + i * syn_n_h1) << 2);
+                for (j = 0; j < syn_n_h1; j++) {
+                    w32(g_ptr + (j << 2), fadd(r32(g_ptr + (j << 2)), fmul(dv, syn_h1[h1_off + j])));
+                }
+            }
+            // Backprop to H1: d1[j] = (sum_i W2[i,j]*do[i]) * (1 - h1[j]^2)
+            for (j = 0; j < syn_n_h1; j++) {
+                sum = SF_0;
+                for (i = 0; i < syn_n_out; i++) {
+                    w_ptr = SYN_W + ((syn_off_w2 + i * syn_n_h1 + j) << 2);
+                    sum = fadd(sum, fmul(r32(w_ptr), syn_do[o_off + i]));
+                }
+                hv = syn_h1[h1_off + j];
+                dv = fmul(sum, fsub(SF_1, fmul(hv, hv)));
+                syn_d1[h1_off + j] = dv;
+
+                g_ptr = g_base + ((syn_off_b1 + j) << 2);
+                w32(g_ptr, fadd(r32(g_ptr), dv));
+                g_ptr = g_base + ((syn_off_w1 + j * syn_n_in) << 2);
+                for (i = 0; i < syn_n_in; i++) {
+                    hv = r32(x_ptr + (i << 2));
+                    if (hv != 0) {
+                        w32(g_ptr + (i << 2), fadd(r32(g_ptr + (i << 2)), fmul(dv, hv)));
+                    }
+                }
+            }
+        }
+    }
+
+    syn_t_loss[tid] = acc_loss;
+    syn_t_corr[tid] = acc_corr;
+}
+
+// =============================================================================
+// Gradient Reduction & Momentum SGD Parameter Update
+// =============================================================================
+func syn_apply_sgd(n_workers) {
+    var i = 0;
+    var g = 0;
+    var v = 0;
+    var w = 0;
+    var sc = fdiv(syn_lr, itof(syn_n_samp));
+    var tot_loss = syn_t_loss[0];
+    var tot_corr = syn_t_corr[0];
+
+    if (n_workers >= 2) {
+        tot_loss = fadd(tot_loss, syn_t_loss[1]);
+        tot_corr += syn_t_corr[1];
+    }
+    if (n_workers >= 3) {
+        tot_loss = fadd(tot_loss, syn_t_loss[2]);
+        tot_corr += syn_t_corr[2];
+    }
+
+    for (i = 0; i < syn_n_params; i++) {
+        g = r32(SYN_G0 + (i << 2));
+        if (n_workers >= 2) { g = fadd(g, r32(SYN_G1 + (i << 2))); }
+        if (n_workers >= 3) { g = fadd(g, r32(SYN_G2 + (i << 2))); }
+
+        v = fsub(fmul(syn_mom, r32(SYN_V + (i << 2))), fmul(sc, g));
+        w = fadd(fmul(r32(SYN_W + (i << 2)), SF_0999), v);
+        w32(SYN_V + (i << 2), v);
+        w32(SYN_W + (i << 2), w);
+    }
+
+    syn_epochs++;
+    syn_loss_milli = ftoi(fmul(fdiv(tot_loss, itof(syn_n_samp)), SF_1000));
+    if (syn_loss_milli < 0)    { syn_loss_milli = 0; }
+    if (syn_loss_milli > 9999) { syn_loss_milli = 9999; }
+    syn_acc_pct = (tot_corr * 100) / syn_n_samp;
+
+    // Append to 48-point loss convergence sparkline
+    if (syn_loss_cnt < 48) {
+        syn_loss_hist[syn_loss_cnt] = syn_loss_milli;
+        syn_loss_cnt++;
+    } else {
+        for (i = 0; i < 47; i++) { syn_loss_hist[i] = syn_loss_hist[i + 1]; }
+        syn_loss_hist[47] = syn_loss_milli;
+    }
+}
+
+// Convenience single-threaded epoch (used by CLI `synapse train`)
+func syn_train_epoch_1c() {
+    syn_backprop_slice(0, 1);
+    syn_apply_sgd(1);
+}
+
+// =============================================================================
+// Binary Model Persistence: SYN1 Format (/var/synapse/*.syn on ZeroFS 2.0)
+// Layout: [0..35] 9-int header | [36..] raw IEEE-754 float32 weights | [end] XOR checksum
+// =============================================================================
+func syn_model_path(mode) {
+    if (mode == 0) { return "/var/synapse/digit.syn"; }
+    return "/var/synapse/spiral.syn";
+}
+
+func syn_save_model(path) {
+    var i = 0;
+    var w = 0;
+    var chk = 0x59A92400;
+    var sz = 36 + (syn_n_params << 2) + 4;
+    syn_touch_heap();
+
+    w32(SYN_IO_BUF + 0,  SYN_MAGIC);
+    w32(SYN_IO_BUF + 4,  syn_mode);
+    w32(SYN_IO_BUF + 8,  syn_n_in);
+    w32(SYN_IO_BUF + 12, syn_n_h1);
+    w32(SYN_IO_BUF + 16, syn_n_h2);
+    w32(SYN_IO_BUF + 20, syn_n_out);
+    w32(SYN_IO_BUF + 24, syn_epochs);
+    w32(SYN_IO_BUF + 28, syn_loss_milli);
+    w32(SYN_IO_BUF + 32, syn_acc_pct);
+
+    for (i = 0; i < syn_n_params; i++) {
+        w = r32(SYN_W + (i << 2));
+        w32(SYN_IO_BUF + 36 + (i << 2), w);
+        chk = (chk ^ w) + (i * 17);
+    }
+    w32(SYN_IO_BUF + 36 + (syn_n_params << 2), chk);
+
+    if (os_fs_write(path, SYN_IO_BUF, sz, 1) < 0) {
+        strcpy(syn_status_msg, "SAVE ERR: FS WRITE FAIL");
+        return -1;
+    }
+    strcpy(syn_status_msg, "SAVED SYN1 OK!");
+    return sz;
+}
+
+func syn_load_model(path) {
+    var i = 0;
+    var sz = 0;
+    var exp_sz = 0;
+    var w = 0;
+    var chk = 0x59A92400;
+    var md = 0;
+    syn_touch_heap();
+
+    sz = os_fs_read(path, SYN_IO_BUF, 7680);
+    if (sz < 40) {
+        strcpy(syn_status_msg, "NO SAVED .SYN YET");
+        return -1;
+    }
+    if (r32(SYN_IO_BUF + 0) != SYN_MAGIC) {
+        strcpy(syn_status_msg, "LOAD ERR: BAD SYN1 HDR");
+        return -1;
+    }
+    md = r32(SYN_IO_BUF + 4);
+    if (md != syn_mode) {
+        syn_init_mode(md, syn_ds_kind);
+    }
+    if (r32(SYN_IO_BUF + 8)  != syn_n_in ||
+        r32(SYN_IO_BUF + 12) != syn_n_h1 ||
+        r32(SYN_IO_BUF + 16) != syn_n_h2 ||
+        r32(SYN_IO_BUF + 20) != syn_n_out) {
+        strcpy(syn_status_msg, "LOAD ERR: SHAPE MISMATCH");
+        return -1;
+    }
+    exp_sz = 36 + (syn_n_params << 2) + 4;
+    if (sz < exp_sz) {
+        strcpy(syn_status_msg, "LOAD ERR: TRUNCATED");
+        return -1;
+    }
+    for (i = 0; i < syn_n_params; i++) {
+        w = r32(SYN_IO_BUF + 36 + (i << 2));
+        chk = (chk ^ w) + (i * 17);
+    }
+    if (chk != r32(SYN_IO_BUF + 36 + (syn_n_params << 2))) {
+        strcpy(syn_status_msg, "LOAD ERR: BAD CHECKSUM");
+        return -1;
+    }
+    for (i = 0; i < syn_n_params; i++) {
+        w32(SYN_W + (i << 2), r32(SYN_IO_BUF + 36 + (i << 2)));
+        w32(SYN_V + (i << 2), SF_0);
+    }
+    syn_epochs     = r32(SYN_IO_BUF + 24);
+    syn_loss_milli = r32(SYN_IO_BUF + 28);
+    syn_acc_pct    = r32(SYN_IO_BUF + 32);
+    strcpy(syn_status_msg, "LOADED SYN1 OK!");
+    return sz;
+}
