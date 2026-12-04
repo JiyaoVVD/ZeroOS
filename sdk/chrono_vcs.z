@@ -1,0 +1,222 @@
+// =============================================================================
+// CHRONO - Content-Addressed SHA-256 + LZ77 Version Control (sdk/chrono_vcs.z)
+// ZeroOS 23.0 Clean-Room First-Principles Implementation (Zero Third-Party Code)
+//
+// Repository Layout on ZeroFS 2.0 (/var/chrono/):
+//   /var/chrono/head      : 8-char uppercase SHA-256 prefix of current commit
+//   /var/chrono/stage     : currently staged file path
+//   /var/chrono/log       : "<cmt8> <parent8> <blob8> <path> | <msg>\n"
+//   /var/chrono/o_<blob8> : LZ77-compressed content-addressed blob object
+//
+// Powered by /lib/libzero.zso (VA 0x002A0000 RO):
+//   - zso_sha256()           : FIPS 180-4 SHA-256 content addressing & integrity
+//   - zso_lz77_compress()    : Blob object compression
+//   - zso_lz77_decompress()  : Blob restoration & diff extraction
+// =============================================================================
+
+const CHR_RAW_BUF = 0x00218000; // 16 KB demand-paged scratch
+const CHR_CMP_BUF = 0x0021C000; // 16 KB demand-paged scratch
+const CHR_OLD_BUF = 0x00220000; // 16 KB demand-paged scratch
+
+byte chr_zinfo[16];
+byte chr_dig[32];
+byte chr_head[12];
+byte chr_stage[48];
+byte chr_log[2048];
+byte chr_obj_p[40];
+byte chr_meta[128];
+byte chr_blob8[12];
+byte chr_cmt8[12];
+byte chr_f_cmt[12];
+byte chr_f_par[12];
+byte chr_f_blb[12];
+byte chr_f_pth[48];
+byte chr_f_msg[48];
+byte chr_line_a[64];
+byte chr_line_b[64];
+byte chr_out_l[64];
+var  chr_last_raw = 0;
+var  chr_last_cmp = 0;
+
+func chr_ensure_zso() {
+    var i = 0;
+    for (i = 0; i < 49152; i += 4096) { w8(CHR_RAW_BUF + i, 0); }
+    return (os_zso_map_lib(ZSO_LIB_ZERO, chr_zinfo) == ZSO_VA_BASE);
+}
+
+func chr_hex_c(n) {
+    n = n & 15;
+    if (n < 10) { return 48 + n; }
+    return 55 + n;
+}
+
+func chr_sha8(buf, len, out_9b) {
+    var i = 0;
+    var b = 0;
+    zso_sha256(buf, len, chr_dig);
+    for (i = 0; i < 4; i++) {
+        b = r8(chr_dig + i);
+        w8(out_9b + (i << 1) + 0, chr_hex_c(b >>> 4));
+        w8(out_9b + (i << 1) + 1, chr_hex_c(b));
+    }
+    w8(out_9b + 8, 0);
+}
+
+func chr_app(dst, src, cap) {
+    var i = strlen(dst);
+    var j = 0;
+    while (i < cap - 1 && r8(src + j) != 0) {
+        w8(dst + i, r8(src + j));
+        i++; j++;
+    }
+    w8(dst + i, 0);
+}
+
+func chr_read_trim(path, dst, cap) {
+    var sz = os_fs_read(path, dst, cap - 1);
+    if (sz <= 0) { w8(dst, 0); return 0; }
+    while (sz > 0 && (r8(dst + sz - 1) == 10 || r8(dst + sz - 1) == 13 || r8(dst + sz - 1) == ' ')) {
+        sz--;
+    }
+    w8(dst + sz, 0);
+    return sz;
+}
+
+func chr_make_obj_path(blob8) {
+    strcpy(chr_obj_p, "/var/chrono/o_");
+    chr_app(chr_obj_p, blob8, 38);
+}
+
+func chr_init() {
+    if (!chr_ensure_zso()) { return -1; }
+    os_fs_write("/var/chrono/head",  "00000000", 8, FS_FLAG_FILE);
+    os_fs_write("/var/chrono/stage", "", 0, FS_FLAG_FILE);
+    os_fs_write("/var/chrono/log",   "", 0, FS_FLAG_FILE);
+    return 0;
+}
+
+func chr_add(path) {
+    var sz = 0;
+    if (!chr_ensure_zso()) { return -1; }
+    sz = os_fs_read(path, CHR_RAW_BUF, 15000);
+    if (sz < 0) { return -2; }
+    if (os_fs_write("/var/chrono/stage", path, strlen(path), FS_FLAG_FILE) < 0) { return -1; }
+    return sz;
+}
+
+// Parse one log line at ptr `p` into chr_f_cmt, chr_f_par, chr_f_blb, chr_f_pth, chr_f_msg.
+// Returns pointer to next line.
+func chr_parse_log_line(p, end_p) {
+    var k = 0;
+    w8(chr_f_cmt, 0); w8(chr_f_par, 0); w8(chr_f_blb, 0); w8(chr_f_pth, 0); w8(chr_f_msg, 0);
+    while (p < end_p && r8(p) != ' ' && r8(p) != 10 && k < 8) { w8(chr_f_cmt + k, r8(p)); k++; p++; }
+    w8(chr_f_cmt + k, 0);
+    if (p < end_p && r8(p) == ' ') { p++; }
+    k = 0;
+    while (p < end_p && r8(p) != ' ' && r8(p) != 10 && k < 8) { w8(chr_f_par + k, r8(p)); k++; p++; }
+    w8(chr_f_par + k, 0);
+    if (p < end_p && r8(p) == ' ') { p++; }
+    k = 0;
+    while (p < end_p && r8(p) != ' ' && r8(p) != 10 && k < 8) { w8(chr_f_blb + k, r8(p)); k++; p++; }
+    w8(chr_f_blb + k, 0);
+    if (p < end_p && r8(p) == ' ') { p++; }
+    k = 0;
+    while (p < end_p && r8(p) != ' ' && r8(p) != '|' && r8(p) != 10 && k < 44) { w8(chr_f_pth + k, r8(p)); k++; p++; }
+    w8(chr_f_pth + k, 0);
+    while (p < end_p && (r8(p) == ' ' || r8(p) == '|')) { p++; }
+    k = 0;
+    while (p < end_p && r8(p) != 10 && r8(p) != 13 && k < 44) { w8(chr_f_msg + k, r8(p)); k++; p++; }
+    w8(chr_f_msg + k, 0);
+    while (p < end_p && r8(p) != 10) { p++; }
+    if (p < end_p && r8(p) == 10) { p++; }
+    return p;
+}
+
+func chr_snap(msg) {
+    var sz = 0;
+    var csz = 0;
+    var lsz = 0;
+    if (!chr_ensure_zso()) { return -1; }
+    if (chr_read_trim("/var/chrono/stage", chr_stage, 48) <= 0) { return -2; }
+    if (chr_read_trim("/var/chrono/head", chr_head, 12) <= 0) { strcpy(chr_head, "00000000"); }
+
+    sz = os_fs_read(chr_stage, CHR_RAW_BUF, 15000);
+    if (sz < 0) { return -3; }
+
+    // 1. Compute real FIPS 180-4 SHA-256 content address of blob!
+    chr_sha8(CHR_RAW_BUF, sz, chr_blob8);
+    // 2. Compress blob with /lib/libzero.zso LZ77 & persist to /var/chrono/o_<blob8>
+    csz = zso_lz77_compress(CHR_RAW_BUF, sz, CHR_CMP_BUF, 15500);
+    if (csz <= 0) { return -4; }
+    chr_make_obj_path(chr_blob8);
+    if (os_fs_write(chr_obj_p, CHR_CMP_BUF, csz, FS_FLAG_FILE) < 0) { return -5; }
+    chr_last_raw = sz;
+    chr_last_cmp = csz;
+
+    // 3. Hash commit record (parent + blob + path + msg) for real commit SHA-256!
+    strcpy(chr_meta, chr_head); chr_app(chr_meta, ":", 124);
+    chr_app(chr_meta, chr_blob8, 124); chr_app(chr_meta, ":", 124);
+    chr_app(chr_meta, chr_stage, 124); chr_app(chr_meta, ":", 124);
+    chr_app(chr_meta, msg, 124);
+    chr_sha8(chr_meta, strlen(chr_meta), chr_cmt8);
+
+    // 4. Append commit line to /var/chrono/log & advance /var/chrono/head
+    lsz = os_fs_read("/var/chrono/log", chr_log, 1900);
+    if (lsz < 0) { lsz = 0; }
+    w8(chr_log + lsz, 0);
+    chr_app(chr_log, chr_cmt8, 2040); chr_app(chr_log, " ", 2040);
+    chr_app(chr_log, chr_head, 2040); chr_app(chr_log, " ", 2040);
+    chr_app(chr_log, chr_blob8, 2040); chr_app(chr_log, " ", 2040);
+    chr_app(chr_log, chr_stage, 2040); chr_app(chr_log, " | ", 2040);
+    chr_app(chr_log, msg, 2040);
+    lsz = strlen(chr_log);
+    if (lsz < 2044) { w8(chr_log + lsz, 10); lsz++; w8(chr_log + lsz, 0); }
+
+    os_fs_write("/var/chrono/log",  chr_log, lsz, FS_FLAG_FILE);
+    os_fs_write("/var/chrono/head", chr_cmt8, 8, FS_FLAG_FILE);
+    return 0;
+}
+
+// Find commit matching `want_hash` (prefix match, case-insensitive) in /var/chrono/log
+func chr_find_commit(want_hash) {
+    var lsz = os_fs_read("/var/chrono/log", chr_log, 2040);
+    var p = chr_log;
+    var end_p = chr_log + lsz;
+    var i = 0;
+    var ok = 0;
+    var ca = 0;
+    var cb = 0;
+    var wlen = strlen(want_hash);
+    if (lsz <= 0 || wlen <= 0) { return 0; }
+    while (p < end_p) {
+        p = chr_parse_log_line(p, end_p);
+        ok = 1;
+        for (i = 0; i < wlen && i < 8; i++) {
+            ca = r8(want_hash + i);
+            cb = r8(chr_f_cmt + i);
+            if (ca >= 'a' && ca <= 'z') { ca -= 32; }
+            if (ca != cb) { ok = 0; break; }
+        }
+        if (ok != 0) { return 1; }
+    }
+    return 0;
+}
+
+// Rewind working file to commit `want_hash` with SHA-256 integrity verification!
+func chr_rewind(want_hash) {
+    var csz = 0;
+    var rsz = 0;
+    if (!chr_ensure_zso()) { return -1; }
+    if (!chr_find_commit(want_hash)) { return -2; }
+    chr_make_obj_path(chr_f_blb);
+    csz = os_fs_read(chr_obj_p, CHR_CMP_BUF, 15500);
+    if (csz <= 0) { return -3; }
+    rsz = zso_lz77_decompress(CHR_CMP_BUF, csz, CHR_OLD_BUF, 15500);
+    if (rsz < 0) { return -4; }
+    // Verify SHA-256 content integrity before restoring!
+    chr_sha8(CHR_OLD_BUF, rsz, chr_blob8);
+    if (!str_eq(chr_blob8, chr_f_blb)) { return -5; }
+    if (os_fs_write(chr_f_pth, CHR_OLD_BUF, rsz, FS_FLAG_FILE) < 0) { return -6; }
+    os_fs_write("/var/chrono/head", chr_f_cmt, 8, FS_FLAG_FILE);
+    return rsz;
+}

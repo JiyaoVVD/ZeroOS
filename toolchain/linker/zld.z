@@ -23,13 +23,13 @@ const DBG_OUT      = 0x003F0028;
 
 const ZEXE_MAGIC   = 0x4558455A; // "ZEXE"
 
-const LD_SRC_BUF   = 0x001C0000; // 256 KB raw concatenated module input
-const LD_SRC_MAX   = 262140;
-const LD_SYMTAB    = 0x00200000; // 3000 * 40 B = 120 KB (0x200000..0x21D4BF)
-const LD_SYMTAB_MAX= 3000;
-const LD_UNITS     = 0x00220000; // 512 * 56 B = 28 KB (0x220000..0x226FFF)
+const LD_SRC_BUF   = 0x001C0000; // 512 KB raw concatenated module input (0x1C0000..0x23FFFF)
+const LD_SRC_MAX   = 524280;
+const LD_SYMTAB    = 0x00240000; // 4000 * 40 B = 160 KB (0x240000..0x2670FF)
+const LD_SYMTAB_MAX= 4000;
+const LD_UNITS     = 0x00268000; // 512 * 56 B = 28 KB (0x268000..0x26EFFF)
 const LD_UNITS_MAX = 512;
-const LD_SYMS_OUT  = 0x00228000; // 512 * 24 B = 12 KB (0x228000..0x22AFFF)
+const LD_SYMS_OUT  = 0x00270000; // 512 * 24 B = 12 KB (0x270000..0x272FFF)
 const LD_SYMS_MAX  = 512;
 
 // Unit record layout (56 bytes):

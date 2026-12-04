@@ -608,6 +608,143 @@ func sh_exec_single(line) {
         }
         return;
     }
+    if (str_eq(cmd, "write")) {
+        p = sh_tok(p, arg1, 38);
+        while (r8(p) == ' ') { p++; }
+        if (r8(arg1) == 0) { sh_print("USE: WRITE <PATH> <TEXT>", COL_ORANGE); return; }
+        rc = os_fs_write(arg1, p, strlen(p), FS_FLAG_FILE);
+        if (rc == -2)    { sh_print("EACCES: PERMISSION DENIED!", COL_RED); }
+        else if (rc < 0) { sh_print("WRITE FAILED!", COL_RED); }
+        else             { sh_print("WRITTEN OK", COL_GREEN); }
+        return;
+    }
+    if (str_eq(cmd, "strata")) {
+        while (r8(p) == ' ') { p++; }
+        if (r8(p) == 0) { sh_print("USE: STRATA <SQL>", COL_ORANGE); return; }
+        strata_exec(p);
+        if (sdb_res_ok == 0) { sh_print(sdb_res_msg, COL_RED); return; }
+        if (sdb_res_kind == 1) {
+            strcpy(out, "");
+            for (i = 0; i < sdb_res_ncols; i++) {
+                if (i > 0) { s_append(out, " ", 36); }
+                s_append(out, sdb_col_name(i), 36);
+            }
+            sh_print(out, COL_YELLOW);
+            for (e = 0; e < sdb_res_nrows && e < 6; e++) {
+                strcpy(out, "");
+                for (i = 0; i < sdb_res_ncols; i++) {
+                    if (i > 0) { s_append(out, " ", 36); }
+                    rc = sdb_cell_ptr(sdb_res_rows[e], i);
+                    if (sdb_col_type(i) == 0) { int_to_str(r32(rc), num_s); s_append(out, num_s, 36); }
+                    else                      { s_append(out, rc, 36); }
+                }
+                sh_print(out, COL_CYAN);
+            }
+            sh_print(sdb_res_msg, COL_GREEN);
+        } else {
+            sh_print(sdb_res_msg, COL_GREEN);
+        }
+        return;
+    }
+    if (str_eq(cmd, "chrono")) {
+        p = sh_tok(p, arg1, 16);
+        if (str_eq(arg1, "init")) {
+            if (chr_init() == 0) { sh_print("CHRONO REPO READY (/VAR/CHRONO)", COL_GREEN); }
+            else                 { sh_print("CHRONO INIT ERR", COL_RED); }
+            return;
+        }
+        if (str_eq(arg1, "add")) {
+            p = sh_tok(p, arg2, 38);
+            if (r8(arg2) == 0) { sh_print("USE: CHRONO ADD <FILE>", COL_ORANGE); return; }
+            rc = chr_add(arg2);
+            if (rc >= 0) {
+                strcpy(out, "STAGED "); s_append(out, arg2, 36);
+                sh_print(out, COL_CYAN);
+            } else {
+                sh_print("CHRONO: FILE NOT FOUND", COL_RED);
+            }
+            return;
+        }
+        if (str_eq(arg1, "snap") || str_eq(arg1, "commit")) {
+            while (r8(p) == ' ') { p++; }
+            if (r8(p) == 0) { p = "snapshot"; }
+            rc = chr_snap(p);
+            if (rc == 0) {
+                strcpy(out, "SNAP "); s_append(out, chr_cmt8, 36);
+                s_append(out, " B:", 36); s_append(out, chr_blob8, 36);
+                sh_print(out, COL_GREEN);
+            } else {
+                sh_print("CHRONO SNAP FAILED!", COL_RED);
+            }
+            return;
+        }
+        if (str_eq(arg1, "log")) {
+            rc = os_fs_read("/var/chrono/log", chr_log, 2040);
+            if (rc <= 0) { sh_print("CHRONO LOG EMPTY", COL_GRAY); return; }
+            e = chr_log;
+            i = 0;
+            while (e < chr_log + rc && i < 6) {
+                e = chr_parse_log_line(e, chr_log + rc);
+                strcpy(out, "*"); s_append(out, chr_f_cmt, 36);
+                s_append(out, " ", 36); s_append(out, chr_f_msg, 36);
+                sh_print(out, COL_YELLOW);
+                i++;
+            }
+            return;
+        }
+        if (str_eq(arg1, "status")) {
+            if (chr_read_trim("/var/chrono/head", chr_head, 12) <= 0 || str_eq(chr_head, "00000000")) {
+                sh_print("HEAD: NONE (UNCOMMITTED)", COL_GRAY); return;
+            }
+            if (!chr_find_commit(chr_head)) { sh_print("HEAD CORRUPT", COL_RED); return; }
+            chr_ensure_zso();
+            rc = os_fs_read(chr_f_pth, CHR_RAW_BUF, 15000);
+            chr_sha8(CHR_RAW_BUF, rc, chr_blob8);
+            strcpy(out, "HEAD "); s_append(out, chr_head, 36);
+            if (str_eq(chr_blob8, chr_f_blb)) { s_append(out, " CLEAN", 36); sh_print(out, COL_GREEN); }
+            else                              { s_append(out, " MODIFIED", 36); sh_print(out, COL_YELLOW); }
+            return;
+        }
+        if (str_eq(arg1, "diff")) {
+            if (chr_read_trim("/var/chrono/head", chr_head, 12) <= 0 || !chr_find_commit(chr_head)) {
+                sh_print("DIFF: NO HEAD COMMIT", COL_RED); return;
+            }
+            chr_ensure_zso();
+            chr_make_obj_path(chr_f_blb);
+            rc = os_fs_read(chr_obj_p, CHR_CMP_BUF, 15500);
+            e  = zso_lz77_decompress(CHR_CMP_BUF, rc, CHR_OLD_BUF, 15500);
+            if (e < 0) { sh_print("DIFF: DECOMPRESS ERR", COL_RED); return; }
+            w8(CHR_OLD_BUF + e, 0);
+            rc = os_fs_read(chr_f_pth, CHR_RAW_BUF, 15000);
+            if (rc < 0) { rc = 0; }
+            w8(CHR_RAW_BUF + rc, 0);
+            if (str_eq(CHR_OLD_BUF, CHR_RAW_BUF)) {
+                sh_print("DIFF: NO CHANGES", COL_GREEN);
+                return;
+            }
+            strcpy(out, "- "); s_append(out, CHR_OLD_BUF, 36);
+            for (i = 0; r8(out + i) != 0; i++) { if (r8(out + i) == 10 || r8(out + i) == 13) { w8(out + i, 0); break; } }
+            sh_print(out, COL_RED);
+            strcpy(out, "+ "); s_append(out, CHR_RAW_BUF, 36);
+            for (i = 0; r8(out + i) != 0; i++) { if (r8(out + i) == 10 || r8(out + i) == 13) { w8(out + i, 0); break; } }
+            sh_print(out, COL_GREEN);
+            return;
+        }
+        if (str_eq(arg1, "rewind") || str_eq(arg1, "checkout")) {
+            p = sh_tok(p, arg2, 16);
+            if (r8(arg2) == 0) { sh_print("USE: CHRONO REWIND <HASH>", COL_ORANGE); return; }
+            rc = chr_rewind(arg2);
+            if (rc >= 0) {
+                strcpy(out, "REWIND OK -> "); s_append(out, chr_f_cmt, 36);
+                sh_print(out, COL_CYAN);
+            } else {
+                sh_print("CHRONO REWIND FAILED!", COL_RED);
+            }
+            return;
+        }
+        sh_print("CHRONO: INIT ADD SNAP LOG STATUS DIFF REWIND", COL_ORANGE);
+        return;
+    }
     if (str_eq(cmd, "whoami") || str_eq(cmd, "id")) {
         rc = os_getuid();
         if (rc == 0) { sh_print("ROOT (UID=0 GID=0)", COL_YELLOW); }

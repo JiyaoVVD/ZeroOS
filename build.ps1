@@ -107,7 +107,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 22.0 ZeroDBG (SYS_PTRACE) + ZeroAuth (SHA-256/rwx) Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 23.0 STRATA Relational DB + CHRONO SHA-256 VCS Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -146,7 +146,7 @@ Compile-ZExe "wprocmon" @(
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wprocmon.app"
 
 Compile-ZExe "wshell" @(
-    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\lz77.z", "$Root\apps\win_apps\win_shell.z"
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\lz77.z", "$Root\sdk\strata_db.z", "$Root\sdk\chrono_vcs.z", "$Root\apps\win_apps\win_shell.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\wshell.app"
 
 Compile-ZExe "wbounce" @(
@@ -210,7 +210,7 @@ Compile-ZExe "zfiles" @(
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zfiles.app"
 
 Compile-ZExe "zhttpd" @(
-    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_httpd.z"
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\strata_db.z", "$Root\apps\win_apps\win_httpd.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zhttpd.app"
 
 Compile-ZExe "zsynth" @(
@@ -257,6 +257,10 @@ Compile-ZExe "zdbg" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\apps\win_apps\win_dbg.z"
 ) "$Root\sdk\crt\app_crt0.s" "$Build\zdbg.app"
 
+Compile-ZExe "strata" @(
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\os_api.z", "$Root\sdk\win_gfx.z", "$Root\sdk\strata_db.z", "$Root\apps\win_apps\win_strata.z"
+) "$Root\sdk\crt\app_crt0.s" "$Build\strata.app"
+
 # Build Multi-Library Zero-Copy System Shared Libraries (/lib/libzero.zso @ 0x2A0000, /lib/libgl.zso @ 0x2B0000)
 Compile-ZRom "libzero" @(
     "$Root\sdk\libzero_so.z"
@@ -283,7 +287,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 22.0 ZERODBG+AUTH`n4-CORE SMP | HW-DBG STEP/BP`nFIPS SHA-256 + UNIX RWX ACL`nCLICK [OS22] ZERODBG OR LCK`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 23.0 STRATA+CHRONO`n4-CORE SMP | STRATA SQL DB`nCHRONO SHA-256+LZ77 VCS`nCLICK [OS23] STRATA DB!`n")
 
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $hRoot = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("zs22:root"))) -replace '-','').ToLower()
@@ -328,6 +332,9 @@ function Chmod-ZeroFS($fsPath, $uid, $octMode) {
 Mkdir-ZeroFS "/bin"
 Mkdir-ZeroFS "/lib"
 Mkdir-ZeroFS "/etc"
+Mkdir-ZeroFS "/var"
+Mkdir-ZeroFS "/var/strata"
+Mkdir-ZeroFS "/var/chrono"
 Mkdir-ZeroFS "/sys"
 Mkdir-ZeroFS "/src"
 Mkdir-ZeroFS "/home"
@@ -367,6 +374,7 @@ Import-ZeroFS "/bin/zsettings.app"   "2" "$Build\zsettings.app"
 Import-ZeroFS "/bin/zstore.app"      "2" "$Build\zstore.app"
 Import-ZeroFS "/bin/zgl3d.app"       "2" "$Build\zgl3d.app"
 Import-ZeroFS "/bin/zdbg.app"        "2" "$Build\zdbg.app"
+Import-ZeroFS "/bin/strata.app"      "2" "$Build\strata.app"
 Import-ZeroFS "/lib/libzero.zso"     "1" "$Build\libzero.zso"
 Import-ZeroFS "/lib/libgl.zso"       "1" "$Build\libgl.zso"
 Import-ZeroFS "/bin/zero3d.app"      "2" "$Build\zero3d.app"
@@ -384,10 +392,12 @@ Import-ZeroFS "/etc/passwd"          "1" "$PasswdTmp"
 Import-ZeroFS "/etc/secret.txt"      "1" "$SecretTmp"
 Chmod-ZeroFS  "/etc/secret.txt"      0   "600"
 Chmod-ZeroFS  "/home"                1000 "777"
+Chmod-ZeroFS  "/var/strata"          1000 "777"
+Chmod-ZeroFS  "/var/chrono"          1000 "777"
 Import-ZeroFS "/home/readme.txt"    "1" "$ReadmeTmp"
 Import-ZeroFS "/home/sys.cfg"       "1" "$SysCfgTmp"
 Import-ZeroFS "/home/init.sh"       "1" "$InitShTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 22.0 (ZeroOS 22.0: Hardware-Assisted Symbolic Debugger ZeroDBG + SYS_PTRACE + ZeroAuth FIPS SHA-256 + UNIX rwx ACL + Lock Screen) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 23.0 (ZeroOS 23.0: STRATA Native Relational SQL Engine & GUI Studio + /api/sql + CHRONO FIPS SHA-256/LZ77 VCS) build complete!" -ForegroundColor Yellow

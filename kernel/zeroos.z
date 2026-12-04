@@ -1412,6 +1412,9 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "dbg") || str_eq(arg, "zdbg") || str_eq(arg, "zerodbg")) {
         return spawn_user_app_locked("/bin/zdbg.app", 290, 168, 320, 192, COL_YELLOW, "ZERODBG [USR]", "zdbg");
     }
+    if (str_eq(arg, "strata") || str_eq(arg, "db") || str_eq(arg, "sql")) {
+        return spawn_user_app_locked("/bin/strata.app", 290, 168, 320, 192, COL_CYAN, "STRATA [USR]", "strat");
+    }
     if (r8(custom_title) != 0) {
         return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, custom_title, custom_title);
     }
@@ -3315,7 +3318,7 @@ func handle_window_mouse() {
 
     // If Lock Screen, Alt+Tab overlay or Start Menu popup is open, let overlay handle clicks!
     if (lock_screen_open != 0 || alttab_open != 0) { return 0; }
-    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 262) {
+    if (start_menu_open != 0 && ui_mx >= 46 && ui_mx < 142 && ui_my >= 14 && ui_my < 274) {
         return 0;
     }
     if (start_menu_open != 0 && ui_my >= 14) { start_menu_open = 0; }
@@ -3778,12 +3781,12 @@ func draw_desktop_and_composite() {
         blit_window(&wins[win_order[i]], win_order[i] == focused_win);
     }
 
-    // Floating Translucent Start Launcher Menu (ZeroWM 2.0 Frosted Glass — 20 W^X apps!)
+    // Floating Translucent Start Launcher Menu (ZeroWM 2.0 Frosted Glass — 21 W^X apps!)
     if (start_menu_open != 0) {
-        gfx_alpha_rect(51, 19, 94, 246, 0x000000, 58);
-        gfx_alpha_rect(48, 16, 94, 246, 0x000000, 118);
-        gfx_alpha_rect(46, 14, 94, 246, menu_bg, 212);
-        gfx_rect(46, 14, 94, 246, bar_line);
+        gfx_alpha_rect(51, 19, 94, 258, 0x000000, 58);
+        gfx_alpha_rect(48, 16, 94, 258, 0x000000, 118);
+        gfx_alpha_rect(46, 14, 94, 258, menu_bg, 212);
+        gfx_rect(46, 14, 94, 258, bar_line);
         if (ui_button(49, 17,  88, 11, "HTTPD WEB",  0x103828, COL_GREEN))   { start_menu_open = 0; spawn_user_app("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp"); }
         if (ui_button(49, 29,  88, 11, "FILES EXP",  0x102C48, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile"); }
         if (ui_button(49, 41,  88, 11, "ZEROSCRIPT", 0x2A1448, COL_MAGENTA)) { start_menu_open = 0; spawn_user_app("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr"); }
@@ -3804,13 +3807,14 @@ func draw_desktop_and_composite() {
         if (ui_button(49, 221, 88, 11, "STORE PKG",  0x104038, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zstore.app", 298, 168, 296, 184, COL_CYAN, "STORE [USR]", "zstor"); }
         if (ui_button(49, 233, 88, 11, "ZEROGL 3D",  0x182858, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/zgl3d.app", 298, 168, 304, 184, COL_CYAN, "ZEROGL 3D [USR]", "zgl3d"); }
         if (ui_button(49, 245, 88, 11, "ZERODBG",    0x382810, COL_YELLOW))  { start_menu_open = 0; spawn_user_app("/bin/zdbg.app", 290, 168, 320, 192, COL_YELLOW, "ZERODBG [USR]", "zdbg"); }
+        if (ui_button(49, 257, 88, 11, "STRATA DB",  0x103840, COL_CYAN))    { start_menu_open = 0; spawn_user_app("/bin/strata.app", 290, 168, 320, 192, COL_CYAN, "STRATA [USR]", "strat"); }
     }
 
-    // Top Frosted Taskbar (y=0..13): [OS22] Start + Tabs + [W1][W2] + ZeroWM 2.0 System Tray!
+    // Top Frosted Taskbar (y=0..13): [OS23] Start + Tabs + [W1][W2] + ZeroWM 2.0 System Tray!
     gfx_alpha_rect(0, 0, gfx_w, 14, bar_bg, 212);
     gfx_alpha_rect(0, 0, gfx_w, 1, 0xFFFFFF, 26);
     gfx_hline(0, 13, gfx_w, bar_line);
-    if (ui_button(2, 1, 44, 11, "OS22", 0x143860, COL_YELLOW)) {
+    if (ui_button(2, 1, 44, 11, "OS23", 0x143860, COL_YELLOW)) {
         start_menu_open ^= 1;
     }
 
@@ -3950,7 +3954,7 @@ func main() {
         fs_format();
         set_toast("ZEROFS 2.0 FORMATTED (4096 KB)");
     } else {
-        set_toast("ZEROOS 22.0 ZERODBG + ZEROAUTH");
+        set_toast("ZEROOS 23.0 STRATA + CHRONO");
     }
     load_sys_cfg();
 

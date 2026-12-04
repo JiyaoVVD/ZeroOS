@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v12.0 / ZeroOS 22.0) Quad-Core SMP, HW Debugger (`ZeroDBG`/`SYS_PTRACE`), `ZeroAuth` (SHA-256 + UNIX `rwx`), Multi-`.zso`, ZeroWM 2.0, IEEE-754 FPU & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v12.0 / ZeroOS 23.0) Quad-Core SMP, `STRATA` SQL Engine, `CHRONO` VCS, HW Debugger (`ZeroDBG`/`SYS_PTRACE`), `ZeroAuth`, Multi-`.zso`, ZeroWM 2.0, IEEE-754 FPU & ZeroFS 2.0 Specification
 
 ## 1. Virtual Hardware Architecture (v10.0 Dual-Mode 640×400 Hi-Res + Blitter DMA + 16 MB RAM + 4 MB Disk + Dual-Core SMP + IEEE-754 FPU)
 
@@ -220,5 +220,16 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 - **ZeroAuth Multi-User Security & ZeroFS 2.0 UNIX `rwx` Permissions (`ZeroOS 22.0`)**:
   - Inode `+60` word: `0x80000000 | ((mode & 0x1FF) << 16) | (uid & 0xFFFF)` (`0`=root, `1000`=zero; legacy inodes default to `uid=0, 0755/0644`).
   - `/etc/passwd` stores salted FIPS 180-4 SHA-256 hex digests (`"zs22:<pw>"`), verified in-kernel for `su`, `passwd`, and the ZeroWM 2.0 Frosted-Glass Lock/Login Screen (`[LCK]`).
-- **ZeroWM 2.0 Alpha-Composited Desktop (`ZeroOS 21.0`)**:
-  - Uses hardware `MMIO_BLIT_CMD = 3` (`ALPHA_FILL32`) for translucent frosted taskbar, dock, `[OS21]` 19-app Start Menu, multi-layer soft window drop shadows, centered frosted `Alt+Tab` visual window switcher (`CH_ALTTAB = 0x86`), and top-right System Tray (live 4-Core mini CPU bars, clickable `[SND]`/`[MUT]` hardware audio mute toggle, `NET` LED, live `MM:SS` uptime clock).
+- **ZeroWM 2.0 Alpha-Composited Desktop (`ZeroOS 21.0–23.0`)**:
+  - Uses hardware `MMIO_BLIT_CMD = 3` (`ALPHA_FILL32`) for translucent frosted taskbar, dock, `[OS23]` 21-app Start Menu, multi-layer soft window drop shadows, centered frosted `Alt+Tab` visual window switcher (`CH_ALTTAB = 0x86`), and top-right System Tray (live 4-Core mini CPU bars, clickable `[SND]`/`[MUT]` hardware audio mute toggle, `[LCK]` lock screen trigger, `NET` LED, live `MM:SS` uptime clock).
+- **`STRATA` Embedded Relational SQL Engine & Studio (`ZeroOS 23.0`, `sdk/strata_db.z`, `/bin/strata.app`)**:
+  - **Binary Table Format (`SDB1`, persisted at `/var/strata/<table>.sdb`)**: 16-byte header (`magic=0x31424453 ("SDB1")`, `ncols`, `nrows`, `row_stride`) + `ncols × 20 B` column descriptors (`name[16]`, `type`: `1=INT`, `2=TEXT`) + fixed-stride row pages (`INT` = 4-byte little-endian int32, `TEXT` = 24-byte NUL-terminated string, up to 6 cols × 64 rows per table).
+  - **SQL Dialect**: `CREATE TABLE`, `INSERT INTO`, `SELECT (* | cols | COUNT(*) | SUM(c) | AVG(c)) FROM t [WHERE col op val] [ORDER BY col ASC|DESC] [LIMIT n]`, `UPDATE t SET c=v [WHERE ...]`, `DELETE FROM t [WHERE ...]`, `TABLES`.
+  - **HTTP SQL Endpoint (`apps/win_apps/win_httpd.z`)**: `GET /api/sql?q=<url_encoded_sql>` executes live queries against `/var/strata/*.sdb` and returns structured JSON (`ok`, `op`, `cols`, `rows`, `agg`, `msg`).
+- **`CHRONO` Content-Addressed SHA-256 + LZ77 Version Control (`ZeroOS 23.0`, `sdk/chrono_vcs.z`)**:
+  - **Repository Layout (`/var/chrono/`)**:
+    - `/var/chrono/head`: 8-char uppercase SHA-256 commit ID of current `HEAD` (or `NONE`).
+    - `/var/chrono/stage`: newline-separated tracked file paths (`chrono add <path>`).
+    - `/var/chrono/log`: immutable newline-separated commit records `<commit8> <parent8> <blob8> <path> <message>`.
+    - `/var/chrono/o_<blob8>`: LZ77-compressed (via `/lib/libzero.zso` `zso_lz77_compress`) file blob addressed by the first 8 hex chars of its FIPS 180-4 SHA-256 digest (`zso_sha256`).
+  - **Integrity & Time-Travel**: `chrono diff` decompresses the `HEAD` blob and computes line-by-line additions/deletions against the working tree; `chrono rewind <commit8>` (alias `checkout`) decompresses the historical blob, re-verifies its SHA-256 prefix against `<blob8>`, and restores the working file atomically.

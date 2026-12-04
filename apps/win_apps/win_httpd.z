@@ -205,7 +205,8 @@ func serve_index() {
     r_puts("</div><div class='box'><b>Remote Spawn:</b> ");
     r_puts("<a href='/api/spawn?app=store'>[+Store]</a> ");
     r_puts("<a href='/api/spawn?app=gl'>[+ZeroGL]</a> ");
-    r_puts("<a href='/api/spawn?app=dbg'>[+ZeroDBG]</a>");
+    r_puts("<a href='/api/spawn?app=dbg'>[+ZeroDBG]</a> ");
+    r_puts("<a href='/api/spawn?app=strata'>[+STRATA]</a>");
     r_puts("<a href='/api/spawn?app=settings'>[+Cfg]</a>");
     r_puts("<a href='/api/spawn?app=browser'>[+Browser]</a>");
     r_puts("<a href='/api/spawn?app=thread'>[+Threads]</a>");
@@ -360,6 +361,46 @@ func serve_api_kill() {
     send_all(resp_buf, resp_len);
 }
 
+func serve_api_sql() {
+    var r = 0;
+    var c = 0;
+    var cp = 0;
+    var n = q_get("q", q_val1, 120);
+    r_reset();
+    r_puts("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+    if (n <= 0) {
+        r_puts("{\"ok\":false,\"msg\":\"missing q\"}\n");
+        send_all(resp_buf, resp_len);
+        return;
+    }
+    strata_ensure_demo();
+    strata_exec(q_val1);
+    r_puts("{\"ok\":");
+    if (sdb_res_ok != 0) { r_puts("true"); } else { r_puts("false"); }
+    r_puts(",\"msg\":\""); r_puts(sdb_res_msg); r_puts("\"");
+    if (sdb_res_ok != 0 && sdb_res_kind == 1) {
+        r_puts(",\"rows\":[");
+        for (r = 0; r < sdb_res_nrows && r < 16; r++) {
+            if (r > 0) { r_puts(","); }
+            r_puts("[");
+            for (c = 0; c < sdb_res_ncols; c++) {
+                if (c > 0) { r_puts(","); }
+                cp = sdb_cell_ptr(sdb_res_rows[r], c);
+                if (sdb_col_type(c) == 0) { r_putn(r32(cp)); }
+                else { r_puts("\""); r_puts(cp); r_puts("\""); }
+            }
+            r_puts("]");
+        }
+        r_puts("]");
+    } else if (sdb_res_ok != 0 && sdb_res_kind == 2) {
+        r_puts(",\"count\":"); r_putn(sdb_agg_cnt);
+        r_puts(",\"sum\":");   r_putn(sdb_agg_sum);
+        r_puts(",\"avg\":");   r_putn(sdb_agg_avg);
+    }
+    r_puts("}\n");
+    send_all(resp_buf, resp_len);
+}
+
 func serve_api_write() {
     var plen = q_get("path", q_val1, 60);
     var dlen = q_get("data", q_val2, 240);
@@ -509,6 +550,8 @@ func handle_http_client() {
         serve_api_click();
     } else if (str_eq(url_path, "/api/type")) {
         serve_api_type();
+    } else if (str_eq(url_path, "/api/sql")) {
+        serve_api_sql();
     } else if (r8(url_path) == '/' && r8(url_path + 1) == 'f' &&
                r8(url_path + 2) == 's' && r8(url_path + 3) == '/') {
         fsz = os_fs_read(url_path + 3, file_buf, 3100);

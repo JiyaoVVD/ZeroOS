@@ -1,0 +1,176 @@
+// =============================================================================
+// STRATA - Native Graphical Relational Database Studio (apps/win_apps/win_strata.z)
+// ZeroOS 23.0 | Runs 100% in PRIV_USER W^X!
+//   - Embedded SQL Engine (sdk/strata_db.z -> /var/strata/*.sdb on ZeroFS 2.0)
+//   - Interactive SQL Query Bar (type any CREATE/INSERT/SELECT/WHERE/ORDER/UPDATE/DELETE)
+//   - 1-Click Quick Queries: [ALL], [TOP] (WHERE+ORDER BY DESC), [AGG] (COUNT/SUM/AVG), [+RW]
+//   - Live Tabular Grid View + Aggregate Telemetry Bar + /lib/libzero.zso Gradient Header
+// =============================================================================
+
+const HUD_H = 15;
+
+var ev_buf[4];
+var z0_info[4];
+var z0_ok = 0;
+
+byte sql_in[96];
+var  sql_len = 0;
+var  next_ins_id = 5;
+byte cell_s[20];
+byte hdr_s[32];
+
+func set_sql(s) {
+    strcpy(sql_in, s);
+    sql_len = strlen(sql_in);
+}
+
+func draw_ui() {
+    var r = 0;
+    var c = 0;
+    var y = 0;
+    var x = 0;
+    var cw = 0;
+    var nc = sdb_res_ncols;
+    var nr = sdb_res_nrows;
+    var cp = 0;
+    var ri = 0;
+
+    wg_clear(0x070C18);
+
+    // Gradient HUD Header via /lib/libzero.zso
+    if (z0_ok != 0) {
+        zso_draw_grad_rect(WIN_CANVAS, wg_w, wg_h, 0, 0, wg_w, HUD_H, 0x0E3038, 0x1A1846);
+    } else {
+        wg_fill_rect(0, 0, wg_w, HUD_H, 0x102838);
+    }
+    wg_hline(0, HUD_H - 1, wg_w, COL_CYAN);
+
+    // Toolbar buttons: [ALL] [TOP] [AGG] [+RW] [RUN]
+    wg_fill_rect(3,   2, 32, 11, 0x143848); wg_rect(3,   2, 32, 11, COL_CYAN);   wg_text(7,   4, "ALL", COL_CYAN);
+    wg_fill_rect(38,  2, 32, 11, 0x143828); wg_rect(38,  2, 32, 11, COL_GREEN);  wg_text(42,  4, "TOP", COL_GREEN);
+    wg_fill_rect(73,  2, 32, 11, 0x382810); wg_rect(73,  2, 32, 11, COL_YELLOW); wg_text(77,  4, "AGG", COL_YELLOW);
+    wg_fill_rect(108, 2, 32, 11, 0x2E1848); wg_rect(108, 2, 32, 11, COL_MAGENTA);wg_text(112, 4, "+RW", COL_MAGENTA);
+    wg_fill_rect(143, 2, 32, 11, 0x104830); wg_rect(143, 2, 32, 11, COL_GREEN);  wg_text(147, 4, "RUN", COL_WHITE);
+    wg_text(182, 4, "STRATA:", COL_GRAY);
+    wg_text(240, 4, sdb_cur_tbl, COL_YELLOW);
+
+    // Interactive SQL Input Box (y=18..33)
+    wg_fill_rect(4, 18, wg_w - 8, 15, 0x050914);
+    wg_rect(4, 18, wg_w - 8, 15, 0x306898);
+    wg_text(7, 22, ">", COL_GREEN);
+    // Display up to 36 chars of current SQL query (tail-clipped if longer)
+    if (sql_len > 36) {
+        wg_text(17, 22, sql_in + (sql_len - 36), COL_WHITE);
+    } else {
+        wg_text(17, 22, sql_in, COL_WHITE);
+    }
+
+    // Status + Aggregate Summary Strip (y=36..49)
+    wg_fill_rect(4, 36, wg_w - 8, 13, 0x0C1628);
+    if (sdb_res_ok != 0) { wg_text(8, 39, sdb_res_msg, COL_GREEN); }
+    else                 { wg_text(8, 39, sdb_res_msg, COL_RED); }
+
+    if (sdb_res_kind == 2) {
+        // Large Visual Aggregate Summary Card
+        wg_fill_rect(10, 58, wg_w - 20, 74, 0x0C1A30);
+        wg_rect(10, 58, wg_w - 20, 74, COL_YELLOW);
+        wg_text(18, 66, "STRATA AGGREGATE METRICS:", COL_YELLOW);
+        wg_text(18, 84, "COUNT :", COL_GRAY); wg_num(84, 84, sdb_agg_cnt, COL_CYAN);
+        wg_text(18, 98, "SUM   :", COL_GRAY); wg_num(84, 98, sdb_agg_sum, COL_GREEN);
+        wg_text(18, 112,"AVG   :", COL_GRAY); wg_num(84, 112, sdb_agg_avg, COL_MAGENTA);
+        wg_text(160, 84, "COL:", COL_GRAY); wg_text(196, 84, sdb_agg_col, COL_YELLOW);
+        wg_text(160, 98, "TBL:", COL_GRAY); wg_text(196, 98, sdb_cur_tbl, COL_CYAN);
+        wg_text(160, 112,"DISK:ZEROFS", 0x60A0D0);
+    } else if (nc > 0) {
+        // Tabular Grid View (y=53..176)
+        cw = (wg_w - 12) / nc;
+        if (cw < 48) { cw = 48; }
+        wg_fill_rect(4, 53, wg_w - 8, 13, 0x162C4A);
+        wg_rect(4, 53, wg_w - 8, 13, 0x3870A8);
+        for (c = 0; c < nc; c++) {
+            x = 8 + c * cw;
+            wg_text(x, 56, sdb_col_name(c), COL_YELLOW);
+        }
+        for (r = 0; r < nr && r < 9; r++) {
+            y = 68 + r * 12;
+            if ((r & 1) == 0) { wg_fill_rect(4, y - 1, wg_w - 8, 11, 0x0A1222); }
+            else              { wg_fill_rect(4, y - 1, wg_w - 8, 11, 0x0E182E); }
+            ri = sdb_res_rows[r];
+            for (c = 0; c < nc; c++) {
+                x = 8 + c * cw;
+                cp = sdb_cell_ptr(ri, c);
+                if (sdb_col_type(c) == 0) {
+                    int_to_str(r32(cp), cell_s);
+                    if (c == nc - 1) { wg_text(x, y + 1, cell_s, COL_GREEN); }
+                    else             { wg_text(x, y + 1, cell_s, COL_CYAN); }
+                } else {
+                    wg_text(x, y + 1, cp, COL_WHITE);
+                }
+            }
+        }
+    }
+
+    // Bottom live persistence telemetry strip
+    wg_hline(0, wg_h - 12, wg_w, 0x203858);
+    wg_text(4, wg_h - 10, "/VAR/STRATA/*.SDB", 0x68A0D0);
+    wg_text(156, wg_h - 10, "CNT:", COL_GRAY); wg_num(190, wg_h - 10, sdb_agg_cnt, COL_CYAN);
+    wg_text(218, wg_h - 10, "AVG:", COL_GRAY); wg_num(252, wg_h - 10, sdb_agg_avg, COL_YELLOW);
+
+    wg_present();
+}
+
+func main() {
+    var mx = 0; var my = 0; var flg = 0; var ch = 0;
+    byte tmp_ins[64];
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_ZERO, z0_info) == ZSO_VA_BASE) { z0_ok = 1; }
+    strata_ensure_demo();
+    set_sql("SELECT * FROM nodes ORDER BY score DESC");
+    strata_exec(sql_in);
+
+    while (1) {
+        if (wg_poll(ev_buf) == 0) {
+            mx  = ev_buf[0];
+            my  = ev_buf[1];
+            flg = ev_buf[2];
+            ch  = ev_buf[3];
+
+            if ((flg & 2) != 0 && my >= 0 && my < HUD_H) {
+                if (mx >= 3 && mx < 35) {
+                    set_sql("SELECT * FROM nodes");
+                    strata_exec(sql_in);
+                } else if (mx >= 38 && mx < 70) {
+                    set_sql("SELECT * FROM nodes WHERE score >= 85 ORDER BY score DESC");
+                    strata_exec(sql_in);
+                } else if (mx >= 73 && mx < 105) {
+                    set_sql("SELECT COUNT,SUM,AVG FROM nodes");
+                    strata_exec(sql_in);
+                } else if (mx >= 108 && mx < 140) {
+                    strcpy(tmp_ins, "INSERT INTO nodes VALUES (");
+                    int_to_str(next_ins_id, sdb_nb); sdb_app(tmp_ins, sdb_nb, 60);
+                    sdb_app(tmp_ins, ", 'NOVA', 98)", 60);
+                    next_ins_id++;
+                    strata_exec(tmp_ins);
+                    set_sql("SELECT * FROM nodes ORDER BY score DESC");
+                    strata_exec(sql_in);
+                } else if (mx >= 143 && mx < 175) {
+                    strata_exec(sql_in);
+                }
+            }
+
+            if (ch == 13) {
+                strata_exec(sql_in);
+            } else if (ch == 8 && sql_len > 0) {
+                sql_len--;
+                w8(sql_in + sql_len, 0);
+            } else if (ch >= 32 && ch <= 126 && sql_len < 92) {
+                w8(sql_in + sql_len, ch);
+                sql_len++;
+                w8(sql_in + sql_len, 0);
+            }
+        }
+        draw_ui();
+    }
+    return 0;
+}

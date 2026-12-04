@@ -646,7 +646,7 @@ static void gui_apply_mode_size(VM *vm) {
     SetWindowPos(vm->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                  SWP_NOMOVE | SWP_NOZORDER);
     char title[128];
-    snprintf(title, sizeof(title), "ZeroStack ZS-32 v12.0 / ZeroOS 22.0 (%ux%u @ 60Hz, 4-Core SMP, HW-DBG, 16MB RAM)",
+    snprintf(title, sizeof(title), "ZeroStack ZS-32 v12.0 / ZeroOS 23.0 (%ux%u @ 60Hz, 4-Core SMP, STRATA+CHRONO)",
              vm->disp_w, vm->disp_h);
     SetWindowTextA(vm->hwnd, title);
 }
@@ -755,7 +755,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 v12.0 / ZeroOS 22.0 (4-Core SMP, HW-DBG, 16MB RAM)",
+                               "ZeroStack ZS-32 v12.0 / ZeroOS 23.0 (4-Core SMP, STRATA+CHRONO)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
