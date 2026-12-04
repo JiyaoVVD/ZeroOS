@@ -11,7 +11,16 @@
   - **Evocative Identity**: Choose names with strong conceptual imagery fitting a self-built sci-fi / cyber-industrial computing civilization:
     - Database Engine → **`STRATA`** (layered structured persistence; CLI `strata`, `/var/strata/*.sdb`)
     - Version Control → **`CHRONO`** (content-addressed time machine; CLI `chrono init / add / snap / log / status / diff / rewind`)
-    - Future Neural Engine → **`SYNAPSE`** / **`CORTEX`**
-    - Future Formula Spreadsheet → **`PRISM`** / **`LATTICE`**
-  - **Compact UI & CLI Ergonomics**: Prefer 4–8 uppercase letters so names fit cleanly in window titlebars, Start Menu entries, taskbar tabs, and fast Shell commands.
-  - **Legacy Compatibility**: Existing pre-23.0 binary paths and aliases (`/bin/wshell.app`, `/bin/zstore.app`, `/bin/zdbg.app`, etc.) remain preserved so all historical test suites and boot scripts stay 100% backward-compatible.
+    - Neural Engine → **`SYNAPSE`** (3-core FPU neural network lab; CLI `synapse`, `/var/synapse/*.syn`)
+    - HD Glassmorphic Desktop → **`AURA`** (1280×720 HD desktop, mixed-case font, 16×16 icons, categorized launcher & hover tooltips)
+    - Future Modern Crypto Suite → **`AEGIS`**
+    - Future Formula Spreadsheet → **`PRISM`**
+    - Future 3-Core Physics Sandbox → **`VORTEX`**
+  - **Readable UI Ergonomics**: On 1280×720 HD (`AURA`), always prefer full human-readable mixed-case words, 16×16 icons, and hover tooltips over cryptic 3–4 letter abbreviations.
+  - **Legacy Compatibility**: Existing pre-23.0 binary paths and aliases (`/bin/wshell.app`, `/bin/zstore.app`, `/bin/zdbg.app`, etc.) and 640×400 headless compatibility mode remain preserved so all historical test suites stay 100% backward-compatible.
+
+## 3. Semantic Versioning Policy (`MAJOR.MINOR.PATCH`)
+Starting from **ZeroOS 25.0.0** (`ZS-32 v13.0`), ZeroStack adopts strict **Semantic Versioning** instead of incrementing the major version on every release:
+- **`MAJOR` (`25.0.0` → `26.0.0`)**: Reserved exclusively for generational VM/ISA hardware upgrades (e.g., 64-bit ISA, new MMU architecture), kernel ABI breaks, or full desktop paradigm overhauls.
+- **`MINOR` (`25.0.0` → `25.1.0`, `25.2.0`, …)**: New flagship subsystems, applications, shared libraries, or SDK capabilities within the current OS & hardware generation (e.g., `AEGIS`, `PRISM`, `VORTEX`).
+- **`PATCH` (`25.1.0` → `25.1.1`)**: Bug fixes, compiler/VM performance tuning, UI polish, and test hardening.

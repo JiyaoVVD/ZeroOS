@@ -107,9 +107,9 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 23.0 STRATA Relational DB + CHRONO SHA-256 VCS Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 25.0 AURA 1280x720 HD + Octa-Core SMP Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
-    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\kernel\zeroos.z"
+    "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\sdk\aura_ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
 
 Compile-ZRom "fs_tool" @(
@@ -291,7 +291,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZEROOS 24.0 SYNAPSE AI`n4-CORE SMP | FPU NEURAL LAB`nSTRATA SQL + CHRONO VCS`nCLICK [OS24] SYNAPSE AI!`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZeroOS 25.0 AURA (1280x720 HD)`nZS-32 v13.0: 8-Core, 64MB RAM, 16MB Disk`nSYNAPSE AI | STRATA SQL | CHRONO VCS`nClick [Apps] to explore all 28 tools!`n")
 
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $hRoot = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("zs22:root"))) -replace '-','').ToLower()
@@ -407,4 +407,4 @@ Import-ZeroFS "/home/init.sh"       "1" "$InitShTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 24.0 (ZeroOS 24.0: SYNAPSE 3-Core FPU Neural Network Engine & AI Lab + STRATA SQL + CHRONO VCS) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 25.0 (ZS-32 v13.0: 8-Core, 64MB RAM, 16MB Disk, 1280x720 HD AURA Desktop & Categorized Launcher) build complete!" -ForegroundColor Yellow

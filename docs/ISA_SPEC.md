@@ -1,4 +1,4 @@
-# ZeroStack (ZS-32 v12.0 / ZeroOS 24.0) Quad-Core SMP, `SYNAPSE` Multi-Core FPU AI Engine, `STRATA` SQL Engine, `CHRONO` VCS, HW Debugger (`ZeroDBG`/`SYS_PTRACE`), `ZeroAuth`, Multi-`.zso`, ZeroWM 2.0, IEEE-754 FPU & ZeroFS 2.0 Specification
+# ZeroStack (ZS-32 v13.0 / ZeroOS 25.0.0) Octa-Core SMP, 64 MB RAM, 1280×720 HD `AURA` Desktop, 16 MB ZeroFS 2.0, `SYNAPSE` AI, `STRATA` SQL, `CHRONO` VCS, HW Debugger & Multi-`.zso` Specification
 
 ## 1. Virtual Hardware Architecture (v10.0 Dual-Mode 640×400 Hi-Res + Blitter DMA + 16 MB RAM + 4 MB Disk + Dual-Core SMP + IEEE-754 FPU)
 
@@ -236,3 +236,8 @@ Arguments in `R1=num, R2=a1, R3=a2, R4=a3, R5=a4`; return value in `R1`. All use
 - **`SYNAPSE` Multi-Core IEEE-754 FPU Neural Network Engine & AI Lab (`ZeroOS 24.0`, `sdk/synapse_nn.z`, `/bin/synapse.app`)**:
   - **Binary Model Format (`SYN1`, persisted at `/var/synapse/*.syn`)**: 36-byte header (`magic=0x314E5953 ("SYN1")`, `mode`, `n_in`, `n_h1`, `n_h2`, `n_out`, `epochs`, `loss_milli`, `acc_pct`) + `n_params × 4 B` raw IEEE-754 float32 weights + 4-byte integrity checksum (`digit.syn` = `7,280 B`, `spiral.syn` = `672 B`).
   - **3-Core Data-Parallel Training & Inference**: Disjoint gradient accumulators (`SYN_G0..SYN_G2`) in Demand-Paged User Heap (`0x00200000..0x0020FFFF`) allow Cores 1, 2 & 3 to run lock-free parallel backpropagation & 2D decision boundary heatmaps (`64-24-10` handwritten digits + `2-12-8-2` Twin Spiral/Rings/XOR) with clean-room hardware FPU `exp`/`tanh`/`ln`/`Softmax` & Momentum SGD.
+- **ZS-32 v13.0 Hardware Generation & `AURA` 1280×720 HD Desktop (`ZeroOS 25.0.0`)**:
+  - **64 MB Physical RAM & 32 MB PMM**: `0x01000000..0x013FFFFF` Mode 2 HD VRAM (`1280×720×32bpp`), `0x01400000..0x017FFFFF` HD Backbuffer, `0x01800000..0x01FFFFFF` 8 × 1 MB HD Window Framebuffers (`WIN_HD_CANVAS` demand-paged at `VA 0x00100000..0x001BFFFF`, 768 KB), `0x02000000..0x03FFFFFF` 8,192-frame PMM pool.
+  - **Octa-Core Symmetric SMP (`Core 0..7`)**: `MMIO_NUM_CORES=8`, `MMIO_CPU4_CYC..MMIO_CPU7_CYC` (`0x003F01D0..DC`), `MMIO_BLIT_AUX` (`0x003F01C8`, `CMD=4` horizontal RGB gradient DMA), `MMIO_BOOT_DISP` (`0x003F01CC`: `2` in GUI/`--hd`, `1` in legacy `--headless`).
+  - **16 MB ZeroFS 2.0**: `16,384 × 1 KB` blocks (`32,768` sectors), `512` inodes (metadata cached at `0x00400000..0x00408FFF`, `FS_DATA_START = 36`).
+  - **`AURA` Glassmorphic Desktop (`sdk/aura_ui.z`)**: True mixed-case bitmap font (`A-Z` + `a-z`), 15 procedural 16×16 pixel-art icons, 10-card Smart Sidebar Dock, 4-column Categorized Application Launcher (`796×512`), global hover tooltips, and adaptive HD readable labels across flagship apps.

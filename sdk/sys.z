@@ -9,6 +9,8 @@ const VRAM_ADDR      = 0x00380000;
 const BACKBUF_ADDR   = 0x002C0000;
 const VRAM_HI_ADDR   = 0x00C00000;
 const BACKBUF_HI_ADDR= 0x00D00000;
+const VRAM_HD_ADDR   = 0x01000000;
+const BACKBUF_HD_ADDR= 0x01400000;
 const HEAP_START     = 0x001C0000;
 const HEAP_SIZE      = 0x00100000;
 
@@ -104,6 +106,12 @@ const MMIO_CPU2_CYC     = 0x003F01B4;
 const MMIO_CPU3_CYC     = 0x003F01B8;
 const MMIO_DBG_BP       = 0x003F01C0;
 const MMIO_DBG_STEP     = 0x003F01C4;
+const MMIO_BLIT_AUX     = 0x003F01C8;
+const MMIO_BOOT_DISP    = 0x003F01CC;
+const MMIO_CPU4_CYC     = 0x003F01D0;
+const MMIO_CPU5_CYC     = 0x003F01D4;
+const MMIO_CPU6_CYC     = 0x003F01D8;
+const MMIO_CPU7_CYC     = 0x003F01DC;
 
 const PTE_V             = 1;
 const PTE_W             = 2;
@@ -161,6 +169,14 @@ func hw_blit_alpha(dst, rgba, count) {
     w32(MMIO_BLIT_SRC, rgba);
     w32(MMIO_BLIT_CNT, count);
     w32(MMIO_BLIT_CMD, 3);
+}
+
+func hw_blit_grad(dst, col_l, col_r, count) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, col_l);
+    w32(MMIO_BLIT_AUX, col_r);
+    w32(MMIO_BLIT_CNT, count);
+    w32(MMIO_BLIT_CMD, 4);
 }
 
 func sys_rand_range(lo, hi) {

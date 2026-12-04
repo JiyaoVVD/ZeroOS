@@ -20,11 +20,11 @@
 
 const FS_MAGIC       = 0x5A465332; // "ZFS2"
 const FS_BLK_SZ      = 1024;
-const FS_TOTAL_BLKS  = 4096;
-const FS_TOTAL_SEC   = 8192;
-const FS_DATA_START  = 10;
-const FS_MAX_INODES  = 128;
-const FS_MAX_FILES   = 128;
+const FS_TOTAL_BLKS  = 16384;      // 16 MB ZeroFS 2.0 (16,384 x 1 KB blocks!)
+const FS_TOTAL_SEC   = 32768;
+const FS_DATA_START  = 36;         // Secs 0 (SB), 1..4 (2 KB BM), 5..68 (32 KB Inodes)
+const FS_MAX_INODES  = 512;        // 512 Inodes (up from 128!)
+const FS_MAX_FILES   = 512;
 const FS_INODE_SZ    = 64;
 const FS_DENT_SZ     = 32;
 const FS_ENTRY_SZ    = 64;
@@ -36,10 +36,10 @@ const FS_FLAG_SPRITE = 3;
 const FS_FLAG_SRC    = 4;
 const FS_FLAG_DIR    = 5;
 
-// Kernel-resident ZeroFS 2.0 cache (avoids 0x00182000..0x001820FF TRAP_SAVE!)
+// Kernel-resident ZeroFS 2.0 cache (BM + 512 Inodes live cleanly at 0x00400000!)
 const FS_SB_BUF      = 0x00180000; // 512 B (sec 0)
-const FS_BM_BUF      = 0x00180200; // 512 B (sec 1, 256 B bitmap for 2048 blocks)
-const FS_INODE_BUF   = 0x00183000; // 8192 B (secs 2..17, 128 inodes x 64 B)
+const FS_BM_BUF      = 0x00400000; // 2048 B (secs 1..4, 16,384 block bitmap bits)
+const FS_INODE_BUF   = 0x00401000; // 32768 B (secs 5..68, 512 inodes x 64 B)
 const FS_IO_BLK      = 0x00185000; // 1024 B data block I/O scratch
 const FS_IND_BLK     = 0x00185400; // 1024 B indirect block scratch
 const FS_DIR_BLK     = 0x00185800; // 1024 B directory scan scratch
@@ -82,18 +82,22 @@ func fs_bm_set(blk, used) {
 func fs_sync_meta() {
     var i = 0;
     disk_write(0, FS_SB_BUF);
-    disk_write(1, FS_BM_BUF);
-    for (i = 0; i < 16; i++) {
-        disk_write(2 + i, FS_INODE_BUF + (i << 9));
+    for (i = 0; i < 4; i++) {
+        disk_write(1 + i, FS_BM_BUF + (i << 9));
+    }
+    for (i = 0; i < 64; i++) {
+        disk_write(5 + i, FS_INODE_BUF + (i << 9));
     }
 }
 
 func fs_load_meta() {
     var i = 0;
     disk_read(0, FS_SB_BUF);
-    disk_read(1, FS_BM_BUF);
-    for (i = 0; i < 16; i++) {
-        disk_read(2 + i, FS_INODE_BUF + (i << 9));
+    for (i = 0; i < 4; i++) {
+        disk_read(1 + i, FS_BM_BUF + (i << 9));
+    }
+    for (i = 0; i < 64; i++) {
+        disk_read(5 + i, FS_INODE_BUF + (i << 9));
     }
 }
 
@@ -101,8 +105,8 @@ func fs_format() {
     var i = 0;
     var root = 0;
     memset8(FS_SB_BUF, 0, 512);
-    memset8(FS_BM_BUF, 0, 512);
-    memset8(FS_INODE_BUF, 0, 8192);
+    memset8(FS_BM_BUF, 0, 2048);
+    memset8(FS_INODE_BUF, 0, 32768);
     w32(FS_SB_BUF + 0,  FS_MAGIC);
     w32(FS_SB_BUF + 4,  2);
     w32(FS_SB_BUF + 8,  FS_TOTAL_BLKS);

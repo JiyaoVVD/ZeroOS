@@ -37,29 +37,41 @@ func draw_ui() {
 
     wg_clear(0x070C18);
 
-    // Gradient HUD Header via /lib/libzero.zso
+    // Gradient HUD Header via /lib/libzero.zso (uses wg_canvas for HD support!)
     if (z0_ok != 0) {
-        zso_draw_grad_rect(WIN_CANVAS, wg_w, wg_h, 0, 0, wg_w, HUD_H, 0x0E3038, 0x1A1846);
+        zso_draw_grad_rect(wg_canvas, wg_w, wg_h, 0, 0, wg_w, HUD_H, 0x0E3038, 0x1A1846);
     } else {
         wg_fill_rect(0, 0, wg_w, HUD_H, 0x102838);
     }
     wg_hline(0, HUD_H - 1, wg_w, COL_CYAN);
 
-    // Toolbar buttons: [ALL] [TOP] [AGG] [+RW] [RUN]
-    wg_fill_rect(3,   2, 32, 11, 0x143848); wg_rect(3,   2, 32, 11, COL_CYAN);   wg_text(7,   4, "ALL", COL_CYAN);
-    wg_fill_rect(38,  2, 32, 11, 0x143828); wg_rect(38,  2, 32, 11, COL_GREEN);  wg_text(42,  4, "TOP", COL_GREEN);
-    wg_fill_rect(73,  2, 32, 11, 0x382810); wg_rect(73,  2, 32, 11, COL_YELLOW); wg_text(77,  4, "AGG", COL_YELLOW);
-    wg_fill_rect(108, 2, 32, 11, 0x2E1848); wg_rect(108, 2, 32, 11, COL_MAGENTA);wg_text(112, 4, "+RW", COL_MAGENTA);
-    wg_fill_rect(143, 2, 32, 11, 0x104830); wg_rect(143, 2, 32, 11, COL_GREEN);  wg_text(147, 4, "RUN", COL_WHITE);
-    wg_text(182, 4, "STRATA:", COL_GRAY);
-    wg_text(240, 4, sdb_cur_tbl, COL_YELLOW);
+    // Adaptive Readable Toolbar: Full words in HD (>=460px), compact in legacy 320px
+    if (wg_w >= 460) {
+        wg_fill_rect(4,   2, 74, 11, 0x143848); wg_rect(4,   2, 74, 11, COL_CYAN);   wg_text(9,   4, "Show All", COL_CYAN);
+        wg_fill_rect(82,  2, 74, 11, 0x143828); wg_rect(82,  2, 74, 11, COL_GREEN);  wg_text(87,  4, "Top >=85", COL_GREEN);
+        wg_fill_rect(160, 2, 56, 11, 0x382810); wg_rect(160, 2, 56, 11, COL_YELLOW); wg_text(168, 4, "Stats",    COL_YELLOW);
+        wg_fill_rect(220, 2, 82, 11, 0x2E1848); wg_rect(220, 2, 82, 11, COL_MAGENTA);wg_text(225, 4, "+ Add Row",COL_MAGENTA);
+        wg_fill_rect(306, 2, 66, 11, 0x104830); wg_rect(306, 2, 66, 11, COL_GREEN);  wg_text(311, 4, "Run SQL",  COL_WHITE);
+        wg_text(384, 4, "Table:", COL_GRAY);
+        wg_text(436, 4, sdb_cur_tbl, COL_YELLOW);
+    } else {
+        wg_fill_rect(3,   2, 32, 11, 0x143848); wg_rect(3,   2, 32, 11, COL_CYAN);   wg_text(7,   4, "ALL", COL_CYAN);
+        wg_fill_rect(38,  2, 32, 11, 0x143828); wg_rect(38,  2, 32, 11, COL_GREEN);  wg_text(42,  4, "TOP", COL_GREEN);
+        wg_fill_rect(73,  2, 32, 11, 0x382810); wg_rect(73,  2, 32, 11, COL_YELLOW); wg_text(77,  4, "AGG", COL_YELLOW);
+        wg_fill_rect(108, 2, 32, 11, 0x2E1848); wg_rect(108, 2, 32, 11, COL_MAGENTA);wg_text(112, 4, "+RW", COL_MAGENTA);
+        wg_fill_rect(143, 2, 32, 11, 0x104830); wg_rect(143, 2, 32, 11, COL_GREEN);  wg_text(147, 4, "RUN", COL_WHITE);
+        wg_text(182, 4, "STRATA:", COL_GRAY);
+        wg_text(240, 4, sdb_cur_tbl, COL_YELLOW);
+    }
 
     // Interactive SQL Input Box (y=18..33)
     wg_fill_rect(4, 18, wg_w - 8, 15, 0x050914);
     wg_rect(4, 18, wg_w - 8, 15, 0x306898);
     wg_text(7, 22, ">", COL_GREEN);
-    // Display up to 36 chars of current SQL query (tail-clipped if longer)
-    if (sql_len > 36) {
+    if (wg_w >= 460) {
+        if (sql_len > 60) { wg_text(17, 22, sql_in + (sql_len - 60), COL_WHITE); }
+        else              { wg_text(17, 22, sql_in, COL_WHITE); }
+    } else if (sql_len > 36) {
         wg_text(17, 22, sql_in + (sql_len - 36), COL_WHITE);
     } else {
         wg_text(17, 22, sql_in, COL_WHITE);
@@ -137,16 +149,16 @@ func main() {
             ch  = ev_buf[3];
 
             if ((flg & 2) != 0 && my >= 0 && my < HUD_H) {
-                if (mx >= 3 && mx < 35) {
+                if ((wg_w >= 460 && mx >= 4 && mx < 78) || (wg_w < 460 && mx >= 3 && mx < 35)) {
                     set_sql("SELECT * FROM nodes");
                     strata_exec(sql_in);
-                } else if (mx >= 38 && mx < 70) {
+                } else if ((wg_w >= 460 && mx >= 82 && mx < 156) || (wg_w < 460 && mx >= 38 && mx < 70)) {
                     set_sql("SELECT * FROM nodes WHERE score >= 85 ORDER BY score DESC");
                     strata_exec(sql_in);
-                } else if (mx >= 73 && mx < 105) {
+                } else if ((wg_w >= 460 && mx >= 160 && mx < 216) || (wg_w < 460 && mx >= 73 && mx < 105)) {
                     set_sql("SELECT COUNT,SUM,AVG FROM nodes");
                     strata_exec(sql_in);
-                } else if (mx >= 108 && mx < 140) {
+                } else if ((wg_w >= 460 && mx >= 220 && mx < 302) || (wg_w < 460 && mx >= 108 && mx < 140)) {
                     strcpy(tmp_ins, "INSERT INTO nodes VALUES (");
                     int_to_str(next_ins_id, sdb_nb); sdb_app(tmp_ins, sdb_nb, 60);
                     sdb_app(tmp_ins, ", 'NOVA', 98)", 60);
@@ -154,7 +166,7 @@ func main() {
                     strata_exec(tmp_ins);
                     set_sql("SELECT * FROM nodes ORDER BY score DESC");
                     strata_exec(sql_in);
-                } else if (mx >= 143 && mx < 175) {
+                } else if ((wg_w >= 460 && mx >= 306 && mx < 372) || (wg_w < 460 && mx >= 143 && mx < 175)) {
                     strata_exec(sql_in);
                 }
             }

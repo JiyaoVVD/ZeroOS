@@ -5,23 +5,31 @@
 // ZERO direct MMIO or VRAM access — 100% PRIV_USER hardware isolated!
 // =============================================================================
 
-const WIN_CANVAS = 0x001C0000; // Inside private 512KB MMU-mapped User Heap!
+const WIN_CANVAS    = 0x001C0000; // Legacy 256 KB MMU-mapped User Canvas (<= 65,536 px)
+const WIN_HD_CANVAS = 0x00100000; // Extended 768 KB HD User Canvas (up to 196,608 px, e.g. 560x340!)
 
-var wg_w    = 132;
-var wg_h    = 84;
-var wg_slot = 0;
+var wg_w      = 132;
+var wg_h      = 84;
+var wg_slot   = 0;
+var wg_canvas = WIN_CANVAS;
+
+func wg_sync_canvas() {
+    if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; }
+    else                     { wg_canvas = WIN_CANVAS; }
+}
 
 func wg_init() {
     wg_slot = os_win_info(&wg_w, &wg_h);
+    wg_sync_canvas();
     return wg_slot;
 }
 
 func wg_clear(col) {
-    fast_memset32(WIN_CANVAS, col, wg_w * wg_h);
+    fast_memset32(wg_canvas, col, wg_w * wg_h);
 }
 
 func wg_present() {
-    var sz = os_win_blit_wh(WIN_CANVAS, wg_w, wg_h);
+    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h);
     var nw = 0;
     var nh = 0;
     if (sz > 0) {
@@ -30,6 +38,7 @@ func wg_present() {
         if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) {
             wg_w = nw;
             wg_h = nh;
+            wg_sync_canvas();
         }
     }
 }
@@ -38,13 +47,14 @@ func wg_poll(out_ev_16b) {
     var rc = os_win_poll(out_ev_16b);
     if (rc == 0 && (r32(out_ev_16b + 8) & 16) != 0) {
         os_win_info(&wg_w, &wg_h);
+        wg_sync_canvas();
     }
     return rc;
 }
 
 func wg_pixel(x, y, col) {
     if (x < 0 || x >= wg_w || y < 0 || y >= wg_h) { return; }
-    w32(WIN_CANVAS + ((y * wg_w + x) << 2), col);
+    w32(wg_canvas + ((y * wg_w + x) << 2), col);
 }
 
 func wg_hline(x, y, rw, col) {
@@ -54,7 +64,7 @@ func wg_hline(x, y, rw, col) {
     if (x0 < 0) { x0 = 0; }
     if (x1 > wg_w) { x1 = wg_w; }
     if (x1 <= x0) { return; }
-    fast_memset32(WIN_CANVAS + ((y * wg_w + x0) << 2), col, x1 - x0);
+    fast_memset32(wg_canvas + ((y * wg_w + x0) << 2), col, x1 - x0);
 }
 
 func wg_fill_rect(x, y, rw, rh, col) {
@@ -95,9 +105,9 @@ func wg_char(x, y, ch, col) {
     var bit = 0;
     var bits = 0;
     var base = 0;
-    if (ch >= 'a' && ch <= 'z') { ch -= 32; }
+    if (ch >= 'a' && ch <= 'z') { ch = ch - 97 + 100; }
     else if (ch >= 123 && ch <= 126) { ch = ch - 123 + 96; }
-    if (ch < 32 || ch > 99) { return; }
+    if (ch < 32 || ch > 125) { return; }
     base = (ch - 32) << 3;
     for (row = 0; row < 8; row++) {
         bits = font8x8[base + row];

@@ -1,0 +1,264 @@
+// =============================================================================
+// AURA 1280x720 HD Desktop UI Kit, 16x16 Pixel Icons & Tooltip Engine
+// (sdk/aura_ui.z) — ZeroOS 25.0 | ZS-32 v13.0
+// Clean-room glassmorphic widgets eliminating cryptic abbreviations!
+// =============================================================================
+
+const ICO_APPS  = 0;
+const ICO_TERM  = 1;
+const ICO_AI    = 2;
+const ICO_SQL   = 3;
+const ICO_CODE  = 4;
+const ICO_WEB   = 5;
+const ICO_FILES = 6;
+const ICO_MON   = 7;
+const ICO_DBG   = 8;
+const ICO_3D    = 9;
+const ICO_AUDIO = 10;
+const ICO_STORE = 11;
+const ICO_GEAR  = 12;
+const ICO_LOCK  = 13;
+const ICO_GAME  = 14;
+
+byte aura_tip_buf[80];
+var  aura_tip_on = 0;
+
+func aura_tip_reset() {
+    aura_tip_on = 0;
+    w8(aura_tip_buf, 0);
+}
+
+func aura_tip_set(msg) {
+    strcpy(aura_tip_buf, msg);
+    aura_tip_on = 1;
+}
+
+// =============================================================================
+// Crisp 16x16 Procedural Pixel-Art Icon Library (15 Iconic Apps & Categories)
+// =============================================================================
+func aura_icon(x, y, id, accent) {
+    var i = 0;
+    var j = 0;
+
+    if (id == ICO_APPS) {
+        // 3x3 Glowing App Grid
+        for (j = 0; j < 3; j++) {
+            for (i = 0; i < 3; i++) {
+                gfx_fill_rect(x + 2 + i * 4, y + 2 + j * 4, 3, 3, accent);
+            }
+        }
+        return;
+    }
+    if (id == ICO_TERM) {
+        // Dark Terminal Bezel + Green ">_"
+        gfx_fill_rect(x + 1, y + 2, 14, 12, 0x071412);
+        gfx_rect(x + 1, y + 2, 14, 12, accent);
+        gfx_hline(x + 2, y + 3, 12, 0x164434);
+        gfx_pixel(x + 4, y + 6, COL_GREEN);
+        gfx_pixel(x + 5, y + 7, COL_GREEN);
+        gfx_pixel(x + 6, y + 8, COL_GREEN);
+        gfx_pixel(x + 5, y + 9, COL_GREEN);
+        gfx_pixel(x + 4, y + 10, COL_GREEN);
+        gfx_hline(x + 8, y + 10, 4, COL_YELLOW);
+        return;
+    }
+    if (id == ICO_AI) {
+        // SYNAPSE Neural Network Nodes + Synaptic Links
+        gfx_line(x + 3, y + 3, x + 8, y + 5, 0x9040C0);
+        gfx_line(x + 3, y + 8, x + 8, y + 5, 0x30A0D0);
+        gfx_line(x + 3, y + 8, x + 8, y + 11, 0x9040C0);
+        gfx_line(x + 3, y + 13, x + 8, y + 11, 0x30A0D0);
+        gfx_line(x + 8, y + 5, x + 13, y + 8, COL_CYAN);
+        gfx_line(x + 8, y + 11, x + 13, y + 8, COL_MAGENTA);
+        gfx_fill_rect(x + 2, y + 2, 3, 3, COL_CYAN);
+        gfx_fill_rect(x + 2, y + 7, 3, 3, COL_CYAN);
+        gfx_fill_rect(x + 2, y + 12, 3, 3, COL_CYAN);
+        gfx_fill_rect(x + 7, y + 4, 3, 3, COL_MAGENTA);
+        gfx_fill_rect(x + 7, y + 10, 3, 3, COL_MAGENTA);
+        gfx_fill_rect(x + 12, y + 7, 3, 3, COL_GREEN);
+        return;
+    }
+    if (id == ICO_SQL) {
+        // STRATA Stacked Database Cylinders
+        gfx_fill_rect(x + 2, y + 2, 12, 3, accent);
+        gfx_fill_rect(x + 2, y + 6, 12, 3, 0x186088);
+        gfx_hline(x + 2, y + 6, 12, accent);
+        gfx_fill_rect(x + 2, y + 10, 12, 4, 0x104868);
+        gfx_hline(x + 2, y + 10, 12, accent);
+        gfx_hline(x + 3, y + 14, 10, accent);
+        gfx_pixel(x + 11, y + 7, COL_YELLOW);
+        gfx_pixel(x + 11, y + 11, COL_GREEN);
+        return;
+    }
+    if (id == ICO_CODE) {
+        // Code Editor Document + Syntax Lines
+        gfx_fill_rect(x + 2, y + 1, 12, 14, 0x0C1A32);
+        gfx_rect(x + 2, y + 1, 12, 14, accent);
+        gfx_hline(x + 4, y + 4, 5, COL_MAGENTA);
+        gfx_hline(x + 4, y + 7, 8, COL_CYAN);
+        gfx_hline(x + 6, y + 10, 6, COL_YELLOW);
+        gfx_hline(x + 4, y + 12, 4, COL_GREEN);
+        return;
+    }
+    if (id == ICO_WEB) {
+        // Globe Browser Icon
+        gfx_circle(x + 8, y + 8, 6, accent);
+        gfx_hline(x + 2, y + 8, 13, 0x2088C0);
+        gfx_hline(x + 4, y + 5, 9, 0x2088C0);
+        gfx_hline(x + 4, y + 11, 9, 0x2088C0);
+        gfx_vline(x + 8, y + 2, 13, 0x2088C0);
+        gfx_pixel(x + 8, y + 8, COL_YELLOW);
+        return;
+    }
+    if (id == ICO_FILES) {
+        // Folder Explorer Icon
+        gfx_fill_rect(x + 2, y + 3, 5, 2, COL_YELLOW);
+        gfx_fill_rect(x + 2, y + 5, 12, 9, 0x2A6090);
+        gfx_rect(x + 2, y + 5, 12, 9, accent);
+        gfx_hline(x + 3, y + 6, 10, COL_CYAN);
+        return;
+    }
+    if (id == ICO_MON) {
+        // 8-Core System Monitor Activity Bars
+        gfx_fill_rect(x + 1, y + 2, 14, 12, 0x081224);
+        gfx_rect(x + 1, y + 2, 14, 12, 0x386090);
+        gfx_fill_rect(x + 3, y + 7, 2, 6, COL_CYAN);
+        gfx_fill_rect(x + 6, y + 4, 2, 9, COL_GREEN);
+        gfx_fill_rect(x + 9, y + 6, 2, 7, COL_YELLOW);
+        gfx_fill_rect(x + 12, y + 5, 2, 8, COL_MAGENTA);
+        return;
+    }
+    if (id == ICO_DBG) {
+        // Hardware Debugger Target Crosshair
+        gfx_circle(x + 8, y + 8, 5, COL_YELLOW);
+        gfx_hline(x + 1, y + 8, 4, COL_ORANGE);
+        gfx_hline(x + 11, y + 8, 4, COL_ORANGE);
+        gfx_vline(x + 8, y + 1, 4, COL_ORANGE);
+        gfx_vline(x + 8, y + 11, 4, COL_ORANGE);
+        gfx_fill_rect(x + 7, y + 7, 3, 3, COL_RED);
+        return;
+    }
+    if (id == ICO_3D) {
+        // 3D Wireframe Cube
+        gfx_rect(x + 2, y + 5, 8, 8, accent);
+        gfx_rect(x + 6, y + 2, 8, 8, COL_MAGENTA);
+        gfx_line(x + 2, y + 5, x + 6, y + 2, COL_WHITE);
+        gfx_line(x + 9, y + 5, x + 13, y + 2, COL_WHITE);
+        gfx_line(x + 9, y + 12, x + 13, y + 9, COL_WHITE);
+        return;
+    }
+    if (id == ICO_AUDIO) {
+        // 4-Channel Polyphonic Equalizer
+        gfx_fill_rect(x + 2, y + 9, 2, 5, COL_CYAN);
+        gfx_fill_rect(x + 5, y + 4, 2, 10, COL_MAGENTA);
+        gfx_fill_rect(x + 8, y + 6, 2, 8, COL_GREEN);
+        gfx_fill_rect(x + 11, y + 2, 2, 12, COL_YELLOW);
+        return;
+    }
+    if (id == ICO_STORE) {
+        // Package Store Bag
+        gfx_rect(x + 5, y + 2, 6, 4, COL_YELLOW);
+        gfx_fill_rect(x + 2, y + 5, 12, 9, 0x104840);
+        gfx_rect(x + 2, y + 5, 12, 9, accent);
+        gfx_fill_rect(x + 6, y + 8, 4, 3, COL_GREEN);
+        return;
+    }
+    if (id == ICO_GEAR) {
+        // Settings Gear Wheel
+        gfx_circle(x + 8, y + 8, 4, accent);
+        gfx_circle(x + 8, y + 8, 2, COL_YELLOW);
+        gfx_fill_rect(x + 7, y + 1, 2, 3, accent);
+        gfx_fill_rect(x + 7, y + 12, 2, 3, accent);
+        gfx_fill_rect(x + 1, y + 7, 3, 2, accent);
+        gfx_fill_rect(x + 12, y + 7, 3, 2, accent);
+        return;
+    }
+    if (id == ICO_LOCK) {
+        // Padlock Security Icon
+        gfx_rect(x + 5, y + 2, 6, 5, COL_CYAN);
+        gfx_fill_rect(x + 3, y + 6, 10, 8, 0x2A1A4A);
+        gfx_rect(x + 3, y + 6, 10, 8, accent);
+        gfx_fill_rect(x + 7, y + 9, 2, 3, COL_YELLOW);
+        return;
+    }
+    // ICO_GAME: Arcade Starship
+    gfx_fill_rect(x + 7, y + 2, 2, 10, COL_WHITE);
+    gfx_fill_rect(x + 5, y + 5, 6, 6, accent);
+    gfx_fill_rect(x + 2, y + 8, 12, 3, COL_ORANGE);
+    gfx_fill_rect(x + 7, y + 12, 2, 2, COL_YELLOW);
+}
+
+// =============================================================================
+// AURA Glassmorphic Widgets (Sidebar Dock Item, Launcher Card, Pill Button)
+// =============================================================================
+func aura_pill_btn(x, y, w, h, label, bg, fg, tip) {
+    var hov = ui_in_rect(x, y, w, h);
+    if (hov) {
+        gfx_alpha_rect(x, y, w, h, bg, 245);
+        gfx_rect(x, y, w, h, COL_WHITE);
+        if (tip != 0) { aura_tip_set(tip); }
+    } else {
+        gfx_alpha_rect(x, y, w, h, bg, 196);
+        gfx_rect(x, y, w, h, fg);
+    }
+    gfx_text(x + ((w - (strlen(label) << 3)) >> 1), y + ((h - 8) >> 1), label, fg, 1);
+    return hov && ui_mclick;
+}
+
+func aura_dock_item(y, icon_id, title, sub, accent, tip) {
+    var x = 6;
+    var w = 122;
+    var h = 44;
+    var hov = ui_in_rect(x, y, w, h);
+    if (hov) {
+        gfx_alpha_rect(x, y, w, h, 0x1A3862, 232);
+        gfx_rect(x, y, w, h, accent);
+        gfx_fill_rect(x, y + 4, 3, h - 8, accent);
+        if (tip != 0) { aura_tip_set(tip); }
+    } else {
+        gfx_alpha_rect(x, y, w, h, 0x0C162A, 178);
+        gfx_rect(x, y, w, h, 0x1E3454);
+    }
+    aura_icon(x + 8, y + 14, icon_id, accent);
+    gfx_text(x + 30, y + 10, title, COL_WHITE, 1);
+    gfx_text(x + 30, y + 25, sub, 0x7CA4CC, 1);
+    return hov && ui_mclick;
+}
+
+func aura_launcher_card(x, y, w, icon_id, title, desc, accent, tip) {
+    var h = 38;
+    var hov = ui_in_rect(x, y, w, h);
+    if (hov) {
+        gfx_alpha_rect(x, y, w, h, 0x1C3C6C, 238);
+        gfx_rect(x, y, w, h, accent);
+        gfx_fill_rect(x + 1, y + 4, 2, h - 8, accent);
+        if (tip != 0) { aura_tip_set(tip); }
+    } else {
+        gfx_alpha_rect(x, y, w, h, 0x0D172B, 200);
+        gfx_rect(x, y, w, h, 0x223A5E);
+    }
+    aura_icon(x + 7, y + 11, icon_id, accent);
+    gfx_text(x + 28, y + 7, title, COL_WHITE, 1);
+    gfx_text(x + 28, y + 21, desc, 0x7DA2C8, 1);
+    return hov && ui_mclick;
+}
+
+// Floating Hover Tooltip Renderer (always clamped cleanly inside screen!)
+func aura_draw_tooltip() {
+    var tw = 0;
+    var tx = 0;
+    var ty = 0;
+    if (aura_tip_on == 0 || r8(aura_tip_buf) == 0) { return; }
+    tw = (strlen(aura_tip_buf) << 3) + 16;
+    tx = ui_mx + 14;
+    ty = ui_my + 18;
+    if (tx + tw > gfx_w - 8) { tx = gfx_w - tw - 8; }
+    if (ty + 22 > gfx_h - 32) { ty = ui_my - 26; }
+    if (tx < 6) { tx = 6; }
+    if (ty < 30) { ty = 30; }
+
+    gfx_alpha_rect(tx + 3, ty + 3, tw, 20, 0x000000, 120);
+    gfx_alpha_rect(tx, ty, tw, 20, 0x0A1428, 240);
+    gfx_rect(tx, ty, tw, 20, COL_CYAN);
+    gfx_text(tx + 8, ty + 6, aura_tip_buf, COL_YELLOW, 1);
+}

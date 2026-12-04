@@ -1070,8 +1070,13 @@ func main() {
     if (vis_rows < 4) { vis_rows = 4; }
     vis_cols = (wg_w - 8) >> 3;
     if (vis_cols > WTERM_COLS) { vis_cols = WTERM_COLS; }
-    sh_print("ZEROOS 16.0 HI-RES SHELL", COL_CYAN);
-    sh_print("640x400 CLIP+WS+RESIZE", COL_YELLOW);
+    if (wg_w >= 400) {
+        sh_print("ZeroOS 25.0 AURA Terminal (8C / 64MB)", COL_CYAN);
+        sh_print("Try: help | strata | chrono | synapse", COL_YELLOW);
+    } else {
+        sh_print("ZEROOS 16.0 HI-RES SHELL", COL_CYAN);
+        sh_print("640x400 CLIP+WS+RESIZE", COL_YELLOW);
+    }
 
     while (1) {
         blink++;

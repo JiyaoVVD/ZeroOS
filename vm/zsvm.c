@@ -22,7 +22,7 @@
 #include <string.h>
 #include <math.h>
 
-#define RAM_SIZE          (16 * 1024 * 1024)
+#define RAM_SIZE          (64 * 1024 * 1024)
 #define USER_VA_LIMIT     (4 * 1024 * 1024)
 #define VRAM_BASE         0x00380000u
 #define VRAM_W            320
@@ -31,6 +31,9 @@
 #define VRAM_HI_BASE      0x00C00000u
 #define VRAM_HI_W         640
 #define VRAM_HI_H         400
+#define VRAM_HD_BASE      0x01000000u
+#define VRAM_HD_W         1280
+#define VRAM_HD_H         720
 #define MMIO_BASE         0x003F0000u
 #define MMIO_END          0x00400000u
 #define INITIAL_SP        0x0037FFF0u
@@ -96,7 +99,7 @@
 #define MMIO_CPU0_CYC     0x003F00CCu /* R: Core 0 cycle counter low 32 bits */
 #define MMIO_LOCK_BASE    0x003F00D0u /* 8 Hardware Test-And-Set Spinlocks (0xD0..0xEC) */
 #define MMIO_LOCK_END     0x003F00F0u
-#define MAX_CORES         4
+#define MAX_CORES         8
 #define MAX_HW_LOCKS      8
 /* Virtual Network Interface Card (NIC) MMIO (v6.0 - Winsock2 UDP / Loopback) */
 #define MMIO_NET_STATUS   0x003F0100u /* R: bit0=link_up, bit1=rx_ready, [15:8]=rx_cnt */
@@ -158,6 +161,14 @@
 #define MMIO_DBG_BP       0x003F01C0u /* R/W: User VA instruction breakpoint (0=off) */
 #define MMIO_DBG_STEP     0x003F01C4u /* R/W: bit0=single-step trap(cause=5), bit1=skip-bp-once */
 
+/* ZS-32 v13.0 HD Display, Blitter Aux & Octa-Core SMP Telemetry (v13.0) */
+#define MMIO_BLIT_AUX     0x003F01C8u /* R/W: Blitter aux color (GRAD_H32 end RGB) */
+#define MMIO_BOOT_DISP    0x003F01CCu /* R: Preferred boot display mode (2=1280x720 HD, 1=640x400) */
+#define MMIO_CPU4_CYC     0x003F01D0u /* R: Core 4 cycle counter low 32 bits */
+#define MMIO_CPU5_CYC     0x003F01D4u /* R: Core 5 cycle counter low 32 bits */
+#define MMIO_CPU6_CYC     0x003F01D8u /* R: Core 6 cycle counter low 32 bits */
+#define MMIO_CPU7_CYC     0x003F01DCu /* R: Core 7 cycle counter low 32 bits */
+
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
 #define KEY_DOWN   (1u << 1)
@@ -200,7 +211,7 @@ enum {
     OP_FSQRT = 0x31, OP_ITOF = 0x32, OP_FTOI = 0x33, OP_FLT  = 0x34
 };
 
-#define DISK_SECTORS 8192
+#define DISK_SECTORS 32768
 #define SECTOR_SIZE  512
 #define DISK_SIZE    (DISK_SECTORS * SECTOR_SIZE)
 
@@ -370,14 +381,16 @@ typedef struct {
     uint32_t tcp_addr;
     uint32_t tcp_len;
 
-    /* Hardware Display Mode Controller & 2D Blitter DMA (v10.0) */
+    /* Hardware Display Mode Controller & 2D Blitter DMA (v10.0 / v13.0 HD) */
     uint32_t disp_mode;
     uint32_t disp_w;
     uint32_t disp_h;
     uint32_t disp_vram;
+    uint32_t boot_disp_pref; /* 0=auto (HD in GUI, 640 in headless), 1=640x400, 2=1280x720 */
     uint32_t blit_dst;
     uint32_t blit_src;
     uint32_t blit_cnt;
+    uint32_t blit_aux;
     /* Virtual TCP Client NIC (ZeroOS 17.0 ZeroBrowser / zget) */
     SOCKET   tcpc_sock;
     uint32_t tcpc_addr;
@@ -443,7 +456,7 @@ static int save_bmp(const char *path, const uint8_t *vram, int w, int h) {
     write_u32_le(hdr + 34, img_size);
     fwrite(hdr, 1, 54, f);
 
-    uint8_t row[VRAM_HI_W * 3];
+    uint8_t row[VRAM_HD_W * 3];
     for (int y = h - 1; y >= 0; y--) {
         const uint8_t *src = vram + (size_t)y * (size_t)w * 4u;
         for (int x = 0; x < w; x++) {
@@ -639,14 +652,14 @@ static void update_mouse_pos(VM *vm, HWND hwnd, LPARAM lp) {
 
 static void gui_apply_mode_size(VM *vm) {
     if (!vm->hwnd) return;
-    int sc = (vm->disp_w >= 640) ? 2 : vm->scale;
+    int sc = (vm->disp_w >= 1280) ? 1 : ((vm->disp_w >= 640) ? 2 : vm->scale);
     RECT rc = {0, 0, (int)vm->disp_w * sc, (int)vm->disp_h * sc};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&rc, style, FALSE);
     SetWindowPos(vm->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                  SWP_NOMOVE | SWP_NOZORDER);
     char title[128];
-    snprintf(title, sizeof(title), "ZeroStack ZS-32 v12.0 / ZeroOS 24.0 (%ux%u @ 60Hz, 4-Core SMP, SYNAPSE AI)",
+    snprintf(title, sizeof(title), "ZeroStack ZS-32 v13.0 / ZeroOS 25.0 (%ux%u @ 60Hz, 8-Core SMP, 64MB RAM, AURA)",
              vm->disp_w, vm->disp_h);
     SetWindowTextA(vm->hwnd, title);
 }
@@ -755,7 +768,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 v12.0 / ZeroOS 24.0 (4-Core SMP, SYNAPSE AI)",
+                               "ZeroStack ZS-32 v13.0 / ZeroOS 25.0 (8-Core SMP, 64MB RAM, AURA HD)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -1233,8 +1246,16 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         }
         case MMIO_CPU2_CYC:     return (uint32_t)(vm->cores[2].cycles & 0xFFFFFFFFu);
         case MMIO_CPU3_CYC:     return (uint32_t)(vm->cores[3].cycles & 0xFFFFFFFFu);
+        case MMIO_CPU4_CYC:     return (uint32_t)(vm->cores[4].cycles & 0xFFFFFFFFu);
+        case MMIO_CPU5_CYC:     return (uint32_t)(vm->cores[5].cycles & 0xFFFFFFFFu);
+        case MMIO_CPU6_CYC:     return (uint32_t)(vm->cores[6].cycles & 0xFFFFFFFFu);
+        case MMIO_CPU7_CYC:     return (uint32_t)(vm->cores[7].cycles & 0xFFFFFFFFu);
         case MMIO_DBG_BP:       return cpu->dbg_bp;
         case MMIO_DBG_STEP:     return cpu->dbg_step;
+        case MMIO_BLIT_AUX:     return vm->blit_aux;
+        case MMIO_BOOT_DISP:
+            if (vm->boot_disp_pref != 0u) return vm->boot_disp_pref;
+            return vm->headless ? 1u : 2u;
         default: return 0;
     }
 }
@@ -1302,7 +1323,12 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_AUD3_CTRL:    vm->audio.ctrl[3] = val; break;
         case MMIO_AUD_WAVE_IDX: vm->audio.scope_idx = val & 63u; break;
         case MMIO_DISP_MODE:
-            if (val == 1u) {
+            if (val == 2u) {
+                vm->disp_mode = 2u;
+                vm->disp_w    = VRAM_HD_W;
+                vm->disp_h    = VRAM_HD_H;
+                vm->disp_vram = VRAM_HD_BASE;
+            } else if (val == 1u) {
                 vm->disp_mode = 1u;
                 vm->disp_w    = VRAM_HI_W;
                 vm->disp_h    = VRAM_HI_H;
@@ -1318,6 +1344,7 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_BLIT_DST: vm->blit_dst = val; break;
         case MMIO_BLIT_SRC: vm->blit_src = val; break;
         case MMIO_BLIT_CNT: vm->blit_cnt = val; break;
+        case MMIO_BLIT_AUX: vm->blit_aux = val; break;
         case MMIO_BLIT_CMD: {
             uint64_t bytes = (uint64_t)vm->blit_cnt * 4u;
             if (bytes > 0 && (uint64_t)vm->blit_dst + bytes <= RAM_SIZE) {
@@ -1330,7 +1357,7 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                     /* Fast Hardware 32-bit Block Copy */
                     memmove(vm->ram + vm->blit_dst, vm->ram + vm->blit_src, (size_t)bytes);
                 } else if (val == 3u) {
-                    /* Fast Hardware Alpha-Blend Fill (ZeroWM 2.0): src = (alpha<<24) | 0xRRGGBB */
+                    /* Fast Hardware Alpha-Blend Fill (ZeroWM 2.0 / AURA): src = (alpha<<24) | 0xRRGGBB */
                     uint32_t *dp = (uint32_t *)(vm->ram + vm->blit_dst);
                     uint32_t src = vm->blit_src;
                     uint32_t a   = (src >> 24) & 0xFFu;
@@ -1343,6 +1370,22 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                         uint32_t r = (sr + ((d >> 16) & 0xFFu) * inv) >> 8;
                         uint32_t g = (sg + ((d >>  8) & 0xFFu) * inv) >> 8;
                         uint32_t b = (sb + ( d        & 0xFFu) * inv) >> 8;
+                        dp[i] = (r << 16) | (g << 8) | b;
+                    }
+                } else if (val == 4u) {
+                    /* Fast Hardware Horizontal RGB Gradient Fill (v13.0): src -> aux */
+                    uint32_t *dp = (uint32_t *)(vm->ram + vm->blit_dst);
+                    uint32_t c0  = vm->blit_src;
+                    uint32_t c1  = vm->blit_aux;
+                    int32_t r0 = (int32_t)((c0 >> 16) & 0xFFu), g0 = (int32_t)((c0 >> 8) & 0xFFu), b0 = (int32_t)(c0 & 0xFFu);
+                    int32_t dr = (int32_t)((c1 >> 16) & 0xFFu) - r0;
+                    int32_t dg = (int32_t)((c1 >>  8) & 0xFFu) - g0;
+                    int32_t db = (int32_t)( c1        & 0xFFu) - b0;
+                    uint32_t den = (vm->blit_cnt > 1u) ? (vm->blit_cnt - 1u) : 1u;
+                    for (uint32_t i = 0; i < vm->blit_cnt; i++) {
+                        uint32_t r = (uint32_t)(r0 + (dr * (int32_t)i) / (int32_t)den);
+                        uint32_t g = (uint32_t)(g0 + (dg * (int32_t)i) / (int32_t)den);
+                        uint32_t b = (uint32_t)(b0 + (db * (int32_t)i) / (int32_t)den);
                         dp[i] = (r << 16) | (g << 8) | b;
                     }
                 }
@@ -1894,16 +1937,19 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
     }
 }
 
-/* --- Quad-Core Symmetric Interleaved SMP Execution Loop (ZS-32 v11.0) --- */
+/* --- Octa-Core Symmetric Interleaved SMP Execution Loop (ZS-32 v13.0) --- */
 static void vm_run(VM *vm) {
     while (!vm->halted) {
-        int any_ap = vm->cores[1].active || vm->cores[2].active || vm->cores[3].active;
+        int any_ap = 0;
+        for (int c = 1; c < MAX_CORES; c++) {
+            if (vm->cores[c].active) { any_ap = 1; break; }
+        }
         if (any_ap) {
-            /* Interleave Core 0 and active AP Cores 1..3 in fine-grained 64-cycle SMP quanta! */
-            step_core(vm, &vm->cores[0], 64);
+            /* Interleave Core 0 and active AP Cores 1..7 in 128-cycle SMP quanta! */
+            step_core(vm, &vm->cores[0], 128);
             for (int c = 1; c < MAX_CORES && !vm->halted; c++) {
                 if (vm->cores[c].active) {
-                    step_core(vm, &vm->cores[c], 64);
+                    step_core(vm, &vm->cores[c], 128);
                 }
             }
         } else {
@@ -2032,6 +2078,8 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--headless") == 0) vm->headless = 1;
+        else if (strcmp(argv[i], "--hd") == 0) vm->boot_disp_pref = 2u;
+        else if (strcmp(argv[i], "--legacy-640") == 0) vm->boot_disp_pref = 1u;
         else if (strcmp(argv[i], "--load-hex") == 0) load_hex = 1;
         else if (strcmp(argv[i], "--trace") == 0) vm->trace = 1;
         else if (strcmp(argv[i], "--no-audio") == 0) vm->no_audio = 1;
