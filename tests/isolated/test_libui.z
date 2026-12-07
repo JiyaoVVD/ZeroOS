@@ -1,0 +1,31 @@
+// Unit test for /src/sdk/libui_so.z (8 stateless UI widget functions)
+const SER_OUT = 0x003F0024;
+const TEST_FB = 0x00600000;
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) { var i = 0; var c = r8(s); while (c != 0) { putc(c); i++; c = r8(s + i); } }
+
+func main() {
+    var ok = 1;
+    var c = 0;
+    if (ui_so_version() != 0x001A0000) { ok = 0; }
+    // Blend 50% between black (0x000000) and white (0xFFFFFF) -> ~0x7F7F7F
+    c = ui_so_blend_rgb(0x000000, 0xFFFFFF, 128);
+    if (c != 0x7F7F7F) { ok = 0; }
+    // Draw panel at (2, 2, 20, 10) in stride 64
+    ui_so_draw_panel(TEST_FB, 64, 2, 2, 20, 10, 0x102030, 0x405060, 0x00FFCC);
+    if (r32(TEST_FB + ((2 * 64 + 2) << 2)) != 0x405060) { ok = 0; } // top-left border
+    if (r32(TEST_FB + ((3 * 64 + 3) << 2)) != 0x00FFCC) { ok = 0; } // accent bar
+    if (r32(TEST_FB + ((6 * 64 + 6) << 2)) != 0x102030) { ok = 0; } // panel body
+    // Draw progress bar 50% at (0, 20, 22, 6)
+    ui_so_draw_progress(TEST_FB, 64, 0, 20, 22, 6, 50, 0x111111, 0x22EE88);
+    if (r32(TEST_FB + ((21 * 64 + 5) << 2)) != 0x22EE88)  { ok = 0; } // filled half
+    if (r32(TEST_FB + ((21 * 64 + 18) << 2)) != 0x111111) { ok = 0; } // unfilled half
+    // Hit test
+    if (ui_so_hit_test(10, 5, 2, 2, 20, 10) != 1)  { ok = 0; }
+    if (ui_so_hit_test(25, 5, 2, 2, 20, 10) != 0)  { ok = 0; }
+
+    if (ok == 1) { puts("LIBUI.ZSO 8-SLOT WIDGET TEST PASS!\n"); return 0; }
+    puts("LIBUI.ZSO TEST FAIL!\n");
+    return 1;
+}

@@ -1,0 +1,124 @@
+// Comprehensive ZLang 3.5 (zsc3) Feature, Preprocessor & Peephole Optimizer Test Suite
+#define SER_OUT 0x003F0024
+#define W_BASE  10
+#define W_AREA  ((W_BASE + 2) * 4) // 48 (#define + const folding test!)
+
+struct PCB {
+    pid;
+    state;
+    ticks;
+    byte name[16];
+};
+
+struct PCB procs[4];
+struct PCB single_p;
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) { putc(c); i++; c = r8(s + i); }
+}
+
+var g_cb = 0;
+
+func fn_add(a, b) { return a + b; }
+func fn_mul(a, b) { return a * b; }
+
+func apply_cb(cb, a, b) {
+    return cb(a, b);
+}
+
+func test_switch(v) {
+    var r = 0;
+    switch (v) {
+        case 1:
+        case 2:
+            r = 10;
+            break;
+        case 3:
+            r = 30;
+            break;
+        default:
+            r = 99;
+            break;
+    }
+    return r;
+}
+
+func bump_proc(struct PCB* p, delta) {
+    p->ticks += delta;
+    p->state++;
+}
+
+func main() {
+    var ok = 1;
+    var x = 10;
+    struct PCB* ptr = &procs[2];
+
+    // 1. Constant folding & sizeof
+    if (W_AREA != 48) { ok = 0; }
+    if (sizeof(PCB) != 28) { ok = 0; }
+
+    // 2. Struct array, pointer ->, and byte field inside struct
+    procs[2].pid = 42;
+    procs[2].state = 1;
+    procs[2].ticks = 100;
+    procs[2].name[0] = 'O';
+    procs[2].name[1] = 'K';
+    procs[2].name[2] = 0;
+
+    bump_proc(ptr, 25);
+    if (procs[2].pid != 42) { ok = 0; }
+    if (procs[2].state != 2) { ok = 0; }
+    if (procs[2].ticks != 125) { ok = 0; }
+    if (ptr->name[0] != 'O' || ptr->name[1] != 'K') { ok = 0; }
+
+    // 3. Single global struct + ++ / -- + compound ops
+    single_p.pid = 7;
+    single_p.pid *= 6; // 42
+    single_p.pid--;    // 41
+    single_p.pid++;    // 42
+    if (single_p.pid != 42) { ok = 0; }
+
+    // 4. Optimizer immediate ops check (+ - << >> & | ^ <)
+    x = ((x + 6) << 2) - 4; // (16 << 2) - 4 = 60
+    x = (x >> 1) & 0xFF;    // 30
+    x |= 1;                 // 31
+    x ^= 6;                 // 25
+    if (x != 25 || !(x < 30)) { ok = 0; }
+
+    // 5. Optimizer safety: ensure x + 2 * 3 respects precedence (== 31, not 81!)
+    if (x + 2 * 3 != 31) { ok = 0; }
+
+    // 6. ZLang 3.0 switch / case / stacked case / default
+    if (test_switch(1) != 10) { ok = 0; }
+    if (test_switch(2) != 10) { ok = 0; }
+    if (test_switch(3) != 30) { ok = 0; }
+    if (test_switch(7) != 99) { ok = 0; }
+
+    // 7. ZLang 3.0 function pointers (&fn + indirect local/param/global calls!)
+    g_cb = &fn_mul;
+    if (apply_cb(&fn_add, 15, 27) != 42) { ok = 0; }
+    if (g_cb(6, 7) != 42) { ok = 0; }
+
+    // 8. ZLang 3.5 strength reduction, signed branch fusion & switch-in-loop!
+    if (x * 0 != 0 || x * 1 != 25 || x * 8 != 200 || x * 13 != 325) { ok = 0; }
+    if (x / 5 != 5 || x % 7 != 4) { ok = 0; }
+    if (!(x >= 25) || !(x <= 25) || (x > 25) || (x < 25)) { ok = 0; }
+    if (!(-5 < 0) || !(-5 <= 0) || (-5 > 0) || (-5 >= 0)) { ok = 0; }
+    if ((0 > 0) || (0 < 0) || !(0 >= 0) || !(0 <= 0)) { ok = 0; }
+    for (x = 1; x <= 4; x++) {
+        if (x == 1 && test_switch(x) != 10) { ok = 0; }
+        if (x == 3 && test_switch(x) != 30) { ok = 0; }
+        if (x == 4 && test_switch(x) != 99) { ok = 0; }
+    }
+
+    if (ok == 1) {
+        puts("ZSC3 ZLANG 3.5 OPTIMIZER TEST PASS!\n");
+        return 0;
+    } else {
+        puts("ZSC3 TEST FAIL!\n");
+        return 1;
+    }
+}

@@ -1,0 +1,778 @@
+// =============================================================================
+// Octa-Core Symmetric SMP Ready-Queue Scheduler (Cores 1..7), Faults & Exit
+// =============================================================================
+func pid_running_on_any_core_locked(pid) {
+    var c = 1;
+    for (c = 1; c < MAX_CORES_OS; c++) {
+        if (cur_pid_core[c] == pid) { return 1; }
+    }
+    return 0;
+}
+
+func clear_pid_from_cores_locked(pid) {
+    var c = 1;
+    for (c = 1; c < MAX_CORES_OS; c++) {
+        if (cur_pid_core[c] == pid) {
+            cur_pid_core[c] = 0;
+            w32(ap_pcb_slot_addr(c), 0);
+        }
+    }
+}
+
+func pick_next_ap_locked(cid) {
+    var i = 0;
+    var nxt = 0;
+    var base = smp_rr_cursor;
+    cur_pid_core[cid] = 0;
+    if (base < 1 || base >= MAX_PROCS) { base = 1; }
+    for (i = 1; i <= MAX_PROCS - 1; i++) {
+        nxt = ((base - 1 + i) % (MAX_PROCS - 1)) + 1;
+        if (procs[nxt].state == 1 && pid_running_on_any_core_locked(nxt) == 0) {
+            cur_pid_core[cid] = nxt;
+            proc_last_core[nxt] = cid;
+            smp_rr_cursor = nxt;
+            w32(MMIO_DBG_BP, proc_dbg_bp[nxt]);
+            w32(MMIO_DBG_STEP, proc_dbg_step[nxt]);
+            proc_dbg_step[nxt] = 0;
+            w32(ap_pcb_slot_addr(cid), &procs[nxt]);
+            return;
+        }
+    }
+    cur_pid_core[cid] = 0;
+    w32(MMIO_DBG_BP, 0);
+    w32(MMIO_DBG_STEP, 0);
+    w32(ap_pcb_slot_addr(cid), 0);
+}
+
+func kernel_schedule_c1() {
+    var cid = r32(MMIO_CORE_ID);
+    var cpid = 0;
+    if (cid < 1 || cid >= MAX_CORES_OS) { return; }
+    spin_lock();
+    total_irqs++;
+    cpid = cur_pid_core[cid];
+    if (cpid >= 1 && cpid < MAX_PROCS && procs[cpid].state == 1) {
+        procs[cpid].ticks++;
+        if (proc_dbg_want_stop[cpid] != 0) {
+            proc_dbg_want_stop[cpid] = 0;
+            procs[cpid].state = 3; // PROC_STOPPED (frozen for ZeroDBG!)
+            proc_dbg_cause[cpid] = 1;
+            w32(MMIO_DBG_BP, 0);
+            w32(MMIO_DBG_STEP, 0);
+        }
+    }
+    pick_next_ap_locked(cid);
+    spin_unlock();
+}
+
+func shm_detach_pid_locked(pid) {
+    var s = 0;
+    var p = 0;
+    var bit = 1 << pid;
+    for (s = 0; s < MAX_SHM; s++) {
+        if ((shm_mask[s] & bit) != 0) {
+            shm_mask[s] &= ~bit;
+            if (shm_mask[s] == 0) {
+                for (p = 0; p < SHM_PAGES; p++) { shm_pa[s * SHM_PAGES + p] = 0; }
+            }
+        }
+    }
+}
+
+func mutex_release_pid_locked(pid) {
+    var m = 0;
+    for (m = 0; m < 8; m++) {
+        if (k_mutex_owner[m] == pid) { k_mutex_owner[m] = 0; }
+    }
+}
+
+func kill_pid_locked(pid) {
+    var slot = 0;
+    var i = 0;
+    if (pid <= 0 || pid >= MAX_PROCS) { return -1; }
+    if (procs[pid].state == 0) { return -1; }
+    slot = procs[pid].win_slot;
+    mutex_release_pid_locked(pid);
+    if (proc_tgid[pid] == 0) {
+        // Process leader dying -> clean up all shared-PTBR worker threads FIRST, then free PTBR once!
+        for (i = 1; i < MAX_PROCS; i++) {
+            if (proc_tgid[i] == pid) {
+                mutex_release_pid_locked(i);
+                procs[i].state      = 0;
+                procs[i].ptbr       = 0;
+                procs[i].priv       = PRIV_KERN;
+                procs[i].arena_phys = 0;
+                proc_tgid[i]        = 0;
+                proc_ppid[i]        = 0;
+                clear_pid_from_cores_locked(i);
+            }
+        }
+        shm_detach_pid_locked(pid);
+        if (procs[pid].ptbr != 0) {
+            pmm_free_pt(procs[pid].ptbr); // Reclaim ALL 4KB physical frames back to PMM!
+        }
+    }
+    procs[pid].state      = 0;
+    procs[pid].ptbr       = 0;
+    procs[pid].priv       = PRIV_KERN;
+    procs[pid].arena_phys = 0;
+    proc_ppid[pid]        = 0;
+    proc_tgid[pid]        = 0;
+    proc_exec_arg[pid]    = 0;
+    proc_sig_pend[pid]    = 0;
+    proc_sig_mask[pid]    = 0;
+    proc_sig_ign[pid]     = 0;
+    proc_dbg_bp[pid]      = 0;
+    proc_dbg_step[pid]    = 0;
+    proc_dbg_want_stop[pid] = 0;
+    proc_dbg_cause[pid]   = 0;
+    w8(proc_path + (pid << 5), 0);
+    if (str_eq(procs[pid].name, "zsyn")) {
+        w32(MMIO_AUD_FREQ, 0);  w32(MMIO_AUD_CTRL, 0);
+        w32(MMIO_AUD1_FREQ, 0); w32(MMIO_AUD1_CTRL, 0);
+        w32(MMIO_AUD2_FREQ, 0); w32(MMIO_AUD2_CTRL, 0);
+        w32(MMIO_AUD3_FREQ, 0); w32(MMIO_AUD3_CTRL, 0);
+    }
+    if (slot >= 0 && slot < MAX_WINS) {
+        wins[slot].active = 0;
+        if (focused_win == slot) { focused_win = -1; }
+        if (drag_win == slot)    { drag_win = -1; }
+        if (resize_win == slot)  { resize_win = -1; }
+    }
+    // Auto-reap any Zombie children & detach living children of dying parent
+    for (i = 1; i < MAX_PROCS; i++) {
+        if (proc_ppid[i] == pid) {
+            proc_ppid[i] = 0;
+            if (procs[i].state == 2) { procs[i].state = 0; }
+        }
+    }
+    clear_pid_from_cores_locked(pid);
+    return 0;
+}
+
+func kill_pid(pid) {
+    var rc = 0;
+    spin_lock();
+    rc = kill_pid_locked(pid);
+    spin_unlock();
+    return rc;
+}
+
+func xlat_proc_pa_locked(pid, va) {
+    var pt = 0;
+    var pte = 0;
+    if (pid <= 0 || pid >= MAX_PROCS || procs[pid].state == 0) { return 0; }
+    if (va < 0 || va >= 0x00400000) { return 0; }
+    pt = procs[pid].ptbr;
+    if (pt == 0) { return 0; }
+    pte = r32(pt + ((va >>> 12) << 2));
+    if ((pte & PTE_V) == 0 || (pte & PTE_U) == 0) { return 0; }
+    return (pte & 0xFFFFF000) | (va & 0xFFF);
+}
+
+func walk_proc_bt_locked(pid, start_epc, out_bt4) {
+    var fp = 0;
+    var pa = 0;
+    var pa_lr = 0;
+    var s_fp = 0;
+    var s_lr = 0;
+    var k = 1;
+    out_bt4[0] = start_epc;
+    out_bt4[1] = 0;
+    out_bt4[2] = 0;
+    out_bt4[3] = 0;
+    fp = procs[pid].regs[13];
+    while (k < 4 && fp >= 0x00300000 && fp < 0x0033FFF0 && (fp & 3) == 0) {
+        pa    = xlat_proc_pa_locked(pid, fp);
+        pa_lr = xlat_proc_pa_locked(pid, fp + 4);
+        if (pa == 0 || pa_lr == 0) { break; }
+        s_fp = r32(pa);
+        s_lr = r32(pa_lr);
+        if (s_lr >= 0x00080000 && s_lr < 0x00300000) {
+            out_bt4[k] = s_lr;
+            k++;
+        }
+        if (s_fp <= fp || s_fp >= 0x0033FFF8) { break; }
+        fp = s_fp;
+    }
+    return k;
+}
+
+func kernel_on_fault(fault_addr, cause, epc) {
+    var cid = r32(MMIO_CORE_ID);
+    var bad_pid = 0;
+    var k = 0;
+    byte msg[48];
+
+    if (cid < 1 || cid >= MAX_CORES_OS) { return; }
+    spin_lock();
+    bad_pid = cur_pid_core[cid];
+
+    // If PID was already asynchronously killed on another core, just reschedule cleanly!
+    if (bad_pid <= 0 || bad_pid >= MAX_PROCS || procs[bad_pid].state != 1) {
+        pick_next_ap_locked(cid);
+        spin_unlock();
+        return;
+    }
+
+    // 0. Hardware Debugger Traps: cause=5 (Single-Step) / cause=6 (Hardware Breakpoint)!
+    if (cause == 5 || cause == 6) {
+        procs[bad_pid].state  = 3; // PROC_STOPPED (frozen with intact R0..R15 + PC!)
+        proc_dbg_cause[bad_pid] = cause;
+        proc_dbg_step[bad_pid]  = 0;
+        w32(MMIO_DBG_BP, 0);
+        w32(MMIO_DBG_STEP, 0);
+        pick_next_ap_locked(cid);
+        spin_unlock();
+        return;
+    }
+
+    // 1. Hardware Demand Paging (unmapped Heap/Lazy Stack) OR
+    // 2. Hardware Copy-on-Write (shared COW writable page split)!
+    // On either resolution, return cleanly so boot.s ERETs and restarts EPC!
+    if (cause == 3) {
+        if (try_demand_page_locked(bad_pid, fault_addr) != 0) {
+            spin_unlock();
+            return;
+        }
+        if (try_cow_fault_locked(bad_pid, fault_addr) != 0) {
+            spin_unlock();
+            return;
+        }
+    }
+
+    // Capture full FP-chain crash backtrace before killing the faulting process!
+    last_crash_pid  = bad_pid;
+    last_crash_epc  = epc;
+    last_crash_addr = fault_addr;
+    for (k = 0; k < 31 && r8(proc_path + (bad_pid << 5) + k) != 0; k++) {
+        w8(last_crash_path + k, r8(proc_path + (bad_pid << 5) + k));
+    }
+    w8(last_crash_path + k, 0);
+    walk_proc_bt_locked(bad_pid, epc, last_crash_bt);
+
+    total_faults++;
+
+    strcpy(msg, "FAULT PID ");
+    int_to_str(bad_pid, u_num_tmp);
+    str_append(msg, u_num_tmp, 48);
+    str_append(msg, " @0x", 48);
+    fmt_hex6(fault_addr, flt_hex);
+    str_append(msg, flt_hex, 48);
+    str_append(msg, " KILLED!", 48);
+    set_err_toast(msg);
+
+    dbg_puts("[ZeroOS 22.0 SMP] MMU ISOLATION: ");
+    dbg_puts(msg);
+    dbg_puts(" (EPC=0x");
+    fmt_hex6(epc, flt_hex);
+    dbg_puts(flt_hex);
+    dbg_puts(" BT:");
+    for (k = 0; k < 4 && last_crash_bt[k] != 0; k++) {
+        dbg_puts(" 0x");
+        fmt_hex6(last_crash_bt[k], flt_hex);
+        dbg_puts(flt_hex);
+    }
+    dbg_puts(")\n");
+
+    kill_pid_locked(bad_pid);
+    pick_next_ap_locked(cid);
+    spin_unlock();
+}
+
+func kernel_user_exit(code) {
+    var cid = r32(MMIO_CORE_ID);
+    var pid = 0;
+    var pp = 0;
+    var slot = 0;
+    var i = 0;
+    if (cid < 1 || cid >= MAX_CORES_OS) { return; }
+    spin_lock();
+    pid = cur_pid_core[cid];
+    if (pid > 0 && pid < MAX_PROCS && procs[pid].state == 1) {
+        mutex_release_pid_locked(pid);
+        if (proc_tgid[pid] > 0) {
+            // Worker thread exiting -> become joinable ZOMBIE WITHOUT freeing shared PTBR!
+            pp = proc_tgid[pid];
+            if (pp > 0 && pp < MAX_PROCS && procs[pp].state == 1) {
+                procs[pid].ptbr       = 0;
+                procs[pid].priv       = PRIV_KERN;
+                procs[pid].arena_phys = 0;
+                procs[pid].state      = 2; // ZOMBIE for SYS_THREAD_JOIN
+                proc_exit_code[pid]   = code;
+                clear_pid_from_cores_locked(pid);
+            } else {
+                kill_pid_locked(pid);
+            }
+        } else {
+            pp = proc_ppid[pid];
+            if (pp > 0 && pp < MAX_PROCS && procs[pp].state == 1) {
+                // UNIX ZOMBIE state: immediately free PMM RAM & window, keep exit_code for waitpid!
+                slot = procs[pid].win_slot;
+                for (i = 1; i < MAX_PROCS; i++) {
+                    if (proc_tgid[i] == pid) {
+                        mutex_release_pid_locked(i);
+                        procs[i].state = 0; procs[i].ptbr = 0; proc_tgid[i] = 0; proc_ppid[i] = 0;
+                        clear_pid_from_cores_locked(i);
+                    }
+                }
+                shm_detach_pid_locked(pid);
+                if (procs[pid].ptbr != 0) { pmm_free_pt(procs[pid].ptbr); }
+                procs[pid].ptbr       = 0;
+                procs[pid].priv       = PRIV_KERN;
+                procs[pid].arena_phys = 0;
+                procs[pid].state      = 2; // ZOMBIE
+                proc_exit_code[pid]   = code;
+                if (slot >= 0 && slot < MAX_WINS) {
+                    wins[slot].active = 0;
+                    if (focused_win == slot) { focused_win = -1; }
+                    if (drag_win == slot)    { drag_win = -1; }
+                    if (resize_win == slot)  { resize_win = -1; }
+                }
+                for (i = 1; i < MAX_PROCS; i++) {
+                    if (proc_ppid[i] == pid) {
+                        proc_ppid[i] = 0;
+                        if (procs[i].state == 2) { procs[i].state = 0; }
+                    }
+                }
+                clear_pid_from_cores_locked(pid);
+            } else {
+                kill_pid_locked(pid);
+            }
+        }
+    }
+    pick_next_ap_locked(cid);
+    spin_unlock();
+}
+
+func ipc_push_locked(src, dst, tag, src_pa, len) {
+    var tail = 0;
+    var nxt = 0;
+    var qidx = 0;
+    if (dst <= 0 || dst >= MAX_PROCS || procs[dst].state == 0) { return -1; }
+    if (len < 0) { len = 0; }
+    if (len > 24) { len = 24; }
+    tail = ipc_tail[dst];
+    nxt  = (tail + 1) & 7;
+    if (nxt == ipc_head[dst]) { return -1; }
+    qidx = dst * IPC_SLOTS + tail;
+    ipc_q[qidx].src_pid = src;
+    ipc_q[qidx].tag     = tag;
+    ipc_q[qidx].len     = len;
+    memset8(ipc_q[qidx].data, 0, 24);
+    if (len > 0) { memcpy8(ipc_q[qidx].data, src_pa, len); }
+    ipc_tail[dst] = nxt;
+    total_ipcs++;
+    return 0;
+}
+
+// =============================================================================
+// User-Space W^X MMU Process Spawner (All windows run in PRIV_USER on Core 1!)
+// =============================================================================
+func find_free_pid_and_slot(out_pid, out_slot) {
+    var i = 0;
+    var pid = -1;
+    var slot = -1;
+    for (i = 1; i < MAX_PROCS; i++) {
+        if (procs[i].state == 0) { pid = i; break; }
+    }
+    for (i = 0; i < MAX_WINS; i++) {
+        if (wins[i].active == 0) { slot = i; break; }
+    }
+    w32(out_pid, pid);
+    w32(out_slot, slot);
+    if (pid < 0 || slot < 0) { return 0; }
+    return 1;
+}
+
+func adjust_overlap_xy(px, py, w, h) {
+    var i = 0;
+    var x = r32(px);
+    var y = r32(py);
+    var bumped = 1;
+    var tries = 0;
+    if (x < desk_left + 2) { x = desk_left + 6; }
+    if (y < desk_top + 2)  { y = desk_top + 6; }
+    while (bumped != 0 && tries < 4) {
+        bumped = 0;
+        for (i = 0; i < MAX_WINS; i++) {
+            if (wins[i].active != 0 && wins[i].ws == cur_ws && abs(wins[i].x - x) < 12 && abs(wins[i].y - y) < 12) {
+                x += 20;
+                y += 18;
+                if (x + w + 2 > gfx_w) { x = desk_left + 12; }
+                if (y + h + win_bar_h + 2 > gfx_h - desk_bot - 2) { y = desk_top + 10; }
+                bumped = 1;
+                break;
+            }
+        }
+        tries++;
+    }
+    w32(px, x);
+    w32(py, y);
+}
+
+func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
+    var pid = -1;
+    var slot = -1;
+    var arena = 0;
+    var pt = 0;
+    var sz = 0;
+    var ro_pages = 0;
+    var wx = x;
+    var wy = y;
+    var i = 0;
+
+    if (!find_free_pid_and_slot(&pid, &slot)) {
+        set_toast("MAX 8 CONCURRENT WINDOWS!");
+        return -1;
+    }
+
+    pt = PT_BASE + slot * PT_STRIDE;
+
+    sz = load_zexe_pmm_locked(filename, pt, &arena);
+    if (sz <= 0) {
+        set_err_toast("USER APP LOAD / PMM OOM!");
+        return -1;
+    }
+
+    adjust_overlap_xy(&wx, &wy, w, h);
+
+    wins[slot].active  = 1;
+    wins[slot].x       = wx;
+    wins[slot].y       = wy;
+    wins[slot].w       = w;
+    wins[slot].h       = h;
+    wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
+    wins[slot].fb_w    = w;
+    wins[slot].fb_h    = h;
+    wins[slot].minimized = 0;
+    wins[slot].pid     = pid;
+    wins[slot].accent  = accent;
+    top_z++;
+    wins[slot].z       = top_z;
+    wins[slot].ws      = cur_ws;
+    wins[slot].maximized = 0;
+    wins[slot].sav_x   = wx;
+    wins[slot].sav_y   = wy;
+    wins[slot].sav_w   = w;
+    wins[slot].sav_h   = h;
+    win_resized[slot]  = 0;
+    strcpy(wins[slot].title, title);
+    focused_win        = slot;
+    win_ev_mx[slot]    = -1;
+    win_ev_my[slot]    = -1;
+    win_ev_btn[slot]   = 0;
+    win_ev_click[slot] = 0;
+    win_khead[slot]    = 0;
+    win_ktail[slot]    = 0;
+    ipc_head[pid]      = 0;
+    ipc_tail[pid]      = 0;
+    hw_blit_fill(wins[slot].fb, 0x0A1020, w * h);
+
+    memset8(&procs[pid], 0, sizeof(PCB));
+    procs[pid].regs[14]   = 0x0033FFF0;
+    procs[pid].regs[13]   = 0x0033FFF0;
+    procs[pid].regs[15]   = 0;
+    procs[pid].pc         = USER_LOAD_ADDR;
+    procs[pid].ptbr       = pt;
+    procs[pid].priv       = PRIV_USER;
+    procs[pid].pid        = pid;
+    procs[pid].state      = 1;
+    procs[pid].ticks      = 0;
+    procs[pid].win_slot   = slot;
+    procs[pid].task_kind  = TASK_USER_APP;
+    procs[pid].arena_phys = arena;
+    proc_ppid[pid]        = 0;
+    proc_tgid[pid]        = 0;
+    proc_exit_code[pid]   = 0;
+    proc_exec_arg[pid]    = 0;
+    proc_sig_pend[pid]    = 0;
+    proc_sig_mask[pid]    = 0;
+    proc_sig_ign[pid]     = 0;
+    proc_dbg_bp[pid]      = 0;
+    proc_dbg_step[pid]    = 0;
+    proc_dbg_want_stop[pid] = 0;
+    proc_dbg_cause[pid]   = 0;
+    proc_uid[pid]         = desk_uid;
+    for (i = 0; i < 31 && r8(filename + i) != 0; i++) {
+        w8(proc_path + (pid << 5) + i, r8(filename + i));
+    }
+    w8(proc_path + (pid << 5) + i, 0);
+    strcpy(procs[pid].name, pname);
+    return pid;
+}
+
+func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
+    var rc = 0;
+    spin_lock();
+    rc = spawn_user_app_locked(filename, x, y, w, h, accent, title, pname);
+    spin_unlock();
+    return rc;
+}
+
+func spawn_by_alias_locked(arg, custom_title) {
+    if (gfx_w >= 1200) {
+        if (str_eq(arg, "procmon") || str_eq(arg, "wprocmon")) {
+            return spawn_user_app_locked("/bin/wprocmon.app", 150, 42, 460, 240, COL_YELLOW, "System Monitor", "Monitor");
+        }
+        if (str_eq(arg, "bounce") || str_eq(arg, "wbounce")) {
+            return spawn_user_app_locked("/bin/wbounce.app", 960, 42, 290, 200, COL_ORANGE, "Physics Bounce", "Bounce");
+        }
+        if (str_eq(arg, "shell") || str_eq(arg, "wshell")) {
+            return spawn_user_app_locked("/bin/wshell.app", 150, 312, 480, 280, COL_GREEN, "Terminal", "Terminal");
+        }
+        if (str_eq(arg, "synapse") || str_eq(arg, "nn") || str_eq(arg, "ai")) {
+            return spawn_user_app_locked("/bin/synapse.app", 640, 42, 540, 300, COL_MAGENTA, "SYNAPSE AI Lab", "SYNAPSE");
+        }
+        if (str_eq(arg, "strata") || str_eq(arg, "db") || str_eq(arg, "sql")) {
+            return spawn_user_app_locked("/bin/strata.app", 660, 368, 520, 280, COL_CYAN, "STRATA SQL Studio", "STRATA");
+        }
+        if (str_eq(arg, "ide") || str_eq(arg, "zide")) {
+            return spawn_user_app_locked("/bin/zide.app", 640, 340, 500, 280, COL_CYAN, "Code IDE 4.0", "Code IDE");
+        }
+        if (str_eq(arg, "browser") || str_eq(arg, "zbrowser") || str_eq(arg, "brw")) {
+            return spawn_user_app_locked("/bin/zbrowser.app", 640, 48, 480, 280, COL_CYAN, "Web Browser", "Browser");
+        }
+        if (str_eq(arg, "settings") || str_eq(arg, "zsettings") || str_eq(arg, "cfg")) {
+            return spawn_user_app_locked("/bin/zsettings.app", 680, 120, 340, 200, COL_YELLOW, "Settings", "Settings");
+        }
+    }
+    if (str_eq(arg, "bounce") || str_eq(arg, "wbounce")) {
+        return spawn_user_app_locked("/bin/wbounce.app", 464, 20, 158, 120, COL_ORANGE, "BOUNCE [USR]", "wbounce");
+    }
+    if (str_eq(arg, "wave") || str_eq(arg, "wwave")) {
+        return spawn_user_app_locked("/bin/wwave.app", 140, 72, 132, 84, COL_MAGENTA, "WAVE [USR]", "wwave");
+    }
+    if (str_eq(arg, "plasma") || str_eq(arg, "wplasma")) {
+        return spawn_user_app_locked("/bin/wplasma.app", 110, 42, 128, 84, COL_CYAN, "PLASMA [USR]", "wplasma");
+    }
+    if (str_eq(arg, "paint") || str_eq(arg, "wpaint")) {
+        return spawn_user_app_locked("/bin/wpaint.app", 64, 24, 152, 100, COL_CYAN, "PAINT [USR]", "wpaint");
+    }
+    if (str_eq(arg, "ipc") || str_eq(arg, "wipc")) {
+        return spawn_user_app_locked("/bin/wipc.app", 156, 72, 154, 96, COL_MAGENTA, "IPC BUS [USR]", "wipc");
+    }
+    if (str_eq(arg, "fault") || str_eq(arg, "wfault")) {
+        return spawn_user_app_locked("/bin/wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
+    }
+    if (str_eq(arg, "wx") || str_eq(arg, "wwxfault")) {
+        return spawn_user_app_locked("/bin/wwxfault.app", 96, 48, 160, 68, COL_RED, "W^X TEST [USR]", "wwxfault");
+    }
+    if (str_eq(arg, "procmon") || str_eq(arg, "wprocmon")) {
+        return spawn_user_app_locked("/bin/wprocmon.app", 52, 20, 232, 132, COL_YELLOW, "PROCMON [USR]", "wprocmon");
+    }
+    if (str_eq(arg, "shell") || str_eq(arg, "wshell")) {
+        return spawn_user_app_locked("/bin/wshell.app", 52, 174, 240, 140, COL_GREEN, "SHELL [USR]", "wshell");
+    }
+    if (str_eq(arg, "net") || str_eq(arg, "wnet")) {
+        return spawn_user_app_locked("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet");
+    }
+    if (str_eq(arg, "3d") || str_eq(arg, "w3d")) {
+        return spawn_user_app_locked("/bin/w3d.app", 174, 68, 136, 98, COL_MAGENTA, "ZERO3D [USR]", "w3d");
+    }
+    if (str_eq(arg, "vmm") || str_eq(arg, "wvmm") || str_eq(arg, "pmm")) {
+        return spawn_user_app_locked("/bin/wvmm.app", 306, 20, 220, 148, COL_CYAN, "VMM/PMM [USR]", "wvmm");
+    }
+    if (str_eq(arg, "fork") || str_eq(arg, "wfork") || str_eq(arg, "cow")) {
+        return spawn_user_app_locked("/bin/wfork.app", 54, 22, 126, 94, COL_CYAN, "COW PARENT", "wfork");
+    }
+    if (str_eq(arg, "pipe") || str_eq(arg, "wpipe") || str_eq(arg, "unix")) {
+        return spawn_user_app_locked("/bin/wpipe.app", 136, 20, 174, 92, COL_YELLOW, "UNIX PIPE [USR]", "wpipe");
+    }
+    if (str_eq(arg, "script") || str_eq(arg, "zscript") || str_eq(arg, "repl")) {
+        return spawn_user_app_locked("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr");
+    }
+    if (str_eq(arg, "files") || str_eq(arg, "zfiles") || str_eq(arg, "fm")) {
+        return spawn_user_app_locked("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile");
+    }
+    if (str_eq(arg, "httpd") || str_eq(arg, "zhttpd") || str_eq(arg, "http") || str_eq(arg, "web")) {
+        return spawn_user_app_locked("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp");
+    }
+    if (str_eq(arg, "synth") || str_eq(arg, "zsynth") || str_eq(arg, "music")) {
+        return spawn_user_app_locked("/bin/zsynth.app", 138, 22, 172, 94, COL_MAGENTA, "SYNTH [USR]", "zsyn");
+    }
+    if (str_eq(arg, "shm") || str_eq(arg, "wshm")) {
+        if (shm_mask[0] != 0) {
+            return spawn_user_app_locked("/bin/wshm.app", 184, 38, 128, 94, COL_GREEN, "SHM RD [USR]", "wshm");
+        }
+        return spawn_user_app_locked("/bin/wshm.app", 52, 38, 128, 94, COL_CYAN, "SHM WR [USR]", "wshm");
+    }
+    if (str_eq(arg, "ray") || str_eq(arg, "zray") || str_eq(arg, "fpu") || str_eq(arg, "fractal")) {
+        return spawn_user_app_locked("/bin/zray.app", 306, 20, 296, 172, COL_ORANGE, "FPU RAY3D [USR]", "zray");
+    }
+    if (str_eq(arg, "bench") || str_eq(arg, "zbench")) {
+        return spawn_user_app_locked("/bin/zbench.app", 138, 22, 172, 94, COL_CYAN, "ZBENCH [USR]", "zbnch");
+    }
+    if (str_eq(arg, "ide") || str_eq(arg, "zide")) {
+        return spawn_user_app_locked("/bin/zide.app", 300, 168, 328, 196, COL_CYAN, "ZIDE 4.0 [USR]", "zide");
+    }
+    if (str_eq(arg, "browser") || str_eq(arg, "zbrowser") || str_eq(arg, "brw")) {
+        return spawn_user_app_locked("/bin/zbrowser.app", 298, 20, 326, 184, COL_CYAN, "ZEROBROWSER [USR]", "zbrw");
+    }
+    if (str_eq(arg, "thread") || str_eq(arg, "wthread") || str_eq(arg, "pthread")) {
+        return spawn_user_app_locked("/bin/wthread.app", 300, 174, 260, 152, COL_MAGENTA, "THREADS [USR]", "wthr");
+    }
+    if (str_eq(arg, "settings") || str_eq(arg, "zsettings") || str_eq(arg, "cfg")) {
+        return spawn_user_app_locked("/bin/zsettings.app", 300, 168, 286, 174, COL_YELLOW, "SETTINGS [USR]", "zcfg");
+    }
+    if (str_eq(arg, "store") || str_eq(arg, "zstore") || str_eq(arg, "pkg") || str_eq(arg, "zpkg")) {
+        return spawn_user_app_locked("/bin/zstore.app", 298, 168, 296, 184, COL_CYAN, "STORE [USR]", "zstor");
+    }
+    if (str_eq(arg, "gl") || str_eq(arg, "zgl3d") || str_eq(arg, "gl3d") || str_eq(arg, "zerogl")) {
+        return spawn_user_app_locked("/bin/zgl3d.app", 298, 168, 304, 184, COL_CYAN, "ZEROGL 3D [USR]", "zgl3d");
+    }
+    if (str_eq(arg, "dbg") || str_eq(arg, "zdbg") || str_eq(arg, "zerodbg")) {
+        return spawn_user_app_locked("/bin/zdbg.app", 290, 168, 320, 192, COL_YELLOW, "ZERODBG [USR]", "zdbg");
+    }
+    if (str_eq(arg, "strata") || str_eq(arg, "db") || str_eq(arg, "sql")) {
+        return spawn_user_app_locked("/bin/strata.app", 290, 168, 320, 192, COL_CYAN, "STRATA [USR]", "strat");
+    }
+    if (str_eq(arg, "synapse") || str_eq(arg, "nn") || str_eq(arg, "ai")) {
+        if (gfx_w >= 1200) { return spawn_user_app_locked("/bin/synapse.app", 640, 42, 540, 300, COL_MAGENTA, "SYNAPSE AI Lab", "SYNAPSE"); }
+        return spawn_user_app_locked("/bin/synapse.app", 290, 168, 320, 192, COL_MAGENTA, "SYNAPSE [USR]", "synap");
+    }
+    if (str_eq(arg, "vortex") || str_eq(arg, "fluid") || str_eq(arg, "physics")) {
+        if (gfx_w >= 1200) { return spawn_user_app_locked("/bin/vortex.app", 140, 34, 560, 336, COL_CYAN, "VORTEX Fluid Lab", "VORTEX"); }
+        return spawn_user_app_locked("/bin/vortex.app", 290, 168, 320, 192, COL_CYAN, "VORTEX [USR]", "vortx");
+    }
+    if (r8(custom_title) != 0) {
+        return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, custom_title, custom_title);
+    }
+    return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, arg, arg);
+}
+
+// =============================================================================
+// In-OS Self-Hosted .zexe Build Pipeline (/sys/zsc3.tool -> /sys/zld.tool!)
+// ZeroOS 7.0: Supports native #include "/path" expansion from ZeroFS 2.0!
+// (Legacy files without #include auto-prepend /sys/sdk.z for 100% compat.)
+// =============================================================================
+byte inc_path[64];
+
+func pp_expand_into(src_buf, src_len, dst_buf, dst_pos, dst_cap) {
+    var i = 0;
+    var j = 0;
+    var line_s = 0;
+    var inc_sz = 0;
+    var c = 0;
+
+    while (i < src_len && dst_pos < dst_cap - 16) {
+        line_s = i;
+        while (i < src_len && (r8(src_buf + i) == ' ' || r8(src_buf + i) == 9)) { i++; }
+        if (i + 9 < src_len &&
+            r8(src_buf + i + 0) == '#' && r8(src_buf + i + 1) == 'i' &&
+            r8(src_buf + i + 2) == 'n' && r8(src_buf + i + 3) == 'c' &&
+            r8(src_buf + i + 4) == 'l' && r8(src_buf + i + 5) == 'u' &&
+            r8(src_buf + i + 6) == 'd' && r8(src_buf + i + 7) == 'e') {
+            i += 8;
+            while (i < src_len && r8(src_buf + i) != '"' && r8(src_buf + i) != 10) { i++; }
+            if (i < src_len && r8(src_buf + i) == '"') {
+                i++;
+                j = 0;
+                while (i < src_len && r8(src_buf + i) != '"' && r8(src_buf + i) != 10 && j < 60) {
+                    w8(inc_path + j, r8(src_buf + i)); j++; i++;
+                }
+                w8(inc_path + j, 0);
+                while (i < src_len && r8(src_buf + i) != 10) { i++; }
+                if (i < src_len && r8(src_buf + i) == 10) { i++; }
+                inc_sz = fs_read(inc_path, dst_buf + dst_pos, dst_cap - dst_pos - 16);
+                if (inc_sz > 0) {
+                    dst_pos += inc_sz;
+                    w8(dst_buf + dst_pos, 10); dst_pos++;
+                }
+                continue;
+            }
+        }
+        // Copy normal line verbatim
+        i = line_s;
+        while (i < src_len && dst_pos < dst_cap - 16) {
+            c = r8(src_buf + i);
+            w8(dst_buf + dst_pos, c);
+            dst_pos++; i++;
+            if (c == 10) { break; }
+        }
+    }
+    w8(dst_buf + dst_pos, 10); dst_pos++;
+    return dst_pos;
+}
+
+func src_has_include(buf, len) {
+    var i = 0;
+    for (i = 0; i + 8 < len; i++) {
+        if (r8(buf + i) == '#' && r8(buf + i + 1) == 'i' && r8(buf + i + 2) == 'n' &&
+            r8(buf + i + 3) == 'c' && r8(buf + i + 4) == 'l' && r8(buf + i + 5) == 'u' &&
+            r8(buf + i + 6) == 'd' && r8(buf + i + 7) == 'e') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+func kernel_build_z(src_name, out_app) {
+    var total_src = 0;
+    var raw_len = 0;
+    var crt_len = 0;
+    var asm_len = 0;
+    var bin_len = 0;
+    var rc = 0;
+
+    // Read raw source into PIPE_B_ADDR temporarily, expand #include into PIPE_A_ADDR!
+    raw_len = fs_read(src_name, PIPE_B_ADDR, 65536);
+    if (raw_len < 0) { return -1; }
+
+    total_src = 0;
+    if (!src_has_include(PIPE_B_ADDR, raw_len)) {
+        total_src = fs_read("/sys/sdk.z", PIPE_A_ADDR, PIPE_CAP - 4096);
+        if (total_src < 0) { total_src = 0; }
+        w8(PIPE_A_ADDR + total_src, 10); total_src++;
+    }
+    total_src = pp_expand_into(PIPE_B_ADDR, raw_len, PIPE_A_ADDR, total_src, PIPE_CAP);
+
+    crt_len = fs_read("/sys/app_crt0.s", PIPE_B_ADDR, 16384);
+    if (crt_len < 0) { return -3; }
+    w8(PIPE_B_ADDR + crt_len, 10); crt_len++;
+
+    if (fs_read("/sys/zsc3.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -2; }
+    w32(MMIO_PIPE_IN_ADDR, PIPE_A_ADDR);
+    w32(MMIO_PIPE_IN_LEN, total_src);
+    w32(MMIO_PIPE_IN_POS, 0);
+    w32(MMIO_PIPE_OUT_ADR, PIPE_B_ADDR + crt_len);
+    w32(MMIO_PIPE_OUT_CAP, PIPE_CAP - crt_len - 16);
+    w32(MMIO_PIPE_OUT_LEN, 0);
+    w32(MMIO_PIPE_MODE, 3);
+    rc = kernel_run_tool();
+    w32(MMIO_PIPE_MODE, 0);
+    if (rc != 0) { return -2; }
+    asm_len = r32(MMIO_PIPE_OUT_LEN);
+
+    // Link with /sys/zld.tool (DCE + 4KB W^X .zexe + Symbol Table!)
+    if (fs_read("/sys/zld.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) {
+        if (fs_read("/sys/zsasm2.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -3; }
+    }
+    w32(MMIO_PIPE_IN_ADDR, PIPE_B_ADDR);
+    w32(MMIO_PIPE_IN_LEN, crt_len + asm_len);
+    w32(MMIO_PIPE_IN_POS, 0);
+    w32(MMIO_PIPE_OUT_ADR, PIPE_A_ADDR);
+    w32(MMIO_PIPE_OUT_CAP, PIPE_CAP);
+    w32(MMIO_PIPE_OUT_LEN, 0);
+    w32(MMIO_PIPE_MODE, 3);
+    rc = kernel_run_tool();
+    w32(MMIO_PIPE_MODE, 0);
+    if (rc != 0) { return -3; }
+    bin_len = r32(MMIO_PIPE_OUT_LEN);
+    if (bin_len <= 0) { return -3; }
+
+    if (fs_write(out_app, PIPE_A_ADDR, bin_len, FS_FLAG_APP) < 0) { return -4; }
+    return bin_len;
+}
+
+func znet_checksum(buf, len) {
+    var i = 0;
+    var s = 0x5A3C;
+    var b = 0;
+    for (i = 0; i < len; i++) {
+        b = r8(buf + i);
+        s = ((s + b) ^ (b << 5) ^ (i & 255)) & 65535;
+    }
+    return s;
+}
+

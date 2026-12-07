@@ -1,0 +1,47 @@
+# =============================================================================
+# Host Coordinator Sync Tool: Export ZeroFS /src/ -> Host Repository (Git)
+# Keeps the isolated subagent 100% sandboxed while archiving its work in Git!
+# =============================================================================
+$ErrorActionPreference = "Stop"
+$Root  = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$Build = "$Root\build"
+$VM    = "$Build\zsvm.exe"
+$Disk  = "$Build\zeroos_iso.img"
+$TmpD  = "$Build\_sync_tmp"
+New-Item -ItemType Directory -Path $TmpD -Force | Out-Null
+
+[IO.File]::WriteAllText("$TmpD\_ls.tmp", "L")
+$lines = & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$TmpD\_ls.tmp"
+
+function Map-HostPath($gPath) {
+    if ($gPath -match "^/src/sdk/(.+)$")       { return "$Root\sdk\$($Matches[1])" }
+    if ($gPath -match "^/src/kernel/(.+)$")    { return "$Root\kernel\$($Matches[1])" }
+    if ($gPath -eq "/src/toolchain/zsc3.z")    { return "$Root\toolchain\compiler\zsc3.z" }
+    if ($gPath -eq "/src/toolchain/zsasm2.z")  { return "$Root\toolchain\assembler\zsasm2.z" }
+    if ($gPath -eq "/src/toolchain/zld.z")     { return "$Root\toolchain\linker\zld.z" }
+    if ($gPath -match "^/src/toolchain/(.+)$") { return "$Root\toolchain\$($Matches[1])" }
+    if ($gPath -match "^/src/apps/(.+)$")      { return "$Root\apps\win_apps\$($Matches[1])" }
+    if ($gPath -match "^/src/crt/(.+)$")       { return "$Root\sdk\crt\$($Matches[1])" }
+    if ($gPath -match "^/src/tools/(.+)$")     { return "$Root\tools\guest\$($Matches[1])" }
+    if ($gPath -match "^/src/tests/(.+)$")     { return "$Root\tests\isolated\$($Matches[1])" }
+    return $null
+}
+
+$synced = 0
+foreach ($ln in $lines) {
+    if ($ln -match "\[FILE\]\s+(/src/\S+)") {
+        $gPath = $Matches[1]
+        $hPath = Map-HostPath $gPath
+        if ($null -eq $hPath) { continue }
+        # Skip huge generated runner/probe scratch files
+        if ($gPath -match "test_enum_probe\.z|test_zlang5_runner\.z") { continue }
+        $dir = Split-Path -Parent $hPath
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.File]::WriteAllText("$TmpD\_r.tmp", "R$gPath`n")
+        & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$TmpD\_r.tmp" --out $hPath | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Failed exporting $gPath" }
+        $synced++
+    }
+}
+Remove-Item $TmpD -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host "[SYNC OK] Exported $synced guest /src/ files from build/zeroos_iso.img to host repo!" -ForegroundColor Green

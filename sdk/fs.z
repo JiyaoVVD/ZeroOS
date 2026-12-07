@@ -43,6 +43,8 @@ const FS_INODE_BUF   = 0x00404000; // 131072 B (secs 33..288, 2048 inodes x 64 B
 const FS_IO_BLK      = 0x00185000; // 1024 B data block I/O scratch
 const FS_IND_BLK     = 0x00185400; // 1024 B indirect block scratch
 const FS_DIR_BLK     = 0x00185800; // 1024 B directory scan scratch
+const FS_DIND_BLK    = 0x00185C00; // 1024 B ZeroFS 2.5 double-indirect scratch
+const FS_MAX_FBLKS   = 65802;      // 10 direct + 256 single-ind + 65536 double-ind (>64 MB!)
 
 var fs_cwd_ino = 0; // Current working directory inode (0 = root '/')
 
@@ -166,33 +168,72 @@ func fs_alloc_inode() {
     return -1;
 }
 
+// ZeroFS 2.5 Inode +8 word packs: bits[14:0] = parent_ino, bits[31:15] = double-indirect blk
+func fs_inode_get_dind(ino) {
+    return (r32(fs_inode_ptr(ino) + 8) >>> 15) & 0x1FFFF;
+}
+
 func fs_inode_get_blk(ino, bidx) {
     var p = fs_inode_ptr(ino);
     var ind = 0;
-    if (bidx < 0 || bidx >= 266) { return 0; }
+    var rel = 0;
+    if (bidx < 0 || bidx >= FS_MAX_FBLKS) { return 0; }
     if (bidx < 10) { return r32(p + 16 + (bidx << 2)); }
-    ind = r32(p + 56);
+    if (bidx < 266) {
+        ind = r32(p + 56);
+        if (ind == 0) { return 0; }
+        fs_read_blk(ind, FS_IND_BLK);
+        return r32(FS_IND_BLK + ((bidx - 10) << 2));
+    }
+    ind = (r32(p + 8) >>> 15) & 0x1FFFF;
+    if (ind == 0) { return 0; }
+    rel = bidx - 266;
+    fs_read_blk(ind, FS_DIND_BLK);
+    ind = r32(FS_DIND_BLK + ((rel >> 8) << 2));
     if (ind == 0) { return 0; }
     fs_read_blk(ind, FS_IND_BLK);
-    return r32(FS_IND_BLK + ((bidx - 10) << 2));
+    return r32(FS_IND_BLK + ((rel & 255) << 2));
 }
 
 func fs_inode_set_blk(ino, bidx, blk) {
     var p = fs_inode_ptr(ino);
     var ind = 0;
-    if (bidx < 0 || bidx >= 266) { return -1; }
-    if (bidx < 10) {
-        w32(p + 16 + (bidx << 2), blk);
+    var dind = 0;
+    var rel = 0;
+    var i1 = 0;
+    if (bidx < 0 || bidx >= FS_MAX_FBLKS) { return -1; }
+    if (bidx < 10) { w32(p + 16 + (bidx << 2), blk); return 0; }
+    if (bidx < 266) {
+        ind = r32(p + 56);
+        if (ind == 0) {
+            ind = fs_alloc_blk();
+            if (ind < 0) { return -1; }
+            w32(p + 56, ind);
+        }
+        fs_read_blk(ind, FS_IND_BLK);
+        w32(FS_IND_BLK + ((bidx - 10) << 2), blk);
+        fs_write_blk(ind, FS_IND_BLK);
         return 0;
     }
-    ind = r32(p + 56);
+    dind = (r32(p + 8) >>> 15) & 0x1FFFF;
+    if (dind == 0) {
+        dind = fs_alloc_blk();
+        if (dind < 0) { return -1; }
+        w32(p + 8, (r32(p + 8) & 0x7FFF) | ((dind & 0x1FFFF) << 15));
+    }
+    rel = bidx - 266;
+    i1 = rel >> 8;
+    fs_read_blk(dind, FS_DIND_BLK);
+    ind = r32(FS_DIND_BLK + (i1 << 2));
     if (ind == 0) {
         ind = fs_alloc_blk();
         if (ind < 0) { return -1; }
-        w32(p + 56, ind);
+        fs_read_blk(dind, FS_DIND_BLK);
+        w32(FS_DIND_BLK + (i1 << 2), ind);
+        fs_write_blk(dind, FS_DIND_BLK);
     }
     fs_read_blk(ind, FS_IND_BLK);
-    w32(FS_IND_BLK + ((bidx - 10) << 2), blk);
+    w32(FS_IND_BLK + ((rel & 255) << 2), blk);
     fs_write_blk(ind, FS_IND_BLK);
     return 0;
 }
@@ -200,8 +241,10 @@ func fs_inode_set_blk(ino, bidx, blk) {
 func fs_inode_free_blocks(ino) {
     var p = fs_inode_ptr(ino);
     var i = 0;
+    var j = 0;
     var blk = 0;
     var ind = 0;
+    var dind = 0;
     for (i = 0; i < 10; i++) {
         blk = r32(p + 16 + (i << 2));
         if (blk != 0) { fs_free_blk(blk); w32(p + 16 + (i << 2), 0); }
@@ -215,6 +258,23 @@ func fs_inode_free_blocks(ino) {
         }
         fs_free_blk(ind);
         w32(p + 56, 0);
+    }
+    dind = (r32(p + 8) >>> 15) & 0x1FFFF;
+    if (dind != 0) {
+        fs_read_blk(dind, FS_DIND_BLK);
+        for (i = 0; i < 256; i++) {
+            ind = r32(FS_DIND_BLK + (i << 2));
+            if (ind != 0) {
+                fs_read_blk(ind, FS_IND_BLK);
+                for (j = 0; j < 256; j++) {
+                    blk = r32(FS_IND_BLK + (j << 2));
+                    if (blk != 0) { fs_free_blk(blk); }
+                }
+                fs_free_blk(ind);
+            }
+        }
+        fs_free_blk(dind);
+        w32(p + 8, r32(p + 8) & 0x7FFF);
     }
     w32(p + 4, 0);
     w32(p + 12, 0);
@@ -233,7 +293,7 @@ func fs_dir_lookup(dir_ino, name) {
 
     if (r32(dp) != FS_FLAG_DIR) { return -1; }
     if (str_eq(name, "."))  { return dir_ino; }
-    if (str_eq(name, "..")) { return r32(dp + 8); }
+    if (str_eq(name, "..")) { return r32(dp + 8) & 0x7FFF; }
 
     nb = r32(dp + 12);
     for (b = 0; b < nb; b++) {
@@ -443,7 +503,7 @@ func fs_pwd(ino, out_buf) {
 
     if (cur == 0) { strcpy(out_buf, "/"); return; }
     while (cur != 0 && depth < 8) {
-        par = r32(fs_inode_ptr(cur) + 8);
+        par = r32(fs_inode_ptr(cur) + 8) & 0x7FFF;
         if (!fs_dir_find_name_of(par, cur, fs_pwd_segs + (depth << 5))) { break; }
         depth++;
         cur = par;
@@ -524,7 +584,7 @@ func fs_write(path, src_buf, size, flags) {
     var off = 0;
     var chunk = 0;
 
-    if (size < 0 || size > 266 * FS_BLK_SZ) { return -1; }
+    if (size < 0 || size > FS_MAX_FBLKS * FS_BLK_SZ) { return -1; }
     // If bare name already exists in standard dirs, overwrite it in place!
     if (!fs_has_slash(path)) {
         ino = fs_resolve_compat(path, fs_cwd_ino);

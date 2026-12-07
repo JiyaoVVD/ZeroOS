@@ -1,0 +1,596 @@
+// =============================================================================
+// Microkernel ECALL Syscall Dispatcher (Spinlock-Protected, Dual-Core Safe!)
+// =============================================================================
+// =============================================================================
+// UNIX Hardware Copy-on-Write SYS_FORK (ZeroOS 8.0)
+// Clones parent's 4KB Page Table with ZERO physical RAM copied:
+//   - Writable pages -> demoted to RO + PTE_COW in BOTH parent & child, refcnt++
+//   - RO .text pages -> shared directly Read-Only W^X, refcnt++
+//   - Child resumes from exact post-ECALL LR with R1 = 0; Parent gets child_pid!
+// =============================================================================
+func kernel_fork_locked(parent_pid) {
+    var child_pid = -1;
+    var slot = -1;
+    var p_slot = 0;
+    var p_pt = 0;
+    var c_pt = 0;
+    var vpn = 0;
+    var pte = 0;
+    var pa = 0;
+    var cow_pte = 0;
+    var wx = 0;
+    var wy = 0;
+    var ww = 126;
+    var wh = 94;
+
+    if (parent_pid <= 0 || parent_pid >= MAX_PROCS || procs[parent_pid].state == 0) { return -1; }
+    if (!find_free_pid_and_slot(&child_pid, &slot)) {
+        set_toast("FORK: MAX 8 WINDOWS!");
+        return -1;
+    }
+
+    p_pt = procs[parent_pid].ptbr;
+    c_pt = PT_BASE + slot * PT_STRIDE;
+    if (p_pt == 0) { return -1; }
+
+    // Clone all 1024 PTEs with Copy-on-Write! ZERO physical pages allocated!
+    for (vpn = 0; vpn < 1024; vpn++) {
+        pte = r32(p_pt + (vpn << 2));
+        if ((pte & PTE_V) == 0) {
+            w32(c_pt + (vpn << 2), 0);
+            continue;
+        }
+        pa = pte & -4096;
+        pmm_ref_inc(pa);
+        if (vpn >= 0x280 && vpn < 0x290) {
+            // POSIX Shared Memory page -> keep shared RW (NOT COW!) & attach child!
+            w32(c_pt + (vpn << 2), pte);
+            shm_mask[(vpn - 0x280) >> 2] |= (1 << child_pid);
+        } else if ((pte & PTE_W) != 0) {
+            // Writable page -> mark Read-Only + PTE_COW in BOTH parent & child!
+            cow_pte = pa | PTE_V | PTE_U | PTE_COW;
+            w32(p_pt + (vpn << 2), cow_pte);
+            w32(c_pt + (vpn << 2), cow_pte);
+        } else {
+            // Already RO (.text W^X or already COW) -> share verbatim!
+            w32(c_pt + (vpn << 2), pte);
+        }
+    }
+
+    // Create companion desktop window side-by-side so Parent & Child run live!
+    p_slot = procs[parent_pid].win_slot;
+    if (p_slot >= 0 && p_slot < MAX_WINS) {
+        ww = wins[p_slot].w;
+        wh = wins[p_slot].h;
+        wx = wins[p_slot].x + ww + 6;
+        wy = wins[p_slot].y;
+        if (wx + ww + 2 > gfx_w) { wx = 186; wy = 22; }
+    } else {
+        wx = 186; wy = 22;
+    }
+    adjust_overlap_xy(&wx, &wy, ww, wh);
+
+    wins[slot].active  = 1;
+    wins[slot].x       = wx;
+    wins[slot].y       = wy;
+    wins[slot].w       = ww;
+    wins[slot].h       = wh;
+    wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
+    wins[slot].fb_w    = ww;
+    wins[slot].fb_h    = wh;
+    wins[slot].minimized = 0;
+    wins[slot].pid     = child_pid;
+    wins[slot].accent  = COL_GREEN;
+    top_z++;
+    wins[slot].z       = top_z;
+    wins[slot].ws      = cur_ws;
+    wins[slot].maximized = 0;
+    wins[slot].sav_x   = wx;
+    wins[slot].sav_y   = wy;
+    wins[slot].sav_w   = ww;
+    wins[slot].sav_h   = wh;
+    win_resized[slot]  = 0;
+    strcpy(wins[slot].title, "COW CHILD");
+    focused_win        = slot;
+    win_ev_mx[slot]    = -1;
+    win_ev_my[slot]    = -1;
+    win_ev_btn[slot]   = 0;
+    win_ev_click[slot] = 0;
+    win_khead[slot]    = 0;
+    win_ktail[slot]    = 0;
+    ipc_head[child_pid] = 0;
+    ipc_tail[child_pid] = 0;
+    hw_blit_fill(wins[slot].fb, 0x0A1020, ww * wh);
+
+    // Clone exact user-mode register state from calling AP core's TRAP_SAVE (except R1 = 0!)
+    p_slot = cur_trap_save();
+    memset8(&procs[child_pid], 0, sizeof(PCB));
+    procs[child_pid].regs[1]  = 0; // Child receives 0 from os_fork()!
+    procs[child_pid].regs[6]  = r32(p_slot + 12);
+    procs[child_pid].regs[7]  = r32(p_slot + 16);
+    procs[child_pid].regs[8]  = r32(p_slot + 20);
+    procs[child_pid].regs[9]  = r32(p_slot + 24);
+    procs[child_pid].regs[10] = r32(p_slot + 28);
+    procs[child_pid].regs[11] = r32(p_slot + 44);
+    procs[child_pid].regs[12] = r32(p_slot + 32);
+    procs[child_pid].regs[13] = r32(p_slot + 4);  // FP
+    procs[child_pid].regs[14] = r32(p_slot + 0);  // SP
+    procs[child_pid].regs[15] = r32(p_slot + 8);  // LR
+    procs[child_pid].pc       = r32(p_slot + 8);  // Resume right after ECALL!
+    procs[child_pid].ptbr     = c_pt;
+    procs[child_pid].priv     = PRIV_USER;
+    procs[child_pid].pid      = child_pid;
+    procs[child_pid].state    = 1;
+    procs[child_pid].ticks    = 0;
+    procs[child_pid].win_slot = slot;
+    procs[child_pid].task_kind = TASK_USER_APP;
+    procs[child_pid].arena_phys = procs[parent_pid].arena_phys;
+    proc_ppid[child_pid]        = parent_pid;
+    proc_tgid[child_pid]        = 0;
+    proc_exit_code[child_pid]   = 0;
+    proc_exec_arg[child_pid]    = proc_exec_arg[parent_pid];
+    strcpy(procs[child_pid].name, "child");
+
+    total_forks++;
+    return child_pid;
+}
+
+// =============================================================================
+// UNIX In-Place SYS_EXEC, SYS_WAITPID & Kernel Anonymous Pipes (ZeroOS 9.0)
+// =============================================================================
+func kernel_exec_locked(caller, app_path, arg0) {
+    var pt = 0;
+    var sz = 0;
+    var first_pa = 0;
+    var slot = 0;
+    var i = 0;
+    var base_p = 0;
+
+    if (caller <= 0 || caller >= MAX_PROCS || procs[caller].state != 1) { return -1; }
+    pt = procs[caller].ptbr;
+    if (pt == 0) { return -1; }
+
+    // Pre-check file exists BEFORE destroying caller's existing address space!
+    sz = fs_read(app_path, PIPE_A_ADDR, USER_MAX_SZ);
+    if (sz <= 0) { return -1; }
+
+    // Release old address space (decrements COW/shared refcnts cleanly!) & load new .zexe
+    shm_detach_pid_locked(caller);
+    pmm_free_pt(pt);
+    sz = load_zexe_pmm_locked(app_path, pt, &first_pa);
+    if (sz <= 0) { return -1; }
+
+    procs[caller].arena_phys = first_pa;
+    proc_exec_arg[caller]    = arg0;
+
+    // Extract short basename for process & window title
+    base_p = app_path;
+    i = 0;
+    while (r8(app_path + i) != 0) {
+        if (r8(app_path + i) == '/') { base_p = app_path + i + 1; }
+        i++;
+    }
+    for (i = 0; i < 12 && r8(base_p + i) != 0; i++) { w8(procs[caller].name + i, r8(base_p + i)); }
+    w8(procs[caller].name + i, 0);
+    slot = procs[caller].win_slot;
+    if (slot >= 0 && slot < MAX_WINS && wins[slot].active != 0) {
+        strcpy(wins[slot].title, procs[caller].name);
+    }
+
+    // Rewrite calling AP core's TRAP_SAVE so boot.s ERETs directly into _app_start (0x00080000)
+    // with LR=0 (so returning from main() triggers SYS_EXIT!) and fresh User SP!
+    slot = cur_trap_save();
+    w32(slot + 0,  0x0033FFF0); // SP
+    w32(slot + 4,  0x0033FFF0); // FP
+    w32(slot + 8,  0);          // LR = 0 -> _app_do_exit on main() return!
+    w32(slot + 12, 0);
+    w32(slot + 16, 0);
+    w32(slot + 20, 0);
+    w32(slot + 24, 0);
+    w32(slot + 28, 0);
+    w32(slot + 32, 0);
+    w32(slot + 36, USER_LOAD_ADDR); // ERET EPC = 0x00080000!
+    w32(slot + 44, 0);
+
+    total_execs++;
+    return 0;
+}
+
+func kernel_waitpid_locked(caller, target_pid, out_status_va) {
+    var i = 0;
+    var has_alive = 0;
+    var st = 0;
+
+    if (target_pid == -1) {
+        for (i = 1; i < MAX_PROCS; i++) {
+            if (proc_ppid[i] == caller) {
+                if (procs[i].state == 2) {
+                    st = proc_exit_code[i];
+                    if (out_status_va != 0) { copy_to_user(out_status_va, &st, 4); }
+                    procs[i].state = 0;
+                    proc_ppid[i]   = 0;
+                    return i;
+                }
+                if (procs[i].state == 1) { has_alive = 1; }
+            }
+        }
+        if (has_alive != 0) { return 0; }
+        return -1;
+    }
+
+    if (target_pid <= 0 || target_pid >= MAX_PROCS) { return -1; }
+    if (proc_ppid[target_pid] != caller) { return -1; }
+    if (procs[target_pid].state == 2) {
+        st = proc_exit_code[target_pid];
+        if (out_status_va != 0) { copy_to_user(out_status_va, &st, 4); }
+        procs[target_pid].state = 0;
+        proc_ppid[target_pid]   = 0;
+        return target_pid;
+    }
+    if (procs[target_pid].state == 1) { return 0; }
+    return -1;
+}
+
+func kpipe_alloc_locked() {
+    var i = 0;
+    for (i = 0; i < MAX_PIPES; i++) {
+        if (kp_open[i] == 0) {
+            kp_open[i]    = 1;
+            kp_writers[i] = 1;
+            kp_readers[i] = 1;
+            kp_head[i]    = 0;
+            kp_tail[i]    = 0;
+            kp_cnt[i]     = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+func kpipe_write_locked(id, src_va, len) {
+    var i = 0;
+    var n = len;
+    var base = 0;
+    if (id < 0 || id >= MAX_PIPES || kp_open[id] == 0) { return -1; }
+    if (n <= 0) { return 0; }
+    if (n > 120) { n = 120; }
+    if (n > KPIPE_SZ - kp_cnt[id]) { n = KPIPE_SZ - kp_cnt[id]; }
+    if (n <= 0) { return 0; }
+    if (copy_from_user(kp_io_tmp, src_va, n) < 0) { return -1; }
+    base = kp_buf + (id << 9);
+    for (i = 0; i < n; i++) {
+        w8(base + kp_tail[id], r8(kp_io_tmp + i));
+        kp_tail[id] = (kp_tail[id] + 1) & 511;
+        kp_cnt[id]++;
+    }
+    return n;
+}
+
+func kpipe_read_locked(id, dst_va, max_len) {
+    var i = 0;
+    var n = max_len;
+    var base = 0;
+    if (id < 0 || id >= MAX_PIPES || kp_open[id] == 0) { return -1; }
+    if (kp_cnt[id] == 0) {
+        if (kp_writers[id] <= 0) { return -1; } // EOF!
+        return 0; // Would block (writer still alive)
+    }
+    if (n > 120) { n = 120; }
+    if (n > kp_cnt[id]) { n = kp_cnt[id]; }
+    base = kp_buf + (id << 9);
+    for (i = 0; i < n; i++) {
+        w8(kp_io_tmp + i, r8(base + kp_head[id]));
+        kp_head[id] = (kp_head[id] + 1) & 511;
+        kp_cnt[id]--;
+    }
+    if (copy_to_user(dst_va, kp_io_tmp, n) < 0) { return -1; }
+    return n;
+}
+
+func kpipe_close_locked(id, is_write) {
+    if (id < 0 || id >= MAX_PIPES || kp_open[id] == 0) { return -1; }
+    if (is_write != 0) { if (kp_writers[id] > 0) { kp_writers[id]--; } }
+    else               { if (kp_readers[id] > 0) { kp_readers[id]--; } }
+    if (kp_writers[id] <= 0 && kp_readers[id] <= 0) {
+        kp_open[id] = 0;
+        kp_cnt[id]  = 0;
+    }
+    return 0;
+}
+
+// =============================================================================
+// Native User-Space Multithreading (ZeroOS 17.0: Shared PTBR + Private Stack!)
+// =============================================================================
+func kernel_thread_create_locked(caller, stack_top) {
+    var tid = -1;
+    var i = 0;
+    var tg = 0;
+    var p_sp = 0;
+    var p_fp = 0;
+    var slen = 0;
+    var c_sp = 0;
+    var delta = 0;
+    var cur = 0;
+    var off = 0;
+    var nxt = 0;
+    var steps = 0;
+
+    if (caller <= 0 || caller >= MAX_PROCS || procs[caller].state != 1 || procs[caller].ptbr == 0) { return -1; }
+    if (stack_top < 0x00301000 || stack_top > 0x0033FFF0) { return -1; }
+
+    for (i = 1; i < MAX_PROCS; i++) {
+        if (procs[i].state == 0) { tid = i; break; }
+    }
+    if (tid < 0) { return -1; }
+
+    tg = proc_tgid[caller];
+    if (tg == 0) { tg = caller; }
+
+    // Copy active stack frames (up to 512 B) to new isolated stack & relocate FP chain!
+    i = cur_trap_save();
+    p_sp = r32(i + 0);
+    p_fp = r32(i + 4);
+    if (p_sp < 0x00300000 || p_sp >= 0x00340000) { return -1; }
+    slen = 0x00340000 - p_sp;
+    if (slen > 512) { slen = 512; }
+    if (slen <= 0) { return -1; }
+    c_sp = (stack_top - slen) & -16;
+    if (c_sp < 0x00300000) { return -1; }
+    delta = c_sp - p_sp;
+
+    if (copy_from_user(th_stk_tmp, p_sp, slen) < 0) { return -1; }
+    cur = p_fp;
+    steps = 0;
+    while (cur >= p_sp && cur + 4 <= p_sp + slen && steps < 12) {
+        off = cur - p_sp;
+        nxt = r32(th_stk_tmp + off);
+        if (nxt >= p_sp && nxt < p_sp + slen) {
+            w32(th_stk_tmp + off, nxt + delta);
+            cur = nxt;
+        } else {
+            break;
+        }
+        steps++;
+    }
+    // Demand Paging automatically maps the worker thread's private stack page in shared PTBR!
+    if (copy_to_user(c_sp, th_stk_tmp, slen) < 0) { return -1; }
+
+    memset8(&procs[tid], 0, sizeof(PCB));
+    procs[tid].regs[1]    = 0; // Child thread receives 0 from os_thread_create()!
+    procs[tid].regs[6]    = r32(i + 12);
+    procs[tid].regs[7]    = r32(i + 16);
+    procs[tid].regs[8]    = r32(i + 20);
+    procs[tid].regs[9]    = r32(i + 24);
+    procs[tid].regs[10]   = r32(i + 28);
+    procs[tid].regs[11]   = r32(i + 44);
+    procs[tid].regs[12]   = r32(i + 32);
+    procs[tid].regs[13]   = p_fp + delta; // Relocated FP on private stack!
+    procs[tid].regs[14]   = c_sp;         // Private SP!
+    procs[tid].regs[15]   = r32(i + 8);
+    procs[tid].pc         = r32(i + 8);
+    procs[tid].ptbr       = procs[caller].ptbr; // SHARED 4 KB Page Table (Zero-Copy Address Space!)
+    procs[tid].priv       = PRIV_USER;
+    procs[tid].pid        = tid;
+    procs[tid].state      = 1;
+    procs[tid].ticks      = 0;
+    procs[tid].win_slot   = -1;
+    procs[tid].task_kind  = TASK_USER_APP;
+    procs[tid].arena_phys = procs[caller].arena_phys;
+    proc_ppid[tid]        = caller;
+    proc_tgid[tid]        = tg;
+    proc_exit_code[tid]   = 0;
+    proc_exec_arg[tid]    = 0;
+    strcpy(procs[tid].name, "thr-");
+    if (tid >= 10) {
+        w8(procs[tid].name + 4, '0' + (tid / 10));
+        w8(procs[tid].name + 5, '0' + (tid % 10));
+        w8(procs[tid].name + 6, 0);
+    } else {
+        w8(procs[tid].name + 4, '0' + tid);
+        w8(procs[tid].name + 5, 0);
+    }
+
+    total_threads++;
+    return tid;
+}
+
+func kernel_thread_join_locked(caller, tid, out_code_va) {
+    var st = 0;
+    if (tid <= 0 || tid >= MAX_PROCS) { return -1; }
+    if (proc_tgid[tid] == 0) { return -1; }
+    if (proc_tgid[tid] != caller && proc_ppid[tid] != caller) { return -1; }
+    if (procs[tid].state == 2) {
+        st = proc_exit_code[tid];
+        if (out_code_va != 0) { copy_to_user(out_code_va, &st, 4); }
+        procs[tid].state = 0;
+        proc_tgid[tid]   = 0;
+        proc_ppid[tid]   = 0;
+        return tid;
+    }
+    if (procs[tid].state == 1) { return 0; }
+    return -1;
+}
+
+// =============================================================================
+// Persistent System Config (/home/sys.cfg) & UNIX Boot Script (/home/init.sh)
+// =============================================================================
+func save_sys_cfg_locked() {
+    strcpy(cfg_io_buf, "theme=");
+    int_to_str(cfg_theme, u_num_tmp); str_append(cfg_io_buf, u_num_tmp, 120);
+    str_append(cfg_io_buf, "\ngrid=", 120);
+    int_to_str(cfg_grid, u_num_tmp); str_append(cfg_io_buf, u_num_tmp, 120);
+    str_append(cfg_io_buf, "\nws=", 120);
+    int_to_str(cfg_boot_ws, u_num_tmp); str_append(cfg_io_buf, u_num_tmp, 120);
+    str_append(cfg_io_buf, "\n", 120);
+    return fs_write("/home/sys.cfg", cfg_io_buf, strlen(cfg_io_buf), FS_FLAG_FILE);
+}
+
+func load_sys_cfg() {
+    var sz = fs_read("/home/sys.cfg", cfg_io_buf, 500);
+    var i = 0; var c = 0; var v = 0;
+    if (sz <= 0) { return; }
+    w8(cfg_io_buf + sz, 0);
+    while (i < sz) {
+        if (i + 6 < sz && r8(cfg_io_buf + i) == 't' && r8(cfg_io_buf + i + 1) == 'h' &&
+            r8(cfg_io_buf + i + 5) == '=') {
+            v = r8(cfg_io_buf + i + 6) - '0';
+            if (v >= 0 && v <= 2) { cfg_theme = v; }
+        } else if (i + 5 < sz && r8(cfg_io_buf + i) == 'g' && r8(cfg_io_buf + i + 1) == 'r' &&
+                   r8(cfg_io_buf + i + 4) == '=') {
+            v = r8(cfg_io_buf + i + 5) - '0';
+            if (v >= 0 && v <= 2) { cfg_grid = v; }
+        } else if (i + 3 < sz && r8(cfg_io_buf + i) == 'w' && r8(cfg_io_buf + i + 1) == 's' &&
+                   r8(cfg_io_buf + i + 2) == '=') {
+            v = r8(cfg_io_buf + i + 3) - '0';
+            if (v >= 0 && v <= 1) { cfg_boot_ws = v; }
+        }
+        while (i < sz && r8(cfg_io_buf + i) != 10) { i++; }
+        if (i < sz) { i++; }
+    }
+}
+
+func run_init_script() {
+    var sz = fs_read("/home/init.sh", cfg_io_buf, 500);
+    var i = 0; var j = 0; var c = 0; var spawned = 0; var v = 0;
+    if (sz <= 0) { return 0; }
+    w8(cfg_io_buf + sz, 0);
+    while (i < sz) {
+        while (i < sz && (r8(cfg_io_buf + i) == ' ' || r8(cfg_io_buf + i) == 9 || r8(cfg_io_buf + i) == 13)) { i++; }
+        if (i >= sz) { break; }
+        c = r8(cfg_io_buf + i);
+        if (c == '#' || c == 10) {
+            while (i < sz && r8(cfg_io_buf + i) != 10) { i++; }
+            if (i < sz) { i++; }
+            continue;
+        }
+        // Parse command word
+        j = 0;
+        while (i < sz && j < 20) {
+            c = r8(cfg_io_buf + i);
+            if (c == ' ' || c == 9 || c == 10 || c == 13 || c == 0) { break; }
+            if (c >= 'A' && c <= 'Z') { c += 32; }
+            w8(init_cmd + j, c); j++; i++;
+        }
+        w8(init_cmd + j, 0);
+        while (i < sz && (r8(cfg_io_buf + i) == ' ' || r8(cfg_io_buf + i) == 9)) { i++; }
+        // Parse argument (rest of line, trimmed)
+        j = 0;
+        while (i < sz && j < 44) {
+            c = r8(cfg_io_buf + i);
+            if (c == 10 || c == 13 || c == 0) { break; }
+            w8(init_arg + j, c); j++; i++;
+        }
+        while (j > 0 && (r8(init_arg + j - 1) == ' ' || r8(init_arg + j - 1) == 9)) { j--; }
+        w8(init_arg + j, 0);
+        while (i < sz && r8(cfg_io_buf + i) != 10) { i++; }
+        if (i < sz) { i++; }
+
+        if (str_eq(init_cmd, "ws")) {
+            v = r8(init_arg) - '1';
+            if (v >= 0 && v <= 1) { cur_ws = v; }
+        } else if (str_eq(init_cmd, "theme")) {
+            v = r8(init_arg) - '0';
+            if (v >= 0 && v <= 2) { cfg_theme = v; }
+        } else if (str_eq(init_cmd, "grid")) {
+            v = r8(init_arg) - '0';
+            if (v >= 0 && v <= 2) { cfg_grid = v; }
+        } else if (str_eq(init_cmd, "toast")) {
+            if (r8(init_arg) != 0) { set_toast(init_arg); }
+        } else if (str_eq(init_cmd, "spawn")) {
+            if (r8(init_arg) != 0) {
+                spin_lock();
+                if (spawn_by_alias_locked(init_arg, "") > 0) { spawned++; }
+                spin_unlock();
+            }
+        }
+    }
+    return spawned;
+}
+
+// =============================================================================
+// POSIX Signals (SIGINT/SIGKILL/SIGUSR1/SIGTERM) & Zero-Copy /lib/libzero.zso
+// =============================================================================
+func kernel_send_sig_locked(target_pid, sig) {
+    var bit = 0;
+    if (target_pid <= 0 || target_pid >= MAX_PROCS || procs[target_pid].state != 1) { return -1; }
+    if (sig == SIGKILL) {
+        kill_pid_locked(target_pid);
+        return 0;
+    }
+    if (sig <= 0 || sig >= 30) { return -1; }
+    bit = 1 << sig;
+    if ((proc_sig_ign[target_pid] & bit) != 0) { return 0; }
+    if ((proc_sig_mask[target_pid] & bit) != 0) {
+        proc_sig_pend[target_pid] |= bit;
+        return 0;
+    }
+    if (sig == SIGINT || sig == SIGTERM) {
+        kill_pid_locked(target_pid);
+        return 0;
+    }
+    proc_sig_pend[target_pid] |= bit;
+    return 0;
+}
+
+func kernel_zso_map_locked(caller, out_info_va, lib_id) {
+    var pt = 0;
+    var sz = 0;
+    var np = 0;
+    var p = 0;
+    var pa = 0;
+    var vpn = 0;
+    var pte = 0;
+    var chunk = 0;
+    var base_idx = 0;
+    var va_base = 0;
+    var vpn_base = 0;
+
+    if (caller <= 0 || caller >= MAX_PROCS || procs[caller].state != 1) { return -1; }
+    if (lib_id < 0 || lib_id >= 3) { return -1; }
+    pt = procs[caller].ptbr;
+    if (pt == 0) { return -1; }
+
+    base_idx = lib_id << 4;
+    va_base  = ZSO_VA_BASE + (lib_id << 16);
+    vpn_base = ZSO_VPN_BASE + (lib_id << 4);
+
+    // Lazy-load /lib/*.zso ONCE into PMM physical frames (shared RO across all processes!)
+    if (zso_npages[lib_id] == 0) {
+        if (lib_id == 0) { sz = fs_read("/lib/libzero.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); }
+        else if (lib_id == 1) { sz = fs_read("/lib/libgl.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); } else { sz = fs_read("/lib/libui.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); }
+        if (sz < 16 || r32(PIPE_A_ADDR) != ZSO_MAGIC) { return -1; }
+        np = (sz + 4095) >>> 12;
+        if (np > ZSO_MAX_PAGES) { np = ZSO_MAX_PAGES; }
+        for (p = 0; p < np; p++) {
+            pa = pmm_alloc_frame();
+            if (pa == 0) { return -1; }
+            chunk = sz - (p << 12);
+            if (chunk > 4096) { chunk = 4096; }
+            fast_memset32(pa, 0, 1024);
+            if (chunk > 0) { memcpy8(pa, PIPE_A_ADDR + (p << 12), chunk); }
+            zso_pa[base_idx + p] = pa; // Kernel retains base refcnt=1 so .zso stays hot-cached!
+        }
+        zso_npages[lib_id] = np;
+    }
+
+    // Map identical physical frames Read-Only W^X (PTE_V | PTE_U, NO PTE_W!) into caller PTBR
+    np = zso_npages[lib_id];
+    for (p = 0; p < np; p++) {
+        vpn = vpn_base + p;
+        pte = r32(pt + (vpn << 2));
+        if ((pte & PTE_V) == 0) {
+            pmm_ref_inc(zso_pa[base_idx + p]);
+            w32(pt + (vpn << 2), zso_pa[base_idx + p] | PTE_V | PTE_U);
+        }
+    }
+
+    if (out_info_va != 0) {
+        zso_info_tmp[0] = va_base;
+        zso_info_tmp[1] = zso_pa[base_idx];
+        zso_info_tmp[2] = np;
+        zso_info_tmp[3] = r8(pmm_refcnt + ((zso_pa[base_idx] - PMM_BASE) >>> 12));
+        copy_to_user(out_info_va, zso_info_tmp, 16);
+    }
+    return va_base;
+}
+

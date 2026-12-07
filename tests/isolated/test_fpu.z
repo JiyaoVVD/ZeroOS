@@ -1,0 +1,62 @@
+// =============================================================================
+// ZS-32 v9.0 IEEE-754 Single-Precision Hardware FPU Verification Test
+// Compiled by zsc3 -> assembled by zsasm2 -> executed on zsvm.exe!
+// Verifies FADD, FSUB, FMUL, FDIV, FSQRT, ITOF, FTOI, FLT, FNEG bit-accurately.
+// =============================================================================
+
+const SER_OUT = 0x003F0024;
+const EXIT_MM = 0x003F0050;
+const F_PI    = 3.141593f;
+const F_NHALF = -0.5f;
+const F_TINY  = 0.001f;
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc(c); i++; c = r8(s + i); }
+}
+
+func fail(code) {
+    puts("FPU TEST FAIL ");
+    putc('0' + code);
+    putc(10);
+    w32(EXIT_MM, code);
+}
+
+func main() {
+    var a = 0; var b = 0; var c = 0; var d = 0;
+    var pi = 0x40490FDB; // 3.1415927f
+
+    // 1. ITOF & FTOI exactness
+    a = itof(3);
+    b = itof(4);
+    if (a != 0x40400000 || b != 0x40800000) { fail(1); }
+
+    // 2. 3-4-5 right triangle via FMUL + FADD + FSQRT + FTOI: sqrt(3^2 + 4^2) == 5!
+    c = fsqrt(fadd(fmul(a, a), fmul(b, b)));
+    if (ftoi(c) != 5 || c != 0x40A00000) { fail(2); }
+
+    // 3. FDIV & FSUB: (22 / 7) - pi -> ~0.001264f -> *10000 == 12
+    d = fsub(fdiv(itof(22), itof(7)), pi);
+    if (ftoi(fmul(d, itof(10000))) != 12) { fail(3); }
+
+    // 4. FLT & FNEG: -3.0 < 0.0 < 3.0, !(3.0 < 3.0)
+    if (flt(fneg(a), 0) != 1) { fail(4); }
+    if (flt(0, a) != 1)       { fail(5); }
+    if (flt(a, a) != 0)       { fail(6); }
+    if (flt(a, fneg(a)) != 0) { fail(7); }
+
+    // 5. sqrt(2) * 10000 == 14142
+    c = fsqrt(itof(2));
+    if (ftoi(fmul(c, itof(10000))) != 14142) { fail(8); }
+
+    // 6. ZLang 4.0 Native Float Literals (3.141593f, -0.5f, 0.001f, -1.25f) bit-exact!
+    if (F_PI != 0x40490FDC)                  { fail(9); }
+    if (F_NHALF != 0xBF000000)               { fail(9); }
+    if (F_TINY != 0x3A83126F)                { fail(9); }
+    if (ftoi(fmul(fadd(2.5f, -1.25f), 8.0f)) != 10) { fail(9); }
+
+    puts("IEEE-754 HARDWARE FPU + ZLANG 4.0 FLOAT PASS!\n");
+    w32(EXIT_MM, 0);
+    return 0;
+}

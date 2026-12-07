@@ -1,0 +1,108 @@
+// =============================================================================
+// ztest.z - ZeroOS In-Guest Automated Test Runner (/src/tools/ztest.z)
+// Runs core runtime, heap allocator, math, string, and FPU regression suites.
+// =============================================================================
+
+var t_pass = 0;
+var t_fail = 0;
+byte t_buf[64];
+byte t_num[32];
+
+func t_putc(c) { w32(MMIO_SER_OUT, c); }
+func t_puts(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) { t_putc(c); i++; c = r8(s + i); }
+}
+func t_put_int(v) {
+    int_to_str(v, t_num);
+    t_puts(t_num);
+}
+
+func t_check(name, cond) {
+    if (cond != 0) {
+        t_pass++;
+        t_puts("[PASS] ");
+    } else {
+        t_fail++;
+        t_puts("[FAIL] ");
+    }
+    t_puts(name);
+    t_putc(10);
+}
+
+func test_strings() {
+    var ok = 1;
+    strcpy(t_buf, "ZeroOS-26");
+    if (strlen(t_buf) != 9) { ok = 0; }
+    if (strcmp(t_buf, "ZeroOS-26") != 0) { ok = 0; }
+    if (strcmp(t_buf, "ZeroOS-25") <= 0) { ok = 0; }
+    int_to_str(-12345, t_buf);
+    if (strcmp(t_buf, "-12345") != 0) { ok = 0; }
+    int_to_str(0, t_buf);
+    if (strcmp(t_buf, "0") != 0) { ok = 0; }
+    t_check("runtime.strings_and_itoa", ok);
+}
+
+func test_heap() {
+    var ok = 1;
+    var p1 = 0;
+    var p2 = 0;
+    var p3 = 0;
+    var p4 = 0;
+    heap_init();
+    p1 = malloc(64);
+    p2 = malloc(128);
+    p3 = malloc(64);
+    if (p1 == 0 || p2 == 0 || p3 == 0) { ok = 0; }
+    if (p1 == p2 || p2 == p3) { ok = 0; }
+    w32(p1, 0x11223344);
+    w32(p2, 0x55667788);
+    w32(p3, 0x99AABBCC);
+    if (r32(p1) != 0x11223344 || r32(p2) != 0x55667788 || r32(p3) != 0x99AABBCC) { ok = 0; }
+    free(p2);
+    free(p1);
+    p4 = malloc(180); // should coalesce p1 + p2!
+    if (p4 != p1) { ok = 0; }
+    free(p4);
+    free(p3);
+    t_check("runtime.heap_malloc_free_coalesce", ok);
+}
+
+func test_math() {
+    var ok = 1;
+    if (abs(-42) != 42 || abs(42) != 42) { ok = 0; }
+    if (min(7, 3) != 3 || max(7, 3) != 7) { ok = 0; }
+    if (clamp(150, 0, 100) != 100 || clamp(-5, 0, 100) != 0) { ok = 0; }
+    if (sin256(0) != 0 || sin256(16) != 256 || cos256(0) != 256) { ok = 0; }
+    t_check("runtime.math_and_trig", ok);
+}
+
+func test_fpu() {
+    var ok = 1;
+    var a = itof(6);
+    var b = itof(8);
+    var c = fsqrt(fadd(fmul(a, a), fmul(b, b)));
+    if (ftoi(c) != 10) { ok = 0; }
+    if (ftoi(fdiv(itof(355), itof(113))) != 3) { ok = 0; }
+    if (flt(fneg(a), b) != 1) { ok = 0; }
+    t_check("hardware.ieee754_fpu", ok);
+}
+
+func main() {
+    t_puts("=== ZeroOS ztest runner ===\n");
+    test_strings();
+    test_heap();
+    test_math();
+    test_fpu();
+    t_puts("=== ztest summary: ");
+    t_put_int(t_pass);
+    t_puts(" passed, ");
+    t_put_int(t_fail);
+    t_puts(" failed ===\n");
+    if (t_fail == 0) {
+        t_puts("ZTEST ALL PASS!\n");
+        return 0;
+    }
+    return 1;
+}

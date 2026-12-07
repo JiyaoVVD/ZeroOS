@@ -1,0 +1,214 @@
+// =============================================================================
+// zgrep.z - ZeroOS In-Guest Source Search Utility (/src/tools/zgrep.z)
+// Mode A (Disk Mounted): Reads /home/zgrep.cfg and searches ZeroFS recursively.
+// Mode B (ROM Sandbox):  Runs built-in search engine self-test on sample buffers.
+// =============================================================================
+
+const G_FILE_BUF = 0x00600000; // 512 KB file read buffer
+const G_FILE_MAX = 524280;
+const G_CFG_BUF  = 0x00580000; // 4 KB config buffer
+
+var g_matches = 0;
+var g_files_scanned = 0;
+var g_max_matches = 200;
+
+byte g_target_path[128];
+byte g_pattern[128];
+byte g_num_buf[32];
+byte g_ent_stk[512];
+byte g_child_stk[1024];
+
+func g_putc(c) { w32(MMIO_SER_OUT, c); }
+
+func g_puts(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) {
+        g_putc(c);
+        i++;
+        c = r8(s + i);
+    }
+}
+
+func g_put_int(v) {
+    int_to_str(v, g_num_buf);
+    g_puts(g_num_buf);
+}
+
+func g_line_has_pat(buf, start, end, pat, plen) {
+    var i = 0;
+    var j = 0;
+    var limit = end - plen;
+    if (plen <= 0) { return 1; }
+    for (i = start; i <= limit; i++) {
+        if (r8(buf + i) == r8(pat)) {
+            j = 1;
+            while (j < plen && r8(buf + i + j) == r8(pat + j)) {
+                j++;
+            }
+            if (j == plen) { return 1; }
+        }
+    }
+    return 0;
+}
+
+func g_grep_buffer(label, buf, sz, pat, plen) {
+    var pos = 0;
+    var line_no = 1;
+    var lstart = 0;
+    var lend = 0;
+    var c = 0;
+    var k = 0;
+    var show_end = 0;
+
+    g_files_scanned++;
+    while (pos < sz) {
+        lstart = pos;
+        while (pos < sz && r8(buf + pos) != 10) {
+            pos++;
+        }
+        lend = pos;
+        if (lend > lstart && r8(buf + lend - 1) == 13) {
+            lend--;
+        }
+        if (g_line_has_pat(buf, lstart, lend, pat, plen) != 0) {
+            g_matches++;
+            if (g_matches <= g_max_matches) {
+                g_puts(label);
+                g_putc(':');
+                g_put_int(line_no);
+                g_puts(": ");
+                show_end = lend;
+                if (show_end - lstart > 110) { show_end = lstart + 110; }
+                for (k = lstart; k < show_end; k++) {
+                    c = r8(buf + k);
+                    if (c == 9) { g_putc(' '); }
+                    else if (c >= 32 && c < 127) { g_putc(c); }
+                }
+                g_putc(10);
+            }
+        }
+        if (pos < sz && r8(buf + pos) == 10) { pos++; }
+        line_no++;
+    }
+}
+
+func g_grep_file(path, pat, plen) {
+    var sz = fs_read(path, G_FILE_BUF, G_FILE_MAX);
+    if (sz < 0) { return; }
+    g_grep_buffer(path, G_FILE_BUF, sz, pat, plen);
+}
+
+func g_join_path(dst, base, name) {
+    var i = 0;
+    var j = 0;
+    while (r8(base + i) != 0 && i < 120) {
+        w8(dst + i, r8(base + i));
+        i++;
+    }
+    if (i > 0 && r8(dst + i - 1) != '/') {
+        w8(dst + i, '/');
+        i++;
+    }
+    while (r8(name + j) != 0 && i < 126) {
+        w8(dst + i, r8(name + j));
+        i++;
+        j++;
+    }
+    w8(dst + i, 0);
+}
+
+func g_grep_dir(dir_path, pat, plen, depth) {
+    var ino = fs_resolve(dir_path);
+    var idx = 0;
+    var flg = 0;
+    var ent = g_ent_stk + (depth << 6);
+    var child = g_child_stk + (depth << 7);
+
+    if (ino < 0 || depth > 5) { return; }
+    if (ino > 0) {
+        flg = r32(fs_inode_ptr(ino));
+        if (flg != FS_FLAG_DIR) {
+            g_grep_file(dir_path, pat, plen);
+            return;
+        }
+    }
+
+    idx = 0;
+    while (fs_dir_entry_at(ino, idx, ent) != 0) {
+        g_join_path(child, dir_path, ent);
+        flg = r32(ent + 32);
+        if (flg == FS_FLAG_DIR) {
+            g_grep_dir(child, pat, plen, depth + 1);
+        } else {
+            g_grep_file(child, pat, plen);
+        }
+        idx++;
+    }
+}
+
+func g_load_cfg() {
+    var sz = fs_read("/home/zgrep.cfg", G_CFG_BUF, 4090);
+    var i = 0;
+    var j = 0;
+    var c = 0;
+    if (sz <= 0) {
+        strcpy(g_target_path, "/src/tests");
+        strcpy(g_pattern, "PASS");
+        return;
+    }
+    w8(G_CFG_BUF + sz, 0);
+    while (i < sz) {
+        c = r8(G_CFG_BUF + i);
+        if (c == 10 || c == 13) { break; }
+        if (j < 126) { w8(g_target_path + j, c); j++; }
+        i++;
+    }
+    w8(g_target_path + j, 0);
+    while (i < sz && (r8(G_CFG_BUF + i) == 10 || r8(G_CFG_BUF + i) == 13)) { i++; }
+    j = 0;
+    while (i < sz) {
+        c = r8(G_CFG_BUF + i);
+        if (c == 10 || c == 13) { break; }
+        if (j < 126) { w8(g_pattern + j, c); j++; }
+        i++;
+    }
+    w8(g_pattern + j, 0);
+}
+
+func g_selftest() {
+    var sample = "func pmm_init()\nvar x = 1;\nfunc pmm_alloc_frame()\n// comment\nfunc pmm_free_frame()\n";
+    var slen = strlen(sample);
+    var pat = "func pmm_";
+    g_matches = 0;
+    g_files_scanned = 0;
+    g_grep_buffer("<mem:kernel_pmm.z>", sample, slen, pat, strlen(pat));
+    if (g_matches == 3 && g_files_scanned == 1) {
+        g_puts("ZGREP SELF-TEST PASS! (3/3 matches)\n");
+        return 0;
+    }
+    g_puts("ZGREP SELF-TEST FAIL!\n");
+    return 1;
+}
+
+func main() {
+    var plen = 0;
+    var mounted = fs_mount();
+    if (mounted == 0) {
+        return g_selftest();
+    }
+    g_load_cfg();
+    plen = strlen(g_pattern);
+    g_puts("=== zgrep: target=");
+    g_puts(g_target_path);
+    g_puts(" pattern='");
+    g_puts(g_pattern);
+    g_puts("' ===\n");
+    g_grep_dir(g_target_path, g_pattern, plen, 0);
+    g_puts("=== zgrep done: ");
+    g_put_int(g_matches);
+    g_puts(" matches in ");
+    g_put_int(g_files_scanned);
+    g_puts(" files ===\n");
+    return 0;
+}

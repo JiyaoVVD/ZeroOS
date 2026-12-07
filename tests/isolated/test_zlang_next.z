@@ -1,0 +1,143 @@
+// =============================================================================
+// test_zlang_next.z - ZLang 5.0 Compiler Upgrade Verification Suite
+// Tests: #ifdef/#ifndef/#else/#endif/#undef, enum, native float, ternary ?:,
+//        do/while loops, and 100% backward compatibility with ZLang 4.5.
+// =============================================================================
+
+#define SER_OUT   0x003F0024
+#define EXIT_MM   0x003F0050
+#define FEATURE_A 1
+
+#ifdef FEATURE_A
+    #define VAL_A 100
+#else
+    #define VAL_A 999
+#endif
+
+#ifndef FEATURE_B
+    #define VAL_B 200
+#else
+    #define VAL_B 888
+#endif
+
+#define TEMP_MACRO 1
+#undef TEMP_MACRO
+#ifdef TEMP_MACRO
+    #define VAL_C 777
+#else
+    #define VAL_C 300
+#endif
+
+// Nested #ifdef test
+#ifdef FEATURE_A
+    #ifdef FEATURE_B
+        #define VAL_NEST 111
+    #else
+        #define VAL_NEST 42
+    #endif
+#else
+    #define VAL_NEST 222
+#endif
+
+// Enum declarations (anonymous + named + explicit values)
+enum {
+    E_ZERO,
+    E_ONE,
+    E_TEN = 10,
+    E_ELEVEN
+};
+
+enum Color {
+    COL_R = 1,
+    COL_G,
+    COL_B = 8,
+    COL_A
+};
+
+// Native global float & float array
+float g_pi = 3.141593f;
+float g_vec[3];
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) { putc(c); i++; c = r8(s + i); }
+}
+
+func fail(code) {
+    puts("ZLANG 5.0 TEST FAIL ");
+    putc('0' + code);
+    putc(10);
+    w32(EXIT_MM, code);
+}
+
+// Native float parameters & local float
+func float_hypot(float a, float b) {
+    float aa = fmul(a, a);
+    float bb = fmul(b, b);
+    return fsqrt(fadd(aa, bb));
+}
+
+func classify(x) {
+    // Nested ternary ?:
+    return (x < 0) ? -1 : ((x == 0) ? 0 : 1);
+}
+
+func main() {
+    var sum = 0;
+    var i = 0;
+    float h = 0.0f;
+    var pp_in_fn = 0;
+
+    // 1. Preprocessor #ifdef / #ifndef / #else / #endif / #undef
+    if (VAL_A != 100)  { fail(1); }
+    if (VAL_B != 200)  { fail(1); }
+    if (VAL_C != 300)  { fail(1); }
+    if (VAL_NEST != 42){ fail(1); }
+
+    // Preprocessor inside function body!
+#ifdef FEATURE_A
+    pp_in_fn = 77;
+#else
+    pp_in_fn = 11;
+#endif
+    if (pp_in_fn != 77) { fail(2); }
+
+    // 2. Enum constants
+    if (E_ZERO != 0 || E_ONE != 1 || E_TEN != 10 || E_ELEVEN != 11) { fail(3); }
+    if (COL_R != 1 || COL_G != 2 || COL_B != 8 || COL_A != 9)       { fail(3); }
+
+    // 3. Native float keyword (global, local, array, param + hardware FPU)
+    g_vec[0] = 3.0f;
+    g_vec[1] = 4.0f;
+    h = float_hypot(g_vec[0], g_vec[1]);
+    if (ftoi(h) != 5) { fail(4); }
+    if (ftoi(fmul(g_pi, 100.0f)) != 314) { fail(4); }
+
+    // 4. Ternary operator ?: (simple + nested + side-effect free)
+    if ((1 ? 10 : 20) != 10) { fail(5); }
+    if ((0 ? 10 : 20) != 20) { fail(5); }
+    if (classify(-5) != -1 || classify(0) != 0 || classify(9) != 1) { fail(5); }
+
+    // 5. do / while loop (executes at least once + continue/break)
+    i = 0;
+    sum = 0;
+    do {
+        i++;
+        if (i == 3) { continue; }
+        sum += i;
+        if (i == 5) { break; }
+    } while (i < 10);
+    // sum = 1 + 2 + 4 + 5 = 12
+    if (sum != 12) { fail(6); }
+
+    // do/while false condition still executes once
+    i = 0;
+    do { i = 99; } while (0);
+    if (i != 99) { fail(6); }
+
+    puts("ZLANG 5.0 COMPILER NEXT TEST PASS!\n");
+    w32(EXIT_MM, 0);
+    return 0;
+}
