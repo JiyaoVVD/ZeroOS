@@ -1,0 +1,660 @@
+// =============================================================================
+// zgit_core.z - ZeroOS Modern Content-Addressed Version Control Engine
+// (/src/sdk/zgit_core.z)
+//
+// Features:
+//   - Content-addressed object store (/var/zgit/obj/b_<hash8>, c_<hash8>)
+//   - Transparent LZ77 lossless compression via /src/sdk/lz77.z + dedup
+//   - Multi-file staging index (/var/zgit/index)
+//   - Branch refs (/var/zgit/refs/<name>) & symbolic HEAD (/var/zgit/HEAD)
+//   - Full command API:
+//       zgit_init, zgit_add, zgit_commit, zgit_status, zgit_log,
+//       zgit_diff_file, zgit_branch_create, zgit_checkout
+// =============================================================================
+
+const ZG_BUF_A   = 0x00600000; // 32 KB file buffer A
+const ZG_BUF_B   = 0x00608000; // 32 KB file buffer B
+const ZG_CMP_BUF = 0x00610000; // 32 KB LZ77 compressed scratch
+const ZG_CMT_BUF = 0x00618000; // 16 KB commit object buffer
+const ZG_IDX_BUF = 0x0061C000; // 16 KB staging index buffer
+const ZG_OUT_BUF = 0x00620000; // 16 KB text output capture buffer
+const ZG_MAX_FSZ = 32700;
+const ZG_MAX_OUT = 16300;
+const ZG_MAX_LN  = 256;
+
+var zg_out_len   = 0;
+var zg_echo_ser  = 1;
+var zg_diff_adds = 0;
+var zg_diff_dels = 0;
+var zg_stat_mod  = 0;
+var zg_stat_new  = 0;
+var zg_stat_cln  = 0;
+var zg_last_raw  = 0;
+var zg_last_cmp  = 0;
+
+// Line tables for line-by-line diff (start offset & length per line)
+var zg_la_off[256];
+var zg_la_len[256];
+var zg_lb_off[256];
+var zg_lb_len[256];
+
+byte zg_head_br[32];
+byte zg_head_cmt[12];
+byte zg_tmp_path[80];
+byte zg_tmp_hash[12];
+byte zg_tmp_line[160];
+byte zg_tmp_par[12];
+byte zg_tmp_br[32];
+byte zg_tmp_msg[80];
+byte zg_num_s[24];
+
+// --- Output Capture & Serial Echo ---
+func zg_out_reset() {
+    zg_out_len = 0;
+    w8(ZG_OUT_BUF, 0);
+}
+
+func zg_putc(c) {
+    if (zg_out_len < ZG_MAX_OUT) {
+        w8(ZG_OUT_BUF + zg_out_len, c);
+        zg_out_len++;
+        w8(ZG_OUT_BUF + zg_out_len, 0);
+    }
+    if (zg_echo_ser != 0) {
+        w32(0x003F0024, c);
+    }
+}
+
+func zg_puts(s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0) { zg_putc(c); i++; c = r8(s + i); }
+}
+
+func zg_put_n(buf, n) {
+    var i = 0;
+    for (i = 0; i < n; i++) { zg_putc(r8(buf + i)); }
+}
+
+func zg_put_int(v) {
+    int_to_str(v, zg_num_s);
+    zg_puts(zg_num_s);
+}
+
+// --- String & Hex Helpers ---
+func zg_hex_digit(v) {
+    v = v & 15;
+    if (v < 10) { return '0' + v; }
+    return 'A' + (v - 10);
+}
+
+func zg_u32_to_hex8(val, out_9b) {
+    var i = 0;
+    for (i = 0; i < 8; i++) {
+        w8(out_9b + i, zg_hex_digit(val >>> ((7 - i) << 2)));
+    }
+    w8(out_9b + 8, 0);
+}
+
+// Strong 32-bit FNV-1a + avalanche content hash -> 8-char uppercase hex
+func zg_hash8(buf, len, out_9b) {
+    var h = 0x811C9DC5;
+    var i = 0;
+    for (i = 0; i < len; i++) {
+        h = (h ^ r8(buf + i)) * 16777619;
+    }
+    h = h ^ (len * 0x9E3779B9);
+    h = (h ^ (h >>> 16)) * 0x85EBCA6B;
+    h = (h ^ (h >>> 13)) * 0xC2B2AE35;
+    h = h ^ (h >>> 16);
+    if (h == 0) { h = 0x1A2B3C4D; }
+    zg_u32_to_hex8(h, out_9b);
+}
+
+func zg_str_cat(dst, src, cap) {
+    var d = strlen(dst);
+    var i = 0;
+    var c = r8(src);
+    while (c != 0 && d < cap - 1) {
+        w8(dst + d, c);
+        d++; i++;
+        c = r8(src + i);
+    }
+    w8(dst + d, 0);
+}
+
+func zg_buf_append(buf, pos, cap, s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0 && pos < cap - 1) {
+        w8(buf + pos, c);
+        pos++; i++;
+        c = r8(s + i);
+    }
+    w8(buf + pos, 0);
+    return pos;
+}
+
+func zg_read_trim(path, dst, cap) {
+    var sz = fs_read(path, dst, cap - 1);
+    if (sz <= 0) { w8(dst, 0); return 0; }
+    while (sz > 0 && (r8(dst + sz - 1) == 10 || r8(dst + sz - 1) == 13 || r8(dst + sz - 1) == ' ')) {
+        sz--;
+    }
+    w8(dst + sz, 0);
+    return sz;
+}
+
+func zg_make_obj_path(prefix_ch, hash8, out_p) {
+    strcpy(out_p, "/var/zgit/obj/");
+    w8(out_p + 14, prefix_ch);
+    w8(out_p + 15, '_');
+    w8(out_p + 16, 0);
+    zg_str_cat(out_p, hash8, 78);
+}
+
+func zg_make_ref_path(br_name, out_p) {
+    strcpy(out_p, "/var/zgit/refs/");
+    zg_str_cat(out_p, br_name, 78);
+}
+
+// --- Content-Addressed Compressed Blob Store ---
+func zg_store_blob(raw_buf, raw_len, out_hash8) {
+    var cmp_len = 0;
+    zg_hash8(raw_buf, raw_len, out_hash8);
+    zg_make_obj_path('b', out_hash8, zg_tmp_path);
+    zg_last_raw = raw_len;
+    // Deduplicate: if blob already exists in object store, reuse it!
+    if (fs_resolve(zg_tmp_path) > 0) {
+        zg_last_cmp = 0;
+        return 0;
+    }
+    cmp_len = lz77_compress(raw_buf, raw_len, ZG_CMP_BUF, ZG_MAX_FSZ);
+    if (cmp_len < 0) { return -1; }
+    zg_last_cmp = cmp_len;
+    if (fs_write(zg_tmp_path, ZG_CMP_BUF, cmp_len, FS_FLAG_FILE) < 0) { return -2; }
+    return cmp_len;
+}
+
+func zg_load_blob(hash8, dst_buf, dst_cap) {
+    var csz = 0;
+    var rsz = 0;
+    zg_make_obj_path('b', hash8, zg_tmp_path);
+    csz = fs_read(zg_tmp_path, ZG_CMP_BUF, ZG_MAX_FSZ);
+    if (csz <= 0) { return -1; }
+    rsz = lz77_decompress(ZG_CMP_BUF, csz, dst_buf, dst_cap);
+    if (rsz >= 0 && rsz < dst_cap) { w8(dst_buf + rsz, 0); }
+    return rsz;
+}
+
+// --- Branch & HEAD Helpers ---
+func zg_get_head_branch(out_br) {
+    if (zg_read_trim("/var/zgit/HEAD", out_br, 30) <= 0) {
+        strcpy(out_br, "main");
+        return 0;
+    }
+    return 1;
+}
+
+func zg_get_branch_commit(br_name, out_cmt) {
+    zg_make_ref_path(br_name, zg_tmp_path);
+    if (zg_read_trim(zg_tmp_path, out_cmt, 12) <= 0) {
+        strcpy(out_cmt, "00000000");
+        return 0;
+    }
+    return 1;
+}
+
+func zg_set_branch_commit(br_name, cmt8) {
+    zg_make_ref_path(br_name, zg_tmp_path);
+    return fs_write(zg_tmp_path, cmt8, strlen(cmt8), FS_FLAG_FILE);
+}
+
+func zg_get_head_commit(out_cmt) {
+    zg_get_head_branch(zg_head_br);
+    return zg_get_branch_commit(zg_head_br, out_cmt);
+}
+
+// --- 1. zgit_init ---
+func zgit_init() {
+    fs_mkdir("/var");
+    fs_mkdir("/var/zgit");
+    fs_mkdir("/var/zgit/obj");
+    fs_mkdir("/var/zgit/refs");
+    fs_write("/var/zgit/HEAD", "main", 4, FS_FLAG_FILE);
+    fs_write("/var/zgit/refs/main", "00000000", 8, FS_FLAG_FILE);
+    fs_write("/var/zgit/index", "", 0, FS_FLAG_FILE);
+    zg_puts("Initialized empty zgit repository in /var/zgit (branch: main)\n");
+    return 0;
+}
+
+// --- 2. zgit_add (Multi-file staging index: "<blob8> <path>\n") ---
+func zgit_add(file_path) {
+    var fsz = fs_read(file_path, ZG_BUF_A, ZG_MAX_FSZ);
+    var isz = 0;
+    var pos = 0;
+    var lstart = 0;
+    var lend = 0;
+    var out_p = 0;
+    var found = 0;
+    var k = 0;
+    var p_off = 0;
+    var same = 0;
+
+    if (fsz < 0) {
+        zg_puts("zgit add: file not found: "); zg_puts(file_path); zg_putc(10);
+        return -1;
+    }
+    if (zg_store_blob(ZG_BUF_A, fsz, zg_tmp_hash) < 0) {
+        zg_puts("zgit add: failed to store blob\n");
+        return -2;
+    }
+
+    // Load existing index and replace/append entry for file_path
+    isz = fs_read("/var/zgit/index", ZG_IDX_BUF, 16000);
+    if (isz < 0) { isz = 0; }
+    out_p = 0;
+    pos = 0;
+    while (pos < isz) {
+        lstart = pos;
+        while (pos < isz && r8(ZG_IDX_BUF + pos) != 10) { pos++; }
+        lend = pos;
+        if (pos < isz && r8(ZG_IDX_BUF + pos) == 10) { pos++; }
+        if (lend - lstart > 9 && r8(ZG_IDX_BUF + lstart + 8) == ' ') {
+            p_off = lstart + 9;
+            k = lend - p_off;
+            same = (k == strlen(file_path));
+            if (same) {
+                for (k = 0; k < lend - p_off; k++) {
+                    if (r8(ZG_IDX_BUF + p_off + k) != r8(file_path + k)) { same = 0; break; }
+                }
+            }
+            if (same) {
+                out_p = zg_buf_append(ZG_BUF_B, out_p, ZG_MAX_FSZ, zg_tmp_hash);
+                out_p = zg_buf_append(ZG_BUF_B, out_p, ZG_MAX_FSZ, " ");
+                out_p = zg_buf_append(ZG_BUF_B, out_p, ZG_MAX_FSZ, file_path);
+                out_p = zg_buf_append(ZG_BUF_B, out_p, ZG_MAX_FSZ, "\n");
+                found = 1;
+            } else {
+                memcpy8(ZG_BUF_B + out_p, ZG_IDX_BUF + lstart, lend - lstart);
+                out_p += (lend - lstart);
+                w8(ZG_BUF_B + out_p, 10); out_p++;
+            }
+        }
+    }
+    if (found == 0) {
+        out_p = zg_buf_append(ZG_BUF_B, out_p, ZG_MAX_FSZ, zg_tmp_hash);
+        out_p = zg_buf_append(ZG_BUF_B, out_p, ZG_MAX_FSZ, " ");
+        out_p = zg_buf_append(ZG_BUF_B, out_p, ZG_MAX_FSZ, file_path);
+        out_p = zg_buf_append(ZG_BUF_B, out_p, ZG_MAX_FSZ, "\n");
+    }
+    fs_write("/var/zgit/index", ZG_BUF_B, out_p, FS_FLAG_FILE);
+    zg_puts("staged "); zg_puts(file_path); zg_puts(" -> "); zg_puts(zg_tmp_hash); zg_putc(10);
+    return 0;
+}
+
+// --- 3. zgit_commit ---
+func zgit_commit(msg, out_cmt8) {
+    var isz = fs_read("/var/zgit/index", ZG_IDX_BUF, 16000);
+    var p = 0;
+    if (isz <= 0) {
+        zg_puts("zgit commit: nothing staged in index\n");
+        return -1;
+    }
+    zg_get_head_branch(zg_head_br);
+    zg_get_branch_commit(zg_head_br, zg_head_cmt);
+
+    p = 0;
+    p = zg_buf_append(ZG_CMT_BUF, p, 16000, "parent ");
+    p = zg_buf_append(ZG_CMT_BUF, p, 16000, zg_head_cmt);
+    p = zg_buf_append(ZG_CMT_BUF, p, 16000, "\nbranch ");
+    p = zg_buf_append(ZG_CMT_BUF, p, 16000, zg_head_br);
+    p = zg_buf_append(ZG_CMT_BUF, p, 16000, "\nmsg ");
+    p = zg_buf_append(ZG_CMT_BUF, p, 16000, msg);
+    p = zg_buf_append(ZG_CMT_BUF, p, 16000, "\n---\n");
+    if (p + isz < 15900) {
+        memcpy8(ZG_CMT_BUF + p, ZG_IDX_BUF, isz);
+        p += isz;
+        w8(ZG_CMT_BUF + p, 0);
+    }
+
+    zg_hash8(ZG_CMT_BUF, p, zg_tmp_hash);
+    zg_make_obj_path('c', zg_tmp_hash, zg_tmp_path);
+    if (fs_write(zg_tmp_path, ZG_CMT_BUF, p, FS_FLAG_FILE) < 0) { return -2; }
+    zg_set_branch_commit(zg_head_br, zg_tmp_hash);
+    if (out_cmt8 != 0) { strcpy(out_cmt8, zg_tmp_hash); }
+
+    zg_puts("["); zg_puts(zg_head_br); zg_puts(" "); zg_puts(zg_tmp_hash);
+    zg_puts("] "); zg_puts(msg); zg_putc(10);
+    return 0;
+}
+
+// --- Helper: Parse Commit Header & Find File Blob in Commit ---
+func zg_read_commit(cmt8) {
+    var sz = 0;
+    if (str_eq(cmt8, "00000000")) { return -1; }
+    zg_make_obj_path('c', cmt8, zg_tmp_path);
+    sz = fs_read(zg_tmp_path, ZG_CMT_BUF, 15900);
+    if (sz <= 0) { return -1; }
+    w8(ZG_CMT_BUF + sz, 0);
+    return sz;
+}
+
+func zg_parse_commit_hdr(csz, out_par, out_br, out_msg) {
+    var pos = 0;
+    var lstart = 0;
+    var lend = 0;
+    var len = 0;
+    strcpy(out_par, "00000000");
+    strcpy(out_br, "main");
+    w8(out_msg, 0);
+
+    while (pos < csz) {
+        lstart = pos;
+        while (pos < csz && r8(ZG_CMT_BUF + pos) != 10) { pos++; }
+        lend = pos;
+        if (pos < csz && r8(ZG_CMT_BUF + pos) == 10) { pos++; }
+        len = lend - lstart;
+        if (len == 3 && r8(ZG_CMT_BUF + lstart) == '-' && r8(ZG_CMT_BUF + lstart + 1) == '-' && r8(ZG_CMT_BUF + lstart + 2) == '-') {
+            return pos; // offset where file tree lines begin!
+        }
+        if (len >= 15 && r8(ZG_CMT_BUF + lstart) == 'p' && r8(ZG_CMT_BUF + lstart + 6) == ' ') {
+            memcpy8(out_par, ZG_CMT_BUF + lstart + 7, 8);
+            w8(out_par + 8, 0);
+        } else if (len >= 8 && r8(ZG_CMT_BUF + lstart) == 'b' && r8(ZG_CMT_BUF + lstart + 6) == ' ') {
+            len = len - 7;
+            if (len > 30) { len = 30; }
+            memcpy8(out_br, ZG_CMT_BUF + lstart + 7, len);
+            w8(out_br + len, 0);
+        } else if (len >= 5 && r8(ZG_CMT_BUF + lstart) == 'm' && r8(ZG_CMT_BUF + lstart + 3) == ' ') {
+            len = len - 4;
+            if (len > 78) { len = 78; }
+            memcpy8(out_msg, ZG_CMT_BUF + lstart + 4, len);
+            w8(out_msg + len, 0);
+        }
+    }
+    return csz;
+}
+
+func zg_find_blob_in_commit(cmt8, file_path, out_blob8) {
+    var csz = zg_read_commit(cmt8);
+    var pos = 0;
+    var lstart = 0;
+    var lend = 0;
+    var plen = strlen(file_path);
+    var k = 0;
+    var ok = 0;
+    if (csz <= 0) { return 0; }
+    pos = zg_parse_commit_hdr(csz, zg_tmp_par, zg_tmp_br, zg_tmp_msg);
+    while (pos < csz) {
+        lstart = pos;
+        while (pos < csz && r8(ZG_CMT_BUF + pos) != 10) { pos++; }
+        lend = pos;
+        if (pos < csz && r8(ZG_CMT_BUF + pos) == 10) { pos++; }
+        if (lend - lstart == 9 + plen && r8(ZG_CMT_BUF + lstart + 8) == ' ') {
+            ok = 1;
+            for (k = 0; k < plen; k++) {
+                if (r8(ZG_CMT_BUF + lstart + 9 + k) != r8(file_path + k)) { ok = 0; break; }
+            }
+            if (ok) {
+                memcpy8(out_blob8, ZG_CMT_BUF + lstart, 8);
+                w8(out_blob8 + 8, 0);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// --- 4. zgit_log (Walk parent chain from HEAD) ---
+func zgit_log(max_cnt) {
+    var cnt = 0;
+    var csz = 0;
+    byte cur[12];
+    zg_get_head_branch(zg_head_br);
+    zg_get_branch_commit(zg_head_br, cur);
+    zg_puts("=== zgit log (branch: "); zg_puts(zg_head_br); zg_puts(") ===\n");
+    while (!str_eq(cur, "00000000") && cnt < max_cnt) {
+        csz = zg_read_commit(cur);
+        if (csz <= 0) { break; }
+        zg_parse_commit_hdr(csz, zg_tmp_par, zg_tmp_br, zg_tmp_msg);
+        zg_puts("commit "); zg_puts(cur);
+        zg_puts(" (parent "); zg_puts(zg_tmp_par);
+        zg_puts(", "); zg_puts(zg_tmp_br); zg_puts("): ");
+        zg_puts(zg_tmp_msg); zg_putc(10);
+        strcpy(cur, zg_tmp_par);
+        cnt++;
+    }
+    return cnt;
+}
+
+// --- 5. zgit_status (Compare working tree vs index & HEAD) ---
+func zgit_status() {
+    var isz = fs_read("/var/zgit/index", ZG_IDX_BUF, 16000);
+    var pos = 0;
+    var lstart = 0;
+    var lend = 0;
+    var plen = 0;
+    var fsz = 0;
+    byte idx_h[12];
+    byte cur_h[12];
+    byte fpath[64];
+
+    zg_stat_mod = 0; zg_stat_new = 0; zg_stat_cln = 0;
+    zg_get_head_branch(zg_head_br);
+    zg_get_branch_commit(zg_head_br, zg_head_cmt);
+    zg_puts("On branch "); zg_puts(zg_head_br);
+    zg_puts(" (HEAD="); zg_puts(zg_head_cmt); zg_puts(")\n");
+
+    if (isz <= 0) { zg_puts("  (no tracked files)\n"); return 0; }
+    while (pos < isz) {
+        lstart = pos;
+        while (pos < isz && r8(ZG_IDX_BUF + pos) != 10) { pos++; }
+        lend = pos;
+        if (pos < isz && r8(ZG_IDX_BUF + pos) == 10) { pos++; }
+        if (lend - lstart > 9 && r8(ZG_IDX_BUF + lstart + 8) == ' ') {
+            memcpy8(idx_h, ZG_IDX_BUF + lstart, 8); w8(idx_h + 8, 0);
+            plen = lend - lstart - 9;
+            if (plen > 62) { plen = 62; }
+            memcpy8(fpath, ZG_IDX_BUF + lstart + 9, plen); w8(fpath + plen, 0);
+            fsz = fs_read(fpath, ZG_BUF_A, ZG_MAX_FSZ);
+            if (fsz < 0) {
+                zg_puts("  deleted:  "); zg_puts(fpath); zg_putc(10);
+                zg_stat_mod++;
+            } else {
+                zg_hash8(ZG_BUF_A, fsz, cur_h);
+                if (!str_eq(cur_h, idx_h)) {
+                    zg_puts("  modified: "); zg_puts(fpath); zg_putc(10);
+                    zg_stat_mod++;
+                } else if (!zg_find_blob_in_commit(zg_head_cmt, fpath, zg_tmp_hash) || !str_eq(idx_h, zg_tmp_hash)) {
+                    zg_puts("  staged:   "); zg_puts(fpath); zg_putc(10);
+                    zg_stat_new++;
+                } else {
+                    zg_stat_cln++;
+                }
+            }
+        }
+    }
+    if (zg_stat_mod == 0 && zg_stat_new == 0) {
+        zg_puts("  nothing to commit, working tree clean\n");
+    }
+    return zg_stat_mod + zg_stat_new;
+}
+
+// --- 6. Line-by-Line Diff Engine (+ added / - removed) ---
+func zg_split_lines(buf, sz, off_arr, len_arr) {
+    var n = 0;
+    var pos = 0;
+    var st = 0;
+    var ln = 0;
+    while (pos < sz && n < ZG_MAX_LN) {
+        st = pos;
+        while (pos < sz && r8(buf + pos) != 10) { pos++; }
+        ln = pos - st;
+        if (ln > 0 && r8(buf + st + ln - 1) == 13) { ln--; }
+        off_arr[n] = st;
+        len_arr[n] = ln;
+        n++;
+        if (pos < sz && r8(buf + pos) == 10) { pos++; }
+    }
+    return n;
+}
+
+func zg_lines_eq(buf_a, off_a, len_a, buf_b, off_b, len_b) {
+    var i = 0;
+    if (len_a != len_b) { return 0; }
+    for (i = 0; i < len_a; i++) {
+        if (r8(buf_a + off_a + i) != r8(buf_b + off_b + i)) { return 0; }
+    }
+    return 1;
+}
+
+func zgit_diff_file(file_path) {
+    var sz_a = 0;
+    var sz_b = 0;
+    var na = 0;
+    var nb = 0;
+    var ia = 0;
+    var ib = 0;
+    var best_cost = 0;
+    var best_da = 0;
+    var best_db = 0;
+    var da = 0;
+    var db = 0;
+    var k = 0;
+    byte old_h[12];
+
+    zg_diff_adds = 0;
+    zg_diff_dels = 0;
+    zg_get_head_commit(zg_head_cmt);
+
+    if (zg_find_blob_in_commit(zg_head_cmt, file_path, old_h)) {
+        sz_a = zg_load_blob(old_h, ZG_BUF_A, ZG_MAX_FSZ);
+        if (sz_a < 0) { sz_a = 0; }
+    } else {
+        sz_a = 0;
+    }
+    sz_b = fs_read(file_path, ZG_BUF_B, ZG_MAX_FSZ);
+    if (sz_b < 0) { sz_b = 0; }
+
+    na = zg_split_lines(ZG_BUF_A, sz_a, zg_la_off, zg_la_len);
+    nb = zg_split_lines(ZG_BUF_B, sz_b, zg_lb_off, zg_lb_len);
+
+    zg_puts("--- a"); zg_puts(file_path); zg_putc(10);
+    zg_puts("+++ b"); zg_puts(file_path); zg_putc(10);
+
+    while (ia < na || ib < nb) {
+        if (ia < na && ib < nb && zg_lines_eq(ZG_BUF_A, zg_la_off[ia], zg_la_len[ia], ZG_BUF_B, zg_lb_off[ib], zg_lb_len[ib])) {
+            ia++; ib++;
+            continue;
+        }
+        // Lookahead resync within window 16x16 to find nearest matching anchor line
+        best_cost = 999;
+        best_da = -1;
+        best_db = -1;
+        for (da = 0; da <= 16 && ia + da < na; da++) {
+            for (db = 0; db <= 16 && ib + db < nb; db++) {
+                if (da == 0 && db == 0) { continue; }
+                if (da + db < best_cost) {
+                    if (zg_lines_eq(ZG_BUF_A, zg_la_off[ia + da], zg_la_len[ia + da], ZG_BUF_B, zg_lb_off[ib + db], zg_lb_len[ib + db])) {
+                        best_cost = da + db;
+                        best_da = da;
+                        best_db = db;
+                    }
+                }
+            }
+        }
+        if (best_da >= 0) {
+            for (k = 0; k < best_da; k++) {
+                zg_puts("- "); zg_put_n(ZG_BUF_A + zg_la_off[ia + k], zg_la_len[ia + k]); zg_putc(10);
+                zg_diff_dels++;
+            }
+            for (k = 0; k < best_db; k++) {
+                zg_puts("+ "); zg_put_n(ZG_BUF_B + zg_lb_off[ib + k], zg_lb_len[ib + k]); zg_putc(10);
+                zg_diff_adds++;
+            }
+            ia += best_da;
+            ib += best_db;
+        } else {
+            if (ia < na) {
+                zg_puts("- "); zg_put_n(ZG_BUF_A + zg_la_off[ia], zg_la_len[ia]); zg_putc(10);
+                zg_diff_dels++;
+                ia++;
+            }
+            if (ib < nb) {
+                zg_puts("+ "); zg_put_n(ZG_BUF_B + zg_lb_off[ib], zg_lb_len[ib]); zg_putc(10);
+                zg_diff_adds++;
+                ib++;
+            }
+        }
+    }
+    return zg_diff_adds + zg_diff_dels;
+}
+
+// --- 7. Branch & Checkout (Full Multi-File Snapshot Restore!) ---
+func zgit_branch_create(br_name) {
+    zg_get_head_commit(zg_head_cmt);
+    zg_set_branch_commit(br_name, zg_head_cmt);
+    zg_puts("Created branch '"); zg_puts(br_name);
+    zg_puts("' at "); zg_puts(zg_head_cmt); zg_putc(10);
+    return 0;
+}
+
+func zgit_checkout(target_br) {
+    var csz = 0;
+    var pos = 0;
+    var tree_pos = 0;
+    var lstart = 0;
+    var lend = 0;
+    var plen = 0;
+    var rsz = 0;
+    var restored = 0;
+    byte target_cmt[12];
+    byte blob_h[12];
+    byte fpath[64];
+
+    zg_make_ref_path(target_br, zg_tmp_path);
+    if (fs_resolve(zg_tmp_path) <= 0) {
+        zg_puts("zgit checkout: branch not found: "); zg_puts(target_br); zg_putc(10);
+        return -1;
+    }
+    zg_get_branch_commit(target_br, target_cmt);
+    fs_write("/var/zgit/HEAD", target_br, strlen(target_br), FS_FLAG_FILE);
+
+    if (str_eq(target_cmt, "00000000")) {
+        fs_write("/var/zgit/index", "", 0, FS_FLAG_FILE);
+        zg_puts("Switched to empty branch '"); zg_puts(target_br); zg_puts("'\n");
+        return 0;
+    }
+
+    csz = zg_read_commit(target_cmt);
+    if (csz <= 0) { return -2; }
+    tree_pos = zg_parse_commit_hdr(csz, zg_tmp_par, zg_tmp_br, zg_tmp_msg);
+
+    // Sync index to target commit's tree snapshot
+    fs_write("/var/zgit/index", ZG_CMT_BUF + tree_pos, csz - tree_pos, FS_FLAG_FILE);
+
+    // Restore every tracked file in the snapshot byte-for-byte!
+    pos = tree_pos;
+    while (pos < csz) {
+        lstart = pos;
+        while (pos < csz && r8(ZG_CMT_BUF + pos) != 10) { pos++; }
+        lend = pos;
+        if (pos < csz && r8(ZG_CMT_BUF + pos) == 10) { pos++; }
+        if (lend - lstart > 9 && r8(ZG_CMT_BUF + lstart + 8) == ' ') {
+            memcpy8(blob_h, ZG_CMT_BUF + lstart, 8); w8(blob_h + 8, 0);
+            plen = lend - lstart - 9;
+            if (plen > 62) { plen = 62; }
+            memcpy8(fpath, ZG_CMT_BUF + lstart + 9, plen); w8(fpath + plen, 0);
+            rsz = zg_load_blob(blob_h, ZG_BUF_A, ZG_MAX_FSZ);
+            if (rsz >= 0) {
+                fs_write(fpath, ZG_BUF_A, rsz, FS_FLAG_FILE);
+                restored++;
+            }
+        }
+    }
+    zg_puts("Switched to branch '"); zg_puts(target_br);
+    zg_puts("' ("); zg_puts(target_cmt); zg_puts(", ");
+    zg_put_int(restored); zg_puts(" files restored)\n");
+    return restored;
+}

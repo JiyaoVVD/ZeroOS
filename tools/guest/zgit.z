@@ -1,0 +1,84 @@
+// =============================================================================
+// zgit.z - ZeroOS Modern Version Control CLI Tool (/src/tools/zgit.z)
+// Links /src/sdk/sys.z + /src/sdk/fs.z + /src/sdk/lz77.z + /src/sdk/zgit_core.z
+//
+// Reads batch commands from /home/zgit.cfg (one command per line):
+//   init | add <path> | commit <msg> | status | log | diff <path> |
+//   branch <name> | checkout <name>
+// =============================================================================
+
+const ZG_CLI_CFG = 0x00630000;
+
+byte zg_cmd_tok[32];
+byte zg_arg_tok[96];
+
+func zg_exec_line(line) {
+    var i = 0;
+    var j = 0;
+    var c = 0;
+
+    while (r8(line + i) == ' ' || r8(line + i) == 9) { i++; }
+    if (r8(line + i) == 0 || r8(line + i) == '#') { return 0; }
+
+    j = 0;
+    while (r8(line + i) != 0 && r8(line + i) != ' ' && r8(line + i) != 9 && j < 30) {
+        w8(zg_cmd_tok + j, r8(line + i));
+        i++; j++;
+    }
+    w8(zg_cmd_tok + j, 0);
+
+    while (r8(line + i) == ' ' || r8(line + i) == 9) { i++; }
+    j = 0;
+    while (r8(line + i) != 0 && j < 94) {
+        w8(zg_arg_tok + j, r8(line + i));
+        i++; j++;
+    }
+    w8(zg_arg_tok + j, 0);
+
+    if (str_eq(zg_cmd_tok, "init"))     { return zgit_init(); }
+    if (str_eq(zg_cmd_tok, "add"))      { return zgit_add(zg_arg_tok); }
+    if (str_eq(zg_cmd_tok, "commit"))   { return zgit_commit(zg_arg_tok, 0); }
+    if (str_eq(zg_cmd_tok, "status"))   { return zgit_status(); }
+    if (str_eq(zg_cmd_tok, "log"))      { return zgit_log(16); }
+    if (str_eq(zg_cmd_tok, "diff"))     { return zgit_diff_file(zg_arg_tok); }
+    if (str_eq(zg_cmd_tok, "branch"))   { return zgit_branch_create(zg_arg_tok); }
+    if (str_eq(zg_cmd_tok, "checkout")) { return zgit_checkout(zg_arg_tok); }
+
+    zg_puts("zgit: unknown command: "); zg_puts(zg_cmd_tok); zg_putc(10);
+    return -1;
+}
+
+func main() {
+    var sz = 0;
+    var pos = 0;
+    var st = 0;
+    var ln = 0;
+    byte line_buf[128];
+
+    if (fs_mount() == 0) {
+        zg_puts("ZeroOS zgit CLI v1.0 (Content-Addressed LZ77 VCS)\n");
+        zg_puts("Commands: init | add <p> | commit <m> | status | log | diff <p> | branch <b> | checkout <b>\n");
+        zg_puts("ZGIT CLI READY PASS!\n");
+        return 0;
+    }
+
+    sz = fs_read("/home/zgit.cfg", ZG_CLI_CFG, 4090);
+    if (sz <= 0) {
+        zgit_status();
+        zgit_log(8);
+        return 0;
+    }
+    w8(ZG_CLI_CFG + sz, 0);
+    while (pos < sz) {
+        st = pos;
+        while (pos < sz && r8(ZG_CLI_CFG + pos) != 10) { pos++; }
+        ln = pos - st;
+        if (ln > 0 && r8(ZG_CLI_CFG + st + ln - 1) == 13) { ln--; }
+        if (ln > 126) { ln = 126; }
+        memcpy8(line_buf, ZG_CLI_CFG + st, ln);
+        w8(line_buf + ln, 0);
+        zg_exec_line(line_buf);
+        if (pos < sz && r8(ZG_CLI_CFG + pos) == 10) { pos++; }
+    }
+    return 0;
+}

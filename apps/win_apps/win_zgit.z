@@ -1,0 +1,153 @@
+// =============================================================================
+// win_zgit.z - ZeroOS zgit Visual Repository Explorer (/bin/zgit.app)
+// Pure User-Space W^X App powered by /lib/libui.zso (VA 0x002C0000 RO)!
+// Displays active branch, HEAD commit hash, commit log chain & tracked index.
+// =============================================================================
+
+const UI_VA_BASE = 0x002C0000;
+const ZSO_LIB_UI = 2;
+
+var ui_ready = 0;
+byte ui_zinfo[16];
+var ev_buf[4];
+
+byte zg_br[32];
+byte zg_head[16];
+byte zg_idx[1024];
+byte zg_cmt[1024];
+byte zg_ref_p[64];
+byte zg_obj_p[64];
+byte zg_line[64];
+
+func libui_draw_panel(fb, stride, x, y, w, h, bg, border, accent) {
+    var fn = UI_VA_BASE + 24;
+    fn(fb, stride, x, y, w, h, bg, border, accent);
+}
+func libui_draw_button(fb, stride, x, y, w, h, bg, border, hovered) {
+    var fn = UI_VA_BASE + 28;
+    fn(fb, stride, x, y, w, h, bg, border, hovered);
+}
+func libui_hit_test(mx, my, x, y, w, h) {
+    var fn = UI_VA_BASE + 36;
+    return fn(mx, my, x, y, w, h);
+}
+
+func zg_app_read_trim(path, dst, cap) {
+    var sz = os_fs_read(path, dst, cap - 1);
+    if (sz <= 0) { w8(dst, 0); return 0; }
+    while (sz > 0 && (r8(dst + sz - 1) == 10 || r8(dst + sz - 1) == 13 || r8(dst + sz - 1) == ' ')) { sz--; }
+    w8(dst + sz, 0);
+    return sz;
+}
+
+func zg_app_refresh() {
+    var i = 0;
+    if (zg_app_read_trim("/var/zgit/HEAD", zg_br, 30) <= 0) {
+        strcpy(zg_br, "(uninitialized)");
+        strcpy(zg_head, "00000000");
+        w8(zg_idx, 0);
+        return;
+    }
+    strcpy(zg_ref_p, "/var/zgit/refs/");
+    for (i = 0; r8(zg_br + i) != 0 && i < 30; i++) { w8(zg_ref_p + 15 + i, r8(zg_br + i)); }
+    w8(zg_ref_p + 15 + i, 0);
+    if (zg_app_read_trim(zg_ref_p, zg_head, 12) <= 0) { strcpy(zg_head, "00000000"); }
+    i = os_fs_read("/var/zgit/index", zg_idx, 1000);
+    if (i < 0) { i = 0; }
+    w8(zg_idx + i, 0);
+}
+
+func zg_app_init_repo() {
+    os_fs_cmd(FSCMD_MKDIR, "/var", 0, 0);
+    os_fs_cmd(FSCMD_MKDIR, "/var/zgit", 0, 0);
+    os_fs_cmd(FSCMD_MKDIR, "/var/zgit/obj", 0, 0);
+    os_fs_cmd(FSCMD_MKDIR, "/var/zgit/refs", 0, 0);
+    os_fs_write("/var/zgit/HEAD", "main", 4, FS_FLAG_FILE);
+    os_fs_write("/var/zgit/refs/main", "00000000", 8, FS_FLAG_FILE);
+    os_fs_write("/var/zgit/index", "", 0, FS_FLAG_FILE);
+    zg_app_refresh();
+}
+
+func main() {
+    var spin = 0;
+    var mx = 0;
+    var my = 0;
+    var clicked = 0;
+    var hov_init = 0;
+    var hov_ref = 0;
+    var pos = 0;
+    var y = 0;
+    var k = 0;
+    var c = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_zinfo) == UI_VA_BASE) { ui_ready = 1; }
+    zg_app_refresh();
+
+    while (1) {
+        clicked = 0;
+        if (os_win_poll(ev_buf) != 0) {
+            mx = ev_buf[0];
+            my = ev_buf[1];
+            clicked = ev_buf[2];
+        }
+
+        if (ui_ready != 0) {
+            hov_init = libui_hit_test(mx, my, 8, 22, 68, 16);
+            hov_ref  = libui_hit_test(mx, my, 82, 22, 74, 16);
+        } else {
+            hov_init = (mx >= 8 && mx < 76 && my >= 22 && my < 38);
+            hov_ref  = (mx >= 82 && mx < 156 && my >= 22 && my < 38);
+        }
+
+        if (clicked != 0) {
+            if (hov_init != 0) { zg_app_init_repo(); }
+            if (hov_ref != 0)  { zg_app_refresh(); }
+        }
+
+        wg_clear(0x07101E);
+        if (ui_ready != 0) {
+            libui_draw_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 38, 0x0C1A32, 0x2A5490, 0x00E5CC);
+            libui_draw_button(wg_canvas, wg_w, 8, 22, 68, 16, 0x143252, 0x3880C8, hov_init);
+            libui_draw_button(wg_canvas, wg_w, 82, 22, 74, 16, 0x143828, 0x30A870, hov_ref);
+            libui_draw_panel(wg_canvas, wg_w, 4, 46, wg_w - 8, wg_h - 50, 0x091426, 0x204070, 0x40A0FF);
+        } else {
+            wg_fill_rect(4, 4, wg_w - 8, 38, 0x0C1A32);
+            wg_fill_rect(4, 46, wg_w - 8, wg_h - 50, 0x091426);
+        }
+
+        wg_text(10, 9,  "zgit:", COL_CYAN);
+        wg_text(44, 9,  zg_br, COL_YELLOW);
+        wg_text(124, 9, "HEAD:", COL_GRAY);
+        wg_text(158, 9, zg_head, COL_GREEN);
+
+        wg_text(22, 26, "INIT", COL_CYAN);
+        wg_text(94, 26, "REFRESH", COL_GREEN);
+        if (ui_ready != 0) { wg_text(168, 26, "libui.zso OK", 0x58B8A8); }
+
+        wg_text(10, 52, "TRACKED INDEX (/var/zgit/index):", COL_YELLOW);
+        y = 64;
+        pos = 0;
+        if (r8(zg_idx) == 0) {
+            wg_text(12, y, "(empty index - use zgit add/commit)", COL_GRAY);
+        } else {
+            while (r8(zg_idx + pos) != 0 && y < wg_h - 12) {
+                k = 0;
+                while (r8(zg_idx + pos) != 0 && r8(zg_idx + pos) != 10 && k < 56) {
+                    c = r8(zg_idx + pos);
+                    w8(zg_line + k, c);
+                    k++; pos++;
+                }
+                w8(zg_line + k, 0);
+                while (r8(zg_idx + pos) != 0 && r8(zg_idx + pos) != 10) { pos++; }
+                if (r8(zg_idx + pos) == 10) { pos++; }
+                wg_text(12, y, zg_line, COL_WHITE);
+                y += 10;
+            }
+        }
+
+        wg_present();
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}
