@@ -1,0 +1,84 @@
+// =============================================================================
+// epoch.z - ZeroOS Modern Version Control CLI Tool (/src/tools/epoch.z)
+// Links /src/sdk/sys.z + /src/sdk/fs.z + /src/sdk/lz77.z + /src/sdk/epoch_vcs.z
+//
+// Reads batch commands from /home/epoch.cfg (one command per line):
+//   init | add <path> | commit <msg> | status | log | diff <path> |
+//   branch <name> | checkout <name>
+// =============================================================================
+
+const EP_CLI_CFG = 0x00630000;
+
+byte ep_cmd_tok[32];
+byte ep_arg_tok[96];
+
+func ep_exec_line(line) {
+    var i = 0;
+    var j = 0;
+    var c = 0;
+
+    while (r8(line + i) == ' ' || r8(line + i) == 9) { i++; }
+    if (r8(line + i) == 0 || r8(line + i) == '#') { return 0; }
+
+    j = 0;
+    while (r8(line + i) != 0 && r8(line + i) != ' ' && r8(line + i) != 9 && j < 30) {
+        w8(ep_cmd_tok + j, r8(line + i));
+        i++; j++;
+    }
+    w8(ep_cmd_tok + j, 0);
+
+    while (r8(line + i) == ' ' || r8(line + i) == 9) { i++; }
+    j = 0;
+    while (r8(line + i) != 0 && j < 94) {
+        w8(ep_arg_tok + j, r8(line + i));
+        i++; j++;
+    }
+    w8(ep_arg_tok + j, 0);
+
+    if (str_eq(ep_cmd_tok, "init"))     { return epoch_init(); }
+    if (str_eq(ep_cmd_tok, "add"))      { return epoch_add(ep_arg_tok); }
+    if (str_eq(ep_cmd_tok, "commit"))   { return epoch_commit(ep_arg_tok, 0); }
+    if (str_eq(ep_cmd_tok, "status"))   { return epoch_status(); }
+    if (str_eq(ep_cmd_tok, "log"))      { return epoch_log(16); }
+    if (str_eq(ep_cmd_tok, "diff"))     { return epoch_diff_file(ep_arg_tok); }
+    if (str_eq(ep_cmd_tok, "branch"))   { return epoch_branch_create(ep_arg_tok); }
+    if (str_eq(ep_cmd_tok, "checkout")) { return epoch_checkout(ep_arg_tok); }
+
+    ep_puts("EPOCH VCS: unknown command: "); ep_puts(ep_cmd_tok); ep_putc(10);
+    return -1;
+}
+
+func main() {
+    var sz = 0;
+    var pos = 0;
+    var st = 0;
+    var ln = 0;
+    byte line_buf[128];
+
+    if (fs_mount() == 0) {
+        ep_puts("ZeroOS epoch CLI v1.0 (Content-Addressed LZ77 VCS)\n");
+        ep_puts("Commands: init | add <p> | commit <m> | status | log | diff <p> | branch <b> | checkout <b>\n");
+        ep_puts("EPOCH CLI READY PASS!\n");
+        return 0;
+    }
+
+    sz = fs_read("/home/epoch.cfg", EP_CLI_CFG, 4090);
+    if (sz <= 0) {
+        epoch_status();
+        epoch_log(8);
+        return 0;
+    }
+    w8(EP_CLI_CFG + sz, 0);
+    while (pos < sz) {
+        st = pos;
+        while (pos < sz && r8(EP_CLI_CFG + pos) != 10) { pos++; }
+        ln = pos - st;
+        if (ln > 0 && r8(EP_CLI_CFG + st + ln - 1) == 13) { ln--; }
+        if (ln > 126) { ln = 126; }
+        memcpy8(line_buf, EP_CLI_CFG + st, ln);
+        w8(line_buf + ln, 0);
+        ep_exec_line(line_buf);
+        if (pos < sz && r8(EP_CLI_CFG + pos) == 10) { pos++; }
+    }
+    return 0;
+}

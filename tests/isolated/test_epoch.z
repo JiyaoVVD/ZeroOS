@@ -1,6 +1,6 @@
 // =============================================================================
-// test_zgit.z - End-to-End Integration Test for ZeroOS zgit VCS
-// Links real /src/sdk/fs.z + /src/sdk/lz77.z + /src/sdk/zgit_core.z over RAM-Disk.
+// test_epoch.z - End-to-End Integration Test for ZeroOS epoch VCS
+// Links real /src/sdk/fs.z + /src/sdk/lz77.z + /src/sdk/epoch_vcs.z over RAM-Disk.
 // Verifies:
 //   init -> add -> commit v1 -> edit -> status & line-by-line diff ->
 //   commit v2 -> branch exp -> edit & commit v3 -> log (3 commits) ->
@@ -76,70 +76,70 @@ func main() {
     var v1_app = "func main() {\n    var x = 10;\n    var old_unused = 1;\n    return x;\n}\n";
     var v2_app = "func main() {\n    var x = 42;\n    var y = 7;\n    var z = x + y;\n    return z;\n}\n";
     var v3_app = "func main() {\n    var exp_mode = 99;\n    return exp_mode;\n}\n";
-    var readme = "ZeroOS zgit repo README\nVersion 1.0\n";
+    var readme = "ZeroOS epoch repo README\nVersion 1.0\n";
     var exp_f  = "// Experimental branch module\nconst EXP_VER = 3;\n";
     var nlog = 0;
 
-    puts("=== ZeroOS zgit End-to-End Test ===\n");
+    puts("=== ZeroOS epoch End-to-End Test ===\n");
     fs_format();
     fs_mkdir("/home");
 
     // 1. init
-    if (zgit_init() != 0) { puts("[FAIL] init\n"); return 1; }
+    if (epoch_init() != 0) { puts("[FAIL] init\n"); return 1; }
 
     // 2. add & commit v1 (2 files)
     fs_write("/home/app.z", v1_app, strlen(v1_app), FS_FLAG_SRC);
     fs_write("/home/readme.txt", readme, strlen(readme), FS_FLAG_FILE);
-    if (zgit_add("/home/app.z") != 0)     { puts("[FAIL] add app v1\n"); return 2; }
-    if (zgit_add("/home/readme.txt") != 0){ puts("[FAIL] add readme\n"); return 2; }
-    if (zgit_commit("Initial commit v1", cmt1) != 0) { puts("[FAIL] commit v1\n"); return 3; }
+    if (epoch_add("/home/app.z") != 0)     { puts("[FAIL] add app v1\n"); return 2; }
+    if (epoch_add("/home/readme.txt") != 0){ puts("[FAIL] add readme\n"); return 2; }
+    if (epoch_commit("Initial commit v1", cmt1) != 0) { puts("[FAIL] commit v1\n"); return 3; }
 
     // 3. edit -> status -> line-by-line diff
     fs_write("/home/app.z", v2_app, strlen(v2_app), FS_FLAG_SRC);
-    zgit_status();
-    if (zg_stat_mod != 1 || zg_stat_cln != 1) { puts("[FAIL] status after edit\n"); return 4; }
+    epoch_status();
+    if (ep_stat_mod != 1 || ep_stat_cln != 1) { puts("[FAIL] status after edit\n"); return 4; }
 
-    zgit_diff_file("/home/app.z");
+    epoch_diff_file("/home/app.z");
     // v1->v2 replaces 3 inner lines with 4 inner lines => 3 dels, 4 adds!
-    if (zg_diff_dels != 3 || zg_diff_adds != 4) {
+    if (ep_diff_dels != 3 || ep_diff_adds != 4) {
         puts("[FAIL] diff line counts mismatch\n");
         return 5;
     }
 
     // 4. add & commit v2
-    if (zgit_add("/home/app.z") != 0) { puts("[FAIL] add app v2\n"); return 6; }
-    if (zgit_commit("Feature update v2", cmt2) != 0) { puts("[FAIL] commit v2\n"); return 7; }
+    if (epoch_add("/home/app.z") != 0) { puts("[FAIL] add app v2\n"); return 6; }
+    if (epoch_commit("Feature update v2", cmt2) != 0) { puts("[FAIL] commit v2\n"); return 7; }
     if (str_eq(cmt1, cmt2)) { puts("[FAIL] cmt1 == cmt2\n"); return 7; }
-    if (zgit_status() != 0) { puts("[FAIL] tree should be clean after v2\n"); return 8; }
+    if (epoch_status() != 0) { puts("[FAIL] tree should be clean after v2\n"); return 8; }
 
     // 5. branch exp -> checkout exp -> edit + add new file -> commit v3
-    zgit_branch_create("exp");
-    if (zgit_checkout("exp") < 0) { puts("[FAIL] checkout exp\n"); return 9; }
+    epoch_branch_create("exp");
+    if (epoch_checkout("exp") < 0) { puts("[FAIL] checkout exp\n"); return 9; }
     fs_write("/home/app.z", v3_app, strlen(v3_app), FS_FLAG_SRC);
     fs_write("/home/exp.z", exp_f, strlen(exp_f), FS_FLAG_SRC);
-    if (zgit_add("/home/app.z") != 0) { puts("[FAIL] add app v3\n"); return 10; }
-    if (zgit_add("/home/exp.z") != 0) { puts("[FAIL] add exp.z\n"); return 10; }
-    if (zgit_commit("Experimental v3", cmt3) != 0) { puts("[FAIL] commit v3\n"); return 11; }
+    if (epoch_add("/home/app.z") != 0) { puts("[FAIL] add app v3\n"); return 10; }
+    if (epoch_add("/home/exp.z") != 0) { puts("[FAIL] add exp.z\n"); return 10; }
+    if (epoch_commit("Experimental v3", cmt3) != 0) { puts("[FAIL] commit v3\n"); return 11; }
 
     // 6. log should walk v3 -> v2 -> v1 (3 commits)
-    nlog = zgit_log(10);
+    nlog = epoch_log(10);
     if (nlog != 3) { puts("[FAIL] expected 3 commits in log\n"); return 12; }
 
     // 7. checkout main -> byte-exact rollback to v2!
-    if (zgit_checkout("main") < 0) { puts("[FAIL] checkout main\n"); return 13; }
-    zg_get_head_branch(cur_br);
+    if (epoch_checkout("main") < 0) { puts("[FAIL] checkout main\n"); return 13; }
+    ep_get_head_branch(cur_br);
     if (!str_eq(cur_br, "main")) { puts("[FAIL] HEAD != main\n"); return 14; }
     if (!check_file_eq("/home/app.z", v2_app)) { puts("[FAIL] app.z not restored to v2!\n"); return 15; }
     if (!check_file_eq("/home/readme.txt", readme)) { puts("[FAIL] readme not preserved!\n"); return 15; }
-    if (zgit_status() != 0) { puts("[FAIL] main not clean after checkout\n"); return 16; }
+    if (epoch_status() != 0) { puts("[FAIL] main not clean after checkout\n"); return 16; }
 
     // 8. checkout exp -> byte-exact switch back to v3!
-    if (zgit_checkout("exp") < 0) { puts("[FAIL] checkout exp again\n"); return 17; }
-    zg_get_head_branch(cur_br);
+    if (epoch_checkout("exp") < 0) { puts("[FAIL] checkout exp again\n"); return 17; }
+    ep_get_head_branch(cur_br);
     if (!str_eq(cur_br, "exp")) { puts("[FAIL] HEAD != exp\n"); return 18; }
     if (!check_file_eq("/home/app.z", v3_app)) { puts("[FAIL] app.z not restored to v3!\n"); return 19; }
     if (!check_file_eq("/home/exp.z", exp_f))  { puts("[FAIL] exp.z not restored to v3!\n"); return 19; }
 
-    puts("ZGIT END-TO-END TEST PASS! (init/add/commit/status/diff/log/branch/checkout 100%)\n");
+    puts("EPOCH END-TO-END TEST PASS! (init/add/commit/status/diff/log/branch/checkout 100%)\n");
     return 0;
 }

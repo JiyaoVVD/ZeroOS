@@ -1,5 +1,5 @@
 // =============================================================================
-// win_zgit.z - ZeroOS zgit Visual Repository Explorer (/bin/zgit.app)
+// win_epoch.z - ZeroOS epoch Visual Repository Explorer (/bin/epoch.app)
 // Pure User-Space W^X App powered by /lib/libui.zso (VA 0x002C0000 RO)!
 // Displays active branch, HEAD commit hash, commit log chain & tracked index.
 // =============================================================================
@@ -11,13 +11,13 @@ var ui_ready = 0;
 byte ui_zinfo[16];
 var ev_buf[4];
 
-byte zg_br[32];
-byte zg_head[16];
-byte zg_idx[1024];
-byte zg_cmt[1024];
-byte zg_ref_p[64];
-byte zg_obj_p[64];
-byte zg_line[64];
+byte ep_br[32];
+byte ep_head[16];
+byte ep_idx[1024];
+byte ep_cmt[1024];
+byte ep_ref_p[64];
+byte ep_obj_p[64];
+byte ep_line[64];
 
 func libui_draw_panel(fb, stride, x, y, w, h, bg, border, accent) {
     var fn = UI_VA_BASE + 24;
@@ -32,7 +32,7 @@ func libui_hit_test(mx, my, x, y, w, h) {
     return fn(mx, my, x, y, w, h);
 }
 
-func zg_app_read_trim(path, dst, cap) {
+func ep_app_read_trim(path, dst, cap) {
     var sz = os_fs_read(path, dst, cap - 1);
     if (sz <= 0) { w8(dst, 0); return 0; }
     while (sz > 0 && (r8(dst + sz - 1) == 10 || r8(dst + sz - 1) == 13 || r8(dst + sz - 1) == ' ')) { sz--; }
@@ -40,32 +40,32 @@ func zg_app_read_trim(path, dst, cap) {
     return sz;
 }
 
-func zg_app_refresh() {
+func ep_app_refresh() {
     var i = 0;
-    if (zg_app_read_trim("/var/zgit/HEAD", zg_br, 30) <= 0) {
-        strcpy(zg_br, "(uninitialized)");
-        strcpy(zg_head, "00000000");
-        w8(zg_idx, 0);
+    if (ep_app_read_trim("/var/epoch/HEAD", ep_br, 30) <= 0) {
+        strcpy(ep_br, "(uninitialized)");
+        strcpy(ep_head, "00000000");
+        w8(ep_idx, 0);
         return;
     }
-    strcpy(zg_ref_p, "/var/zgit/refs/");
-    for (i = 0; r8(zg_br + i) != 0 && i < 30; i++) { w8(zg_ref_p + 15 + i, r8(zg_br + i)); }
-    w8(zg_ref_p + 15 + i, 0);
-    if (zg_app_read_trim(zg_ref_p, zg_head, 12) <= 0) { strcpy(zg_head, "00000000"); }
-    i = os_fs_read("/var/zgit/index", zg_idx, 1000);
+    strcpy(ep_ref_p, "/var/epoch/refs/");
+    for (i = 0; r8(ep_br + i) != 0 && i < 30; i++) { w8(ep_ref_p + 15 + i, r8(ep_br + i)); }
+    w8(ep_ref_p + 15 + i, 0);
+    if (ep_app_read_trim(ep_ref_p, ep_head, 12) <= 0) { strcpy(ep_head, "00000000"); }
+    i = os_fs_read("/var/epoch/index", ep_idx, 1000);
     if (i < 0) { i = 0; }
-    w8(zg_idx + i, 0);
+    w8(ep_idx + i, 0);
 }
 
-func zg_app_init_repo() {
+func ep_app_init_repo() {
     os_fs_cmd(FSCMD_MKDIR, "/var", 0, 0);
-    os_fs_cmd(FSCMD_MKDIR, "/var/zgit", 0, 0);
-    os_fs_cmd(FSCMD_MKDIR, "/var/zgit/obj", 0, 0);
-    os_fs_cmd(FSCMD_MKDIR, "/var/zgit/refs", 0, 0);
-    os_fs_write("/var/zgit/HEAD", "main", 4, FS_FLAG_FILE);
-    os_fs_write("/var/zgit/refs/main", "00000000", 8, FS_FLAG_FILE);
-    os_fs_write("/var/zgit/index", "", 0, FS_FLAG_FILE);
-    zg_app_refresh();
+    os_fs_cmd(FSCMD_MKDIR, "/var/epoch", 0, 0);
+    os_fs_cmd(FSCMD_MKDIR, "/var/epoch/obj", 0, 0);
+    os_fs_cmd(FSCMD_MKDIR, "/var/epoch/refs", 0, 0);
+    os_fs_write("/var/epoch/HEAD", "main", 4, FS_FLAG_FILE);
+    os_fs_write("/var/epoch/refs/main", "00000000", 8, FS_FLAG_FILE);
+    os_fs_write("/var/epoch/index", "", 0, FS_FLAG_FILE);
+    ep_app_refresh();
 }
 
 func main() {
@@ -82,7 +82,7 @@ func main() {
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI, ui_zinfo) == UI_VA_BASE) { ui_ready = 1; }
-    zg_app_refresh();
+    ep_app_refresh();
 
     while (1) {
         clicked = 0;
@@ -101,8 +101,8 @@ func main() {
         }
 
         if (clicked != 0) {
-            if (hov_init != 0) { zg_app_init_repo(); }
-            if (hov_ref != 0)  { zg_app_refresh(); }
+            if (hov_init != 0) { ep_app_init_repo(); }
+            if (hov_ref != 0)  { ep_app_refresh(); }
         }
 
         wg_clear(0x07101E);
@@ -116,32 +116,32 @@ func main() {
             wg_fill_rect(4, 46, wg_w - 8, wg_h - 50, 0x091426);
         }
 
-        wg_text(10, 9,  "zgit:", COL_CYAN);
-        wg_text(44, 9,  zg_br, COL_YELLOW);
+        wg_text(10, 9,  "EPOCH VCS:", COL_CYAN);
+        wg_text(44, 9,  ep_br, COL_YELLOW);
         wg_text(124, 9, "HEAD:", COL_GRAY);
-        wg_text(158, 9, zg_head, COL_GREEN);
+        wg_text(158, 9, ep_head, COL_GREEN);
 
         wg_text(22, 26, "INIT", COL_CYAN);
         wg_text(94, 26, "REFRESH", COL_GREEN);
         if (ui_ready != 0) { wg_text(168, 26, "libui.zso OK", 0x58B8A8); }
 
-        wg_text(10, 52, "TRACKED INDEX (/var/zgit/index):", COL_YELLOW);
+        wg_text(10, 52, "TRACKED INDEX (/var/epoch/index):", COL_YELLOW);
         y = 64;
         pos = 0;
-        if (r8(zg_idx) == 0) {
-            wg_text(12, y, "(empty index - use zgit add/commit)", COL_GRAY);
+        if (r8(ep_idx) == 0) {
+            wg_text(12, y, "(empty index - use epoch add/commit)", COL_GRAY);
         } else {
-            while (r8(zg_idx + pos) != 0 && y < wg_h - 12) {
+            while (r8(ep_idx + pos) != 0 && y < wg_h - 12) {
                 k = 0;
-                while (r8(zg_idx + pos) != 0 && r8(zg_idx + pos) != 10 && k < 56) {
-                    c = r8(zg_idx + pos);
-                    w8(zg_line + k, c);
+                while (r8(ep_idx + pos) != 0 && r8(ep_idx + pos) != 10 && k < 56) {
+                    c = r8(ep_idx + pos);
+                    w8(ep_line + k, c);
                     k++; pos++;
                 }
-                w8(zg_line + k, 0);
-                while (r8(zg_idx + pos) != 0 && r8(zg_idx + pos) != 10) { pos++; }
-                if (r8(zg_idx + pos) == 10) { pos++; }
-                wg_text(12, y, zg_line, COL_WHITE);
+                w8(ep_line + k, 0);
+                while (r8(ep_idx + pos) != 0 && r8(ep_idx + pos) != 10) { pos++; }
+                if (r8(ep_idx + pos) == 10) { pos++; }
+                wg_text(12, y, ep_line, COL_WHITE);
                 y += 10;
             }
         }

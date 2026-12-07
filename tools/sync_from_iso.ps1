@@ -33,8 +33,8 @@ foreach ($ln in $lines) {
         $gPath = $Matches[1]
         $hPath = Map-HostPath $gPath
         if ($null -eq $hPath) { continue }
-        # Skip huge generated runner/probe scratch files
-        if ($gPath -match "test_enum_probe\.z|test_zlang5_runner\.z") { continue }
+        # Skip generated runner/probe scratch files & deprecated zgit names
+        if ($gPath -match "test_enum_probe\.z|test_zlang5_runner\.z|zgit") { continue }
         $dir = Split-Path -Parent $hPath
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [IO.File]::WriteAllText("$TmpD\_r.tmp", "R$gPath`n")
