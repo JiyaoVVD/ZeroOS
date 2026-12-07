@@ -93,6 +93,7 @@ func main() {
     if (epoch_add("/home/app.z") != 0)     { puts("[FAIL] add app v1\n"); return 2; }
     if (epoch_add("/home/readme.txt") != 0){ puts("[FAIL] add readme\n"); return 2; }
     if (epoch_commit("Initial commit v1", cmt1) != 0) { puts("[FAIL] commit v1\n"); return 3; }
+    epoch_tag_create("v1.0.0");
 
     // 3. edit -> status -> line-by-line diff
     fs_write("/home/app.z", v2_app, strlen(v2_app), FS_FLAG_SRC);
@@ -140,6 +141,11 @@ func main() {
     if (!check_file_eq("/home/app.z", v3_app)) { puts("[FAIL] app.z not restored to v3!\n"); return 19; }
     if (!check_file_eq("/home/exp.z", exp_f))  { puts("[FAIL] exp.z not restored to v3!\n"); return 19; }
 
-    puts("EPOCH END-TO-END TEST PASS! (init/add/commit/status/diff/log/branch/checkout 100%)\n");
+    // 9. Verify real RTC date stamp in commit log & checkout tag v1.0.0 -> byte-exact v1 restore!
+    if (r8(ep_tmp_date) != '2' || r8(ep_tmp_date + 4) != '-') { puts("[FAIL] RTC date not recorded!\n"); return 20; }
+    if (epoch_checkout("v1.0.0") < 0) { puts("[FAIL] checkout tag v1.0.0\n"); return 21; }
+    if (!check_file_eq("/home/app.z", v1_app)) { puts("[FAIL] tag v1.0.0 did not restore v1!\n"); return 22; }
+
+    puts("EPOCH END-TO-END TEST PASS! (init/add/commit+RTC/status/diff/log/branch/tag/checkout 100%)\n");
     return 0;
 }

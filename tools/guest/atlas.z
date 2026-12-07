@@ -1,0 +1,57 @@
+// =============================================================================
+// atlas.z - ATLAS Package Manager CLI (/src/tools/atlas.z)
+// Links /src/sdk/sys.z + /src/sdk/fs.z + /src/sdk/lz77.z + /src/sdk/atlas_pkg.z
+// Reads batch commands from /home/atlas.cfg:
+//   init | verify <atp> | install <atp> | list | uninstall <pkg>
+// =============================================================================
+
+const ATP_CLI_CFG = 0x00670000;
+byte atp_cmd[24];
+byte atp_arg[96];
+
+func atp_exec_line(line) {
+    var i = 0; var j = 0;
+    while (r8(line + i) == ' ' || r8(line + i) == 9) { i++; }
+    if (r8(line + i) == 0 || r8(line + i) == '#') { return 0; }
+    while (r8(line + i) != 0 && r8(line + i) != ' ' && r8(line + i) != 9 && j < 22) {
+        w8(atp_cmd + j, r8(line + i)); i++; j++;
+    }
+    w8(atp_cmd + j, 0);
+    while (r8(line + i) == ' ' || r8(line + i) == 9) { i++; }
+    j = 0;
+    while (r8(line + i) != 0 && j < 94) { w8(atp_arg + j, r8(line + i)); i++; j++; }
+    w8(atp_arg + j, 0);
+
+    if (str_eq(atp_cmd, "init"))      { return atlas_init(); }
+    if (str_eq(atp_cmd, "verify"))    { return atlas_verify(atp_arg); }
+    if (str_eq(atp_cmd, "install"))   { return atlas_install(atp_arg); }
+    if (str_eq(atp_cmd, "list"))      { return atlas_list(); }
+    if (str_eq(atp_cmd, "uninstall")) { return atlas_uninstall(atp_arg); }
+    atp_puts("atlas: unknown cmd: "); atp_puts(atp_cmd); atp_putc(10);
+    return -1;
+}
+
+func main() {
+    var sz = 0; var pos = 0; var st = 0; var ln = 0;
+    byte lbuf[128];
+    if (fs_mount() == 0) {
+        atp_puts("ZeroOS ATLAS Package Manager CLI v1.0 (.atp LZ77 + Hash Archive)\n");
+        atp_puts("Commands: init | pack | verify <atp> | install <atp> | list | uninstall <pkg>\n");
+        atp_puts("ATLAS CLI READY PASS!\n");
+        return 0;
+    }
+    sz = fs_read("/home/atlas.cfg", ATP_CLI_CFG, 4090);
+    if (sz <= 0) { atlas_list(); return 0; }
+    w8(ATP_CLI_CFG + sz, 0);
+    while (pos < sz) {
+        st = pos;
+        while (pos < sz && r8(ATP_CLI_CFG + pos) != 10) { pos++; }
+        ln = pos - st;
+        if (ln > 0 && r8(ATP_CLI_CFG + st + ln - 1) == 13) { ln--; }
+        if (ln > 126) { ln = 126; }
+        memcpy8(lbuf, ATP_CLI_CFG + st, ln); w8(lbuf + ln, 0);
+        atp_exec_line(lbuf);
+        if (pos < sz && r8(ATP_CLI_CFG + pos) == 10) { pos++; }
+    }
+    return 0;
+}

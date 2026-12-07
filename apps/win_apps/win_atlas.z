@@ -1,0 +1,69 @@
+// =============================================================================
+// win_atlas.z - ATLAS Package Manager Visual Explorer (/bin/atlas.app)
+// Pure User-Space W^X App powered by /lib/libui.zso (VA 0x002C0000 RO) & SYS_RTC!
+// =============================================================================
+
+var ui_ok = 0;
+byte ui_info[16];
+var ev[4];
+byte ent[64];
+byte clk_s[12];
+var pkg_cnt = 0;
+
+func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
+func libui_btn(fb, stride, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28; fn(fb, stride, x, y, w, h, bg, bd, hov); }
+func libui_hit(mx, my, x, y, w, h)                    { var fn = UI_VA_BASE + 36; return fn(mx, my, x, y, w, h); }
+
+func fmt_rtc_hhmm(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF;
+    var mm = (t >>> 8) & 0xFF;
+    var ss = t & 0xFF;
+    w8(dst + 0, '0' + (hh / 10)); w8(dst + 1, '0' + (hh % 10)); w8(dst + 2, ':');
+    w8(dst + 3, '0' + (mm / 10)); w8(dst + 4, '0' + (mm % 10)); w8(dst + 5, ':');
+    w8(dst + 6, '0' + (ss / 10)); w8(dst + 7, '0' + (ss % 10)); w8(dst + 8, 0);
+}
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var hov_init = 0; var i = 0; var y = 0;
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (ui_ok != 0) { hov_init = libui_hit(mx, my, 10, 22, 92, 16); }
+        else            { hov_init = (mx >= 10 && mx < 102 && my >= 22 && my < 38); }
+        if (clk != 0 && hov_init != 0) {
+            os_fs_cmd(FSCMD_MKDIR, "/var", 0, 0);
+            os_fs_cmd(FSCMD_MKDIR, "/var/atlas", 0, 0);
+            os_fs_cmd(FSCMD_MKDIR, "/var/atlas/db", 0, 0);
+        }
+
+        wg_clear(0x07101E);
+        if (ui_ok != 0) {
+            libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 38, 0x0C1A32, 0x2A5490, 0xFFB830);
+            libui_btn(wg_canvas, wg_w, 10, 22, 92, 16, 0x143828, 0x30A870, hov_init);
+            libui_panel(wg_canvas, wg_w, 4, 46, wg_w - 8, wg_h - 50, 0x091426, 0x204070, 0x00E5CC);
+        }
+        wg_text(10, 9, "ATLAS Package Manager", COL_YELLOW);
+        fmt_rtc_hhmm(clk_s);
+        wg_text(wg_w - 64, 9, clk_s, COL_CYAN);
+        wg_text(18, 26, "INIT DB", COL_GREEN);
+        if (ui_ok != 0) { wg_text(112, 26, "libui.zso + SYS_RTC OK", 0x60C8B8); }
+
+        wg_text(10, 52, "PACKAGES (/var/atlas/db):", COL_CYAN);
+        y = 64; pkg_cnt = 0;
+        for (i = 0; i < 12 && y < wg_h - 12; i++) {
+            if (os_fs_cmd(FSCMD_DIR_AT, "/var/atlas/db", i, ent) > 0) {
+                wg_text(14, y, ent, COL_WHITE);
+                y += 10; pkg_cnt++;
+            }
+        }
+        if (pkg_cnt == 0) { wg_text(14, 64, "(no packages installed - use atlas CLI)", COL_GRAY); }
+        wg_present();
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}

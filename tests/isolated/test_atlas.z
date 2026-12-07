@@ -1,0 +1,120 @@
+// =============================================================================
+// test_atlas.z - End-to-End Integration Test for ATLAS Package Manager
+// Links real /src/sdk/fs.z + /src/sdk/lz77.z + /src/sdk/atlas_pkg.z over RAM-Disk.
+// Verifies:
+//   pack (2 files) -> verify OK -> tamper byte & verify REJECT ->
+//   install -> byte-exact file check -> list -> uninstall -> clean check!
+// =============================================================================
+
+const SER_OUT      = 0x003F0024;
+const RAMDISK_BASE = 0x02000000;
+const CHK_BUF      = 0x00700000;
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) { var i = 0; var c = r8(s); while (c != 0) { putc(c); i++; c = r8(s + i); } }
+
+func memcpy8(dst, src, n) {
+    var i = 0;
+    if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, r8(src + i)); }
+}
+func memset8(dst, val, n) {
+    var i = 0;
+    if (val == 0 && (n & 3) == 0 && (dst & 3) == 0) { fast_memset32(dst, 0, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, val); }
+}
+func hw_blit_fill(dst, val, cnt) { fast_memset32(dst, val, cnt); }
+func strlen(s) { var n = 0; while (r8(s + n) != 0) { n++; } return n; }
+func strcpy(dst, src) {
+    var i = 0; var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i++; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+func strcmp(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (1) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0)  { return 0; }
+        i++;
+    }
+}
+func str_eq(a, b) { return strcmp(a, b) == 0; }
+func int_to_str(val, buf) {
+    var neg = 0; var i = 0; var j = 0; var tmp = 0;
+    if (val == 0) { w8(buf, '0'); w8(buf + 1, 0); return 1; }
+    if (val < 0) { neg = 1; val = -val; }
+    while (val > 0) { w8(buf + i, '0' + (val % 10)); val = val / 10; i++; }
+    if (neg == 1) { w8(buf + i, '-'); i++; }
+    w8(buf + i, 0);
+    j = i - 1; i = 0;
+    while (i < j) { tmp = r8(buf + i); w8(buf + i, r8(buf + j)); w8(buf + j, tmp); i++; j--; }
+    return strlen(buf);
+}
+
+func disk_read(sec, dst)  { fast_memcpy32(dst, RAMDISK_BASE + (sec << 9), 128); }
+func disk_write(sec, src) { fast_memcpy32(RAMDISK_BASE + (sec << 9), src, 128); }
+
+func check_eq(path, expected) {
+    var elen = strlen(expected);
+    var rsz = fs_read(path, CHK_BUF, 16000);
+    var i = 0;
+    if (rsz != elen) { return 0; }
+    for (i = 0; i < elen; i++) {
+        if (r8(CHK_BUF + i) != r8(expected + i)) { return 0; }
+    }
+    return 1;
+}
+
+func main() {
+    var f1 = "func hello() { return 2026; }\n// ATLAS packed payload alpha alpha alpha\n";
+    var f2 = "ATLAS Package Manifest Info\nAuthor: ZeroOS\n";
+    var psz = 0;
+    var rc = 0;
+
+    puts("=== ZeroOS ATLAS Package Manager End-to-End Test ===\n");
+    fs_format();
+    fs_mkdir("/home");
+    fs_mkdir("/home/stage");
+    fs_mkdir("/home/inst");
+    atlas_init();
+
+    // 1. Create source files & pack into /home/demo.atp
+    fs_write("/home/stage/hello.z", f1, strlen(f1), FS_FLAG_SRC);
+    fs_write("/home/stage/info.txt", f2, strlen(f2), FS_FLAG_FILE);
+
+    atlas_pack_begin("demo-kit", "1.2.0");
+    if (atlas_pack_add("/home/stage/hello.z",  "/home/inst/hello.z") != 0)  { puts("[FAIL] pack_add 1\n"); return 1; }
+    if (atlas_pack_add("/home/stage/info.txt", "/home/inst/info.txt") != 0) { puts("[FAIL] pack_add 2\n"); return 1; }
+    psz = atlas_pack_finish("/home/demo.atp");
+    if (psz <= ATP_HDR_SZ) { puts("[FAIL] pack_finish\n"); return 2; }
+
+    // 2. Verify clean package
+    if (atlas_verify("/home/demo.atp") != 2) { puts("[FAIL] verify clean\n"); return 3; }
+    puts("[OK] verify clean .atp PASS\n");
+
+    // 3. Tamper 1 byte in compressed payload -> verify MUST reject!
+    fs_read("/home/demo.atp", CHK_BUF, psz);
+    w8(CHK_BUF + ATP_HDR_SZ + 5, r8(CHK_BUF + ATP_HDR_SZ + 5) ^ 0xFF);
+    fs_write("/home/bad.atp", CHK_BUF, psz, FS_FLAG_FILE);
+    rc = atlas_verify("/home/bad.atp");
+    if (rc >= 0) { puts("[FAIL] tamper not detected!\n"); return 4; }
+    puts("[OK] tamper detection PASS (rejected tampered .atp)\n");
+
+    // 4. Install clean package & verify extracted files byte-for-byte
+    if (atlas_install("/home/demo.atp") != 2) { puts("[FAIL] install\n"); return 5; }
+    if (!check_eq("/home/inst/hello.z", f1)) { puts("[FAIL] hello.z content mismatch\n"); return 6; }
+    if (!check_eq("/home/inst/info.txt", f2)){ puts("[FAIL] info.txt content mismatch\n"); return 6; }
+
+    // 5. List installed packages
+    if (atlas_list() != 1) { puts("[FAIL] list count != 1\n"); return 7; }
+
+    // 6. Uninstall & confirm files + DB entry cleanly removed
+    if (atlas_uninstall("demo-kit") != 2) { puts("[FAIL] uninstall\n"); return 8; }
+    if (fs_resolve("/home/inst/hello.z") > 0) { puts("[FAIL] hello.z not removed\n"); return 9; }
+    if (fs_resolve("/home/inst/info.txt") > 0){ puts("[FAIL] info.txt not removed\n"); return 9; }
+    if (atlas_list() != 0) { puts("[FAIL] list count != 0 after uninstall\n"); return 10; }
+
+    puts("ATLAS END-TO-END TEST PASS! (pack/verify/tamper-reject/install/list/uninstall 100%)\n");
+    return 0;
+}

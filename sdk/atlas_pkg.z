@@ -1,0 +1,290 @@
+// =============================================================================
+// atlas_pkg.z - ATLAS Native Software Archive & Package Manager (/src/sdk/atlas_pkg.z)
+// ZeroOS 26.0 Original Package Format (.atp = "ATP1" 64B header + LZ77 payload)
+//
+// Header Layout (64 bytes):
+//   [0..3]   Magic 0x31505441 ("ATP1")
+//   [4..7]   file_count
+//   [8..11]  payload_raw_sz
+//   [12..15] payload_cmp_sz
+//   [16..19] payload_hash (FNV-1a + avalanche 32-bit integrity digest)
+//   [20..23] build_epoch  (MMIO_RTC_EPOCH 0x003F0208)
+//   [24..47] pkg_name[24]
+//   [48..63] pkg_ver[16]
+// =============================================================================
+
+const ATP_MAGIC      = 0x31505441; // "ATP1"
+const ATP_HDR_SZ     = 64;
+const ATP_RTC_EPOCH  = 0x003F0208;
+const ATP_RAW_BUF    = 0x00640000; // 64 KB uncompressed archive staging
+const ATP_CMP_BUF    = 0x00650000; // 64 KB compressed .atp buffer
+const ATP_FILE_BUF   = 0x00660000; // 32 KB single-file I/O scratch
+const ATP_DB_BUF     = 0x00668000; // 8 KB package DB manifest scratch
+const ATP_MAX_RAW    = 65000;
+const ATP_MAX_CMP    = 65000;
+
+var atp_pack_cnt     = 0;
+var atp_pack_pos     = 0;
+var atp_echo_ser     = 1;
+byte atp_pack_name[24];
+byte atp_pack_ver[16];
+byte atp_tmp_path[80];
+byte atp_tmp_name[32];
+byte atp_tmp_ver[16];
+byte atp_num_s[24];
+byte atp_dir_ent[64];
+
+func atp_putc(c) {
+    if (atp_echo_ser != 0) { w32(0x003F0024, c); }
+}
+func atp_puts(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { atp_putc(c); i++; c = r8(s + i); }
+}
+func atp_put_int(v) {
+    int_to_str(v, atp_num_s);
+    atp_puts(atp_num_s);
+}
+
+func atp_hash32(buf, len) {
+    var h = 0x811C9DC5;
+    var i = 0;
+    for (i = 0; i < len; i++) {
+        h = (h ^ r8(buf + i)) * 16777619;
+    }
+    h = h ^ (len * 0x9E3779B9);
+    h = (h ^ (h >>> 16)) * 0x85EBCA6B;
+    h = (h ^ (h >>> 13)) * 0xC2B2AE35;
+    h = h ^ (h >>> 16);
+    if (h == 0) { h = 0x5A3C1E7F; }
+    return h;
+}
+
+func atp_cat(dst, src, cap) {
+    var d = strlen(dst);
+    var i = 0;
+    var c = r8(src);
+    while (c != 0 && d < cap - 1) {
+        w8(dst + d, c);
+        d++; i++;
+        c = r8(src + i);
+    }
+    w8(dst + d, 0);
+}
+
+func atp_buf_app(buf, pos, cap, s) {
+    var i = 0;
+    var c = r8(s);
+    while (c != 0 && pos < cap - 1) {
+        w8(buf + pos, c);
+        pos++; i++;
+        c = r8(s + i);
+    }
+    w8(buf + pos, 0);
+    return pos;
+}
+
+func atp_db_path(pkg_name, out_p) {
+    strcpy(out_p, "/var/atlas/db/");
+    atp_cat(out_p, pkg_name, 78);
+}
+
+// --- 1. Initialize ATLAS Database ---
+func atlas_init() {
+    fs_mkdir("/var");
+    fs_mkdir("/var/atlas");
+    fs_mkdir("/var/atlas/db");
+    return 0;
+}
+
+// --- 2. Pack Multi-File Archive (.atp) ---
+func atlas_pack_begin(pkg_name, pkg_ver) {
+    atp_pack_cnt = 0;
+    atp_pack_pos = 0;
+    memset8(atp_pack_name, 0, 24);
+    memset8(atp_pack_ver, 0, 16);
+    strcpy(atp_pack_name, pkg_name);
+    strcpy(atp_pack_ver, pkg_ver);
+    return 0;
+}
+
+func atlas_pack_add(src_path, dst_path) {
+    var fsz = fs_read(src_path, ATP_FILE_BUF, 32000);
+    if (fsz < 0) {
+        atp_puts("atlas pack: missing source "); atp_puts(src_path); atp_putc(10);
+        return -1;
+    }
+    if (atp_pack_pos + 68 + fsz > ATP_MAX_RAW) {
+        atp_puts("atlas pack: archive capacity exceeded\n");
+        return -2;
+    }
+    memset8(ATP_RAW_BUF + atp_pack_pos, 0, 64);
+    strcpy(ATP_RAW_BUF + atp_pack_pos, dst_path);
+    w32(ATP_RAW_BUF + atp_pack_pos + 64, fsz);
+    if (fsz > 0) { memcpy8(ATP_RAW_BUF + atp_pack_pos + 68, ATP_FILE_BUF, fsz); }
+    atp_pack_pos += (68 + fsz);
+    atp_pack_cnt++;
+    return 0;
+}
+
+func atlas_pack_finish(out_atp_path) {
+    var digest = atp_hash32(ATP_RAW_BUF, atp_pack_pos);
+    var cmp_sz = lz77_compress(ATP_RAW_BUF, atp_pack_pos, ATP_CMP_BUF + ATP_HDR_SZ, ATP_MAX_CMP - ATP_HDR_SZ);
+    var total = 0;
+    if (cmp_sz < 0) { return -1; }
+
+    memset8(ATP_CMP_BUF, 0, ATP_HDR_SZ);
+    w32(ATP_CMP_BUF + 0,  ATP_MAGIC);
+    w32(ATP_CMP_BUF + 4,  atp_pack_cnt);
+    w32(ATP_CMP_BUF + 8,  atp_pack_pos);
+    w32(ATP_CMP_BUF + 12, cmp_sz);
+    w32(ATP_CMP_BUF + 16, digest);
+    w32(ATP_CMP_BUF + 20, r32(ATP_RTC_EPOCH));
+    memcpy8(ATP_CMP_BUF + 24, atp_pack_name, 23);
+    memcpy8(ATP_CMP_BUF + 48, atp_pack_ver, 15);
+
+    total = ATP_HDR_SZ + cmp_sz;
+    if (fs_write(out_atp_path, ATP_CMP_BUF, total, FS_FLAG_FILE) < 0) { return -2; }
+
+    atp_puts("[ATLAS] packed "); atp_puts(atp_pack_name); atp_putc(' '); atp_puts(atp_pack_ver);
+    atp_puts(" -> "); atp_puts(out_atp_path);
+    atp_puts(" ("); atp_put_int(atp_pack_cnt); atp_puts(" files, ");
+    atp_put_int(atp_pack_pos); atp_puts("B -> "); atp_put_int(total); atp_puts("B)\n");
+    return total;
+}
+
+// --- 3. Verify Package Integrity (Detects header/payload tampering!) ---
+func atlas_verify(atp_path) {
+    var sz = fs_read(atp_path, ATP_CMP_BUF, ATP_MAX_CMP);
+    var fcnt = 0;
+    var raw_sz = 0;
+    var cmp_sz = 0;
+    var exp_h = 0;
+    var dec_sz = 0;
+    var act_h = 0;
+
+    if (sz < ATP_HDR_SZ) { return -1; }
+    if (r32(ATP_CMP_BUF + 0) != ATP_MAGIC) { return -2; }
+    fcnt   = r32(ATP_CMP_BUF + 4);
+    raw_sz = r32(ATP_CMP_BUF + 8);
+    cmp_sz = r32(ATP_CMP_BUF + 12);
+    exp_h  = r32(ATP_CMP_BUF + 16);
+    if (ATP_HDR_SZ + cmp_sz != sz || raw_sz < 0 || raw_sz > ATP_MAX_RAW) { return -3; }
+
+    dec_sz = lz77_decompress(ATP_CMP_BUF + ATP_HDR_SZ, cmp_sz, ATP_RAW_BUF, ATP_MAX_RAW);
+    if (dec_sz != raw_sz) { return -4; }
+
+    act_h = atp_hash32(ATP_RAW_BUF, raw_sz);
+    if (act_h != exp_h) { return -5; }
+    return fcnt;
+}
+
+// --- 4. Install Package & Record in /var/atlas/db/<pkg_name> ---
+func atlas_install(atp_path) {
+    var fcnt = atlas_verify(atp_path);
+    var raw_sz = 0;
+    var pos = 0;
+    var i = 0;
+    var fsz = 0;
+    var dbp = 0;
+    byte dst_p[64];
+
+    if (fcnt < 0) {
+        atp_puts("[ATLAS] install rejected (integrity check failed, rc=");
+        atp_put_int(fcnt); atp_puts(")\n");
+        return fcnt;
+    }
+    atlas_init();
+    raw_sz = r32(ATP_CMP_BUF + 8);
+    memcpy8(atp_tmp_name, ATP_CMP_BUF + 24, 24); w8(atp_tmp_name + 23, 0);
+    memcpy8(atp_tmp_ver,  ATP_CMP_BUF + 48, 16); w8(atp_tmp_ver + 15, 0);
+
+    dbp = 0;
+    dbp = atp_buf_app(ATP_DB_BUF, dbp, 8000, "ver ");
+    dbp = atp_buf_app(ATP_DB_BUF, dbp, 8000, atp_tmp_ver);
+    dbp = atp_buf_app(ATP_DB_BUF, dbp, 8000, "\n");
+
+    pos = 0;
+    for (i = 0; i < fcnt && pos + 68 <= raw_sz; i++) {
+        memcpy8(dst_p, ATP_RAW_BUF + pos, 64); w8(dst_p + 63, 0);
+        fsz = r32(ATP_RAW_BUF + pos + 64);
+        if (pos + 68 + fsz > raw_sz) { return -6; }
+        fs_write(dst_p, ATP_RAW_BUF + pos + 68, fsz, FS_FLAG_FILE);
+        dbp = atp_buf_app(ATP_DB_BUF, dbp, 8000, dst_p);
+        dbp = atp_buf_app(ATP_DB_BUF, dbp, 8000, "\n");
+        pos += (68 + fsz);
+    }
+
+    atp_db_path(atp_tmp_name, atp_tmp_path);
+    fs_write(atp_tmp_path, ATP_DB_BUF, dbp, FS_FLAG_FILE);
+    atp_puts("[ATLAS] installed "); atp_puts(atp_tmp_name); atp_putc(' ');
+    atp_puts(atp_tmp_ver); atp_puts(" ("); atp_put_int(fcnt); atp_puts(" files)\n");
+    return fcnt;
+}
+
+// --- 5. List Installed Packages ---
+func atlas_list() {
+    var dir_ino = fs_resolve("/var/atlas/db");
+    var idx = 0;
+    var cnt = 0;
+    var sz = 0;
+    var k = 0;
+    atp_puts("=== ATLAS Installed Packages ===\n");
+    if (dir_ino <= 0) { atp_puts("  (none)\n"); return 0; }
+    while (fs_dir_entry_at(dir_ino, idx, atp_dir_ent) != 0) {
+        if (r32(atp_dir_ent + 32) != FS_FLAG_DIR) {
+            atp_db_path(atp_dir_ent, atp_tmp_path);
+            sz = fs_read(atp_tmp_path, ATP_DB_BUF, 256);
+            w8(atp_tmp_ver, 0);
+            if (sz > 4 && r8(ATP_DB_BUF) == 'v') {
+                k = 0;
+                while (4 + k < sz && r8(ATP_DB_BUF + 4 + k) != 10 && k < 14) {
+                    w8(atp_tmp_ver + k, r8(ATP_DB_BUF + 4 + k));
+                    k++;
+                }
+                w8(atp_tmp_ver + k, 0);
+            }
+            atp_puts("  - "); atp_puts(atp_dir_ent);
+            atp_puts("  v"); atp_puts(atp_tmp_ver); atp_putc(10);
+            cnt++;
+        }
+        idx++;
+    }
+    return cnt;
+}
+
+// --- 6. Uninstall Package & Clean All Owned Files ---
+func atlas_uninstall(pkg_name) {
+    var sz = 0;
+    var pos = 0;
+    var st = 0;
+    var ln = 0;
+    var removed = 0;
+    byte fpath[64];
+
+    atp_db_path(pkg_name, atp_tmp_path);
+    sz = fs_read(atp_tmp_path, ATP_DB_BUF, 8000);
+    if (sz <= 0) {
+        atp_puts("[ATLAS] package not installed: "); atp_puts(pkg_name); atp_putc(10);
+        return -1;
+    }
+    // Skip line 1 ("ver <version>\n")
+    while (pos < sz && r8(ATP_DB_BUF + pos) != 10) { pos++; }
+    if (pos < sz && r8(ATP_DB_BUF + pos) == 10) { pos++; }
+
+    while (pos < sz) {
+        st = pos;
+        while (pos < sz && r8(ATP_DB_BUF + pos) != 10) { pos++; }
+        ln = pos - st;
+        if (pos < sz && r8(ATP_DB_BUF + pos) == 10) { pos++; }
+        if (ln > 0 && ln < 63) {
+            memcpy8(fpath, ATP_DB_BUF + st, ln);
+            w8(fpath + ln, 0);
+            if (fs_delete(fpath) == 0) { removed++; }
+        }
+    }
+    fs_delete(atp_tmp_path);
+    atp_puts("[ATLAS] uninstalled "); atp_puts(pkg_name);
+    atp_puts(" ("); atp_put_int(removed); atp_puts(" files removed)\n");
+    return removed;
+}

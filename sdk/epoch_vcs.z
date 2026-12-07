@@ -21,6 +21,8 @@ const EP_OUT_BUF = 0x00620000; // 16 KB text output capture buffer
 const EP_MAX_FSZ = 32700;
 const EP_MAX_OUT = 16300;
 const EP_MAX_LN  = 256;
+const EP_RTC_DATE = 0x003F0200;
+const EP_RTC_TIME = 0x003F0204;
 
 var ep_out_len   = 0;
 var ep_echo_ser  = 1;
@@ -46,6 +48,7 @@ byte ep_tmp_line[160];
 byte ep_tmp_par[12];
 byte ep_tmp_br[32];
 byte ep_tmp_msg[80];
+byte ep_tmp_date[24];
 byte ep_num_s[24];
 
 // --- Output Capture & Serial Echo ---
@@ -158,6 +161,44 @@ func ep_make_ref_path(br_name, out_p) {
     ep_str_cat(out_p, br_name, 78);
 }
 
+func ep_make_tag_path(tag_name, out_p) {
+    strcpy(out_p, "/var/epoch/tags/");
+    ep_str_cat(out_p, tag_name, 78);
+}
+
+func ep_fmt_rtc_now(dst) {
+    var d = r32(EP_RTC_DATE);
+    var t = r32(EP_RTC_TIME);
+    var y = (d >>> 16) & 0xFFFF;
+    var m = (d >>> 8) & 0xFF;
+    var dy = d & 0xFF;
+    var hh = (t >>> 16) & 0xFF;
+    var mm = (t >>> 8) & 0xFF;
+    var ss = t & 0xFF;
+    if (y < 2024) { strcpy(dst, "0000-00-00 00:00:00"); return 0; }
+    w8(dst + 0, '0' + (y / 1000));
+    w8(dst + 1, '0' + ((y / 100) % 10));
+    w8(dst + 2, '0' + ((y / 10) % 10));
+    w8(dst + 3, '0' + (y % 10));
+    w8(dst + 4, '-');
+    w8(dst + 5, '0' + (m / 10));
+    w8(dst + 6, '0' + (m % 10));
+    w8(dst + 7, '-');
+    w8(dst + 8, '0' + (dy / 10));
+    w8(dst + 9, '0' + (dy % 10));
+    w8(dst + 10, ' ');
+    w8(dst + 11, '0' + (hh / 10));
+    w8(dst + 12, '0' + (hh % 10));
+    w8(dst + 13, ':');
+    w8(dst + 14, '0' + (mm / 10));
+    w8(dst + 15, '0' + (mm % 10));
+    w8(dst + 16, ':');
+    w8(dst + 17, '0' + (ss / 10));
+    w8(dst + 18, '0' + (ss % 10));
+    w8(dst + 19, 0);
+    return 1;
+}
+
 // --- Content-Addressed Compressed Blob Store ---
 func ep_store_blob(raw_buf, raw_len, out_hash8) {
     var cmp_len = 0;
@@ -221,6 +262,7 @@ func epoch_init() {
     fs_mkdir("/var/epoch");
     fs_mkdir("/var/epoch/obj");
     fs_mkdir("/var/epoch/refs");
+    fs_mkdir("/var/epoch/tags");
     fs_write("/var/epoch/HEAD", "main", 4, FS_FLAG_FILE);
     fs_write("/var/epoch/refs/main", "00000000", 8, FS_FLAG_FILE);
     fs_write("/var/epoch/index", "", 0, FS_FLAG_FILE);
@@ -304,11 +346,14 @@ func epoch_commit(msg, out_cmt8) {
     ep_get_head_branch(ep_head_br);
     ep_get_branch_commit(ep_head_br, ep_head_cmt);
 
+    ep_fmt_rtc_now(ep_tmp_date);
     p = 0;
     p = ep_buf_append(EP_CMT_BUF, p, 16000, "parent ");
     p = ep_buf_append(EP_CMT_BUF, p, 16000, ep_head_cmt);
     p = ep_buf_append(EP_CMT_BUF, p, 16000, "\nbranch ");
     p = ep_buf_append(EP_CMT_BUF, p, 16000, ep_head_br);
+    p = ep_buf_append(EP_CMT_BUF, p, 16000, "\ndate ");
+    p = ep_buf_append(EP_CMT_BUF, p, 16000, ep_tmp_date);
     p = ep_buf_append(EP_CMT_BUF, p, 16000, "\nmsg ");
     p = ep_buf_append(EP_CMT_BUF, p, 16000, msg);
     p = ep_buf_append(EP_CMT_BUF, p, 16000, "\n---\n");
@@ -347,6 +392,7 @@ func ep_parse_commit_hdr(csz, out_par, out_br, out_msg) {
     var len = 0;
     strcpy(out_par, "00000000");
     strcpy(out_br, "main");
+    strcpy(ep_tmp_date, "0000-00-00 00:00:00");
     w8(out_msg, 0);
 
     while (pos < csz) {
@@ -366,6 +412,11 @@ func ep_parse_commit_hdr(csz, out_par, out_br, out_msg) {
             if (len > 30) { len = 30; }
             memcpy8(out_br, EP_CMT_BUF + lstart + 7, len);
             w8(out_br + len, 0);
+        } else if (len >= 6 && r8(EP_CMT_BUF + lstart) == 'd' && r8(EP_CMT_BUF + lstart + 4) == ' ') {
+            len = len - 5;
+            if (len > 22) { len = 22; }
+            memcpy8(ep_tmp_date, EP_CMT_BUF + lstart + 5, len);
+            w8(ep_tmp_date + len, 0);
         } else if (len >= 5 && r8(EP_CMT_BUF + lstart) == 'm' && r8(EP_CMT_BUF + lstart + 3) == ' ') {
             len = len - 4;
             if (len > 78) { len = 78; }
@@ -419,7 +470,8 @@ func epoch_log(max_cnt) {
         if (csz <= 0) { break; }
         ep_parse_commit_hdr(csz, ep_tmp_par, ep_tmp_br, ep_tmp_msg);
         ep_puts("commit "); ep_puts(cur);
-        ep_puts(" (parent "); ep_puts(ep_tmp_par);
+        ep_puts(" ["); ep_puts(ep_tmp_date);
+        ep_puts("] (parent "); ep_puts(ep_tmp_par);
         ep_puts(", "); ep_puts(ep_tmp_br); ep_puts("): ");
         ep_puts(ep_tmp_msg); ep_putc(10);
         strcpy(cur, ep_tmp_par);
@@ -591,12 +643,21 @@ func epoch_diff_file(file_path) {
     return ep_diff_adds + ep_diff_dels;
 }
 
-// --- 7. Branch & Checkout (Full Multi-File Snapshot Restore!) ---
+// --- 7. Branch, Tag & Checkout (Full Multi-File Snapshot Restore!) ---
 func epoch_branch_create(br_name) {
     ep_get_head_commit(ep_head_cmt);
     ep_set_branch_commit(br_name, ep_head_cmt);
     ep_puts("Created branch '"); ep_puts(br_name);
     ep_puts("' at "); ep_puts(ep_head_cmt); ep_putc(10);
+    return 0;
+}
+
+func epoch_tag_create(tag_name) {
+    ep_get_head_commit(ep_head_cmt);
+    ep_make_tag_path(tag_name, ep_tmp_path);
+    fs_write(ep_tmp_path, ep_head_cmt, strlen(ep_head_cmt), FS_FLAG_FILE);
+    ep_puts("Created tag '"); ep_puts(tag_name);
+    ep_puts("' -> "); ep_puts(ep_head_cmt); ep_putc(10);
     return 0;
 }
 
@@ -609,17 +670,23 @@ func epoch_checkout(target_br) {
     var plen = 0;
     var rsz = 0;
     var restored = 0;
+    var is_tag = 0;
     byte target_cmt[12];
     byte blob_h[12];
     byte fpath[64];
 
     ep_make_ref_path(target_br, ep_tmp_path);
-    if (fs_resolve(ep_tmp_path) <= 0) {
-        ep_puts("epoch checkout: branch not found: "); ep_puts(target_br); ep_putc(10);
-        return -1;
+    if (fs_resolve(ep_tmp_path) > 0) {
+        ep_get_branch_commit(target_br, target_cmt);
+        fs_write("/var/epoch/HEAD", target_br, strlen(target_br), FS_FLAG_FILE);
+    } else {
+        ep_make_tag_path(target_br, ep_tmp_path);
+        if (fs_resolve(ep_tmp_path) <= 0 || ep_read_trim(ep_tmp_path, target_cmt, 12) <= 0) {
+            ep_puts("epoch checkout: branch or tag not found: "); ep_puts(target_br); ep_putc(10);
+            return -1;
+        }
+        is_tag = 1;
     }
-    ep_get_branch_commit(target_br, target_cmt);
-    fs_write("/var/epoch/HEAD", target_br, strlen(target_br), FS_FLAG_FILE);
 
     if (str_eq(target_cmt, "00000000")) {
         fs_write("/var/epoch/index", "", 0, FS_FLAG_FILE);
@@ -653,7 +720,11 @@ func epoch_checkout(target_br) {
             }
         }
     }
-    ep_puts("Switched to branch '"); ep_puts(target_br);
+    if (is_tag != 0) {
+        ep_puts("Checked out tag '"); ep_puts(target_br);
+    } else {
+        ep_puts("Switched to branch '"); ep_puts(target_br);
+    }
     ep_puts("' ("); ep_puts(target_cmt); ep_puts(", ");
     ep_put_int(restored); ep_puts(" files restored)\n");
     return restored;
