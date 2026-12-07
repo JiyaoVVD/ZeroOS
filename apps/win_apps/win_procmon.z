@@ -93,29 +93,33 @@ func main() {
         wg_clear(0x091022);
 
         if (wg_w >= 400) {
-            // ZeroOS 25.0 AURA HD 8-Core System Monitor Layout (460 x 240)
+            // ZeroOS 26.0 AURA HD 16-Core MT+JIT System Monitor Layout (460 x 240)
             wg_fill_rect(0, 0, wg_w, 20, 0x101C36);
             wg_hline(0, 20, wg_w, 0x2A5898);
-            wg_text(8, 6, "8-Core SMP", COL_YELLOW);
-            wg_text(104, 6, "RAM:", COL_GRAY);
-            wg_num(140, 6, pmm_st[2], COL_CYAN);
-            wg_text(176, 6, "/", COL_GRAY);
-            wg_num(188, 6, pmm_st[0], COL_WHITE);
-            wg_text(228, 6, "(64 MB)  DP:", COL_GRAY);
-            wg_num(328, 6, pmm_st[3], COL_YELLOW);
-            wg_text(372, 6, "F:", COL_GRAY);
-            if (stats[1] > 0) { wg_num(392, 6, stats[1], COL_RED); }
-            else              { wg_num(392, 6, 0, COL_GREEN); }
+            wg_text(8, 6, "16C MT+JIT", COL_YELLOW);
+            wg_text(96, 6, "RAM:", COL_GRAY);
+            wg_num(132, 6, pmm_st[2], COL_CYAN);
+            wg_text(168, 6, "/", COL_GRAY);
+            wg_num(178, 6, pmm_st[0], COL_WHITE);
+            wg_text(232, 6, "(512M) DP:", COL_GRAY);
+            wg_num(316, 6, pmm_st[3], COL_YELLOW);
+            wg_text(364, 6, "F:", COL_GRAY);
+            if (stats[1] > 0) { wg_num(382, 6, stats[1], COL_RED); }
+            else              { wg_num(382, 6, 0, COL_GREEN); }
 
-            // 8 Core Activity Cards (C0..C7)
-            for (k = 0; k < 8; k++) {
-                cx = 8 + k * 56;
+            // 16 Core Activity Cards (C0..C15 across 8+16*28 = 456 px!)
+            for (k = 0; k < 16; k++) {
+                cx = 6 + k * 28;
                 ch = 6;
-                wg_fill_rect(cx, 26, 52, 42, 0x050A18);
-                wg_rect(cx, 26, 52, 42, 0x223A62);
-                w8(cid_str, '0' + k); w8(cid_str + 1, 0);
-                wg_text(cx + 4, 29, "C", COL_GRAY);
-                wg_text(cx + 12, 29, cid_str, core_color(k));
+                wg_fill_rect(cx, 26, 26, 42, 0x050A18);
+                wg_rect(cx, 26, 26, 42, 0x223A62);
+                if (k < 10) {
+                    w8(cid_str, '0' + k); w8(cid_str + 1, 0);
+                    wg_text(cx + 3, 29, "C", COL_GRAY);
+                    wg_text(cx + 11, 29, cid_str, core_color(k));
+                } else {
+                    wg_num(cx + 5, 29, k, core_color(k));
+                }
                 if (k == 0) { ch = c0_hist[12] + 4; }
                 else if (k == 1) { ch = c1_hist[9] + 4; }
                 else if (k == 2) { ch = c2_hist[9] + 4; }
@@ -125,18 +129,18 @@ func main() {
                     else                              { ch = 3; }
                 }
                 if (ch > 24) { ch = 24; }
-                for (i = 0; i < 8; i++) {
-                    bar = ch - ((i * 2) & 7);
-                    if (bar < 3) { bar = 3; }
-                    wg_fill_rect(cx + 5 + i * 5, 65 - bar, 4, bar, core_color(k));
+                for (i = 0; i < 4; i++) {
+                    bar = ch - ((i * 3) & 7);
+                    if (bar < 4) { bar = 4; }
+                    wg_fill_rect(cx + 3 + i * 5, 65 - bar, 4, bar, core_color(k));
                 }
             }
 
-            // Full Readable Process Table
+            // Full Readable Process Table (up to 17 concurrent processes/threads!)
             wg_text(8, 76, "PID  Process       Core  Mode    Ticks     PageTable", COL_CYAN);
             wg_hline(8, 88, wg_w - 16, 0x264474);
             y = 94;
-            for (i = 0; i < 9; i++) {
+            for (i = 0; i < 17; i++) {
                 if (os_proc_info(i, &pm_pcb) != 0 && y <= wg_h - 12) {
                     wg_num(10, y, i, COL_YELLOW);
                     wg_text(48, y, pm_pcb.name, COL_WHITE);
@@ -146,18 +150,18 @@ func main() {
                         wg_num(276, y, pm_pcb.ticks, COL_CYAN);
                         wg_text(356, y, "Direct 1:1", 0x6090C0);
                     } else {
-                        cid = smp_st[10 + i];
-                        if (cid < 1 || cid > 7) { cid = 1; }
-                        w8(cid_str, '0' + cid); w8(cid_str + 1, 0);
+                        if (i < 9) { cid = smp_st[10 + i]; }
+                        else       { cid = 1 + (i % 15); }
+                        if (cid < 1 || cid > 15) { cid = 1; }
                         wg_text(168, y, "C", core_color(cid));
-                        wg_text(176, y, cid_str, core_color(cid));
+                        wg_num(176, y, cid, core_color(cid));
                         wg_text(212, y, "User", COL_YELLOW);
                         wg_num(276, y, pm_pcb.ticks, core_color(cid));
                         fmt_hex6(pm_pcb.ptbr, pm_hex);
                         wg_text(356, y, "0x", COL_GRAY);
                         wg_text(372, y, pm_hex, COL_ORANGE);
                     }
-                    y += 14;
+                    y += 12;
                 }
             }
         } else {

@@ -16,7 +16,7 @@
 const GW        = 64;
 const GH        = 48;
 const GSIZE     = 3072; // 64 * 48 cells (12,288 bytes per float32 field)
-const MAX_CORES = 5;
+const MAX_CORES = 8;    // Up to 8-Core Parallel Navier-Stokes on ZS-32 v14.0 16-Core MT+JIT!
 const NUM_PARTS = 48;
 
 // Demand-Paged Float32 Field Buffers in User Heap (0x00200000..0x0022CFFF = 180 KB)
@@ -39,8 +39,8 @@ const FLD_WALL  = 0x0022A000;
 // Shared Multi-Core Synchronization State
 var ev_buf[4];
 var active_cores = 1;
-var w_alive[5];
-var w_done[5];
+var w_alive[8];
+var w_done[8];
 var job_gen      = 0;
 var job_phase    = 0; // 1=curl, 2=vort_force, 3=div, 4=jacobi_01, 5=jacobi_10, 6=proj, 7=advect, 8=render
 
@@ -814,12 +814,12 @@ func render_ui() {
         wg_text(rx + 8, 246, "- E: Jet  G: Grav", 0xA0C4E8);
         wg_text(rx + 8, 262, "- R: Reset Tunnel", 0xA0C4E8);
         wg_hline(rx + 8, 280, rw - 16, 0x1A3256);
-        wg_text(rx + 8, 290, "ZeroOS 25.1 AURA", 0x6088B8);
+        wg_text(rx + 8, 290, "ZeroOS 26.0", 0x6088B8);
 
         // Bottom Telemetry Bar (y=318..336)
         wg_fill_rect(0, 318, wg_w, 18, 0x0A1326);
         wg_hline(0, 318, wg_w, 0x203C68);
-        wg_text(8, 323, "VORTEX 5-Core IEEE-754 FPU Navier-Stokes + Karman Vortex Tunnel", 0x80B0E0);
+        wg_text(8, 323, "VORTEX 8-Core MT+JIT Navier-Stokes + Karman Vortex Tunnel", 0x80B0E0);
     } else {
         // Legacy 640x400 Compact Toolbar
         wg_fill_rect(0, 0, wg_w, 14, 0x0C162C);
@@ -856,22 +856,23 @@ func main() {
     for (i = 0; i < 184320; i += 4096) {
         w8(FLD_U0 + i, 0);
     }
-    // Pre-touch worker stack top pages in lazy stack region
-    w8(0x0032F000, 0); w8(0x0032E000, 0);
-    w8(0x00327000, 0); w8(0x00326000, 0);
-    w8(0x0031F000, 0); w8(0x0031E000, 0);
-    w8(0x00317000, 0); w8(0x00316000, 0);
+    // Pre-touch 7 worker stack top pages in lazy stack region (16 KB stride from 0x00333FF0 down)
+    for (i = 1; i < MAX_CORES; i++) {
+        sp = 0x00333000 - ((i - 1) * 0x4000);
+        w8(sp, 0);
+        w8(sp - 4096, 0);
+    }
 
     clear_fluid_fields(0);
     init_particles();
 
-    // 2. Spawn up to 4 Persistent Worker Threads (5-Core Parallel Navier-Stokes!)
+    // 2. Spawn up to 7 Persistent Worker Threads (8-Core Parallel Navier-Stokes on 16-Core v14.0!)
     w_alive[0] = 1;
     for (i = 1; i < MAX_CORES; i++) { w_alive[i] = 0; w_done[i] = 0; }
     active_cores = 1;
 
     for (i = 1; i < MAX_CORES; i++) {
-        sp = 0x0032FFF0 - ((i - 1) * 0x8000);
+        sp = 0x00333FF0 - ((i - 1) * 0x4000);
         t = os_thread_create(sp);
         if (t == 0) { vortex_worker_loop(i); os_exit(0); }
         if (t > 0)  { active_cores++; }

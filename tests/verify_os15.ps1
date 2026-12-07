@@ -63,7 +63,7 @@ if ($diskLen -lt 4194304) {
 [IO.File]::WriteAllText("$Shots\_l.tmp", "L")
 $fsList = (& $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Shots\_l.tmp") -join "`n"
 Remove-Item "$Shots\_l.tmp" -Force
-if ($fsList -notmatch "/ (4096|16384) KB") {
+if ($fsList -notmatch "/ (4096|16384|131072) KB") {
     throw "FAIL: fs_tool did not report valid ZeroFS capacity!`n$fsList"
 }
 Write-Host "  [PASS] ZeroFS 2.0 disk verified: $diskLen B!" -ForegroundColor Green

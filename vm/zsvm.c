@@ -22,8 +22,8 @@
 #include <string.h>
 #include <math.h>
 
-#define RAM_SIZE          (64 * 1024 * 1024)
-#define USER_VA_LIMIT     (4 * 1024 * 1024)
+#define RAM_SIZE          (512u * 1024u * 1024u)
+#define USER_VA_LIMIT     (4u * 1024u * 1024u)
 #define VRAM_BASE         0x00380000u
 #define VRAM_W            320
 #define VRAM_H            200
@@ -99,7 +99,7 @@
 #define MMIO_CPU0_CYC     0x003F00CCu /* R: Core 0 cycle counter low 32 bits */
 #define MMIO_LOCK_BASE    0x003F00D0u /* 8 Hardware Test-And-Set Spinlocks (0xD0..0xEC) */
 #define MMIO_LOCK_END     0x003F00F0u
-#define MAX_CORES         8
+#define MAX_CORES         16
 #define MAX_HW_LOCKS      8
 /* Virtual Network Interface Card (NIC) MMIO (v6.0 - Winsock2 UDP / Loopback) */
 #define MMIO_NET_STATUS   0x003F0100u /* R: bit0=link_up, bit1=rx_ready, [15:8]=rx_cnt */
@@ -169,6 +169,13 @@
 #define MMIO_CPU6_CYC     0x003F01D8u /* R: Core 6 cycle counter low 32 bits */
 #define MMIO_CPU7_CYC     0x003F01DCu /* R: Core 7 cycle counter low 32 bits */
 #define MMIO_MOUSE_WHEEL  0x003F01E0u /* R: Signed mouse wheel delta (read clears to 0) */
+/* ZS-32 v14.0 "HYPERION" 16-Core Idle Yield, Telemetry & Hardware 2D GPU (v14.0) */
+#define MMIO_CORE_IDLE      0x003F01E4u /* W: Signal AP core idle (yields host thread / fast-forwards IRQ) */
+#define MMIO_CPU_CYC_VAL    0x003F01E8u /* R: Cycle counter low 32 bits of core selected by MMIO_SMP_SEL */
+#define MMIO_GPU_W          0x003F01F0u /* R/W: 2D GPU rectangle width in pixels */
+#define MMIO_GPU_H          0x003F01F4u /* R/W: 2D GPU rectangle height in pixels */
+#define MMIO_GPU_DST_STRIDE 0x003F01F8u /* R/W: 2D GPU destination stride in pixels */
+#define MMIO_GPU_SRC_STRIDE 0x003F01FCu /* R/W: 2D GPU source stride in pixels */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -212,9 +219,11 @@ enum {
     OP_FSQRT = 0x31, OP_ITOF = 0x32, OP_FTOI = 0x33, OP_FLT  = 0x34
 };
 
-#define DISK_SECTORS 32768
-#define SECTOR_SIZE  512
+#define DISK_SECTORS 262144u
+#define SECTOR_SIZE  512u
 #define DISK_SIZE    (DISK_SECTORS * SECTOR_SIZE)
+
+#include "zs32_jit.h"
 
 /* Scripted inputs for headless verification */
 typedef struct {
@@ -256,10 +265,10 @@ typedef struct {
     uint32_t scope_idx;
 } AudioState;
 
-/* Per-Core CPU + MMU State (ZS-32 v5.0 Dual-Core SMP) */
+/* Per-Core CPU + MMU + Direct Software TLB + Lock-Free JIT State (ZS-32 v14.0) */
 typedef struct {
     uint32_t id;
-    int      active;
+    volatile int active;
     uint32_t r[16];
     uint32_t pc;
     uint32_t trap_vec;
@@ -281,24 +290,55 @@ typedef struct {
     uint32_t dbg_bp;
     uint32_t dbg_step;
     int      trapped_inst;
+    volatile int idle_hint;
     uint64_t cycles;
+    /* Per-Core Hardware 2D GPU / Blitter DMA Channel (16 lock-free channels!) */
+    uint32_t blit_dst;
+    uint32_t blit_src;
+    uint32_t blit_cnt;
+    uint32_t blit_aux;
+    uint32_t gpu_w;
+    uint32_t gpu_h;
+    uint32_t gpu_dst_stride;
+    uint32_t gpu_src_stride;
+    /* Direct Software TLB (1024 x 4KB pages -> host pointer, NULL = miss/fault) */
+    uint8_t *tlb_r[1024];
+    uint8_t *tlb_w[1024];
+    uint32_t tlb_gen;
+#if ZS32_HAS_JIT
+    CoreJit  jit;
+#endif
 } Core;
 
-/* Virtual Machine State (Shared RAM, Disk, Devices, Spinlocks + 4 SMP Cores) */
+struct VM;
 typedef struct {
-    uint8_t  ram[RAM_SIZE];
+    struct VM *vm;
+    int        core_id;
+} ApThreadArg;
+
+/* Virtual Machine State (512MB RAM, 128MB Disk, 16-Core MT SMP, Hardware 2D GPU) */
+typedef struct VM {
+    uint8_t  *ram;
     Core     cores[MAX_CORES];
     uint32_t cpu1_entry;
     uint32_t cpu1_sp;
     uint32_t smp_sel;
     uint32_t ap_entry[MAX_CORES];
     uint32_t ap_sp[MAX_CORES];
-    uint32_t hw_locks[MAX_HW_LOCKS];
-    int      halted;
+    volatile uint32_t hw_locks[MAX_HW_LOCKS];
+    int      lock_owner[MAX_HW_LOCKS];
+    volatile int halted;
     int      exit_code;
     uint64_t total_cycles;
     uint64_t max_cycles;
     int      trace;
+    int      use_mt;
+    int      no_jit;
+    volatile uint32_t tlb_global_gen;
+    volatile uint32_t jit_global_gen;
+    uint8_t     jit_exec_page[RAM_SIZE >> 12];
+    HANDLE      ap_threads[MAX_CORES];
+    ApThreadArg ap_args[MAX_CORES];
 
     /* Display & Timing */
     int      headless;
@@ -306,6 +346,7 @@ typedef struct {
     uint32_t frame_count;
     uint32_t max_frames;
     uint32_t sim_timer_ms;
+    uint64_t c0_last_vsync_cyc;
     LARGE_INTEGER qpc_freq;
     LARGE_INTEGER qpc_start;
     LARGE_INTEGER qpc_last_frame;
@@ -352,8 +393,8 @@ typedef struct {
     uint32_t pipe_out_cap;
     uint32_t pipe_out_len;
 
-    /* Virtual Disk (2 MB) */
-    uint8_t  disk[DISK_SIZE];
+    /* Virtual Disk (128 MB VirtualAlloc) */
+    uint8_t  *disk;
     const char *disk_path;
     uint32_t disk_sec;
     uint32_t disk_addr;
@@ -393,6 +434,10 @@ typedef struct {
     uint32_t blit_src;
     uint32_t blit_cnt;
     uint32_t blit_aux;
+    uint32_t gpu_w;
+    uint32_t gpu_h;
+    uint32_t gpu_dst_stride;
+    uint32_t gpu_src_stride;
     /* Virtual TCP Client NIC (ZeroOS 17.0 ZeroBrowser / zget) */
     SOCKET   tcpc_sock;
     uint32_t tcpc_addr;
@@ -776,7 +821,7 @@ static int gui_init(VM *vm) {
     AdjustWindowRect(&rc, style, FALSE);
 
     vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 v13.0 / ZeroOS 25.0 (8-Core SMP, 64MB RAM, AURA HD)",
+                               "ZeroStack ZS-32 v14.0 HYPERION / ZeroOS 26.0 (16-Core MT+JIT, 512MB RAM, AURA HD)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -1135,15 +1180,56 @@ static void net_tx(VM *vm, const uint8_t *data, uint32_t len) {
     }
 }
 
-/* --- MMIO Handlers (Per-Core + Shared SMP Hardware Spinlocks) --- */
+static inline void core_flush_tlb(VM *vm, Core *cpu) {
+    memset(cpu->tlb_r, 0, sizeof(cpu->tlb_r));
+    memset(cpu->tlb_w, 0, sizeof(cpu->tlb_w));
+    cpu->tlb_gen = __atomic_load_n(&vm->tlb_global_gen, __ATOMIC_ACQUIRE);
+}
+
+static void step_core(VM *vm, Core *cpu, int max_steps);
+
+static DWORD WINAPI ap_core_thread_fn(LPVOID arg) {
+    ApThreadArg *a = (ApThreadArg *)arg;
+    VM *vm = a->vm;
+    Core *cpu = &vm->cores[a->core_id];
+    while (!__atomic_load_n(&vm->halted, __ATOMIC_RELAXED)) {
+        if (!__atomic_load_n(&cpu->active, __ATOMIC_ACQUIRE)) {
+            Sleep(1);
+            continue;
+        }
+        step_core(vm, cpu, 16384);
+        if (cpu->idle_hint) {
+            cpu->idle_hint = 0;
+            if (cpu->irq_enable && cpu->irq_period > 0) {
+                cpu->irq_counter = cpu->irq_period;
+            }
+            Sleep(1);
+        }
+    }
+    return 0;
+}
+
+static void ensure_ap_thread(VM *vm, int cid) {
+    if (!vm->use_mt || cid < 1 || cid >= MAX_CORES) return;
+    if (!vm->ap_threads[cid]) {
+        vm->ap_args[cid].vm = vm;
+        vm->ap_args[cid].core_id = cid;
+        vm->ap_threads[cid] = CreateThread(NULL, 0, ap_core_thread_fn, &vm->ap_args[cid], 0, NULL);
+    }
+}
+
+/* --- MMIO Handlers (Per-Core + Hardware Atomic SMP Spinlocks) --- */
 static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
         uint32_t idx = (addr - MMIO_LOCK_BASE) >> 2;
-        if (idx < MAX_HW_LOCKS && vm->hw_locks[idx] == 0) {
-            vm->hw_locks[idx] = 1u;
-            return 1u; /* Acquired! */
+        if (idx < MAX_HW_LOCKS) {
+            if (__atomic_exchange_n(&vm->hw_locks[idx], 1u, __ATOMIC_ACQUIRE) == 0u) {
+                vm->lock_owner[idx] = (int)cpu->id;
+                return 1u;
+            }
+            return 0u;
         }
-        return 0u; /* Busy */
+        return 0u;
     }
     switch (addr) {
         case MMIO_KEY_STATE: return vm->key_state;
@@ -1233,9 +1319,9 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_DISP_W:       return vm->disp_w;
         case MMIO_DISP_H:       return vm->disp_h;
         case MMIO_RAM_MB:       return (uint32_t)(RAM_SIZE / (1024u * 1024u));
-        case MMIO_BLIT_DST:     return vm->blit_dst;
-        case MMIO_BLIT_SRC:     return vm->blit_src;
-        case MMIO_BLIT_CNT:     return vm->blit_cnt;
+        case MMIO_BLIT_DST:     return cpu->blit_dst;
+        case MMIO_BLIT_SRC:     return cpu->blit_src;
+        case MMIO_BLIT_CNT:     return cpu->blit_cnt;
         case MMIO_TCPC_STATUS:  return tcpc_poll_status(vm);
         case MMIO_TCPC_ADDR:    return vm->tcpc_addr;
         case MMIO_TCPC_LEN:     return vm->tcpc_len;
@@ -1260,7 +1346,7 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_CPU7_CYC:     return (uint32_t)(vm->cores[7].cycles & 0xFFFFFFFFu);
         case MMIO_DBG_BP:       return cpu->dbg_bp;
         case MMIO_DBG_STEP:     return cpu->dbg_step;
-        case MMIO_BLIT_AUX:     return vm->blit_aux;
+        case MMIO_BLIT_AUX:       return cpu->blit_aux;
         case MMIO_BOOT_DISP:
             if (vm->boot_disp_pref != 0u) return vm->boot_disp_pref;
             return vm->headless ? 1u : 2u;
@@ -1269,6 +1355,12 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
             vm->mouse_wheel = 0;
             return (uint32_t)w;
         }
+        case MMIO_CPU_CYC_VAL:
+            return (vm->smp_sel < (uint32_t)MAX_CORES) ? (uint32_t)(vm->cores[vm->smp_sel].cycles & 0xFFFFFFFFu) : 0u;
+        case MMIO_GPU_W:          return cpu->gpu_w;
+        case MMIO_GPU_H:          return cpu->gpu_h;
+        case MMIO_GPU_DST_STRIDE: return cpu->gpu_dst_stride;
+        case MMIO_GPU_SRC_STRIDE: return cpu->gpu_src_stride;
         default: return 0;
     }
 }
@@ -1276,7 +1368,10 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
 static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
         uint32_t idx = (addr - MMIO_LOCK_BASE) >> 2;
-        if (idx < MAX_HW_LOCKS) vm->hw_locks[idx] = val ? 1u : 0u;
+        if (idx < MAX_HW_LOCKS) {
+            if (!val) vm->lock_owner[idx] = -1;
+            __atomic_store_n(&vm->hw_locks[idx], val ? 1u : 0u, __ATOMIC_RELEASE);
+        }
         return;
     }
     switch (addr) {
@@ -1286,6 +1381,24 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 uint8_t aud_tmp[AUD_SAMPLES];
                 audio_mix_frame(&vm->audio, aud_tmp);
                 vm->sim_timer_ms += 16;
+                if (!vm->use_mt) {
+                    /* BLIT2D cuts Core 0 frame cycles ~15x; keep deterministic ST AP frame budget (~200k cyc/frame) */
+                    uint64_t c0_delta = (cpu->cycles >= vm->c0_last_vsync_cyc) ? (cpu->cycles - vm->c0_last_vsync_cyc) : 0;
+                    vm->c0_last_vsync_cyc = cpu->cycles;
+                    /* Big-kernel-lock catch-up: if an AP core holds LOCK0 (e.g. in-OS zsc3+zld SYS_BUILD),
+                     * let it finish its critical section before the frame advances (v13 frame semantics). */
+                    if (vm->hw_locks[0] && vm->lock_owner[0] >= 1 && vm->lock_owner[0] < MAX_CORES) {
+                        Core *own = &vm->cores[vm->lock_owner[0]];
+                        uint64_t spent = 0;
+                        while (vm->hw_locks[0] && own->active && !vm->halted && spent < 200000000ull) {
+                            uint64_t before = own->cycles;
+                            step_core(vm, own, 8192);
+                            if (own->cycles == before) break;
+                            spent += own->cycles - before;
+                        }
+                    }
+                    (void)c0_delta;
+                }
                 if (vm->pace_ms > 0) Sleep(vm->pace_ms);
                 update_headless_inputs(vm);
                 if (vm->max_frames > 0 && vm->frame_count >= vm->max_frames) {
@@ -1319,9 +1432,10 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 (vm->disk_addr + SECTOR_SIZE <= VRAM_BASE ||
                  (vm->disk_addr >= MMIO_END && vm->disk_addr + SECTOR_SIZE <= RAM_SIZE))) {
                 if (val == 1) {
-                    memcpy(vm->ram + vm->disk_addr, vm->disk + vm->disk_sec * SECTOR_SIZE, SECTOR_SIZE);
+                    memcpy(vm->ram + vm->disk_addr, vm->disk + (uint64_t)vm->disk_sec * SECTOR_SIZE, SECTOR_SIZE);
+                    __atomic_add_fetch(&vm->jit_global_gen, 1u, __ATOMIC_RELEASE);
                 } else if (val == 2) {
-                    memcpy(vm->disk + vm->disk_sec * SECTOR_SIZE, vm->ram + vm->disk_addr, SECTOR_SIZE);
+                    memcpy(vm->disk + (uint64_t)vm->disk_sec * SECTOR_SIZE, vm->ram + vm->disk_addr, SECTOR_SIZE);
                     vm->disk_dirty = 1;
                 }
             }
@@ -1354,31 +1468,127 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
             }
             if (!vm->headless) gui_apply_mode_size(vm);
             break;
-        case MMIO_BLIT_DST: vm->blit_dst = val; break;
-        case MMIO_BLIT_SRC: vm->blit_src = val; break;
-        case MMIO_BLIT_CNT: vm->blit_cnt = val; break;
-        case MMIO_BLIT_AUX: vm->blit_aux = val; break;
+        case MMIO_BLIT_DST:       cpu->blit_dst = val; break;
+        case MMIO_BLIT_SRC:       cpu->blit_src = val; break;
+        case MMIO_BLIT_CNT:       cpu->blit_cnt = val; break;
+        case MMIO_BLIT_AUX:       cpu->blit_aux = val; break;
+        case MMIO_GPU_W:          cpu->gpu_w = val; break;
+        case MMIO_GPU_H:          cpu->gpu_h = val; break;
+        case MMIO_GPU_DST_STRIDE: cpu->gpu_dst_stride = val; break;
+        case MMIO_GPU_SRC_STRIDE: cpu->gpu_src_stride = val; break;
+        case MMIO_CORE_IDLE:
+            cpu->idle_hint = 1;
+            break;
         case MMIO_BLIT_CMD: {
-            uint64_t bytes = (uint64_t)vm->blit_cnt * 4u;
-            if (bytes > 0 && (uint64_t)vm->blit_dst + bytes <= RAM_SIZE) {
+            if (val >= 5u && val <= 10u) {
+                /* ZS-32 v14.0 Hardware 2D GPU Rectangle Engine (Per-Core Lock-Free 1-shot 2D DMA!) */
+                uint32_t gw = cpu->gpu_w, gh = cpu->gpu_h;
+                uint32_t ds = cpu->gpu_dst_stride, ss = cpu->gpu_src_stride;
+                if (gw > 0 && gh > 0 && ds >= gw &&
+                    (uint64_t)cpu->blit_dst + ((uint64_t)(gh - 1u) * ds + gw) * 4u <= RAM_SIZE) {
+                    uint32_t *dst0 = (uint32_t *)(vm->ram + cpu->blit_dst);
+                    if (val == 5u) {
+                        uint32_t col = cpu->blit_src;
+                        for (uint32_t y = 0; y < gh; y++) {
+                            uint32_t *row = dst0 + (uint64_t)y * ds;
+                            for (uint32_t x = 0; x < gw; x++) row[x] = col;
+                        }
+                    } else if (val == 6u) {
+                        uint32_t src = cpu->blit_src;
+                        uint32_t a   = (src >> 24) & 0xFFu;
+                        uint32_t inv = 256u - a;
+                        uint32_t sr  = ((src >> 16) & 0xFFu) * a;
+                        uint32_t sg  = ((src >>  8) & 0xFFu) * a;
+                        uint32_t sb  = ( src        & 0xFFu) * a;
+                        for (uint32_t y = 0; y < gh; y++) {
+                            uint32_t *row = dst0 + (uint64_t)y * ds;
+                            for (uint32_t x = 0; x < gw; x++) {
+                                uint32_t d = row[x];
+                                uint32_t r = (sr + ((d >> 16) & 0xFFu) * inv) >> 8;
+                                uint32_t g = (sg + ((d >>  8) & 0xFFu) * inv) >> 8;
+                                uint32_t b = (sb + ( d        & 0xFFu) * inv) >> 8;
+                                row[x] = (r << 16) | (g << 8) | b;
+                            }
+                        }
+                    } else if (val == 7u) {
+                        if (ss >= gw && (uint64_t)cpu->blit_src + ((uint64_t)(gh - 1u) * ss + gw) * 4u <= RAM_SIZE) {
+                            const uint32_t *src0 = (const uint32_t *)(vm->ram + cpu->blit_src);
+                            size_t row_bytes = (size_t)gw * 4u;
+                            for (uint32_t y = 0; y < gh; y++) {
+                                memcpy(dst0 + (uint64_t)y * ds, src0 + (uint64_t)y * ss, row_bytes);
+                            }
+                        }
+                    } else if (val == 8u) {
+                        uint32_t c0 = cpu->blit_src, c1 = cpu->blit_aux;
+                        int32_t r0 = (int32_t)((c0 >> 16) & 0xFFu), g0 = (int32_t)((c0 >> 8) & 0xFFu), b0 = (int32_t)(c0 & 0xFFu);
+                        int32_t dr = (int32_t)((c1 >> 16) & 0xFFu) - r0;
+                        int32_t dg = (int32_t)((c1 >>  8) & 0xFFu) - g0;
+                        int32_t db = (int32_t)( c1        & 0xFFu) - b0;
+                        uint32_t den = (gh > 1u) ? (gh - 1u) : 1u;
+                        for (uint32_t y = 0; y < gh; y++) {
+                            uint32_t r = (uint32_t)(r0 + (dr * (int32_t)y) / (int32_t)den);
+                            uint32_t g = (uint32_t)(g0 + (dg * (int32_t)y) / (int32_t)den);
+                            uint32_t b = (uint32_t)(b0 + (db * (int32_t)y) / (int32_t)den);
+                            uint32_t col = (r << 16) | (g << 8) | b;
+                            uint32_t *row = dst0 + (uint64_t)y * ds;
+                            for (uint32_t x = 0; x < gw; x++) row[x] = col;
+                        }
+                    } else if (val == 9u) {
+                        uint32_t c0 = cpu->blit_src, c1 = cpu->blit_aux;
+                        int32_t r0 = (int32_t)((c0 >> 16) & 0xFFu), g0 = (int32_t)((c0 >> 8) & 0xFFu), b0 = (int32_t)(c0 & 0xFFu);
+                        int32_t dr = (int32_t)((c1 >> 16) & 0xFFu) - r0;
+                        int32_t dg = (int32_t)((c1 >>  8) & 0xFFu) - g0;
+                        int32_t db = (int32_t)( c1        & 0xFFu) - b0;
+                        uint32_t den = (gw > 1u) ? (gw - 1u) : 1u;
+                        for (uint32_t x = 0; x < gw; x++) {
+                            uint32_t r = (uint32_t)(r0 + (dr * (int32_t)x) / (int32_t)den);
+                            uint32_t g = (uint32_t)(g0 + (dg * (int32_t)x) / (int32_t)den);
+                            uint32_t b = (uint32_t)(b0 + (db * (int32_t)x) / (int32_t)den);
+                            dst0[x] = (r << 16) | (g << 8) | b;
+                        }
+                        size_t row_bytes = (size_t)gw * 4u;
+                        for (uint32_t y = 1; y < gh; y++) {
+                            memcpy(dst0 + (uint64_t)y * ds, dst0, row_bytes);
+                        }
+                    } else if (val == 10u) {
+                        uint32_t col = cpu->blit_src;
+                        uint32_t sp  = (cpu->blit_aux >= 4u) ? cpu->blit_aux : 48u;
+                        for (uint32_t y = 40; y < gh; y += sp) {
+                            uint32_t *row = dst0 + (uint64_t)y * ds;
+                            for (uint32_t x = 0; x < gw; x++) row[x] = col;
+                        }
+                        for (uint32_t x = 40; x < gw; x += sp) {
+                            for (uint32_t y = 0; y < gh; y++) dst0[(uint64_t)y * ds + x] = col;
+                        }
+                    }
+                }
+                break;
+            }
+            uint64_t bytes = (uint64_t)cpu->blit_cnt * 4u;
+            if (bytes > 0 && (uint64_t)cpu->blit_dst + bytes <= RAM_SIZE) {
                 if (val == 1u) {
-                    /* Fast Hardware 32-bit Fill */
-                    uint32_t *dp = (uint32_t *)(vm->ram + vm->blit_dst);
-                    uint32_t col = vm->blit_src;
-                    for (uint32_t i = 0; i < vm->blit_cnt; i++) dp[i] = col;
-                } else if (val == 2u && (uint64_t)vm->blit_src + bytes <= RAM_SIZE) {
-                    /* Fast Hardware 32-bit Block Copy */
-                    memmove(vm->ram + vm->blit_dst, vm->ram + vm->blit_src, (size_t)bytes);
+                    uint32_t *dp = (uint32_t *)(vm->ram + cpu->blit_dst);
+                    uint32_t col = cpu->blit_src;
+                    for (uint32_t i = 0; i < cpu->blit_cnt; i++) dp[i] = col;
+                } else if (val == 2u && (uint64_t)cpu->blit_src + bytes <= RAM_SIZE) {
+                    memmove(vm->ram + cpu->blit_dst, vm->ram + cpu->blit_src, (size_t)bytes);
+                    uint32_t p0 = cpu->blit_dst >> 12, p1 = (uint32_t)((cpu->blit_dst + bytes - 1u) >> 12);
+                    for (uint32_t p = p0; p <= p1; p++) {
+                        if (vm->jit_exec_page[p]) {
+                            vm->jit_exec_page[p] = 0;
+                            __atomic_add_fetch(&vm->jit_global_gen, 1u, __ATOMIC_RELEASE);
+                            break;
+                        }
+                    }
                 } else if (val == 3u) {
-                    /* Fast Hardware Alpha-Blend Fill (ZeroWM 2.0 / AURA): src = (alpha<<24) | 0xRRGGBB */
-                    uint32_t *dp = (uint32_t *)(vm->ram + vm->blit_dst);
-                    uint32_t src = vm->blit_src;
+                    uint32_t *dp = (uint32_t *)(vm->ram + cpu->blit_dst);
+                    uint32_t src = cpu->blit_src;
                     uint32_t a   = (src >> 24) & 0xFFu;
                     uint32_t inv = 256u - a;
                     uint32_t sr  = ((src >> 16) & 0xFFu) * a;
                     uint32_t sg  = ((src >>  8) & 0xFFu) * a;
                     uint32_t sb  = ( src        & 0xFFu) * a;
-                    for (uint32_t i = 0; i < vm->blit_cnt; i++) {
+                    for (uint32_t i = 0; i < cpu->blit_cnt; i++) {
                         uint32_t d = dp[i];
                         uint32_t r = (sr + ((d >> 16) & 0xFFu) * inv) >> 8;
                         uint32_t g = (sg + ((d >>  8) & 0xFFu) * inv) >> 8;
@@ -1386,16 +1596,15 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                         dp[i] = (r << 16) | (g << 8) | b;
                     }
                 } else if (val == 4u) {
-                    /* Fast Hardware Horizontal RGB Gradient Fill (v13.0): src -> aux */
-                    uint32_t *dp = (uint32_t *)(vm->ram + vm->blit_dst);
-                    uint32_t c0  = vm->blit_src;
-                    uint32_t c1  = vm->blit_aux;
+                    uint32_t *dp = (uint32_t *)(vm->ram + cpu->blit_dst);
+                    uint32_t c0  = cpu->blit_src;
+                    uint32_t c1  = cpu->blit_aux;
                     int32_t r0 = (int32_t)((c0 >> 16) & 0xFFu), g0 = (int32_t)((c0 >> 8) & 0xFFu), b0 = (int32_t)(c0 & 0xFFu);
                     int32_t dr = (int32_t)((c1 >> 16) & 0xFFu) - r0;
                     int32_t dg = (int32_t)((c1 >>  8) & 0xFFu) - g0;
                     int32_t db = (int32_t)( c1        & 0xFFu) - b0;
-                    uint32_t den = (vm->blit_cnt > 1u) ? (vm->blit_cnt - 1u) : 1u;
-                    for (uint32_t i = 0; i < vm->blit_cnt; i++) {
+                    uint32_t den = (cpu->blit_cnt > 1u) ? (cpu->blit_cnt - 1u) : 1u;
+                    for (uint32_t i = 0; i < cpu->blit_cnt; i++) {
                         uint32_t r = (uint32_t)(r0 + (dr * (int32_t)i) / (int32_t)den);
                         uint32_t g = (uint32_t)(g0 + (dg * (int32_t)i) / (int32_t)den);
                         uint32_t b = (uint32_t)(b0 + (db * (int32_t)i) / (int32_t)den);
@@ -1410,8 +1619,8 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_IRQ_VEC:      cpu->irq_vec = val; break;
         case MMIO_IRQ_EN:       cpu->irq_enable = val ? 1u : 0u; break;
         case MMIO_IRQ_PERIOD:   cpu->irq_period = val; cpu->irq_counter = 0; break;
-        case MMIO_PTBR:         cpu->ptbr = val & 0xFFFFF000u; break;
-        case MMIO_MMU_EN:       cpu->mmu_en = val ? 1u : 0u; break;
+        case MMIO_PTBR:         cpu->ptbr = val & 0xFFFFF000u; core_flush_tlb(vm, cpu); break;
+        case MMIO_MMU_EN:       cpu->mmu_en = val ? 1u : 0u; core_flush_tlb(vm, cpu); break;
         case MMIO_NEXT_PRIV:    cpu->next_priv = val ? PRIV_USER : PRIV_KERN; break;
         case MMIO_FAULT_VEC:    cpu->fault_vec = val; break;
         case MMIO_XLAT_VA: {
@@ -1434,22 +1643,31 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
             if (val == 1u) {
                 /* Cold-boot Core 1 at cpu1_entry / cpu1_sp */
                 Core *c1 = &vm->cores[1];
-                memset(c1, 0, sizeof(*c1));
+                __atomic_store_n(&c1->active, 0, __ATOMIC_RELEASE);
+                memset(c1->r, 0, sizeof(c1->r));
+                c1->trap_vec = 0; c1->epc = 0; c1->irq_vec = 0; c1->irq_enable = 0;
+                c1->prev_irq_en = 0; c1->irq_period = 0; c1->irq_counter = 0; c1->irq_cause = 0;
+                c1->ptbr = 0; c1->mmu_en = 0; c1->next_priv = 0; c1->prev_priv = 0;
+                c1->fault_vec = 0; c1->fault_addr = 0; c1->dbg_bp = 0; c1->dbg_step = 0;
+                c1->idle_hint = 0; c1->trapped_inst = 0;
                 c1->id = 1;
-                c1->active = 1;
                 c1->pc = vm->cpu1_entry;
                 c1->r[14] = vm->cpu1_sp;
                 c1->priv_mode = PRIV_KERN;
+                core_flush_tlb(vm, c1);
+                __atomic_store_n(&c1->active, 1, __ATOMIC_RELEASE);
+                ensure_ap_thread(vm, 1);
             } else if (val == 2u) {
                 /* Resume Core 1 in place */
-                vm->cores[1].active = 1;
+                __atomic_store_n(&vm->cores[1].active, 1, __ATOMIC_RELEASE);
+                ensure_ap_thread(vm, 1);
             } else {
                 /* Pause Core 1 cleanly in place */
-                vm->cores[1].active = 0;
+                __atomic_store_n(&vm->cores[1].active, 0, __ATOMIC_RELEASE);
             }
             break;
         case MMIO_SMP_SEL:
-            if (val >= 1u && val < (uint32_t)MAX_CORES) vm->smp_sel = val;
+            if (val < (uint32_t)MAX_CORES) vm->smp_sel = val;
             break;
         case MMIO_SMP_ENTRY:
             if (vm->smp_sel >= 1u && vm->smp_sel < (uint32_t)MAX_CORES) {
@@ -1467,16 +1685,25 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
             if (vm->smp_sel >= 1u && vm->smp_sel < (uint32_t)MAX_CORES) {
                 Core *ap = &vm->cores[vm->smp_sel];
                 if (val == 1u) {
-                    memset(ap, 0, sizeof(*ap));
+                    __atomic_store_n(&ap->active, 0, __ATOMIC_RELEASE);
+                    memset(ap->r, 0, sizeof(ap->r));
+                    ap->trap_vec = 0; ap->epc = 0; ap->irq_vec = 0; ap->irq_enable = 0;
+                    ap->prev_irq_en = 0; ap->irq_period = 0; ap->irq_counter = 0; ap->irq_cause = 0;
+                    ap->ptbr = 0; ap->mmu_en = 0; ap->next_priv = 0; ap->prev_priv = 0;
+                    ap->fault_vec = 0; ap->fault_addr = 0; ap->dbg_bp = 0; ap->dbg_step = 0;
+                    ap->idle_hint = 0; ap->trapped_inst = 0;
                     ap->id = vm->smp_sel;
-                    ap->active = 1;
                     ap->pc = vm->ap_entry[vm->smp_sel];
                     ap->r[14] = vm->ap_sp[vm->smp_sel];
                     ap->priv_mode = PRIV_KERN;
+                    core_flush_tlb(vm, ap);
+                    __atomic_store_n(&ap->active, 1, __ATOMIC_RELEASE);
+                    ensure_ap_thread(vm, (int)vm->smp_sel);
                 } else if (val == 2u) {
-                    ap->active = 1;
+                    __atomic_store_n(&ap->active, 1, __ATOMIC_RELEASE);
+                    ensure_ap_thread(vm, (int)vm->smp_sel);
                 } else {
-                    ap->active = 0;
+                    __atomic_store_n(&ap->active, 0, __ATOMIC_RELEASE);
                 }
             }
             break;
@@ -1660,23 +1887,57 @@ static int mmu_translate(VM *vm, Core *cpu, uint32_t vaddr, int is_write, uint32
         if (!raise_user_fault(cpu, 3u, vaddr)) vm_fault(vm, cpu, "User VA out of bounds", vaddr);
         return 0;
     }
-    uint32_t pte = read_u32_le(vm->ram + cpu->ptbr + ((vaddr >> 12) << 2));
+    uint32_t vpn = vaddr >> 12;
+    uint32_t pte = read_u32_le(vm->ram + cpu->ptbr + (vpn << 2));
     if (!(pte & PTE_V) || !(pte & PTE_U) || (is_write && !(pte & PTE_W))) {
         if (!raise_user_fault(cpu, 3u, vaddr)) vm_fault(vm, cpu, "Page fault", vaddr);
         return 0;
     }
-    uint32_t pa = (pte & 0xFFFFF000u) | (vaddr & 0xFFFu);
+    uint32_t pa_base = pte & 0xFFFFF000u;
+    uint32_t pa = pa_base | (vaddr & 0xFFFu);
     if (pa >= RAM_SIZE) {
         if (!raise_user_fault(cpu, 3u, vaddr)) vm_fault(vm, cpu, "Translated PA out of bounds", pa);
         return 0;
     }
+    /* Populate Direct Software TLB for subsequent instant lookups & JIT! */
+    cpu->tlb_r[vpn] = vm->ram + pa_base;
+    if (pte & PTE_W) cpu->tlb_w[vpn] = vm->ram + pa_base;
+    else             cpu->tlb_w[vpn] = NULL;
     *out_pa = pa;
     return 1;
 }
 
-static uint32_t mem_load(VM *vm, Core *cpu, uint32_t addr, int width, int is_signed) {
-    if ((!cpu->mmu_en || cpu->priv_mode == PRIV_KERN) && addr >= MMIO_BASE && addr < MMIO_END) {
-        return mmio_read(vm, cpu, addr);
+static inline uint32_t mem_load(VM *vm, Core *cpu, uint32_t addr, int width, int is_signed) {
+    if (!cpu->mmu_en || cpu->priv_mode == PRIV_KERN) {
+        if (addr >= MMIO_BASE && addr < MMIO_END) {
+            return mmio_read(vm, cpu, addr);
+        }
+        if (addr + (uint32_t)width > RAM_SIZE) {
+            vm_fault(vm, cpu, "Load out of bounds", addr);
+            return 0;
+        }
+        const uint8_t *p = vm->ram + addr;
+        if (width == 4) return read_u32_le(p);
+        if (width == 2) {
+            uint16_t v = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+            return is_signed ? (uint32_t)(int32_t)(int16_t)v : (uint32_t)v;
+        }
+        uint8_t v = p[0];
+        return is_signed ? (uint32_t)(int32_t)(int8_t)v : (uint32_t)v;
+    }
+    if (addr < USER_VA_LIMIT) {
+        uint8_t *pg = cpu->tlb_r[addr >> 12];
+        uint32_t off = addr & 0xFFFu;
+        if (pg && off + (uint32_t)width <= 4096u) {
+            const uint8_t *p = pg + off;
+            if (width == 4) return read_u32_le(p);
+            if (width == 2) {
+                uint16_t v = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+                return is_signed ? (uint32_t)(int32_t)(int16_t)v : (uint32_t)v;
+            }
+            uint8_t v = p[0];
+            return is_signed ? (uint32_t)(int32_t)(int8_t)v : (uint32_t)v;
+        }
     }
     uint32_t pa = 0;
     if (!mmu_translate(vm, cpu, addr, 0, &pa)) return 0;
@@ -1694,10 +1955,45 @@ static uint32_t mem_load(VM *vm, Core *cpu, uint32_t addr, int width, int is_sig
     return is_signed ? (uint32_t)(int32_t)(int8_t)v : (uint32_t)v;
 }
 
-static void mem_store(VM *vm, Core *cpu, uint32_t addr, uint32_t val, int width) {
-    if ((!cpu->mmu_en || cpu->priv_mode == PRIV_KERN) && addr >= MMIO_BASE && addr < MMIO_END) {
-        mmio_write(vm, cpu, addr, val);
+static inline void mem_store(VM *vm, Core *cpu, uint32_t addr, uint32_t val, int width) {
+    if (!cpu->mmu_en || cpu->priv_mode == PRIV_KERN) {
+        if (addr >= MMIO_BASE && addr < MMIO_END) {
+            mmio_write(vm, cpu, addr, val);
+            return;
+        }
+        if (addr + (uint32_t)width > RAM_SIZE) {
+            vm_fault(vm, cpu, "Store out of bounds", addr);
+            return;
+        }
+        uint8_t *p = vm->ram + addr;
+        if (width == 4) {
+            write_u32_le(p, val);
+        } else if (width == 2) {
+            p[0] = (uint8_t)(val & 0xFF);
+            p[1] = (uint8_t)((val >> 8) & 0xFF);
+        } else {
+            p[0] = (uint8_t)(val & 0xFF);
+        }
+        /* Page Table Modification -> Coherent TLB Invalidation; Executed Code Page Overwrite -> JIT Invalidation */
+        if (addr >= 0x00190000u && addr < 0x001B0000u) {
+            __atomic_add_fetch(&vm->tlb_global_gen, 1u, __ATOMIC_RELEASE);
+        }
+        if (vm->jit_exec_page[addr >> 12]) {
+            vm->jit_exec_page[addr >> 12] = 0;
+            __atomic_add_fetch(&vm->jit_global_gen, 1u, __ATOMIC_RELEASE);
+        }
         return;
+    }
+    if (addr < USER_VA_LIMIT) {
+        uint8_t *pg = cpu->tlb_w[addr >> 12];
+        uint32_t off = addr & 0xFFFu;
+        if (pg && off + (uint32_t)width <= 4096u) {
+            uint8_t *p = pg + off;
+            if (width == 4) write_u32_le(p, val);
+            else if (width == 2) { p[0] = (uint8_t)(val & 0xFF); p[1] = (uint8_t)((val >> 8) & 0xFF); }
+            else p[0] = (uint8_t)(val & 0xFF);
+            return;
+        }
     }
     uint32_t pa = 0;
     if (!mmu_translate(vm, cpu, addr, 1, &pa)) return;
@@ -1716,9 +2012,39 @@ static void mem_store(VM *vm, Core *cpu, uint32_t addr, uint32_t val, int width)
     }
 }
 
-/* --- Single-Core Instruction Step --- */
+/* --- Single-Core Instruction Step (TLB + Native x86-64/SSE2 JIT + Exact Fallback) --- */
 static void step_core(VM *vm, Core *cpu, int max_steps) {
-    for (int s = 0; s < max_steps && !vm->halted && cpu->active; s++) {
+    int s = 0;
+    if (cpu->tlb_gen != __atomic_load_n(&vm->tlb_global_gen, __ATOMIC_ACQUIRE)) {
+        core_flush_tlb(vm, cpu);
+    }
+#if ZS32_HAS_JIT
+    uint32_t g_jit_gen = __atomic_load_n(&vm->jit_global_gen, __ATOMIC_ACQUIRE);
+    if (cpu->jit.gen != g_jit_gen) {
+        jit_core_flush(&cpu->jit, g_jit_gen);
+    }
+#endif
+    while (s < max_steps && !__atomic_load_n(&vm->halted, __ATOMIC_RELAXED) && __atomic_load_n(&cpu->active, __ATOMIC_RELAXED)) {
+        if (cpu->idle_hint) {
+            if (!vm->use_mt) {
+                /* Skip idle spin completely in deterministic ST mode until normal irq_period expires! */
+                int skip = max_steps - s;
+                if (cpu->irq_enable && cpu->irq_period > 0) {
+                    if (cpu->irq_counter + (uint32_t)skip >= cpu->irq_period) {
+                        cpu->irq_counter = cpu->irq_period;
+                        cpu->idle_hint = 0;
+                    } else {
+                        cpu->irq_counter += (uint32_t)skip;
+                        return;
+                    }
+                } else {
+                    cpu->idle_hint = 0;
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
         if (vm->max_cycles > 0 && vm->total_cycles >= vm->max_cycles) {
             fprintf(stderr, "[zsvm] Watchdog: exceeded %I64u cycles (CPU%u PC=0x%08X)\n",
                     (unsigned long long)vm->max_cycles, cpu->id, cpu->pc);
@@ -1728,7 +2054,6 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
         }
         /* Hardware Preemptive Timer Interrupt check */
         if (cpu->irq_enable && cpu->irq_period > 0 && cpu->irq_vec != 0) {
-            cpu->irq_counter++;
             if (cpu->irq_counter >= cpu->irq_period) {
                 cpu->irq_counter = 0;
                 cpu->irq_enable = 0;
@@ -1752,15 +2077,73 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
                 continue;
             }
         }
+
+        /* Fast Instruction Fetch Address Translation (Direct TLB -> MMU) */
         uint32_t pc_pa = 0;
+        uint32_t is_user = (cpu->mmu_en && cpu->priv_mode == PRIV_USER) ? 1u : 0u;
         cpu->trapped_inst = 0;
-        if (!mmu_translate(vm, cpu, cpu->pc, 0, &pc_pa)) {
-            if (cpu->trapped_inst) continue;
-            return;
+        if (!is_user) {
+            pc_pa = cpu->pc;
+        } else {
+            uint8_t *pg = (cpu->pc < USER_VA_LIMIT) ? cpu->tlb_r[cpu->pc >> 12] : NULL;
+            if (pg) {
+                pc_pa = (uint32_t)(pg - vm->ram) | (cpu->pc & 0xFFFu);
+            } else {
+                if (!mmu_translate(vm, cpu, cpu->pc, 0, &pc_pa)) {
+                    if (cpu->trapped_inst) continue;
+                    return;
+                }
+            }
         }
-        if (pc_pa + 4 > RAM_SIZE) {
+        if (pc_pa + 4u > RAM_SIZE) {
             vm_fault(vm, cpu, "Invalid PC", pc_pa);
             return;
+        }
+
+#if ZS32_HAS_JIT
+        /* Native x86-64 + SSE2 Basic-Block JIT Fast Path! */
+        if (!vm->no_jit && !vm->trace && cpu->dbg_bp == 0 && (cpu->dbg_step & 1u) == 0) {
+            int budget = max_steps - s;
+            if (cpu->irq_enable && cpu->irq_period > 0 && cpu->irq_vec != 0) {
+                int to_irq = (int)(cpu->irq_period - cpu->irq_counter);
+                if (to_irq < budget) budget = to_irq;
+            }
+            if (vm->max_cycles > 0) {
+                uint64_t rem_c = (vm->max_cycles > vm->total_cycles) ? (vm->max_cycles - vm->total_cycles) : 0;
+                if (rem_c < (uint64_t)budget) budget = (int)rem_c;
+            }
+            if (budget > 1) {
+                uint32_t slot = (pc_pa >> 2) & (JIT_SLOTS - 1u);
+                JitEntry *ent = &cpu->jit.slots[slot];
+                if (!ent->fn || ent->tag_pa != pc_pa || ent->tag_mode != is_user || ent->gen != cpu->jit.gen) {
+                    ent = jit_compile_block(
+                        &cpu->jit, vm->ram, RAM_SIZE, cpu->pc, pc_pa, is_user, cpu->jit.gen,
+                        (uint32_t)offsetof(Core, pc), (uint32_t)offsetof(Core, r),
+                        (uint32_t)offsetof(Core, tlb_r), (uint32_t)offsetof(Core, tlb_w),
+                        (uint32_t)offsetof(VM, ram)
+                    );
+                    if (ent && ent->fn) {
+                        vm->jit_exec_page[pc_pa >> 12] = 1;
+                    }
+                }
+                if (ent && ent->fn && ent->inst_cnt <= budget) {
+                    int done = ent->fn(cpu, vm);
+                    if (done > 0) {
+                        cpu->cycles += (uint64_t)done;
+                        if (!vm->use_mt) vm->total_cycles += (uint64_t)done;
+                        if (cpu->irq_enable && cpu->irq_period > 0 && cpu->irq_vec != 0) {
+                            cpu->irq_counter += (uint32_t)done;
+                        }
+                        s += done;
+                        continue;
+                    }
+                }
+            }
+        }
+#endif
+
+        if (cpu->irq_enable && cpu->irq_period > 0 && cpu->irq_vec != 0) {
+            cpu->irq_counter++;
         }
 
         uint32_t inst = read_u32_le(vm->ram + pc_pa);
@@ -1946,31 +2329,45 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
             }
         }
         cpu->cycles++;
-        vm->total_cycles++;
+        if (!vm->use_mt) vm->total_cycles++;
+        s++;
     }
 }
 
-/* --- Octa-Core Symmetric Interleaved SMP Execution Loop (ZS-32 v13.0) --- */
+/* --- 16-Core Symmetric SMP Execution Loop (ZS-32 v14.0 HYPERION: MT + JIT) --- */
 static void vm_run(VM *vm) {
-    while (!vm->halted) {
+    uint64_t msg_tick = 0;
+    while (!__atomic_load_n(&vm->halted, __ATOMIC_RELAXED)) {
+        if (vm->use_mt) {
+            /* True Multi-Threaded Host SMP: Core 0 runs on main thread while AP Cores 1..15 run in parallel! */
+            step_core(vm, &vm->cores[0], 8192);
+            if (!vm->headless && (++msg_tick & 31u) == 0u) {
+                MSG msg;
+                while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageA(&msg);
+                }
+            }
+            continue;
+        }
+
         int any_ap = 0;
         for (int c = 1; c < MAX_CORES; c++) {
             if (vm->cores[c].active) { any_ap = 1; break; }
         }
         if (any_ap) {
-            /* Interleave Core 0 and active AP Cores 1..7 in 128-cycle SMP quanta! */
-            step_core(vm, &vm->cores[0], 128);
+            /* Deterministic Interleaved SMP (for --headless verification; 256-cycle quanta + idle skip!) */
+            step_core(vm, &vm->cores[0], 256);
             for (int c = 1; c < MAX_CORES && !vm->halted; c++) {
                 if (vm->cores[c].active) {
-                    step_core(vm, &vm->cores[c], 128);
+                    step_core(vm, &vm->cores[c], 256);
                 }
             }
         } else {
-            /* Single-core fast path (legacy tools/ROMs run at full speed) */
-            step_core(vm, &vm->cores[0], 4096);
+            step_core(vm, &vm->cores[0], 8192);
         }
 
-        if (!vm->headless && (vm->total_cycles & 0x3FFFFu) < 4096u) {
+        if (!vm->headless && (++msg_tick & 63u) == 0u) {
             MSG msg;
             while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&msg);
@@ -2069,10 +2466,19 @@ static void parse_type_script(VM *vm, const char *spec) {
 int main(int argc, char **argv) {
     VM *vm = &g_vm;
     memset(vm, 0, sizeof(*vm));
+    vm->ram  = (uint8_t *)VirtualAlloc(NULL, RAM_SIZE,  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    vm->disk = (uint8_t *)VirtualAlloc(NULL, DISK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!vm->ram || !vm->disk) {
+        fprintf(stderr, "[zsvm] VirtualAlloc failed for 512MB RAM / 128MB Disk!\n");
+        return 1;
+    }
     vm->scale = 3;
     for (int c = 0; c < MAX_CORES; c++) {
         vm->cores[c].id = (uint32_t)c;
         vm->cores[c].active = (c == 0) ? 1 : 0;
+#if ZS32_HAS_JIT
+        jit_core_init(&vm->cores[c].jit);
+#endif
     }
     vm->cores[0].r[14] = INITIAL_SP;
     vm->smp_sel = 1u;
@@ -2088,11 +2494,15 @@ int main(int argc, char **argv) {
     const char *rom_path = NULL;
     const char *out_path = NULL;
     int load_hex = 0;
+    int force_mt = -1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--headless") == 0) vm->headless = 1;
         else if (strcmp(argv[i], "--hd") == 0) vm->boot_disp_pref = 2u;
         else if (strcmp(argv[i], "--legacy-640") == 0) vm->boot_disp_pref = 1u;
+        else if (strcmp(argv[i], "--mt") == 0) force_mt = 1;
+        else if (strcmp(argv[i], "--st") == 0) force_mt = 0;
+        else if (strcmp(argv[i], "--no-jit") == 0) vm->no_jit = 1;
         else if (strcmp(argv[i], "--load-hex") == 0) load_hex = 1;
         else if (strcmp(argv[i], "--trace") == 0) vm->trace = 1;
         else if (strcmp(argv[i], "--no-audio") == 0) vm->no_audio = 1;
@@ -2117,6 +2527,9 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') rom_path = argv[i];
         else { fprintf(stderr, "[zsvm] Unknown option: %s\n", argv[i]); return 1; }
     }
+    /* Enable True Multi-Threaded Host SMP automatically in GUI mode (or via --mt)! */
+    if (force_mt >= 0) vm->use_mt = force_mt;
+    else               vm->use_mt = vm->headless ? 0 : 1;
 
     if (!rom_path) {
         fprintf(stderr, "Usage: zsvm <rom.bin> [--headless] [--load-hex] [--in file]... [--out file] [--disk img] [--dump-fb out.bmp] [--max-frames N] [--keys spec] [--mouse spec] [--type f:text]\n");
@@ -2155,11 +2568,29 @@ int main(int argc, char **argv) {
 
     vm_run(vm);
 
+    /* Gracefully join any spawned host AP core threads */
+    __atomic_store_n(&vm->halted, 1, __ATOMIC_RELEASE);
+    for (int c = 1; c < MAX_CORES; c++) {
+        if (vm->ap_threads[c]) {
+            WaitForSingleObject(vm->ap_threads[c], 2000);
+            CloseHandle(vm->ap_threads[c]);
+            vm->ap_threads[c] = NULL;
+        }
+    }
+
     if (vm->dump_fb_path) save_bmp(vm->dump_fb_path, vm->ram + vm->disp_vram, (int)vm->disp_w, (int)vm->disp_h);
 
     if (vm->disk_path && vm->disk_dirty) {
+        /* Smart Sparse-Trimmed Save: full 128 MB virtual disk, trimmed above highest used sector (min 4 MB)! */
+        uint32_t last_sec = 8191u; /* >= 4 MB minimum for full legacy compatibility */
+        for (uint32_t s = DISK_SECTORS; s > 8192u; s--) {
+            const uint64_t *p64 = (const uint64_t *)(vm->disk + (uint64_t)(s - 1u) * SECTOR_SIZE);
+            int nz = 0;
+            for (int k = 0; k < 64; k++) { if (p64[k] != 0) { nz = 1; break; } }
+            if (nz) { last_sec = s - 1u; break; }
+        }
         FILE *df = fopen(vm->disk_path, "wb");
-        if (df) { fwrite(vm->disk, 1, DISK_SIZE, df); fclose(df); }
+        if (df) { fwrite(vm->disk, 1, (size_t)(last_sec + 1u) * SECTOR_SIZE, df); fclose(df); }
     }
 
     if (vm->ser_in && vm->ser_in_owns) fclose(vm->ser_in);

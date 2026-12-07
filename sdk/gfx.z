@@ -58,21 +58,13 @@ func gfx_grad_rect(x, y, w, h, col_l, col_r) {
     var x1 = x + w;
     var y0 = y;
     var y1 = y + h;
-    var row_w = 0;
-    var p = 0;
     if (w <= 0 || h <= 0) { return; }
     if (x0 < 0) { x0 = 0; }
     if (x1 > gfx_w) { x1 = gfx_w; }
     if (y0 < 0) { y0 = 0; }
     if (y1 > gfx_h) { y1 = gfx_h; }
-    row_w = x1 - x0;
-    if (row_w <= 0 || y1 <= y0) { return; }
-    p = gfx_back + ((y0 * gfx_w + x0) << 2);
-    while (y0 < y1) {
-        hw_blit_grad(p, col_l, col_r, row_w);
-        p += gfx_pitch;
-        y0 += 1;
-    }
+    if (x1 <= x0 || y1 <= y0) { return; }
+    hw_gpu_hgrad2d(gfx_back + ((y0 * gfx_w + x0) << 2), col_l, col_r, x1 - x0, y1 - y0, gfx_w);
 }
 
 func gfx_rgb(r, g, b) {
@@ -124,21 +116,13 @@ func gfx_fill_rect(x, y, w, h, col) {
     var x1 = x + w;
     var y0 = y;
     var y1 = y + h;
-    var row_w = 0;
-    var p = 0;
     if (w <= 0 || h <= 0) { return; }
     if (x0 < 0) { x0 = 0; }
     if (x1 > gfx_w) { x1 = gfx_w; }
     if (y0 < 0) { y0 = 0; }
     if (y1 > gfx_h) { y1 = gfx_h; }
-    row_w = x1 - x0;
-    if (row_w <= 0 || y1 <= y0) { return; }
-    p = gfx_back + ((y0 * gfx_w + x0) << 2);
-    while (y0 < y1) {
-        hw_blit_fill(p, col, row_w);
-        p += gfx_pitch;
-        y0 += 1;
-    }
+    if (x1 <= x0 || y1 <= y0) { return; }
+    hw_gpu_fill2d(gfx_back + ((y0 * gfx_w + x0) << 2), col, x1 - x0, y1 - y0, gfx_w);
 }
 
 func gfx_alpha_rect(x, y, w, h, col, alpha) {
@@ -146,22 +130,14 @@ func gfx_alpha_rect(x, y, w, h, col, alpha) {
     var x1 = x + w;
     var y0 = y;
     var y1 = y + h;
-    var row_w = 0;
-    var p = 0;
     var rgba = ((alpha & 255) << 24) | (col & 0x00FFFFFF);
     if (w <= 0 || h <= 0 || alpha <= 0) { return; }
     if (x0 < 0) { x0 = 0; }
     if (x1 > gfx_w) { x1 = gfx_w; }
     if (y0 < 0) { y0 = 0; }
     if (y1 > gfx_h) { y1 = gfx_h; }
-    row_w = x1 - x0;
-    if (row_w <= 0 || y1 <= y0) { return; }
-    p = gfx_back + ((y0 * gfx_w + x0) << 2);
-    while (y0 < y1) {
-        hw_blit_alpha(p, rgba, row_w);
-        p += gfx_pitch;
-        y0 += 1;
-    }
+    if (x1 <= x0 || y1 <= y0) { return; }
+    hw_gpu_alpha2d(gfx_back + ((y0 * gfx_w + x0) << 2), rgba, x1 - x0, y1 - y0, gfx_w);
 }
 
 func gfx_rect(x, y, w, h, col) {
@@ -172,19 +148,31 @@ func gfx_rect(x, y, w, h, col) {
 }
 
 func gfx_vgrad(x, y, w, h, r1, g1, b1, r2, g2, b2) {
-    var i = 0;
-    var r = 0;
-    var g = 0;
-    var b = 0;
-    var col = 0;
+    var x0 = x;
+    var x1 = x + w;
+    var y0 = y;
+    var y1 = y + h;
     if (h <= 0 || w <= 0) { return; }
-    for (i = 0; i < h; i += 1) {
-        r = r1 + ((r2 - r1) * i) / h;
-        g = g1 + ((g2 - g1) * i) / h;
-        b = b1 + ((b2 - b1) * i) / h;
-        col = gfx_rgb(r, g, b);
-        gfx_hline(x, y + i, w, col);
-    }
+    if (x0 < 0) { x0 = 0; }
+    if (x1 > gfx_w) { x1 = gfx_w; }
+    if (y0 < 0) { y0 = 0; }
+    if (y1 > gfx_h) { y1 = gfx_h; }
+    if (x1 <= x0 || y1 <= y0) { return; }
+    hw_gpu_vgrad2d(gfx_back + ((y0 * gfx_w + x0) << 2), gfx_rgb(r1, g1, b1), gfx_rgb(r2, g2, b2), x1 - x0, y1 - y0, gfx_w);
+}
+
+func gfx_grid_2d(x, y, w, h, col, spacing) {
+    var x0 = x;
+    var x1 = x + w;
+    var y0 = y;
+    var y1 = y + h;
+    if (h <= 0 || w <= 0) { return; }
+    if (x0 < 0) { x0 = 0; }
+    if (x1 > gfx_w) { x1 = gfx_w; }
+    if (y0 < 0) { y0 = 0; }
+    if (y1 > gfx_h) { y1 = gfx_h; }
+    if (x1 <= x0 || y1 <= y0) { return; }
+    hw_gpu_grid2d(gfx_back + ((y0 * gfx_w + x0) << 2), col, spacing, x1 - x0, y1 - y0, gfx_w);
 }
 
 // Bresenham line algorithm

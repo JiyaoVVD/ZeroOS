@@ -42,6 +42,7 @@
 .equ MMIO_SMP_ENTRY   0x003F01A8
 .equ MMIO_SMP_SP      0x003F01AC
 .equ MMIO_SMP_START   0x003F01B0
+.equ MMIO_CORE_IDLE   0x003F01E4
 
 .equ TRAP_SAVE_C0     0x00182000
 .equ APP_CTX_SAVE     0x00182040
@@ -97,6 +98,38 @@
     .word 0             ; 0x0064: _c7_save_r1 (100)
     .word 0             ; 0x0068: _c7_save_r2 (104)
     .word 0             ; 0x006C: _cur_pcb_c7 (108)
+    .word 0             ; 0x0070: pad
+    .word 0             ; 0x0074: _c8_save_r1 (116)
+    .word 0             ; 0x0078: _c8_save_r2 (120)
+    .word 0             ; 0x007C: _cur_pcb_c8 (124)
+    .word 0             ; 0x0080: pad
+    .word 0             ; 0x0084: _c9_save_r1 (132)
+    .word 0             ; 0x0088: _c9_save_r2 (136)
+    .word 0             ; 0x008C: _cur_pcb_c9 (140)
+    .word 0             ; 0x0090: pad
+    .word 0             ; 0x0094: _c10_save_r1 (148)
+    .word 0             ; 0x0098: _c10_save_r2 (152)
+    .word 0             ; 0x009C: _cur_pcb_c10 (156)
+    .word 0             ; 0x00A0: pad
+    .word 0             ; 0x00A4: _c11_save_r1 (164)
+    .word 0             ; 0x00A8: _c11_save_r2 (168)
+    .word 0             ; 0x00AC: _cur_pcb_c11 (172)
+    .word 0             ; 0x00B0: pad
+    .word 0             ; 0x00B4: _c12_save_r1 (180)
+    .word 0             ; 0x00B8: _c12_save_r2 (184)
+    .word 0             ; 0x00BC: _cur_pcb_c12 (188)
+    .word 0             ; 0x00C0: pad
+    .word 0             ; 0x00C4: _c13_save_r1 (196)
+    .word 0             ; 0x00C8: _c13_save_r2 (200)
+    .word 0             ; 0x00CC: _cur_pcb_c13 (204)
+    .word 0             ; 0x00D0: pad
+    .word 0             ; 0x00D4: _c14_save_r1 (212)
+    .word 0             ; 0x00D8: _c14_save_r2 (216)
+    .word 0             ; 0x00DC: _cur_pcb_c14 (220)
+    .word 0             ; 0x00E0: pad
+    .word 0             ; 0x00E4: _c15_save_r1 (228)
+    .word 0             ; 0x00E8: _c15_save_r2 (232)
+    .word 0             ; 0x00EC: _cur_pcb_c15 (236)
 
 ; =============================================================================
 ; Core 0 (BSP) Entry Point
@@ -124,6 +157,14 @@ _F_smp_boot_cpu1:
     STW  R0, R0, 76         ; _cur_pcb_c5 = 0
     STW  R0, R0, 92         ; _cur_pcb_c6 = 0
     STW  R0, R0, 108        ; _cur_pcb_c7 = 0
+    STW  R0, R0, 124        ; _cur_pcb_c8 = 0
+    STW  R0, R0, 140        ; _cur_pcb_c9 = 0
+    STW  R0, R0, 156        ; _cur_pcb_c10 = 0
+    STW  R0, R0, 172        ; _cur_pcb_c11 = 0
+    STW  R0, R0, 188        ; _cur_pcb_c12 = 0
+    STW  R0, R0, 204        ; _cur_pcb_c13 = 0
+    STW  R0, R0, 220        ; _cur_pcb_c14 = 0
+    STW  R0, R0, 236        ; _cur_pcb_c15 = 0
 
     ; Boot Core 1 (AP1)
     LI   R1, 1
@@ -167,14 +208,14 @@ _F_smp_boot_cpu1:
     LI   R2, MMIO_SMP_START
     STW  R1, R2, 0
 
-    ; Boot Core 4..7 (AP4..AP7 - ZS-32 v13.0 Octa-Core Symmetric SMP!)
+    ; Boot Core 4..15 (AP4..AP15 - ZS-32 v14.0 16-Core Symmetric SMP! Stacks @ 0x00600000)
     LI   R1, 4
     LI   R2, MMIO_SMP_SEL
     STW  R1, R2, 0
     LA   R1, _cpu4_boot
     LI   R2, MMIO_SMP_ENTRY
     STW  R1, R2, 0
-    LI   R1, 0x00413FF0
+    LI   R1, 0x00603FF0
     LI   R2, MMIO_SMP_SP
     STW  R1, R2, 0
     LI   R1, 1
@@ -187,7 +228,7 @@ _F_smp_boot_cpu1:
     LA   R1, _cpu5_boot
     LI   R2, MMIO_SMP_ENTRY
     STW  R1, R2, 0
-    LI   R1, 0x0041BFF0
+    LI   R1, 0x0060BFF0
     LI   R2, MMIO_SMP_SP
     STW  R1, R2, 0
     LI   R1, 1
@@ -200,7 +241,7 @@ _F_smp_boot_cpu1:
     LA   R1, _cpu6_boot
     LI   R2, MMIO_SMP_ENTRY
     STW  R1, R2, 0
-    LI   R1, 0x00423FF0
+    LI   R1, 0x00613FF0
     LI   R2, MMIO_SMP_SP
     STW  R1, R2, 0
     LI   R1, 1
@@ -213,7 +254,111 @@ _F_smp_boot_cpu1:
     LA   R1, _cpu7_boot
     LI   R2, MMIO_SMP_ENTRY
     STW  R1, R2, 0
-    LI   R1, 0x0042BFF0
+    LI   R1, 0x0061BFF0
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    LI   R1, 8
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu8_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, 0x00623FF0
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    LI   R1, 9
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu9_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, 0x0062BFF0
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    LI   R1, 10
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu10_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, 0x00633FF0
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    LI   R1, 11
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu11_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, 0x0063BFF0
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    LI   R1, 12
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu12_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, 0x00643FF0
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    LI   R1, 13
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu13_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, 0x0064BFF0
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    LI   R1, 14
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu14_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, 0x00653FF0
+    LI   R2, MMIO_SMP_SP
+    STW  R1, R2, 0
+    LI   R1, 1
+    LI   R2, MMIO_SMP_START
+    STW  R1, R2, 0
+
+    LI   R1, 15
+    LI   R2, MMIO_SMP_SEL
+    STW  R1, R2, 0
+    LA   R1, _cpu15_boot
+    LI   R2, MMIO_SMP_ENTRY
+    STW  R1, R2, 0
+    LI   R1, 0x0065BFF0
     LI   R2, MMIO_SMP_SP
     STW  R1, R2, 0
     LI   R1, 1
@@ -248,7 +393,8 @@ _cpu1_boot:
     LI   R2, MMIO_IRQ_EN
     STW  R1, R2, 0
 _cpu1_idle:
-    NOP
+    LI   R2, MMIO_CORE_IDLE
+    STW  R1, R2, 0
     JMP  _cpu1_idle
 
 _irq_handler_c1:
@@ -428,7 +574,8 @@ _cpu2_boot:
     LI   R2, MMIO_IRQ_EN
     STW  R1, R2, 0
 _cpu2_idle:
-    NOP
+    LI   R2, MMIO_CORE_IDLE
+    STW  R1, R2, 0
     JMP  _cpu2_idle
 
 _irq_handler_c2:
@@ -608,7 +755,8 @@ _cpu3_boot:
     LI   R2, MMIO_IRQ_EN
     STW  R1, R2, 0
 _cpu3_idle:
-    NOP
+    LI   R2, MMIO_CORE_IDLE
+    STW  R1, R2, 0
     JMP  _cpu3_idle
 
 _irq_handler_c3:
@@ -819,6 +967,110 @@ _cpu7_boot:
     LI   R2, MMIO_FAULT_VEC
     STW  R1, R2, 0
     LI   R1, 31000
+    JMP  _ap_start_hi
+
+_cpu8_boot:
+    LA   R1, _trap_c8
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_c8
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_c8
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 32000
+    JMP  _ap_start_hi
+
+_cpu9_boot:
+    LA   R1, _trap_c9
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_c9
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_c9
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 33000
+    JMP  _ap_start_hi
+
+_cpu10_boot:
+    LA   R1, _trap_c10
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_c10
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_c10
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 34000
+    JMP  _ap_start_hi
+
+_cpu11_boot:
+    LA   R1, _trap_c11
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_c11
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_c11
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 35000
+    JMP  _ap_start_hi
+
+_cpu12_boot:
+    LA   R1, _trap_c12
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_c12
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_c12
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 36000
+    JMP  _ap_start_hi
+
+_cpu13_boot:
+    LA   R1, _trap_c13
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_c13
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_c13
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 37000
+    JMP  _ap_start_hi
+
+_cpu14_boot:
+    LA   R1, _trap_c14
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_c14
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_c14
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 38000
+    JMP  _ap_start_hi
+
+_cpu15_boot:
+    LA   R1, _trap_c15
+    LI   R2, MMIO_TRAP_VEC
+    STW  R1, R2, 0
+    LA   R1, _irq_c15
+    LI   R2, MMIO_IRQ_VEC
+    STW  R1, R2, 0
+    LA   R1, _fault_c15
+    LI   R2, MMIO_FAULT_VEC
+    STW  R1, R2, 0
+    LI   R1, 39000
 
 _ap_start_hi:
     LI   R2, MMIO_IRQ_PERIOD
@@ -829,7 +1081,8 @@ _ap_start_hi:
     LI   R2, MMIO_IRQ_EN
     STW  R1, R2, 0
 _ap_idle_hi:
-    NOP
+    LI   R2, MMIO_CORE_IDLE
+    STW  R1, R2, 0
     JMP  _ap_idle_hi
 
 _irq_c4:
@@ -851,6 +1104,46 @@ _irq_c7:
     STW  R1, R0, 100
     STW  R2, R0, 104
     LI   R1, 108
+    JMP  _ap_irq_hi
+_irq_c8:
+    STW  R1, R0, 116
+    STW  R2, R0, 120
+    LI   R1, 124
+    JMP  _ap_irq_hi
+_irq_c9:
+    STW  R1, R0, 132
+    STW  R2, R0, 136
+    LI   R1, 140
+    JMP  _ap_irq_hi
+_irq_c10:
+    STW  R1, R0, 148
+    STW  R2, R0, 152
+    LI   R1, 156
+    JMP  _ap_irq_hi
+_irq_c11:
+    STW  R1, R0, 164
+    STW  R2, R0, 168
+    LI   R1, 172
+    JMP  _ap_irq_hi
+_irq_c12:
+    STW  R1, R0, 180
+    STW  R2, R0, 184
+    LI   R1, 188
+    JMP  _ap_irq_hi
+_irq_c13:
+    STW  R1, R0, 196
+    STW  R2, R0, 200
+    LI   R1, 204
+    JMP  _ap_irq_hi
+_irq_c14:
+    STW  R1, R0, 212
+    STW  R2, R0, 216
+    LI   R1, 220
+    JMP  _ap_irq_hi
+_irq_c15:
+    STW  R1, R0, 228
+    STW  R2, R0, 232
+    LI   R1, 236
 _ap_irq_hi:
     MOV  R2, R1
     LDW  R1, R2, 0
@@ -880,7 +1173,7 @@ _aph_sched_only:
     LDW  R1, R1, 0
     ADDI R1, R1, -4
     SHLI R1, R1, 15
-    LI   SP, 0x00415FF0
+    LI   SP, 0x00605FF0
     ADD  SP, SP, R1
     CALL _F_kernel_schedule_c1
 _aph_restore:
@@ -925,7 +1218,7 @@ _aph_eret_idle:
     LDW  R1, R1, 0
     ADDI R1, R1, -4
     SHLI R1, R1, 15
-    LI   SP, 0x00413FF0
+    LI   SP, 0x00603FF0
     ADD  SP, SP, R1
     ERET
 
@@ -948,6 +1241,46 @@ _fault_c7:
     STW  R1, R0, 100
     STW  R2, R0, 104
     LI   R1, 108
+    JMP  _ap_fault_hi
+_fault_c8:
+    STW  R1, R0, 116
+    STW  R2, R0, 120
+    LI   R1, 124
+    JMP  _ap_fault_hi
+_fault_c9:
+    STW  R1, R0, 132
+    STW  R2, R0, 136
+    LI   R1, 140
+    JMP  _ap_fault_hi
+_fault_c10:
+    STW  R1, R0, 148
+    STW  R2, R0, 152
+    LI   R1, 156
+    JMP  _ap_fault_hi
+_fault_c11:
+    STW  R1, R0, 164
+    STW  R2, R0, 168
+    LI   R1, 172
+    JMP  _ap_fault_hi
+_fault_c12:
+    STW  R1, R0, 180
+    STW  R2, R0, 184
+    LI   R1, 188
+    JMP  _ap_fault_hi
+_fault_c13:
+    STW  R1, R0, 196
+    STW  R2, R0, 200
+    LI   R1, 204
+    JMP  _ap_fault_hi
+_fault_c14:
+    STW  R1, R0, 212
+    STW  R2, R0, 216
+    LI   R1, 220
+    JMP  _ap_fault_hi
+_fault_c15:
+    STW  R1, R0, 228
+    STW  R2, R0, 232
+    LI   R1, 236
 _ap_fault_hi:
     MOV  R2, R1
     LDW  R1, R2, 0
@@ -977,7 +1310,7 @@ _aph_fault_call:
     LDW  R1, R1, 0
     ADDI R1, R1, -4
     SHLI R1, R1, 15
-    LI   SP, 0x00415FF0
+    LI   SP, 0x00605FF0
     ADD  SP, SP, R1
     LI   R1, MMIO_FAULT_ADDR
     LDW  R1, R1, 0
@@ -1007,6 +1340,38 @@ _trap_c6:
 _trap_c7:
     STW  R11, R0, 100
     LI   R11, 0x00182700
+    JMP  _ap_trap_hi
+_trap_c8:
+    STW  R11, R0, 116
+    LI   R11, 0x00182800
+    JMP  _ap_trap_hi
+_trap_c9:
+    STW  R11, R0, 132
+    LI   R11, 0x00182900
+    JMP  _ap_trap_hi
+_trap_c10:
+    STW  R11, R0, 148
+    LI   R11, 0x00182A00
+    JMP  _ap_trap_hi
+_trap_c11:
+    STW  R11, R0, 164
+    LI   R11, 0x00182B00
+    JMP  _ap_trap_hi
+_trap_c12:
+    STW  R11, R0, 180
+    LI   R11, 0x00182C00
+    JMP  _ap_trap_hi
+_trap_c13:
+    STW  R11, R0, 196
+    LI   R11, 0x00182D00
+    JMP  _ap_trap_hi
+_trap_c14:
+    STW  R11, R0, 212
+    LI   R11, 0x00182E00
+    JMP  _ap_trap_hi
+_trap_c15:
+    STW  R11, R0, 228
+    LI   R11, 0x00182F00
 _ap_trap_hi:
     STW  SP,  R11, 0
     STW  FP,  R11, 4
@@ -1027,7 +1392,7 @@ _ap_trap_hi:
     BEQ  R1, R0, _aph_sys_exit
     ADDI R6, R6, -4
     SHLI R6, R6, 15
-    LI   SP, 0x00411FF0
+    LI   SP, 0x00601FF0
     ADD  SP, SP, R6
     PUSH R1
     PUSH R2
@@ -1063,7 +1428,7 @@ _aph_sys_exit:
     LDW  R6, R6, 0
     ADDI R6, R6, -4
     SHLI R6, R6, 15
-    LI   SP, 0x00415FF0
+    LI   SP, 0x00605FF0
     ADD  SP, SP, R6
     PUSH R2
     CALL _F_kernel_user_exit

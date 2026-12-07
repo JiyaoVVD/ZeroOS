@@ -8,8 +8,8 @@ $Root  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Build = "$Root\build"
 New-Item -ItemType Directory -Path $Build -Force | Out-Null
 
-Write-Host "=== [1/7] Building ZS-32 v13.0 Octa-Core SMP Virtual Machine (8 Cores, 1280x720 HD, 64MB RAM, 16MB Disk, Blitter DMA, Mouse Wheel) ===" -ForegroundColor Cyan
-gcc -O2 -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm -lws2_32 -lm
+Write-Host "=== [1/7] Building ZS-32 v14.0 HYPERION VM (16-Core MT+JIT, 512MB RAM, 128MB Disk, BLIT2D GPU) ===" -ForegroundColor Cyan
+gcc -O3 -march=native -Wall -Wextra "$Root\vm\zsvm.c" -o "$Build\zsvm.exe" -lgdi32 -lwinmm -lws2_32 -lm
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile vm/zsvm.c" }
 $VM = "$Build\zsvm.exe"
 
@@ -107,7 +107,7 @@ function Compile-ZExe($name, $zfiles, $crt, $outFile) {
     Write-Host "  Linked .zexe $name -> $((Get-Item $outFile).Length) B  ($($ldLog -join ' '))"
 }
 
-Write-Host "=== [5/7] Building ZeroOS 25.0 AURA 1280x720 HD + Octa-Core SMP Microkernel ===" -ForegroundColor Cyan
+Write-Host "=== [5/7] Building ZeroOS 26.0 HYPERION 1280x720 HD + 16-Core SMP Microkernel ===" -ForegroundColor Cyan
 Compile-ZRom "zeroos" @(
     "$Root\sdk\sys.z", "$Root\sdk\gfx.z", "$Root\sdk\fs.z", "$Root\sdk\ui.z", "$Root\sdk\aura_ui.z", "$Root\kernel\zeroos.z"
 ) "$Root\kernel\boot.s" "$Build\zeroos.rom"
@@ -295,7 +295,7 @@ $sdkText = (Get-Content "$Root\sdk\sys.z" -Raw) + "`n" + (Get-Content "$Root\sdk
 [IO.File]::WriteAllText($SdkBundle, $sdkText)
 
 $ReadmeTmp = "$Build\_readme.tmp"
-[IO.File]::WriteAllText($ReadmeTmp, "ZeroOS 25.0 AURA (1280x720 HD)`nZS-32 v13.0: 8-Core, 64MB RAM, 16MB Disk`nSYNAPSE AI | STRATA SQL | CHRONO VCS`nClick [Apps] to explore all 28 tools!`n")
+[IO.File]::WriteAllText($ReadmeTmp, "ZeroOS 26.0 HYPERION (1280x720 HD)`nZS-32 v14.0: 16-Core MT+JIT, 512MB RAM, 128MB Disk, BLIT2D GPU`n8-Core VORTEX Fluid | SYNAPSE AI | STRATA SQL | CHRONO VCS`nClick [Apps] to explore all 29 tools!`n")
 
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $hRoot = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("zs22:root"))) -replace '-','').ToLower()
@@ -412,4 +412,4 @@ Import-ZeroFS "/home/init.sh"       "1" "$InitShTmp"
 
 [IO.File]::WriteAllText("$Build\_fs_l.tmp", "L")
 & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Build\_fs_l.tmp"
-Write-Host "`nZeroStack 25.1.0 (ZS-32 v13.0 + AURA 1.1 HD Suite + VORTEX 5-Core Fluid & Particle Physics Lab) build complete!" -ForegroundColor Yellow
+Write-Host "`nZeroStack 26.0.0 HYPERION (ZS-32 v14.0: 16-Core MT+JIT, 512MB RAM, 128MB Disk, BLIT2D GPU + 8-Core VORTEX) build complete!" -ForegroundColor Yellow

@@ -48,7 +48,7 @@ func main() {
 
     if (cmd == 'F') {
         fs_format();
-        puts("ZeroFS 2.0 formatted (16384 blocks = 16384 KB, 512 inodes)\n");
+        puts("ZeroFS 2.0 formatted (131072 blocks = 131072 KB, 2048 inodes)\n");
         return 0;
     }
 
@@ -143,9 +143,13 @@ func main() {
         }
         puts("Used blocks: ");
         int_to_str(fs_used_blocks(), num_tmp); puts(num_tmp);
-        puts(" / 16384 KB | Inodes: ");
+        puts(" / ");
+        int_to_str(FS_TOTAL_BLKS, num_tmp); puts(num_tmp);
+        puts(" KB | Inodes: ");
         int_to_str(fs_file_count() + 1, num_tmp); puts(num_tmp);
-        puts(" / 512\n");
+        puts(" / ");
+        int_to_str(FS_MAX_INODES, num_tmp); puts(num_tmp);
+        putc(10);
         return 0;
     }
 

@@ -112,7 +112,13 @@ const MMIO_CPU4_CYC     = 0x003F01D0;
 const MMIO_CPU5_CYC     = 0x003F01D4;
 const MMIO_CPU6_CYC     = 0x003F01D8;
 const MMIO_CPU7_CYC     = 0x003F01DC;
-const MMIO_MOUSE_WHEEL  = 0x003F01E0;
+const MMIO_MOUSE_WHEEL    = 0x003F01E0;
+const MMIO_CORE_IDLE      = 0x003F01E4;
+const MMIO_CPU_CYC_VAL    = 0x003F01E8;
+const MMIO_GPU_W          = 0x003F01F0;
+const MMIO_GPU_H          = 0x003F01F4;
+const MMIO_GPU_DST_STRIDE = 0x003F01F8;
+const MMIO_GPU_SRC_STRIDE = 0x003F01FC;
 
 const PTE_V             = 1;
 const PTE_W             = 2;
@@ -181,6 +187,65 @@ func hw_blit_grad(dst, col_l, col_r, count) {
     w32(MMIO_BLIT_AUX, col_r);
     w32(MMIO_BLIT_CNT, count);
     w32(MMIO_BLIT_CMD, 4);
+}
+
+// ZS-32 v14.0 Hardware 2D GPU Rectangle Commands (1-shot 2D DMA!)
+func hw_gpu_fill2d(dst, col, w, h, dst_stride) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, col);
+    w32(MMIO_GPU_W, w);
+    w32(MMIO_GPU_H, h);
+    w32(MMIO_GPU_DST_STRIDE, dst_stride);
+    w32(MMIO_BLIT_CMD, 5);
+}
+
+func hw_gpu_alpha2d(dst, rgba, w, h, dst_stride) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, rgba);
+    w32(MMIO_GPU_W, w);
+    w32(MMIO_GPU_H, h);
+    w32(MMIO_GPU_DST_STRIDE, dst_stride);
+    w32(MMIO_BLIT_CMD, 6);
+}
+
+func hw_gpu_copy2d(dst, src, w, h, dst_stride, src_stride) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, src);
+    w32(MMIO_GPU_W, w);
+    w32(MMIO_GPU_H, h);
+    w32(MMIO_GPU_DST_STRIDE, dst_stride);
+    w32(MMIO_GPU_SRC_STRIDE, src_stride);
+    w32(MMIO_BLIT_CMD, 7);
+}
+
+func hw_gpu_vgrad2d(dst, col_top, col_bot, w, h, dst_stride) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, col_top);
+    w32(MMIO_BLIT_AUX, col_bot);
+    w32(MMIO_GPU_W, w);
+    w32(MMIO_GPU_H, h);
+    w32(MMIO_GPU_DST_STRIDE, dst_stride);
+    w32(MMIO_BLIT_CMD, 8);
+}
+
+func hw_gpu_hgrad2d(dst, col_l, col_r, w, h, dst_stride) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, col_l);
+    w32(MMIO_BLIT_AUX, col_r);
+    w32(MMIO_GPU_W, w);
+    w32(MMIO_GPU_H, h);
+    w32(MMIO_GPU_DST_STRIDE, dst_stride);
+    w32(MMIO_BLIT_CMD, 9);
+}
+
+func hw_gpu_grid2d(dst, col, spacing, w, h, dst_stride) {
+    w32(MMIO_BLIT_DST, dst);
+    w32(MMIO_BLIT_SRC, col);
+    w32(MMIO_BLIT_AUX, spacing);
+    w32(MMIO_GPU_W, w);
+    w32(MMIO_GPU_H, h);
+    w32(MMIO_GPU_DST_STRIDE, dst_stride);
+    w32(MMIO_BLIT_CMD, 10);
 }
 
 func sys_rand_range(lo, hi) {

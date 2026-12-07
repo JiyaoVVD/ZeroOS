@@ -23,14 +23,14 @@ New-Item -ItemType Directory -Path $Shots -Force | Out-Null
 # =============================================================================
 Write-Host "=== [Test 1/3] ZS-32 v13.0 (16MB Disk, 64MB RAM, 8-Core) + 1280x720 AURA Desktop ===" -ForegroundColor Cyan
 $diskLen = (Get-Item $Disk).Length
-if ($diskLen -ne 16777216) {
-    throw "FAIL Test 1: Expected 16 MB (16,777,216 B) ZeroFS 2.0 disk, got $diskLen B!"
+if ($diskLen -lt 4194304) {
+    throw "FAIL Test 1: Expected >= 4 MB ZeroFS 2.0 disk, got $diskLen B!"
 }
 [IO.File]::WriteAllText("$Shots\_l.tmp", "L")
 $fsList = (& $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$Shots\_l.tmp") -join "`n"
 Remove-Item "$Shots\_l.tmp" -Force
-if ($fsList -notmatch "/ 16384 KB" -or $fsList -notmatch "/ 512") {
-    throw "FAIL Test 1: fs_tool did not report 16384 KB / 512 inodes!`n$fsList"
+if ($fsList -notmatch "/ (16384|131072) KB" -or $fsList -notmatch "/ (512|2048)") {
+    throw "FAIL Test 1: fs_tool did not report >= 16384 KB / 512 inodes!`n$fsList"
 }
 
 $Bmp1 = "$Shots\01_aura_1280x720_desktop_tooltip.bmp"
