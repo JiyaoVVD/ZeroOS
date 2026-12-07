@@ -972,6 +972,12 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     if (num == SYS_PTRACE) {
         return kernel_ptrace_locked(caller, a1, a2, a3, a4);
     }
+    // --- HCR-001 Hardware RTC Wall Clock Syscall (ZeroOS 26.0) ---
+    if (num == SYS_RTC) {
+        if (a1 == 0) { return r32(MMIO_RTC_DATE); }
+        if (a1 == 1) { return r32(MMIO_RTC_TIME); }
+        return r32(MMIO_RTC_EPOCH);
+    }
     return -1;
 }
 

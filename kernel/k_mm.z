@@ -114,6 +114,13 @@ const SYS_AUTH          = 64;
 const SYS_CHMOD         = 65;
 const SYS_FS_PERM       = 66;
 const SYS_PTRACE        = 67;
+const SYS_RTC           = 68;
+
+// AURA 2.0 PULSE Quick Launcher & Notification Center state
+var  pulse_open         = 0;
+var  notif_timer        = 0;
+byte notif_title[40];
+byte notif_body[64];
 
 const AUTH_GETUID       = 0;
 const AUTH_SU           = 1;

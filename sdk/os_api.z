@@ -71,6 +71,7 @@ const SYS_AUTH          = 64;
 const SYS_CHMOD         = 65;
 const SYS_FS_PERM       = 66;
 const SYS_PTRACE        = 67;
+const SYS_RTC           = 68;
 
 const AUTH_GETUID       = 0;
 const AUTH_SU           = 1;
@@ -97,8 +98,10 @@ const SIG_CATCH         = 2;
 
 const ZSO_VA_BASE       = 0x002A0000;
 const GL_VA_BASE        = 0x002B0000;
+const UI_VA_BASE        = 0x002C0000;
 const ZSO_LIB_ZERO      = 0;
 const ZSO_LIB_GL        = 1;
+const ZSO_LIB_UI        = 2;
 const ZSO_MAGIC         = 0x4F535A01;
 
 const ZNET_PING      = 1;
@@ -200,6 +203,9 @@ func os_lock_screen()                     { return os_syscall(SYS_AUTH, AUTH_LOC
 func os_chmod(path, mode, new_uid)        { return os_syscall(SYS_CHMOD, path, mode, new_uid, 0); }
 func os_fs_perm(path, out_8b)             { return os_syscall(SYS_FS_PERM, path, out_8b, 0, 0); }
 func os_ptrace(op, pid, a1, a2)           { return os_syscall(SYS_PTRACE, op, pid, a1, a2); }
+func os_rtc_date()                        { return os_syscall(SYS_RTC, 0, 0, 0, 0); }
+func os_rtc_time()                        { return os_syscall(SYS_RTC, 1, 0, 0, 0); }
+func os_rtc_epoch()                       { return os_syscall(SYS_RTC, 2, 0, 0, 0); }
 
 // --- Dynamic PLT Call Wrappers into Zero-Copy RO /lib/libzero.zso (0x002A0000) ---
 func zso_version() {
