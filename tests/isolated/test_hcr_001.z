@@ -1,0 +1,74 @@
+// =============================================================================
+// test_hcr_001.z - Guest Verification Test for HCR-001 (Hardware RTC Clock)
+// Queries:
+//   0x003F0200 (MMIO_RTC_DATE)  -> [31:16]=year, [15:8]=month, [7:0]=day
+//   0x003F0204 (MMIO_RTC_TIME)  -> [27:24]=wday, [23:16]=hour, [15:8]=min, [7:0]=sec
+//   0x003F0208 (MMIO_RTC_EPOCH) -> 32-bit UNIX timestamp seconds
+// =============================================================================
+
+const SER_OUT        = 0x003F0024;
+const MMIO_RTC_DATE  = 0x003F0200;
+const MMIO_RTC_TIME  = 0x003F0204;
+const MMIO_RTC_EPOCH = 0x003F0208;
+
+byte num_buf[24];
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) { var i = 0; var c = r8(s); while (c != 0) { putc(c); i++; c = r8(s + i); } }
+
+func put_2d(v) {
+    putc('0' + ((v / 10) % 10));
+    putc('0' + (v % 10));
+}
+
+func put_u32(v) {
+    var i = 0;
+    var j = 0;
+    var q = 0;
+    var r = 0;
+    if (v == 0) { putc('0'); return; }
+    // Handle positive signed 32-bit values (< 2,147,483,647, valid until year 2038!)
+    while (v > 0) {
+        q = v / 10;
+        r = v - q * 10;
+        w8(num_buf + i, '0' + r);
+        v = q;
+        i++;
+    }
+    for (j = i - 1; j >= 0; j--) { putc(r8(num_buf + j)); }
+}
+
+func main() {
+    var r_date = r32(MMIO_RTC_DATE);
+    var r_time = r32(MMIO_RTC_TIME);
+    var epoch  = r32(MMIO_RTC_EPOCH);
+
+    var year  = (r_date >>> 16) & 0xFFFF;
+    var month = (r_date >>> 8) & 0xFF;
+    var day   = r_date & 0xFF;
+    var wday  = (r_time >>> 24) & 7;
+    var hour  = (r_time >>> 16) & 0xFF;
+    var min   = (r_time >>> 8) & 0xFF;
+    var sec   = r_time & 0xFF;
+
+    puts("=== HCR-001 Hardware RTC Probe ===\n");
+    puts("RTC: ");
+    put_u32(year); putc('-'); put_2d(month); putc('-'); put_2d(day);
+    putc(' ');
+    put_2d(hour); putc(':'); put_2d(min); putc(':'); put_2d(sec);
+    puts(" wday="); put_u32(wday);
+    puts(" epoch="); put_u32(epoch);
+    putc(10);
+
+    if (year < 2024 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+        puts("HCR-001 RTC HARDWARE NOT PRESENT (invalid date/year=0)\n");
+        return 1;
+    }
+    if (hour > 23 || min > 59 || sec > 59 || epoch < 1700000000) {
+        puts("HCR-001 RTC HARDWARE NOT PRESENT (invalid time/epoch)\n");
+        return 2;
+    }
+
+    puts("HCR-001 RTC HARDWARE TEST PASS!\n");
+    return 0;
+}

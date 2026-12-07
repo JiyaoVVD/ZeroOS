@@ -28,9 +28,10 @@
 - `0x003F0180..0x003F0194`: Outbound TCP Client (`TCPC_STATUS/ADDR/LEN/CMD/PORT/IP` — IPv4 only, no DNS/TLS!)
 - `0x003F01A0..0x003F01DC`: Multi-Core SMP (`NUM_CORES`, `SMP_SEL/ENTRY/SP/START`, `CPU2..7_CYC`), HW Debug (`DBG_BP`, `DBG_STEP`), `BLIT_AUX`, `BOOT_DISP`
 - `0x003F01E0..0x003F01FC`: `MOUSE_WHEEL`, `CORE_IDLE`, `CPU_CYC_VAL`, 2D GPU Stride (`GPU_W/H/DST_STRIDE/SRC_STRIDE`)
+- `0x003F0200..0x003F0208`: **HCR-001 Hardware RTC** (`MMIO_RTC_DATE`, `MMIO_RTC_TIME`, `MMIO_RTC_EPOCH`) — **ACTIVE**
 
 ## 3. FREE MMIO Address Space for Future HCRs
-- **`0x003F0200 .. 0x003FFFFC`** is completely UNASSIGNED!
+- **`0x003F020C .. 0x003FFFFC`** is completely UNASSIGNED!
 - **Notable Missing Hardware** (requires VM HCR if needed):
   - 8-Channel FM/DSP Audio + 16-Band Spectrum
   - Hardware DNS Resolver (`getaddrinfo`)

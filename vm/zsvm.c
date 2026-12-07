@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 #define RAM_SIZE          (512u * 1024u * 1024u)
 #define USER_VA_LIMIT     (4u * 1024u * 1024u)
@@ -176,6 +177,9 @@
 #define MMIO_GPU_H          0x003F01F4u /* R/W: 2D GPU rectangle height in pixels */
 #define MMIO_GPU_DST_STRIDE 0x003F01F8u /* R/W: 2D GPU destination stride in pixels */
 #define MMIO_GPU_SRC_STRIDE 0x003F01FCu /* R/W: 2D GPU source stride in pixels */
+#define MMIO_RTC_DATE       0x003F0200u /* R: HCR-001 [31:16]=year, [15:8]=mon, [7:0]=day */
+#define MMIO_RTC_TIME       0x003F0204u /* R: HCR-001 [27:24]=wday, [23:16]=hr, [15:8]=min, [7:0]=sec */
+#define MMIO_RTC_EPOCH      0x003F0208u /* R: HCR-001 32-bit UNIX timestamp seconds */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -1361,6 +1365,32 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_GPU_H:          return cpu->gpu_h;
         case MMIO_GPU_DST_STRIDE: return cpu->gpu_dst_stride;
         case MMIO_GPU_SRC_STRIDE: return cpu->gpu_src_stride;
+        case MMIO_RTC_DATE: {
+            time_t now = time(NULL);
+            struct tm lt;
+#ifdef _WIN32
+            localtime_s(&lt, &now);
+#else
+            localtime_r(&now, &lt);
+#endif
+            return (((uint32_t)(lt.tm_year + 1900)) << 16)
+                 | (((uint32_t)(lt.tm_mon + 1) & 0xFFu) << 8)
+                 |  ((uint32_t)lt.tm_mday & 0xFFu);
+        }
+        case MMIO_RTC_TIME: {
+            time_t now = time(NULL);
+            struct tm lt;
+#ifdef _WIN32
+            localtime_s(&lt, &now);
+#else
+            localtime_r(&now, &lt);
+#endif
+            return (((uint32_t)lt.tm_wday & 7u) << 24)
+                 | (((uint32_t)lt.tm_hour & 0xFFu) << 16)
+                 | (((uint32_t)lt.tm_min  & 0xFFu) << 8)
+                 |  ((uint32_t)lt.tm_sec  & 0xFFu);
+        }
+        case MMIO_RTC_EPOCH: return (uint32_t)time(NULL);
         default: return 0;
     }
 }

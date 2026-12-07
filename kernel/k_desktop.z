@@ -547,7 +547,7 @@ func draw_lock_screen(menu_bg, bar_line) {
 
 // =============================================================================
 // AURA 1280x720 HD Glassmorphic Desktop, Categorized Launcher & Tooltips
-// (ZeroOS 25.0 | ZS-32 v13.0 閳?8-Core SMP, 64 MB RAM, 16 MB ZeroFS 2.0)
+// (ZeroOS 25.0 | ZS-32 v13.0 闁?8-Core SMP, 64 MB RAM, 16 MB ZeroFS 2.0)
 // =============================================================================
 func draw_aura_launcher(menu_bg, bar_line) {
     var px = 242;
@@ -706,8 +706,14 @@ func draw_desktop_aura() {
     var sec_now   = 0;
     var mins      = 0;
     var secs      = 0;
+    var rtc_d     = 0;
+    var rtc_t     = 0;
+    var rtc_y     = 0;
+    var rtc_m     = 0;
+    var rtc_day   = 0;
+    var rtc_h     = 0;
     var c_col     = 0;
-    byte clk_str[8];
+    byte clk_str[16];
     byte tab_t[16];
 
     aura_tip_reset();
@@ -909,18 +915,41 @@ func draw_desktop_aura() {
         w8(lock_err, 0);
     }
 
-    // Uptime Clock & Hardware Badge
-    gfx_text(1128, 10, "16C 512M", COL_YELLOW, 1);
-    sec_now = sys_time_ms() / 1000;
-    mins = (sec_now / 60) % 100;
-    secs = sec_now % 60;
-    w8(clk_str + 0, 48 + (mins / 10));
-    w8(clk_str + 1, 48 + (mins % 10));
-    w8(clk_str + 2, 58);
-    w8(clk_str + 3, 48 + (secs / 10));
-    w8(clk_str + 4, 48 + (secs % 10));
-    w8(clk_str + 5, 0);
-    gfx_text(1224, 10, clk_str, COL_CYAN, 1);
+    // HCR-001 Hardware RTC Wall Clock & Calendar (YYYY-MM-DD HH:MM:SS)
+    rtc_d = r32(MMIO_RTC_DATE);
+    rtc_t = r32(MMIO_RTC_TIME);
+    rtc_y = (rtc_d >>> 16) & 0xFFFF;
+    if (rtc_y >= 2024) {
+        rtc_m   = (rtc_d >>> 8) & 0xFF;
+        rtc_day = rtc_d & 0xFF;
+        rtc_h   = (rtc_t >>> 16) & 0xFF;
+        mins    = (rtc_t >>> 8) & 0xFF;
+        secs    = rtc_t & 0xFF;
+        w8(clk_str + 0, 48 + (rtc_y / 1000));
+        w8(clk_str + 1, 48 + ((rtc_y / 100) % 10));
+        w8(clk_str + 2, 48 + ((rtc_y / 10) % 10));
+        w8(clk_str + 3, 48 + (rtc_y % 10));
+        w8(clk_str + 4, 45);
+        w8(clk_str + 5, 48 + (rtc_m / 10));
+        w8(clk_str + 6, 48 + (rtc_m % 10));
+        w8(clk_str + 7, 45);
+        w8(clk_str + 8, 48 + (rtc_day / 10));
+        w8(clk_str + 9, 48 + (rtc_day % 10));
+        w8(clk_str + 10, 0);
+        gfx_text(1126, 10, clk_str, COL_YELLOW, 1);
+        w8(clk_str + 0, 48 + (rtc_h / 10));
+        w8(clk_str + 1, 48 + (rtc_h % 10));
+        w8(clk_str + 2, 58);
+        w8(clk_str + 3, 48 + (mins / 10));
+        w8(clk_str + 4, 48 + (mins % 10));
+        w8(clk_str + 5, 58);
+        w8(clk_str + 6, 48 + (secs / 10));
+        w8(clk_str + 7, 48 + (secs % 10));
+        w8(clk_str + 8, 0);
+        gfx_text(1208, 10, clk_str, COL_CYAN, 1);
+    } else {
+        gfx_text(1128, 10, "16C 512M", COL_YELLOW, 1);
+    }
 
     // 5. Bottom Human-Readable Status Strip (y=692..720)
     if (toast_timer > 0 && toast_is_err != 0) {
@@ -1018,34 +1047,9 @@ func draw_desktop_and_composite() {
         gfx_vgrad(0, 0, gfx_w, gfx_h, 8, 14, 30, 14, 10, 34);
     }
 
-    if (cfg_grid == 1) {
-        // Wallpaper Style 1: Glowing Matrix Dots
-        for (j = 26; j < bot_y - 6; j += 24) {
-            for (i = 60; i < gfx_w - 6; i += 24) {
-                gfx_fill_rect(i, j, 2, 2, dot_col);
-            }
-        }
-    } else if (cfg_grid == 2) {
-        // Wallpaper Style 2: Retro Synthwave Perspective Horizon
-        for (i = 0; i < 24; i++) {
-            gfx_pixel(54 + ((i * 73) % 576), 20 + ((i * 41) % 172), dot_col);
-        }
-        gfx_hline(46, mid_y, gfx_w - 46, bar_line);
-        j = mid_y + 5;
-        step = 5;
-        while (j < bot_y) {
-            gfx_hline(46, j, gfx_w - 46, dot_col);
-            j += step;
-            step += 4;
-        }
-        for (i = 0; i <= 8; i++) {
-            gfx_line(343, mid_y, 46 + i * 74, bot_y - 1, grid_col);
-        }
-    } else {
-        // Wallpaper Style 0: Classic Blueprint Grid
-        for (i = 64; i < gfx_w; i += 32) { gfx_vline(i, 14, work_h, grid_col); }
-        for (i = 34; i < bot_y; i += 32) { gfx_hline(46, i, gfx_w - 46, grid_col); }
-    }
+    // Legacy 640p Blueprint Grid
+    for (i = 64; i < gfx_w; i += 32) { gfx_vline(i, 14, work_h, grid_col); }
+    for (i = 34; i < bot_y; i += 32) { gfx_hline(46, i, gfx_w - 46, grid_col); }
 
     // Left App & Pure User-Space Frosted Dock (640p Legacy Compat - 6 installed apps)
     gfx_alpha_rect(0, 14, 46, work_h, dock_bg, 214);
@@ -1215,7 +1219,7 @@ func draw_desktop_and_composite() {
 }
 
 // =============================================================================
-// ZeroOS 18.0 Core 0 (BSP) Main 閳?Themes, Wallpapers & UNIX /home/init.sh!
+// ZeroOS 18.0 Core 0 (BSP) Main 闁?Themes, Wallpapers & UNIX /home/init.sh!
 // =============================================================================
 func main() {
     var ch = 0;

@@ -14,6 +14,9 @@
 // =============================================================================
 
 const USER_LOAD_ADDR  = 0x00080000;
+const MMIO_RTC_DATE   = 0x003F0200; // HCR-001: [31:16]=year, [15:8]=month, [7:0]=day
+const MMIO_RTC_TIME   = 0x003F0204; // HCR-001: [27:24]=wday, [23:16]=hour, [15:8]=min, [7:0]=sec
+const MMIO_RTC_EPOCH  = 0x003F0208; // HCR-001: 32-bit UNIX timestamp seconds
 const USER_MAX_SZ     = 262144;
 const TOOL_LOAD_ADDR  = 0x000C0000;
 const TOOL_MAX_SZ     = 262144;
