@@ -1,0 +1,89 @@
+// =============================================================================
+// helios_simd.z - HELIOS 128-bit SIMD Vector & 3D Matrix Acceleration Engine
+// (/src/sdk/helios_simd.z) - Powered by HCR-003 (VADD4/VSUB4/VMUL4/VDOT4/VSCALE4)
+// Provides matched Scalar FPU vs 128-bit SIMD implementations for accuracy &
+// cycle-exact speedup benchmarking.
+// =============================================================================
+
+var helios_bt[16]; // Transposed 4x4 matrix scratch for SIMD VDOT4 mat4 mul
+
+// --- 1. 4x4 Matrix Multiply: Scalar FPU vs 128-bit SIMD VDOT4 ---
+func helios_mat4_mul_scalar(out, a, b) {
+    var r = 0; var c = 0; var k = 0;
+    var sum = 0;
+    var av = 0; var bv = 0;
+    for (r = 0; r < 4; r++) {
+        for (c = 0; c < 4; c++) {
+            sum = 0;
+            for (k = 0; k < 4; k++) {
+                av = r32(a + (((r << 2) + k) << 2));
+                bv = r32(b + (((k << 2) + c) << 2));
+                sum = fadd(sum, fmul(av, bv));
+            }
+            w32(out + (((r << 2) + c) << 2), sum);
+        }
+    }
+}
+
+func helios_mat4_mul_simd(out, a, b) {
+    var r = 0; var c = 0;
+    var row_ptr = 0;
+    var col_ptr = 0;
+    // Transpose B into 4 contiguous vec4 rows so each output cell is 1 VDOT4!
+    for (r = 0; r < 4; r++) {
+        for (c = 0; c < 4; c++) {
+            helios_bt[(c << 2) + r] = r32(b + (((r << 2) + c) << 2));
+        }
+    }
+    for (r = 0; r < 4; r++) {
+        row_ptr = a + (r << 4);
+        for (c = 0; c < 4; c++) {
+            col_ptr = helios_bt + (c << 4);
+            w32(out + (((r << 2) + c) << 2), simd_vdot4(row_ptr, col_ptr));
+        }
+    }
+}
+
+// --- 2. Particle / Physics AXPY Stream: dst[i] = a[i] * scale + b[i] ---
+func helios_axpy_scalar(dst, a, b, scale_f, n_vec4) {
+    var i = 0;
+    var total = n_vec4 << 2;
+    var off = 0;
+    for (i = 0; i < total; i++) {
+        off = i << 2;
+        w32(dst + off, fadd(fmul(r32(a + off), scale_f), r32(b + off)));
+    }
+}
+
+func helios_axpy_simd(dst, a, b, scale_f, n_vec4) {
+    var i = 0;
+    var off = 0;
+    for (i = 0; i < n_vec4; i++) {
+        off = i << 4;
+        simd_vscale4(dst + off, a + off, scale_f);
+        simd_vadd4(dst + off, dst + off, b + off);
+    }
+}
+
+// --- 3. 4D Vector Dot-Product Batch (Lighting / Cosine Similarity) ---
+func helios_dot_batch_scalar(a, b, n_vec4) {
+    var i = 0; var off = 0; var acc = 0; var d = 0;
+    for (i = 0; i < n_vec4; i++) {
+        off = i << 4;
+        d = fadd(fmul(r32(a + off),      r32(b + off)),
+                 fmul(r32(a + off + 4),  r32(b + off + 4)));
+        d = fadd(d, fadd(fmul(r32(a + off + 8),  r32(b + off + 8)),
+                         fmul(r32(a + off + 12), r32(b + off + 12))));
+        acc = fadd(acc, d);
+    }
+    return acc;
+}
+
+func helios_dot_batch_simd(a, b, n_vec4) {
+    var i = 0; var off = 0; var acc = 0;
+    for (i = 0; i < n_vec4; i++) {
+        off = i << 4;
+        acc = fadd(acc, simd_vdot4(a + off, b + off));
+    }
+    return acc;
+}

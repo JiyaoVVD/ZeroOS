@@ -9,8 +9,7 @@
   - Mode 0: `320x200` @ `0x00380000`
   - Mode 1: `640x400` @ `0x00C00000`
   - Mode 2: `1280x720x32bpp` HD @ `0x01000000` (backbuf `0x01400000`)
-- **ISA**: 53 instructions (ALU, Mem, Branch, JAL/JALR, ECALL/ERET, 8 IEEE-754 scalar FPU ops: `FADD/FSUB/FMUL/FDIV/FSQRT/ITOF/FTOI/FCMP`).
-  - **NOT YET PRESENT**: 128-bit SIMD vector ops (`0x35..0x39` are FREE).
+- **ISA**: 58 instructions (ALU, Mem, Branch, JAL/JALR, ECALL/ERET, 8 IEEE-754 scalar FPU ops + **HCR-003 5 128-bit SIMD SSE2 ops: `VADD4=0x35`, `VSUB4=0x36`, `VMUL4=0x37`, `VDOT4=0x38`, `VSCALE4=0x39` — ACTIVE**).
 
 ## 2. Existing MMIO Register Map (`0x003F0000 .. 0x003F01FC`)
 - `0x003F0000..0x003F001C`: Keyboard state/event, `TIMER_MS`, `FRAMES`, `VSYNC`, `RAND`, `MOUSE_X/Y`

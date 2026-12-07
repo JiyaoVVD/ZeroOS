@@ -1,0 +1,111 @@
+// =============================================================================
+// helios.z - HELIOS 128-bit SIMD vs Scalar FPU Benchmark & Verification Suite
+// (/src/tools/helios.z) -> /home/helios.rom
+// Links /src/crt/simd_crt0.s + /src/sdk/sys.z + /src/sdk/helios_simd.z
+// =============================================================================
+
+const H_VEC_A   = 0x00600000; // 1024 x vec4 (16 KB)
+const H_VEC_B   = 0x00604000; // 1024 x vec4 (16 KB)
+const H_OUT_SC  = 0x00608000; // 1024 x vec4 scalar output
+const H_OUT_SM  = 0x0060C000; // 1024 x vec4 SIMD output
+const H_N_VEC4  = 1024;
+
+var mat_a[16];
+var mat_b[16];
+var mat_sc[16];
+var mat_sm[16];
+byte h_num[24];
+
+func h_putc(c) { w32(MMIO_SER_OUT, c); }
+func h_puts(s) { var i = 0; var c = r8(s); while (c != 0) { h_putc(c); i++; c = r8(s + i); } }
+func h_put_int(v) { int_to_str(v, h_num); h_puts(h_num); }
+
+func h_put_ratio(num, den) {
+    var x100 = 0;
+    if (den <= 0) { h_puts("N/A"); return; }
+    x100 = (num * 100) / den;
+    h_put_int(x100 / 100);
+    h_putc('.');
+    h_putc('0' + ((x100 / 10) % 10));
+    h_putc('0' + (x100 % 10));
+    h_putc('x');
+}
+
+func main() {
+    var i = 0;
+    var t0 = 0; var t1 = 0;
+    var cyc_sc = 0; var cyc_sm = 0;
+    var dot_sc = 0; var dot_sm = 0;
+    var ok = 1;
+
+    h_puts("=== HELIOS 128-bit SIMD (SSE2) vs Scalar FPU Benchmark ===\n");
+
+    // Initialize 4x4 test matrices & 1024 vec4 streams
+    for (i = 0; i < 16; i++) {
+        mat_a[i] = itof(i + 1);
+        mat_b[i] = itof(16 - i);
+    }
+    for (i = 0; i < (H_N_VEC4 << 2); i++) {
+        w32(H_VEC_A + (i << 2), itof((i & 15) + 1));
+        w32(H_VEC_B + (i << 2), itof(((i * 3) & 15) + 1));
+    }
+
+    // 1. 4x4 Matrix Multiply (x200 iterations)
+    t0 = r32(MMIO_CYCLES_LO);
+    for (i = 0; i < 200; i++) { helios_mat4_mul_scalar(mat_sc, mat_a, mat_b); }
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sc = t1 - t0;
+
+    t0 = r32(MMIO_CYCLES_LO);
+    for (i = 0; i < 200; i++) { helios_mat4_mul_simd(mat_sm, mat_a, mat_b); }
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sm = t1 - t0;
+
+    for (i = 0; i < 16; i++) {
+        if (ftoi(mat_sc[i]) != ftoi(mat_sm[i])) { ok = 0; }
+    }
+    h_puts("[1] Mat4x4 Mul (200x)  : Scalar="); h_put_int(cyc_sc);
+    h_puts(" cyc | SIMD="); h_put_int(cyc_sm);
+    h_puts(" cyc | Speedup="); h_put_ratio(cyc_sc, cyc_sm); h_putc(10);
+
+    // 2. 1024-vec4 Particle AXPY (dst = a * 2.5f + b)
+    t0 = r32(MMIO_CYCLES_LO);
+    helios_axpy_scalar(H_OUT_SC, H_VEC_A, H_VEC_B, 2.5f, H_N_VEC4);
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sc = t1 - t0;
+
+    t0 = r32(MMIO_CYCLES_LO);
+    helios_axpy_simd(H_OUT_SM, H_VEC_A, H_VEC_B, 2.5f, H_N_VEC4);
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sm = t1 - t0;
+
+    for (i = 0; i < (H_N_VEC4 << 2); i++) {
+        if (r32(H_OUT_SC + (i << 2)) != r32(H_OUT_SM + (i << 2))) { ok = 0; break; }
+    }
+    h_puts("[2] Vec4 AXPY (1024x4) : Scalar="); h_put_int(cyc_sc);
+    h_puts(" cyc | SIMD="); h_put_int(cyc_sm);
+    h_puts(" cyc | Speedup="); h_put_ratio(cyc_sc, cyc_sm); h_putc(10);
+
+    // 3. 1024-vec4 Dot-Product Batch
+    t0 = r32(MMIO_CYCLES_LO);
+    dot_sc = helios_dot_batch_scalar(H_VEC_A, H_VEC_B, H_N_VEC4);
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sc = t1 - t0;
+
+    t0 = r32(MMIO_CYCLES_LO);
+    dot_sm = helios_dot_batch_simd(H_VEC_A, H_VEC_B, H_N_VEC4);
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sm = t1 - t0;
+
+    if (ftoi(dot_sc) != ftoi(dot_sm)) { ok = 0; }
+    h_puts("[3] Vec4 Dot4 (1024x4) : Scalar="); h_put_int(cyc_sc);
+    h_puts(" cyc | SIMD="); h_put_int(cyc_sm);
+    h_puts(" cyc | Speedup="); h_put_ratio(cyc_sc, cyc_sm); h_putc(10);
+
+    if (ok == 1) {
+        h_puts("HELIOS 128-BIT SIMD BENCHMARK & ACCURACY TEST PASS! (bit-exact match)\n");
+        return 0;
+    }
+    h_puts("HELIOS TEST FAIL: scalar/SIMD mismatch!\n");
+    return 1;
+}

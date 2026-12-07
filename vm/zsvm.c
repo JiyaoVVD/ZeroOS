@@ -236,7 +236,9 @@ enum {
     OP_ECALL = 0x2B, OP_ERET = 0x2C,
     /* ZS-32 v9.0 IEEE-754 Single-Precision Hardware FPU (Zfinx-style GPR) */
     OP_FADD  = 0x2D, OP_FSUB = 0x2E, OP_FMUL = 0x2F, OP_FDIV = 0x30,
-    OP_FSQRT = 0x31, OP_ITOF = 0x32, OP_FTOI = 0x33, OP_FLT  = 0x34
+    OP_FSQRT = 0x31, OP_ITOF = 0x32, OP_FTOI = 0x33, OP_FLT  = 0x34,
+    /* HCR-003: 128-bit 4-wide IEEE-754 SIMD Vector Instructions */
+    OP_VADD4 = 0x35, OP_VSUB4 = 0x36, OP_VMUL4 = 0x37, OP_VDOT4 = 0x38, OP_VSCALE4 = 0x39
 };
 
 #define DISK_SECTORS 262144u
@@ -2543,6 +2545,45 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
             case OP_FLT:
                 res = (u2f(cpu->r[rs1]) < u2f(cpu->r[rs2])) ? 1u : 0u;
                 write_rd = 1; break;
+
+            /* HCR-003: 128-bit 4-wide IEEE-754 SIMD Vector Instructions (0x35..0x39) */
+            case OP_VADD4:
+            case OP_VSUB4:
+            case OP_VMUL4: {
+                uint32_t ad = cpu->r[rd], aa = cpu->r[rs1], ab = cpu->r[rs2];
+                for (uint32_t k = 0; k < 4u && !cpu->trapped_inst; k++) {
+                    float a = u2f(mem_load(vm, cpu, aa + k * 4u, 4, 0));
+                    if (cpu->trapped_inst) break;
+                    float b = u2f(mem_load(vm, cpu, ab + k * 4u, 4, 0));
+                    if (cpu->trapped_inst) break;
+                    float r = (op == OP_VADD4) ? (a + b) : (op == OP_VSUB4) ? (a - b) : (a * b);
+                    mem_store(vm, cpu, ad + k * 4u, f2u(r), 4);
+                }
+                break;
+            }
+            case OP_VDOT4: {
+                uint32_t aa = cpu->r[rs1], ab = cpu->r[rs2];
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < 4u && !cpu->trapped_inst; k++) {
+                    float a = u2f(mem_load(vm, cpu, aa + k * 4u, 4, 0));
+                    if (cpu->trapped_inst) break;
+                    float b = u2f(mem_load(vm, cpu, ab + k * 4u, 4, 0));
+                    if (cpu->trapped_inst) break;
+                    acc += a * b;
+                }
+                if (!cpu->trapped_inst) { res = f2u(acc); write_rd = 1; }
+                break;
+            }
+            case OP_VSCALE4: {
+                uint32_t ad = cpu->r[rd], aa = cpu->r[rs1];
+                float sc = u2f(cpu->r[rs2]);
+                for (uint32_t k = 0; k < 4u && !cpu->trapped_inst; k++) {
+                    float a = u2f(mem_load(vm, cpu, aa + k * 4u, 4, 0));
+                    if (cpu->trapped_inst) break;
+                    mem_store(vm, cpu, ad + k * 4u, f2u(a * sc), 4);
+                }
+                break;
+            }
 
             default:
                 if (!raise_user_fault(cpu, 4u, op)) vm_fault(vm, cpu, "Illegal opcode", op);

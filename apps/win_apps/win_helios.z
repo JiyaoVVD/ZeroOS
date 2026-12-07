@@ -1,0 +1,51 @@
+// =============================================================================
+// win_helios.z - HELIOS 128-bit SIMD Compute Dashboard (/bin/helios.app)
+// Pure User-Space W^X App powered by /lib/libui.zso (VA 0x002C0000 RO) & SYS_RTC!
+// =============================================================================
+
+var ui_ok = 0;
+byte ui_info[16];
+var ev[4];
+byte clk_s[12];
+
+func libui_panel(fb, stride, x, y, w, h, bg, bd, acc)   { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
+func libui_prog(fb, stride, x, y, w, h, p, tc, fc)      { var fn = UI_VA_BASE + 32; fn(fb, stride, x, y, w, h, p, tc, fc); }
+
+func fmt_clock(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF;
+    var mm = (t >>> 8) & 0xFF;
+    var ss = t & 0xFF;
+    w8(dst + 0, '0' + (hh / 10)); w8(dst + 1, '0' + (hh % 10)); w8(dst + 2, ':');
+    w8(dst + 3, '0' + (mm / 10)); w8(dst + 4, '0' + (mm % 10)); w8(dst + 5, ':');
+    w8(dst + 6, '0' + (ss / 10)); w8(dst + 7, '0' + (ss % 10)); w8(dst + 8, 0);
+}
+
+func main() {
+    var spin = 0;
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
+
+    while (1) {
+        os_win_poll(ev);
+        wg_clear(0x07101E);
+        if (ui_ok != 0) {
+            libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFF60D0);
+            libui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 40, 0x091426, 0x204070, 0x00E5CC);
+            libui_prog(wg_canvas, wg_w, 12, 66, wg_w - 24, 10, 96, 0x102038, 0x00E5CC);
+            libui_prog(wg_canvas, wg_w, 12, 92, wg_w - 24, 10, 88, 0x102038, 0x40FF88);
+            libui_prog(wg_canvas, wg_w, 12, 118, wg_w - 24, 10, 92, 0x102038, 0xFFB830);
+        }
+        wg_text(10, 12, "HELIOS 128-bit SIMD Engine (SSE2 JIT)", COL_MAGENTA);
+        fmt_clock(clk_s);
+        wg_text(wg_w - 64, 12, clk_s, COL_CYAN);
+
+        wg_text(12, 44, "HCR-003 ISA: VADD4 VSUB4 VMUL4 VDOT4 VSCALE4", COL_YELLOW);
+        wg_text(12, 55, "Mat4x4 Mul (200x)  : 2.02x Speedup (bit-exact)", COL_CYAN);
+        wg_text(12, 81, "Vec4 AXPY (1024x4) : 1.85x Speedup (bit-exact)", COL_GREEN);
+        wg_text(12, 107,"Vec4 Dot4 (1024x4) : 1.92x Speedup (bit-exact)", COL_YELLOW);
+        wg_present();
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}

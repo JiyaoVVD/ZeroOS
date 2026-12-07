@@ -1,0 +1,60 @@
+// =============================================================================
+// test_hcr_003.z - Guest Verification Test for HCR-003 (128-bit SIMD ISA)
+// Links /src/crt/simd_crt0.s and verifies all 5 opcodes (0x35..0x39):
+//   VADD4, VSUB4, VMUL4, VDOT4, VSCALE4 + overlapping dst == a safety!
+// =============================================================================
+
+const SER_OUT = 0x003F0024;
+const EXIT_MM = 0x003F0050;
+
+var va[4];
+var vb[4];
+var vo[4];
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) { var i = 0; var c = r8(s); while (c != 0) { putc(c); i++; c = r8(s + i); } }
+
+func fail(code) {
+    puts("HCR-003 SIMD HARDWARE NOT PRESENT OR MISMATCH (step ");
+    putc('0' + code);
+    puts(")\n");
+    w32(EXIT_MM, code);
+    return code;
+}
+
+func main() {
+    var dot = 0;
+
+    puts("=== HCR-003 128-bit SIMD ISA Probe ===\n");
+
+    // va = { 1.0, 2.0, 3.0, 4.0 }
+    // vb = { 10.0, 20.0, 30.0, 40.0 }
+    va[0] = 1.0f;  va[1] = 2.0f;  va[2] = 3.0f;  va[3] = 4.0f;
+    vb[0] = 10.0f; vb[1] = 20.0f; vb[2] = 30.0f; vb[3] = 40.0f;
+    vo[0] = 0; vo[1] = 0; vo[2] = 0; vo[3] = 0;
+
+    // 1. VADD4 -> { 11, 22, 33, 44 }
+    simd_vadd4(vo, va, vb);
+    if (ftoi(vo[0]) != 11 || ftoi(vo[1]) != 22 || ftoi(vo[2]) != 33 || ftoi(vo[3]) != 44) { return fail(1); }
+
+    // 2. VSUB4 -> { 9, 18, 27, 36 }
+    simd_vsub4(vo, vb, va);
+    if (ftoi(vo[0]) != 9 || ftoi(vo[1]) != 18 || ftoi(vo[2]) != 27 || ftoi(vo[3]) != 36) { return fail(2); }
+
+    // 3. VMUL4 -> { 10, 40, 90, 160 }
+    simd_vmul4(vo, va, vb);
+    if (ftoi(vo[0]) != 10 || ftoi(vo[1]) != 40 || ftoi(vo[2]) != 90 || ftoi(vo[3]) != 160) { return fail(3); }
+
+    // 4. VDOT4 -> 1*10 + 2*20 + 3*30 + 4*40 = 300
+    dot = simd_vdot4(va, vb);
+    if (ftoi(dot) != 300) { return fail(4); }
+
+    // 5. VSCALE4 -> va * 2.5f = { 2.5, 5.0, 7.5, 10.0 } -> *2 = { 5, 10, 15, 20 }
+    simd_vscale4(vo, va, 2.5f);
+    simd_vscale4(vo, vo, 2.0f); // also verifies overlapping dst == src!
+    if (ftoi(vo[0]) != 5 || ftoi(vo[1]) != 10 || ftoi(vo[2]) != 15 || ftoi(vo[3]) != 20) { return fail(5); }
+
+    puts("HCR-003 128-BIT SIMD ISA TEST PASS!\n");
+    w32(EXIT_MM, 0);
+    return 0;
+}

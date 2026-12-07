@@ -308,7 +308,13 @@ func run_pass() {
         if (a_streq_ci(a_tok, "FSQRT")) { emit_r(49); continue; }
         if (a_streq_ci(a_tok, "ITOF"))  { emit_r(50); continue; }
         if (a_streq_ci(a_tok, "FTOI"))  { emit_r(51); continue; }
-        if (a_streq_ci(a_tok, "FLT"))   { emit_r(52); continue; }
+        if (a_streq_ci(a_tok, "FLT"))     { emit_r(52); continue; }
+        // ZS-32 v15.0 HCR-003 128-bit 4-Wide IEEE-754 SIMD Vector Instructions
+        if (a_streq_ci(a_tok, "VADD4"))   { emit_r(53); continue; }
+        if (a_streq_ci(a_tok, "VSUB4"))   { emit_r(54); continue; }
+        if (a_streq_ci(a_tok, "VMUL4"))   { emit_r(55); continue; }
+        if (a_streq_ci(a_tok, "VDOT4"))   { emit_r(56); continue; }
+        if (a_streq_ci(a_tok, "VSCALE4")) { emit_r(57); continue; }
         // I-type
         if (a_streq_ci(a_tok, "ADDI")) { emit_i(16); continue; }
         if (a_streq_ci(a_tok, "ANDI")) { emit_i(17); continue; }

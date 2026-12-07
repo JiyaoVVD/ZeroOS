@@ -367,6 +367,61 @@ static JitEntry *jit_compile_block(
                 break;
             }
 
+            /* --- HCR-003: Native x86-64 SSE2 128-bit 4-wide SIMD (0x35..0x39) --- */
+            case OP_VADD4:
+            case OP_VSUB4:
+            case OP_VMUL4:
+            case OP_VDOT4:
+            case OP_VSCALE4: {
+                if (is_user) {
+                    /* Bail cleanly to MMU-checked core_step for user mode */
+                    jb1(b, 0xE9); bail_jcc_pos[bail_cnt] = b->pos; bail_inst_idx[bail_cnt++] = count; jb32(b, 0);
+                    break;
+                }
+                /* Kernel fast path: load rs1 -> esi, bounds check < ram_size-16 & not MMIO */
+                emit_load_eax(b, rs1);
+                jb2(b, 0x89, 0xC6); /* mov esi, eax */
+                jb2(b, 0x81, 0xFE); jb32(b, ram_size - 16u);
+                jb2(b, 0x0F, 0x83); bail_jcc_pos[bail_cnt] = b->pos; bail_inst_idx[bail_cnt++] = count; jb32(b, 0);
+                /* movups xmm0, [r12 + rsi] */
+                jb4(b, 0x41, 0x0F, 0x10, 0x04); jb1(b, 0x34);
+                if (op == OP_VSCALE4) {
+                    emit_load_eax(b, rs2);
+                    jb4(b, 0x66, 0x0F, 0x6E, 0xC8); /* movd xmm1, eax */
+                    jb4(b, 0x0F, 0xC6, 0xC9, 0x00); /* shufps xmm1, xmm1, 0x00 (broadcast) */
+                    jb3(b, 0x0F, 0x59, 0xC1);       /* mulps xmm0, xmm1 */
+                } else {
+                    emit_load_eax(b, rs2);
+                    jb2(b, 0x89, 0xC6); /* mov esi, eax */
+                    jb2(b, 0x81, 0xFE); jb32(b, ram_size - 16u);
+                    jb2(b, 0x0F, 0x83); bail_jcc_pos[bail_cnt] = b->pos; bail_inst_idx[bail_cnt++] = count; jb32(b, 0);
+                    /* movups xmm1, [r12 + rsi] */
+                    jb4(b, 0x41, 0x0F, 0x10, 0x0C); jb1(b, 0x34);
+                    if (op == OP_VADD4)      jb3(b, 0x0F, 0x58, 0xC1); /* addps xmm0, xmm1 */
+                    else if (op == OP_VSUB4) jb3(b, 0x0F, 0x5C, 0xC1); /* subps xmm0, xmm1 */
+                    else                     jb3(b, 0x0F, 0x59, 0xC1); /* mulps xmm0, xmm1 */
+                }
+                if (op == OP_VDOT4) {
+                    /* Horizontal sum of xmm0 = [x0,x1,x2,x3] -> scalar float in eax */
+                    jb3(b, 0x0F, 0x28, 0xC8);       /* movaps xmm1, xmm0 */
+                    jb4(b, 0x0F, 0xC6, 0xC9, 0x4E); /* shufps xmm1, xmm1, 0x4E ([x2,x3,x0,x1]) */
+                    jb3(b, 0x0F, 0x58, 0xC1);       /* addps xmm0, xmm1 */
+                    jb3(b, 0x0F, 0x28, 0xC8);       /* movaps xmm1, xmm0 */
+                    jb4(b, 0x0F, 0xC6, 0xC9, 0xB1); /* shufps xmm1, xmm1, 0xB1 ([x1,x0,x3,x2]) */
+                    jb4(b, 0xF3, 0x0F, 0x58, 0xC1); /* addss xmm0, xmm1 */
+                    jb4(b, 0x66, 0x0F, 0x7E, 0xC0); /* movd eax, xmm0 */
+                    emit_store_eax(b, rd);
+                } else {
+                    emit_load_eax(b, rd);
+                    jb2(b, 0x89, 0xC6); /* mov esi, eax */
+                    jb2(b, 0x81, 0xFE); jb32(b, ram_size - 16u);
+                    jb2(b, 0x0F, 0x83); bail_jcc_pos[bail_cnt] = b->pos; bail_inst_idx[bail_cnt++] = count; jb32(b, 0);
+                    /* movups [r12 + rsi], xmm0 */
+                    jb4(b, 0x41, 0x0F, 0x11, 0x04); jb1(b, 0x34);
+                }
+                break;
+            }
+
             /* --- Fast TLB / Direct RAM Stores (STW, STB) --- */
             case OP_STW:
             case OP_STB: {

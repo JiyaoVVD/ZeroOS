@@ -1488,6 +1488,23 @@ func parse_call_after(name) {
         next_tok(); parse_expr(); expect(')');
         emit_s("  FSUB R1, R0, R1\n"); return;
     }
+    // HCR-003 128-bit 4-Wide IEEE-754 SIMD Vector Builtins (zero-overhead!)
+    if (z_streq(name, "vadd4") || z_streq(name, "vsub4") || z_streq(name, "vmul4") || z_streq(name, "vscale4")) {
+        next_tok(); parse_expr(); emit_s("  PUSH R1\n");
+        expect(','); parse_expr(); emit_s("  PUSH R1\n");
+        expect(','); parse_expr(); expect(')');
+        emit_s("  POP R2\n  POP R3\n");
+        if (z_streq(name, "vadd4"))        { emit_s("  VADD4 R3, R2, R1\n"); }
+        else if (z_streq(name, "vsub4"))   { emit_s("  VSUB4 R3, R2, R1\n"); }
+        else if (z_streq(name, "vmul4"))   { emit_s("  VMUL4 R3, R2, R1\n"); }
+        else                               { emit_s("  VSCALE4 R3, R2, R1\n"); }
+        emit_s("  MOV R1, R3\n"); return;
+    }
+    if (z_streq(name, "vdot4")) {
+        next_tok(); parse_expr(); emit_s("  PUSH R1\n");
+        expect(','); parse_expr(); expect(')');
+        emit_s("  POP R2\n  VDOT4 R1, R2, R1\n"); return;
+    }
     next_tok();
     while (cur_tok != ')' && cur_tok != TK_EOF) {
         parse_expr();
