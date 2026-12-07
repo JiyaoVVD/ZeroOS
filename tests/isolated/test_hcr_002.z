@@ -1,0 +1,122 @@
+// =============================================================================
+// test_hcr_002.z - Guest Verification Test for HCR-002 (DNS + Async HTTPS/TLS)
+// Probes:
+//   DNS   : 0x003F0210..0x003F021C (resolves "example.com")
+//   HTTPS : 0x003F0220..0x003F0244 (async GET "https://example.com/")
+// =============================================================================
+
+const SER_OUT            = 0x003F0024;
+const MMIO_VSYNC         = 0x003F0010;
+
+const MMIO_DNS_HOST_ADDR = 0x003F0210;
+const MMIO_DNS_CMD       = 0x003F0214;
+const MMIO_DNS_STATUS    = 0x003F0218;
+const MMIO_DNS_RESULT_IP = 0x003F021C;
+
+const MMIO_HTTP_URL_ADDR  = 0x003F0220;
+const MMIO_HTTP_BODY_ADDR = 0x003F0224;
+const MMIO_HTTP_BODY_LEN  = 0x003F0228;
+const MMIO_HTTP_HDR_ADDR  = 0x003F022C;
+const MMIO_HTTP_RESP_ADDR = 0x003F0230;
+const MMIO_HTTP_RESP_CAP  = 0x003F0234;
+const MMIO_HTTP_CMD       = 0x003F0238;
+const MMIO_HTTP_STATUS    = 0x003F023C;
+const MMIO_HTTP_CODE      = 0x003F0240;
+const MMIO_HTTP_RESP_LEN  = 0x003F0244;
+
+const HTTP_RESP_BUF       = 0x00600000;
+
+byte nbuf[20];
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) { var i = 0; var c = r8(s); while (c != 0) { putc(c); i++; c = r8(s + i); } }
+
+func put_int(v) {
+    var i = 0; var j = 0; var q = 0;
+    if (v == 0) { putc('0'); return; }
+    if (v < 0) { putc('-'); v = -v; }
+    while (v > 0) { q = v / 10; w8(nbuf + i, '0' + (v - q * 10)); v = q; i++; }
+    for (j = i - 1; j >= 0; j--) { putc(r8(nbuf + j)); }
+}
+
+func put_ip(ip) {
+    put_int((ip >>> 24) & 255); putc('.');
+    put_int((ip >>> 16) & 255); putc('.');
+    put_int((ip >>> 8) & 255);  putc('.');
+    put_int(ip & 255);
+}
+
+func main() {
+    var st = 0;
+    var ip = 0;
+    var code = 0;
+    var rlen = 0;
+    var tries = 0;
+    var i = 0;
+    var c = 0;
+    var host = "example.com";
+    var url  = "https://example.com/";
+
+    puts("=== HCR-002 Hardware DNS + Async HTTPS Probe ===\n");
+
+    // 1. Trigger Hardware DNS lookup
+    w32(MMIO_DNS_HOST_ADDR, host);
+    w32(MMIO_DNS_CMD, 1);
+    st = r32(MMIO_DNS_STATUS);
+    if (st == 0) {
+        puts("HCR-002 NETBRIDGE HARDWARE NOT PRESENT (DNS_STATUS=0)\n");
+        return 1;
+    }
+    tries = 0;
+    while (st == 1 && tries < 400) {
+        w32(MMIO_VSYNC, 1);
+        st = r32(MMIO_DNS_STATUS);
+        tries++;
+    }
+    ip = r32(MMIO_DNS_RESULT_IP);
+    puts("DNS example.com -> status="); put_int(st); puts(" ip="); put_ip(ip); putc(10);
+    if (st != 2 || ip == 0) {
+        puts("[FAIL] DNS resolution failed\n");
+        return 2;
+    }
+
+    // 2. Trigger Async HTTPS GET
+    w32(MMIO_HTTP_URL_ADDR, url);
+    w32(MMIO_HTTP_BODY_ADDR, 0);
+    w32(MMIO_HTTP_BODY_LEN, 0);
+    w32(MMIO_HTTP_HDR_ADDR, 0);
+    w32(MMIO_HTTP_RESP_ADDR, HTTP_RESP_BUF);
+    w32(MMIO_HTTP_RESP_CAP, 16384);
+    w32(MMIO_HTTP_CMD, 1);
+
+    st = r32(MMIO_HTTP_STATUS);
+    if (st == 0) {
+        puts("HCR-002 HTTPS HARDWARE NOT PRESENT (HTTP_STATUS=0)\n");
+        return 3;
+    }
+    tries = 0;
+    while (st == 1 && tries < 600) {
+        w32(MMIO_VSYNC, 1);
+        st = r32(MMIO_HTTP_STATUS);
+        tries++;
+    }
+    code = r32(MMIO_HTTP_CODE);
+    rlen = r32(MMIO_HTTP_RESP_LEN);
+    puts("HTTPS GET -> status="); put_int(st);
+    puts(" code="); put_int(code);
+    puts(" bytes="); put_int(rlen); putc(10);
+
+    if (st != 2 || code < 200 || code >= 400 || rlen <= 0) {
+        puts("[FAIL] Async HTTPS GET failed\n");
+        return 4;
+    }
+
+    puts("Preview: ");
+    for (i = 0; i < rlen && i < 64; i++) {
+        c = r8(HTTP_RESP_BUF + i);
+        if (c >= 32 && c < 127) { putc(c); }
+    }
+    putc(10);
+    puts("HCR-002 DNS + HTTPS HARDWARE TEST PASS!\n");
+    return 0;
+}

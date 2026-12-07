@@ -1,0 +1,33 @@
+// =============================================================================
+// meridian.z - MERIDIAN Network & HTTPS CLI Tool (/src/tools/meridian.z)
+// Links /src/sdk/sys.z + /src/sdk/meridian_net.z
+// Performs live DNS lookup + HTTPS GET summary on ZeroOS HCR-002 NetBridge.
+// =============================================================================
+
+const MRD_CLI_BUF = 0x00600000;
+byte m_ip[24];
+byte m_num[20];
+
+func m_putc(c) { w32(MMIO_SER_OUT, c); }
+func m_puts(s) { var i = 0; var c = r8(s); while (c != 0) { m_putc(c); i++; c = r8(s + i); } }
+
+func main() {
+    var ip = 0;
+    var rlen = 0;
+    m_puts("ZeroOS MERIDIAN NetBridge CLI v1.0 (DNS + Async WinHTTP TLS)\n");
+    ip = meridian_dns_resolve("example.com");
+    if (ip != 0) {
+        meridian_ip_to_str(ip, m_ip);
+        m_puts("  DNS example.com -> "); m_puts(m_ip); m_putc(10);
+    }
+    rlen = meridian_http_get("https://example.com/", 0, MRD_CLI_BUF, 8192);
+    int_to_str(mrd_last_code, m_num);
+    m_puts("  GET https://example.com/ -> HTTP "); m_puts(m_num);
+    int_to_str(rlen, m_num);
+    m_puts(" ("); m_puts(m_num); m_puts(" bytes)\n");
+    if (ip != 0 && mrd_last_code == 200 && rlen > 0) {
+        m_puts("MERIDIAN CLI READY PASS!\n");
+        return 0;
+    }
+    return 1;
+}

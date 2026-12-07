@@ -14,7 +14,9 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
 #include <mmsystem.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -180,6 +182,20 @@
 #define MMIO_RTC_DATE       0x003F0200u /* R: HCR-001 [31:16]=year, [15:8]=mon, [7:0]=day */
 #define MMIO_RTC_TIME       0x003F0204u /* R: HCR-001 [27:24]=wday, [23:16]=hr, [15:8]=min, [7:0]=sec */
 #define MMIO_RTC_EPOCH      0x003F0208u /* R: HCR-001 32-bit UNIX timestamp seconds */
+#define MMIO_DNS_HOST_ADDR  0x003F0210u /* R/W: HCR-002 DNS hostname guest PA */
+#define MMIO_DNS_CMD        0x003F0214u /* W:   HCR-002 1=Start DNS lookup, 0=Reset */
+#define MMIO_DNS_STATUS     0x003F0218u /* R:   HCR-002 0=Idle,1=Busy,2=Done,3=Err */
+#define MMIO_DNS_RESULT_IP  0x003F021Cu /* R:   HCR-002 IPv4 big-endian */
+#define MMIO_HTTP_URL_ADDR  0x003F0220u /* R/W: HCR-002 URL guest PA */
+#define MMIO_HTTP_BODY_ADDR 0x003F0224u /* R/W: HCR-002 POST body guest PA */
+#define MMIO_HTTP_BODY_LEN  0x003F0228u /* R/W: HCR-002 POST body byte length */
+#define MMIO_HTTP_HDR_ADDR  0x003F022Cu /* R/W: HCR-002 Extra headers guest PA */
+#define MMIO_HTTP_RESP_ADDR 0x003F0230u /* R/W: HCR-002 Response dest guest PA */
+#define MMIO_HTTP_RESP_CAP  0x003F0234u /* R/W: HCR-002 Response buffer capacity */
+#define MMIO_HTTP_CMD       0x003F0238u /* W:   HCR-002 1=GET, 2=POST, 0=Reset */
+#define MMIO_HTTP_STATUS    0x003F023Cu /* R:   HCR-002 0=Idle,1=Busy,2=Done,3=Err */
+#define MMIO_HTTP_CODE      0x003F0240u /* R:   HCR-002 HTTP status code */
+#define MMIO_HTTP_RESP_LEN  0x003F0244u /* R:   HCR-002 Response bytes written */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -1222,6 +1238,139 @@ static void ensure_ap_thread(VM *vm, int cid) {
     }
 }
 
+/* --- HCR-002: Lock-Free Async Hardware DNS + WinHTTP TLS Client --- */
+static uint32_t hcr2_dns_host_addr = 0, hcr2_dns_ip = 0;
+static volatile int hcr2_dns_status = 0;
+
+static uint32_t hcr2_http_url_addr = 0, hcr2_http_body_addr = 0, hcr2_http_body_len = 0;
+static uint32_t hcr2_http_hdr_addr = 0, hcr2_http_resp_addr = 0, hcr2_http_resp_cap = 0;
+static uint32_t hcr2_http_code = 0, hcr2_http_resp_len = 0;
+static int hcr2_http_is_post = 0;
+static volatile int hcr2_http_status = 0;
+
+static DWORD WINAPI hcr2_dns_worker(LPVOID arg) {
+    VM *vm = (VM *)arg;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    char host[256];
+    memset(host, 0, sizeof(host));
+    if (hcr2_dns_host_addr < RAM_SIZE) {
+        size_t maxn = RAM_SIZE - hcr2_dns_host_addr;
+        if (maxn > 255) maxn = 255;
+        for (size_t i = 0; i < maxn; i++) {
+            char c = (char)vm->ram[hcr2_dns_host_addr + i];
+            host[i] = c;
+            if (c == 0) break;
+        }
+    }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (host[0] && getaddrinfo(host, NULL, &hints, &res) == 0 && res) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+        uint8_t *b = (uint8_t *)&sin->sin_addr;
+        hcr2_dns_ip = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+        freeaddrinfo(res);
+        __atomic_store_n(&hcr2_dns_status, 2, __ATOMIC_RELEASE);
+    } else {
+        if (res) freeaddrinfo(res);
+        hcr2_dns_ip = 0;
+        __atomic_store_n(&hcr2_dns_status, 3, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static DWORD WINAPI hcr2_http_worker(LPVOID arg) {
+    VM *vm = (VM *)arg;
+    char url[512];
+    memset(url, 0, sizeof(url));
+    if (hcr2_http_url_addr < RAM_SIZE) {
+        size_t maxn = RAM_SIZE - hcr2_http_url_addr;
+        if (maxn > 511) maxn = 511;
+        for (size_t i = 0; i < maxn; i++) {
+            char c = (char)vm->ram[hcr2_http_url_addr + i];
+            url[i] = c;
+            if (c == 0) break;
+        }
+    }
+    wchar_t wurl[512], whost[256], wpath[512];
+    MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 512);
+    URL_COMPONENTS uc;
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = whost; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath  = wpath; uc.dwUrlPathLength  = 512;
+    if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) {
+        __atomic_store_n(&hcr2_http_status, 3, __ATOMIC_RELEASE);
+        return 0;
+    }
+    HINTERNET hSess = WinHttpOpen(L"ZeroOS-MERIDIAN/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSess) { __atomic_store_n(&hcr2_http_status, 3, __ATOMIC_RELEASE); return 0; }
+    WinHttpSetTimeouts(hSess, 8000, 8000, 10000, 10000);
+    HINTERNET hConn = WinHttpConnect(hSess, whost, uc.nPort, 0);
+    if (!hConn) { WinHttpCloseHandle(hSess); __atomic_store_n(&hcr2_http_status, 3, __ATOMIC_RELEASE); return 0; }
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    const wchar_t *verb = hcr2_http_is_post ? L"POST" : L"GET";
+    HINTERNET hReq = WinHttpOpenRequest(hConn, verb, wpath[0] ? wpath : L"/", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hReq) { WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess); __atomic_store_n(&hcr2_http_status, 3, __ATOMIC_RELEASE); return 0; }
+
+    if (hcr2_http_hdr_addr != 0 && hcr2_http_hdr_addr < RAM_SIZE) {
+        char hdr[512]; memset(hdr, 0, sizeof(hdr));
+        size_t hn = RAM_SIZE - hcr2_http_hdr_addr; if (hn > 511) hn = 511;
+        for (size_t i = 0; i < hn; i++) { hdr[i] = (char)vm->ram[hcr2_http_hdr_addr + i]; if (!hdr[i]) break; }
+        if (hdr[0]) {
+            wchar_t whdr[512];
+            MultiByteToWideChar(CP_UTF8, 0, hdr, -1, whdr, 512);
+            WinHttpAddRequestHeaders(hReq, whdr, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+        }
+    }
+
+    LPVOID body_ptr = WINHTTP_NO_REQUEST_DATA;
+    DWORD  body_len = 0;
+    if (hcr2_http_is_post && hcr2_http_body_addr != 0 && hcr2_http_body_len > 0 &&
+        (uint64_t)hcr2_http_body_addr + hcr2_http_body_len <= RAM_SIZE) {
+        body_ptr = (LPVOID)(vm->ram + hcr2_http_body_addr);
+        body_len = (DWORD)hcr2_http_body_len;
+        WinHttpAddRequestHeaders(hReq, L"Content-Type: application/json\r\n", (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+    }
+
+    BOOL ok = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body_ptr, body_len, body_len, 0)
+           && WinHttpReceiveResponse(hReq, NULL);
+    if (!ok) {
+        WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess);
+        __atomic_store_n(&hcr2_http_status, 3, __ATOMIC_RELEASE);
+        return 0;
+    }
+
+    DWORD status_code = 0, sc_sz = sizeof(status_code);
+    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &sc_sz, WINHTTP_NO_HEADER_INDEX);
+    hcr2_http_code = (uint32_t)status_code;
+
+    uint32_t total = 0;
+    uint32_t cap = hcr2_http_resp_cap;
+    if (hcr2_http_resp_addr < RAM_SIZE && (uint64_t)hcr2_http_resp_addr + cap > RAM_SIZE) {
+        cap = (uint32_t)(RAM_SIZE - hcr2_http_resp_addr);
+    }
+    if (hcr2_http_resp_addr < RAM_SIZE && cap > 0) {
+        for (;;) {
+            DWORD avail = 0;
+            if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
+            uint32_t space = (total < cap) ? (cap - total) : 0;
+            if (space == 0) break;
+            DWORD to_read = (avail < space) ? avail : space;
+            DWORD got = 0;
+            if (!WinHttpReadData(hReq, vm->ram + hcr2_http_resp_addr + total, to_read, &got) || got == 0) break;
+            total += (uint32_t)got;
+        }
+        if (total < cap) vm->ram[hcr2_http_resp_addr + total] = 0;
+    }
+    hcr2_http_resp_len = total;
+    WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess);
+    __atomic_store_n(&hcr2_http_status, 2, __ATOMIC_RELEASE);
+    return 0;
+}
+
 /* --- MMIO Handlers (Per-Core + Hardware Atomic SMP Spinlocks) --- */
 static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
@@ -1391,6 +1540,26 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
                  |  ((uint32_t)lt.tm_sec  & 0xFFu);
         }
         case MMIO_RTC_EPOCH: return (uint32_t)time(NULL);
+        case MMIO_DNS_HOST_ADDR:  return hcr2_dns_host_addr;
+        case MMIO_DNS_STATUS: {
+            int st = __atomic_load_n(&hcr2_dns_status, __ATOMIC_ACQUIRE);
+            if (st == 1 && vm->headless) Sleep(1);
+            return (uint32_t)st;
+        }
+        case MMIO_DNS_RESULT_IP:  return hcr2_dns_ip;
+        case MMIO_HTTP_URL_ADDR:  return hcr2_http_url_addr;
+        case MMIO_HTTP_BODY_ADDR: return hcr2_http_body_addr;
+        case MMIO_HTTP_BODY_LEN:  return hcr2_http_body_len;
+        case MMIO_HTTP_HDR_ADDR:  return hcr2_http_hdr_addr;
+        case MMIO_HTTP_RESP_ADDR: return hcr2_http_resp_addr;
+        case MMIO_HTTP_RESP_CAP:  return hcr2_http_resp_cap;
+        case MMIO_HTTP_STATUS: {
+            int st = __atomic_load_n(&hcr2_http_status, __ATOMIC_ACQUIRE);
+            if (st == 1 && vm->headless) Sleep(1);
+            return (uint32_t)st;
+        }
+        case MMIO_HTTP_CODE:      return hcr2_http_code;
+        case MMIO_HTTP_RESP_LEN:  return hcr2_http_resp_len;
         default: return 0;
     }
 }
@@ -1506,6 +1675,38 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_GPU_H:          cpu->gpu_h = val; break;
         case MMIO_GPU_DST_STRIDE: cpu->gpu_dst_stride = val; break;
         case MMIO_GPU_SRC_STRIDE: cpu->gpu_src_stride = val; break;
+        case MMIO_DNS_HOST_ADDR:  hcr2_dns_host_addr = val; break;
+        case MMIO_DNS_CMD:
+            if (val == 0u) {
+                __atomic_store_n(&hcr2_dns_status, 0, __ATOMIC_RELEASE);
+                hcr2_dns_ip = 0;
+            } else if (val == 1u && __atomic_load_n(&hcr2_dns_status, __ATOMIC_ACQUIRE) != 1) {
+                hcr2_dns_ip = 0;
+                __atomic_store_n(&hcr2_dns_status, 1, __ATOMIC_RELEASE);
+                HANDLE th = CreateThread(NULL, 0, hcr2_dns_worker, vm, 0, NULL);
+                if (th) CloseHandle(th);
+                else __atomic_store_n(&hcr2_dns_status, 3, __ATOMIC_RELEASE);
+            }
+            break;
+        case MMIO_HTTP_URL_ADDR:  hcr2_http_url_addr  = val; break;
+        case MMIO_HTTP_BODY_ADDR: hcr2_http_body_addr = val; break;
+        case MMIO_HTTP_BODY_LEN:  hcr2_http_body_len  = val; break;
+        case MMIO_HTTP_HDR_ADDR:  hcr2_http_hdr_addr  = val; break;
+        case MMIO_HTTP_RESP_ADDR: hcr2_http_resp_addr = val; break;
+        case MMIO_HTTP_RESP_CAP:  hcr2_http_resp_cap  = val; break;
+        case MMIO_HTTP_CMD:
+            if (val == 0u) {
+                __atomic_store_n(&hcr2_http_status, 0, __ATOMIC_RELEASE);
+                hcr2_http_code = 0; hcr2_http_resp_len = 0;
+            } else if ((val == 1u || val == 2u) && __atomic_load_n(&hcr2_http_status, __ATOMIC_ACQUIRE) != 1) {
+                hcr2_http_is_post = (val == 2u) ? 1 : 0;
+                hcr2_http_code = 0; hcr2_http_resp_len = 0;
+                __atomic_store_n(&hcr2_http_status, 1, __ATOMIC_RELEASE);
+                HANDLE th = CreateThread(NULL, 0, hcr2_http_worker, vm, 0, NULL);
+                if (th) CloseHandle(th);
+                else __atomic_store_n(&hcr2_http_status, 3, __ATOMIC_RELEASE);
+            }
+            break;
         case MMIO_CORE_IDLE:
             cpu->idle_hint = 1;
             break;

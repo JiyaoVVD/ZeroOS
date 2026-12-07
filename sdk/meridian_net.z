@@ -1,0 +1,143 @@
+// =============================================================================
+// meridian_net.z - MERIDIAN DNS + Async HTTPS/TLS & JSON Client SDK
+// (/src/sdk/meridian_net.z) - Powered by HCR-002 NetBridge (0x003F0210..0x244)
+// =============================================================================
+
+const MRD_VSYNC         = 0x003F0010;
+const MRD_DNS_HOST_ADDR = 0x003F0210;
+const MRD_DNS_CMD       = 0x003F0214;
+const MRD_DNS_STATUS    = 0x003F0218;
+const MRD_DNS_RESULT_IP = 0x003F021C;
+
+const MRD_HTTP_URL_ADDR  = 0x003F0220;
+const MRD_HTTP_BODY_ADDR = 0x003F0224;
+const MRD_HTTP_BODY_LEN  = 0x003F0228;
+const MRD_HTTP_HDR_ADDR  = 0x003F022C;
+const MRD_HTTP_RESP_ADDR = 0x003F0230;
+const MRD_HTTP_RESP_CAP  = 0x003F0234;
+const MRD_HTTP_CMD       = 0x003F0238;
+const MRD_HTTP_STATUS    = 0x003F023C;
+const MRD_HTTP_CODE      = 0x003F0240;
+const MRD_HTTP_RESP_LEN  = 0x003F0244;
+
+var mrd_last_code = 0;
+var mrd_last_stat = 0;
+
+// --- 1. Hardware DNS IPv4 Resolution ---
+func meridian_dns_resolve(host) {
+    var st = 0;
+    var tries = 0;
+    w32(MRD_DNS_HOST_ADDR, host);
+    w32(MRD_DNS_CMD, 1);
+    st = r32(MRD_DNS_STATUS);
+    while (st == 1 && tries < 500) {
+        w32(MRD_VSYNC, 1);
+        st = r32(MRD_DNS_STATUS);
+        tries++;
+    }
+    mrd_last_stat = st;
+    if (st != 2) { return 0; }
+    return r32(MRD_DNS_RESULT_IP);
+}
+
+func meridian_ip_to_str(ip, dst) {
+    var p = 0;
+    var oct = 0;
+    var i = 0;
+    byte tmp[8];
+    for (i = 0; i < 4; i++) {
+        oct = (ip >>> ((3 - i) << 3)) & 255;
+        int_to_str(oct, tmp);
+        strcpy(dst + p, tmp);
+        p += strlen(tmp);
+        if (i < 3) { w8(dst + p, '.'); p++; }
+    }
+    w8(dst + p, 0);
+}
+
+// --- 2. Async HTTPS/HTTP Request Engine (cmd: 1=GET, 2=POST) ---
+func meridian_http_req(cmd, url, body, body_len, hdrs, dst_buf, dst_cap) {
+    var st = 0;
+    var tries = 0;
+    var rlen = 0;
+    w32(MRD_HTTP_URL_ADDR, url);
+    w32(MRD_HTTP_BODY_ADDR, body);
+    w32(MRD_HTTP_BODY_LEN, body_len);
+    w32(MRD_HTTP_HDR_ADDR, hdrs);
+    w32(MRD_HTTP_RESP_ADDR, dst_buf);
+    w32(MRD_HTTP_RESP_CAP, dst_cap);
+    w32(MRD_HTTP_CMD, cmd);
+
+    st = r32(MRD_HTTP_STATUS);
+    while (st == 1 && tries < 800) {
+        w32(MRD_VSYNC, 1);
+        st = r32(MRD_HTTP_STATUS);
+        tries++;
+    }
+    mrd_last_stat = st;
+    mrd_last_code = r32(MRD_HTTP_CODE);
+    rlen = r32(MRD_HTTP_RESP_LEN);
+    if (st != 2) { return -1; }
+    if (rlen >= 0 && rlen < dst_cap) { w8(dst_buf + rlen, 0); }
+    return rlen;
+}
+
+func meridian_http_get(url, hdrs, dst_buf, dst_cap) {
+    return meridian_http_req(1, url, 0, 0, hdrs, dst_buf, dst_cap);
+}
+
+func meridian_http_post(url, body, body_len, hdrs, dst_buf, dst_cap) {
+    return meridian_http_req(2, url, body, body_len, hdrs, dst_buf, dst_cap);
+}
+
+// --- 3. Substring & Lightweight JSON String Field Extractor ---
+func meridian_find_sub(buf, blen, pat) {
+    var plen = strlen(pat);
+    var i = 0;
+    var j = 0;
+    if (plen <= 0 || blen < plen) { return -1; }
+    for (i = 0; i <= blen - plen; i++) {
+        if (r8(buf + i) == r8(pat)) {
+            j = 1;
+            while (j < plen && r8(buf + i + j) == r8(pat + j)) { j++; }
+            if (j == plen) { return i; }
+        }
+    }
+    return -1;
+}
+
+// Extracts JSON string value for `"key": "value"` into out_val
+func meridian_json_get_str(jbuf, jlen, key, out_val, out_cap) {
+    var klen = strlen(key);
+    var i = 0;
+    var j = 0;
+    var p = 0;
+    var o = 0;
+    var c = 0;
+    w8(out_val, 0);
+    for (i = 0; i + klen + 3 < jlen; i++) {
+        if (r8(jbuf + i) == 34) { // '"'
+            j = 0;
+            while (j < klen && r8(jbuf + i + 1 + j) == r8(key + j)) { j++; }
+            if (j == klen && r8(jbuf + i + 1 + klen) == 34) {
+                p = i + 2 + klen;
+                while (p < jlen && (r8(jbuf + p) == ' ' || r8(jbuf + p) == ':' || r8(jbuf + p) == 9 || r8(jbuf + p) == 10 || r8(jbuf + p) == 13)) {
+                    p++;
+                }
+                if (p < jlen && r8(jbuf + p) == 34) {
+                    p++;
+                    o = 0;
+                    while (p < jlen && r8(jbuf + p) != 34 && o < out_cap - 1) {
+                        c = r8(jbuf + p);
+                        if (c == 92 && p + 1 < jlen) { p++; c = r8(jbuf + p); }
+                        w8(out_val + o, c);
+                        o++; p++;
+                    }
+                    w8(out_val + o, 0);
+                    return o;
+                }
+            }
+        }
+    }
+    return -1;
+}

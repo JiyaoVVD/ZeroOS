@@ -1,0 +1,69 @@
+// =============================================================================
+// test_meridian.z - Live Internet End-to-End Test for MERIDIAN NetBridge SDK
+// Links /src/sdk/sys.z + /src/sdk/meridian_net.z
+// Verifies:
+//   1. Hardware DNS resolution ("example.com")
+//   2. Async HTTPS GET ("https://example.com/") -> HTTP 200 + "Example Domain"
+//   3. Async HTTPS POST ("https://httpbin.org/post") with Authorization: Bearer
+//      header + JSON body -> HTTP 200 + JSON field extraction echo verify!
+// =============================================================================
+
+const RESP_BUF = 0x00600000;
+const RESP_CAP = 32768;
+
+byte ip_str[24];
+byte auth_val[64];
+byte num_s[24];
+
+func putc(c) { w32(MMIO_SER_OUT, c); }
+func puts(s) { var i = 0; var c = r8(s); while (c != 0) { putc(c); i++; c = r8(s + i); } }
+func put_int(v) { int_to_str(v, num_s); puts(num_s); }
+
+func main() {
+    var ip = 0;
+    var rlen = 0;
+    var post_body = "{\"os\":\"ZeroOS-26\",\"engine\":\"MERIDIAN\"}";
+    var post_hdrs = "Authorization: Bearer zero-token-26\r\nContent-Type: application/json\r\n";
+
+    puts("=== ZeroOS MERIDIAN Live Internet Test ===\n");
+
+    // 1. DNS Resolution
+    ip = meridian_dns_resolve("example.com");
+    if (ip == 0) { puts("[FAIL] DNS resolve example.com\n"); return 1; }
+    meridian_ip_to_str(ip, ip_str);
+    puts("[OK] DNS example.com -> "); puts(ip_str); putc(10);
+
+    // 2. Async HTTPS GET
+    rlen = meridian_http_get("https://example.com/", 0, RESP_BUF, RESP_CAP);
+    puts("[GET] https://example.com/ -> HTTP "); put_int(mrd_last_code);
+    puts(" ("); put_int(rlen); puts(" bytes)\n");
+    if (rlen <= 0 || mrd_last_code != 200) { puts("[FAIL] HTTPS GET\n"); return 2; }
+    if (meridian_find_sub(RESP_BUF, rlen, "Example Domain") < 0) {
+        puts("[FAIL] GET body missing Example Domain\n");
+        return 3;
+    }
+    puts("[OK] HTTPS GET verified ('Example Domain' found)\n");
+
+    // 3. Async HTTPS POST with Authorization: Bearer + JSON body
+    rlen = meridian_http_post("https://httpbin.org/post", post_body, strlen(post_body), post_hdrs, RESP_BUF, RESP_CAP);
+    puts("[POST] https://httpbin.org/post -> HTTP "); put_int(mrd_last_code);
+    puts(" ("); put_int(rlen); puts(" bytes)\n");
+    if (rlen <= 0 || mrd_last_code != 200) { puts("[FAIL] HTTPS POST\n"); return 4; }
+
+    if (meridian_json_get_str(RESP_BUF, rlen, "Authorization", auth_val, 64) <= 0) {
+        puts("[FAIL] JSON missing Authorization echo\n");
+        return 5;
+    }
+    puts("[OK] JSON Authorization echo: "); puts(auth_val); putc(10);
+    if (!str_eq(auth_val, "Bearer zero-token-26")) {
+        puts("[FAIL] Authorization echo mismatch\n");
+        return 6;
+    }
+    if (meridian_find_sub(RESP_BUF, rlen, "MERIDIAN") < 0) {
+        puts("[FAIL] POST JSON body echo missing MERIDIAN\n");
+        return 7;
+    }
+
+    puts("MERIDIAN END-TO-END LIVE HTTPS TEST PASS! (DNS + HTTPS GET + POST Bearer + JSON)\n");
+    return 0;
+}
