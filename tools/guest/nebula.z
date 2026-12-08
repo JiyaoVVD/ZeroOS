@@ -1,0 +1,86 @@
+// =============================================================================
+// nebula.z - NEBULA 128-bit SIMD N-Body Galaxy Benchmark & Renderer
+// (/src/tools/nebula.z) -> /home/nebula.rom
+// Links /src/crt/simd_crt0.s + /src/sdk/sys.z + /src/sdk/fs.z + /src/sdk/nebula_sim.z
+// =============================================================================
+
+const NB_FB_ADDR  = 0x00640000; // 320x180x4 = 230 KB
+const NB_BMP_ADDR = 0x00700000; // 172,854 B 24-bit BMP
+const NB_W        = 320;
+const NB_H        = 180;
+const NB_STARS    = 256;
+
+byte nb_num[24];
+
+func n_putc(c) { w32(MMIO_SER_OUT, c); }
+func n_puts(s) { var i = 0; var c = r8(s); while (c != 0) { n_putc(c); i++; c = r8(s + i); } }
+func n_put_int(v) { int_to_str(v, nb_num); n_puts(nb_num); }
+
+func n_put_ratio(num, den) {
+    var x100 = 0;
+    if (den <= 0) { n_puts("N/A"); return; }
+    x100 = (num * 100) / den;
+    n_put_int(x100 / 100);
+    n_putc('.');
+    n_putc('0' + ((x100 / 10) % 10));
+    n_putc('0' + (x100 % 10));
+    n_putc('x');
+}
+
+func main() {
+    var t0 = 0; var t1 = 0;
+    var cyc_sc = 0; var cyc_sm = 0; var cyc_ren = 0;
+    var step = 0; var bmp_sz = 0;
+    var sc_x0 = 0; var sm_x0 = 0; var diff_i = 0;
+
+    n_puts("=== NEBULA 128-bit SIMD SoA N-Body Spiral Galaxy Simulation ===\n");
+    nebula_init_galaxy(NB_STARS);
+
+    // 1. Matched Scalar vs 128-bit SIMD 4-Stars-Wide Euler Integration (40 steps x 256 stars)
+    t0 = r32(MMIO_CYCLES_LO);
+    for (step = 0; step < 40; step++) { nebula_euler_scalar(NB_STARS, 0.025f); }
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sc = t1 - t0;
+    sc_x0 = ftoi(fmul(r32(NB_PX), 1000.0f));
+
+    nebula_restore_init(NB_STARS);
+    t0 = r32(MMIO_CYCLES_LO);
+    for (step = 0; step < 40; step++) { nebula_euler_simd(NB_STARS, 0.025f); }
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sm = t1 - t0;
+    sm_x0 = ftoi(fmul(r32(NB_PX), 1000.0f));
+
+    diff_i = sc_x0 - sm_x0;
+    if (diff_i < 0) { diff_i = -diff_i; }
+    n_puts("[4-Wide Euler 40x256] Scalar="); n_put_int(cyc_sc);
+    n_puts(" cyc | SIMD="); n_put_int(cyc_sm);
+    n_puts(" cyc | Speedup="); n_put_ratio(cyc_sc, cyc_sm); n_putc(10);
+
+    // 2. Render 320x180 16:9 Deep-Space Galaxy Evolution (24 SIMD N-Body steps)
+    nebula_restore_init(NB_STARS);
+    t0 = r32(MMIO_CYCLES_LO);
+    nebula_init_backdrop(NB_FB_ADDR, NB_W, NB_H);
+    for (step = 0; step < 24; step++) {
+        nebula_splat_stars(NB_FB_ADDR, NB_W, NB_H, NB_STARS, 34 + step * 4);
+        nebula_step_simd(NB_STARS, 0.032f);
+    }
+    nebula_splat_stars(NB_FB_ADDR, NB_W, NB_H, NB_STARS, 190);
+    bmp_sz = nebula_encode_bmp24(NB_FB_ADDR, NB_W, NB_H, NB_BMP_ADDR);
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_ren = t1 - t0;
+
+    n_puts("[Render 320x180 16:9] "); n_put_int(cyc_ren);
+    n_puts(" cyc | BMP24="); n_put_int(bmp_sz); n_puts(" bytes\n");
+
+    if (fs_mount() != 0) {
+        fs_write("/home/nebula.bmp", NB_BMP_ADDR, bmp_sz, FS_FLAG_FILE);
+        n_puts("[ZeroFS] Saved /home/nebula.bmp\n");
+    }
+
+    if (diff_i <= 1 && bmp_sz == 172854 && r8(NB_BMP_ADDR) == 'B' && r8(NB_BMP_ADDR + 1) == 'M') {
+        n_puts("NEBULA 128-BIT SIMD N-BODY GALAXY TEST PASS! (320x180 16:9 BMP24)\n");
+        return 0;
+    }
+    n_puts("NEBULA TEST FAIL!\n");
+    return 1;
+}
