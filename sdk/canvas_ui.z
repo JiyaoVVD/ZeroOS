@@ -1,0 +1,415 @@
+// =========================================================================
+// ZeroOS 26.0 - CANVAS Declarative Reactive UI Framework (libui 2.0)
+// Pure ZLang: FlexBox Auto-Layout + Dual Theme Tokens + Dirty-Rect Diffing
+// =========================================================================
+
+var CN_COL   = 1;
+var CN_ROW   = 2;
+var CN_CARD  = 3;
+var CN_TEXT  = 4;
+var CN_BADGE = 5;
+var CN_BAR   = 6;
+var CN_BTN   = 7;
+
+var THEME_DARK_NEON   = 0;
+var THEME_FROST_LIGHT = 1;
+
+// Theme Token Tables (2 themes)
+var th_bg[2];
+var th_surface[2];
+var th_card[2];
+var th_border[2];
+var th_accent[2];
+var th_success[2];
+var th_warn[2];
+var th_bar_bg[2];
+var th_btn_bg[2];
+var th_badge_bg[2];
+var th_text_pri[2];
+var th_text_sec[2];
+var th_text_acc[2];
+var th_text_ok[2];
+var th_text_warn[2];
+
+// Declarative Node Tree Pool (max 64 nodes)
+var cn_type[64];
+var cn_parent[64];
+var cn_first[64];
+var cn_next[64];
+var cn_pad[64];
+var cn_gap[64];
+var cn_grow[64];
+var cn_fix_w[64];
+var cn_fix_h[64];
+var cn_theme[64];      // -1 = inherit, 0 = Dark Neon, 1 = Frost Light
+var cn_eff_theme[64];  // resolved theme during layout
+var cn_role[64];       // 0=pri, 1=sec, 2=accent, 3=ok, 4=warn
+var cn_fsize[64];      // glyph font size
+var cn_val[64];        // progress bar value 0..100 or button active flag
+var cn_text[64];       // C-string pointer
+
+// Computed FlexBox geometry
+var cn_x[64];
+var cn_y[64];
+var cn_w[64];
+var cn_h[64];
+
+// Dirty-Rect Diffing state
+var cn_hash[64];
+var cn_prev_hash[64];
+var cn_dirty[64];
+var cn_count = 0;
+var cn_root_theme = 0;
+
+// Telemetry counters
+var cn_full_px = 0;
+var cn_dirty_px = 0;
+var cn_saved_pct = 0;
+var cn_dirty_nodes = 0;
+var cn_overlap_errs = 0;
+var cn_oob_errs = 0;
+
+func canvas_init_themes() {
+    // Theme 0: THEME_DARK_NEON (24-bit RGB for wg_fill_rect, 32-bit ARGB for wg_glyph)
+    th_bg[0]        = 0x070D1A;
+    th_surface[0]   = 0x0A1324;
+    th_card[0]      = 0x0D1628;
+    th_border[0]    = 0x2A4870;
+    th_accent[0]    = 0x38BDF8;
+    th_success[0]   = 0x4ADE80;
+    th_warn[0]      = 0xFACC15;
+    th_bar_bg[0]    = 0x16243A;
+    th_btn_bg[0]    = 0x12324A;
+    th_badge_bg[0]  = 0x102E24;
+    th_text_pri[0]  = 0xFFE2E8F0;
+    th_text_sec[0]  = 0xFF94A3B8;
+    th_text_acc[0]  = 0xFF38BDF8;
+    th_text_ok[0]   = 0xFF4ADE80;
+    th_text_warn[0] = 0xFFFACC15;
+
+    // Theme 1: THEME_FROST_LIGHT
+    th_bg[1]        = 0xE2ECF7;
+    th_surface[1]   = 0xEEF4FB;
+    th_card[1]      = 0xF8FBFF;
+    th_border[1]    = 0x6488B4;
+    th_accent[1]    = 0x0284C7;
+    th_success[1]   = 0x16A34A;
+    th_warn[1]      = 0xD97706;
+    th_bar_bg[1]    = 0xCBD5E1;
+    th_btn_bg[1]    = 0xDBEAFE;
+    th_badge_bg[1]  = 0xDCFCE7;
+    th_text_pri[1]  = 0xFF0F172A;
+    th_text_sec[1]  = 0xFF475569;
+    th_text_acc[1]  = 0xFF0369A1;
+    th_text_ok[1]   = 0xFF15803D;
+    th_text_warn[1] = 0xFFB45309;
+    return 0;
+}
+
+func canvas_reset(default_theme) {
+    var i = 0;
+    canvas_init_themes();
+    cn_count = 0;
+    cn_root_theme = default_theme;
+    cn_full_px = 0;
+    cn_dirty_px = 0;
+    cn_saved_pct = 0;
+    cn_dirty_nodes = 0;
+    cn_overlap_errs = 0;
+    cn_oob_errs = 0;
+    i = 0;
+    while (i < 64) {
+        cn_type[i] = 0;
+        cn_parent[i] = -1;
+        cn_first[i] = -1;
+        cn_next[i] = -1;
+        cn_pad[i] = 0;
+        cn_gap[i] = 0;
+        cn_grow[i] = 0;
+        cn_fix_w[i] = 0;
+        cn_fix_h[i] = 0;
+        cn_theme[i] = -1;
+        cn_eff_theme[i] = default_theme;
+        cn_role[i] = 0;
+        cn_fsize[i] = 11;
+        cn_val[i] = 0;
+        cn_text[i] = 0;
+        cn_x[i] = 0; cn_y[i] = 0; cn_w[i] = 0; cn_h[i] = 0;
+        cn_hash[i] = 0;
+        cn_prev_hash[i] = 0;
+        cn_dirty[i] = 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+func canvas_add(parent, ntype, fix_w, fix_h, grow, pad, gap) {
+    var id = cn_count;
+    var cur = 0;
+    if (id >= 64) { return 63; }
+    cn_count = cn_count + 1;
+    cn_type[id] = ntype;
+    cn_parent[id] = parent;
+    cn_first[id] = -1;
+    cn_next[id] = -1;
+    cn_fix_w[id] = fix_w;
+    cn_fix_h[id] = fix_h;
+    cn_grow[id] = grow;
+    cn_pad[id] = pad;
+    cn_gap[id] = gap;
+    cn_theme[id] = -1;
+    cn_role[id] = 0;
+    cn_fsize[id] = 11;
+    cn_val[id] = 0;
+    cn_text[id] = 0;
+    if (parent >= 0 && parent < 64) {
+        if (cn_first[parent] < 0) {
+            cn_first[parent] = id;
+        } else {
+            cur = cn_first[parent];
+            while (cn_next[cur] >= 0) { cur = cn_next[cur]; }
+            cn_next[cur] = id;
+        }
+    }
+    return id;
+}
+
+func canvas_set_text(id, txt, role, fsize) {
+    cn_text[id] = txt;
+    cn_role[id] = role;
+    cn_fsize[id] = fsize;
+    return id;
+}
+
+func canvas_set_val(id, v) {
+    cn_val[id] = v;
+    return id;
+}
+
+func canvas_set_theme(id, t) {
+    cn_theme[id] = t;
+    return id;
+}
+
+// =========================================================================
+// Recursive FlexBox Auto-Layout Engine
+// =========================================================================
+func canvas_layout_node(id, x, y, w, h, inh_theme) {
+    var t = inh_theme;
+    var pad = cn_pad[id];
+    var gap = cn_gap[id];
+    var ix = x + pad;
+    var iy = y + pad;
+    var iw = w - (pad << 1);
+    var ih = h - (pad << 1);
+    var is_row = 0;
+    var kid = 0;
+    var n_kids = 0;
+    var sum_fix = 0;
+    var sum_grow = 0;
+    var tot_gap = 0;
+    var rem = 0;
+    var pos = 0;
+    var sz = 0;
+    var rem_left = 0;
+    var grow_left = 0;
+    var g_cur = 0;
+    var gw = 0;
+    var kh = 0;
+    var gh = 0;
+    var kw = 0;
+
+    if (cn_theme[id] >= 0) { t = cn_theme[id]; }
+    cn_eff_theme[id] = t;
+    cn_x[id] = x;
+    cn_y[id] = y;
+    cn_w[id] = w;
+    cn_h[id] = h;
+    if (iw < 0) { iw = 0; }
+    if (ih < 0) { ih = 0; }
+
+    kid = cn_first[id];
+    if (kid < 0) { return 0; }
+
+    if (cn_type[id] == CN_ROW) { is_row = 1; } else { is_row = 0; }
+
+    // Pass 1: measure children fixed sizes and flex_grow sum
+    while (kid >= 0) {
+        n_kids = n_kids + 1;
+        g_cur = cn_grow[kid];
+        if (g_cur <= 0) { g_cur = 1; }
+        if (is_row != 0) {
+            if (cn_fix_w[kid] > 0) { sum_fix = sum_fix + cn_fix_w[kid]; }
+            else { sum_grow = sum_grow + g_cur; }
+        } else {
+            if (cn_fix_h[kid] > 0) { sum_fix = sum_fix + cn_fix_h[kid]; }
+            else { sum_grow = sum_grow + g_cur; }
+        }
+        kid = cn_next[kid];
+    }
+
+    if (n_kids > 1) { tot_gap = (n_kids - 1) * gap; } else { tot_gap = 0; }
+    if (is_row != 0) { rem = iw - sum_fix - tot_gap; }
+    else { rem = ih - sum_fix - tot_gap; }
+    if (rem < 0) { rem = 0; }
+    rem_left = rem;
+    grow_left = sum_grow;
+
+    // Pass 2: assign exact pixel bounds & recurse
+    if (is_row != 0) { pos = ix; } else { pos = iy; }
+    kid = cn_first[id];
+    while (kid >= 0) {
+        if (is_row != 0) {
+            if (cn_fix_w[kid] > 0) {
+                sz = cn_fix_w[kid];
+            } else {
+                gw = cn_grow[kid];
+                if (gw <= 0) { gw = 1; }
+                if (grow_left <= gw) { sz = rem_left; }
+                else { sz = (rem * gw) / sum_grow; }
+                rem_left = rem_left - sz;
+                grow_left = grow_left - gw;
+            }
+            kh = ih;
+            if (cn_fix_h[kid] > 0 && cn_fix_h[kid] < ih) { kh = cn_fix_h[kid]; }
+            canvas_layout_node(kid, pos, iy, sz, kh, t);
+            pos = pos + sz + gap;
+        } else {
+            if (cn_fix_h[kid] > 0) {
+                sz = cn_fix_h[kid];
+            } else {
+                gh = cn_grow[kid];
+                if (gh <= 0) { gh = 1; }
+                if (grow_left <= gh) { sz = rem_left; }
+                else { sz = (rem * gh) / sum_grow; }
+                rem_left = rem_left - sz;
+                grow_left = grow_left - gh;
+            }
+            kw = iw;
+            if (cn_fix_w[kid] > 0 && cn_fix_w[kid] < iw) { kw = cn_fix_w[kid]; }
+            canvas_layout_node(kid, ix, pos, kw, sz, t);
+            pos = pos + sz + gap;
+        }
+        kid = cn_next[kid];
+    }
+    return 0;
+}
+
+func canvas_layout(root, x, y, w, h) {
+    cn_full_px = w * h;
+    return canvas_layout_node(root, x, y, w, h, cn_root_theme);
+}
+
+// =========================================================================
+// Automated Layout Verification (Zero-Overlap & Zero-OOB)
+// =========================================================================
+func canvas_rects_overlap(a, b) {
+    if (cn_x[a] + cn_w[a] <= cn_x[b]) { return 0; }
+    if (cn_x[b] + cn_w[b] <= cn_x[a]) { return 0; }
+    if (cn_y[a] + cn_h[a] <= cn_y[b]) { return 0; }
+    if (cn_y[b] + cn_h[b] <= cn_y[a]) { return 0; }
+    return 1;
+}
+
+func canvas_verify_node(id) {
+    var a = cn_first[id];
+    var b = 0;
+    while (a >= 0) {
+        if (cn_x[a] < cn_x[id] || cn_y[a] < cn_y[id]
+         || cn_x[a] + cn_w[a] > cn_x[id] + cn_w[id]
+         || cn_y[a] + cn_h[a] > cn_y[id] + cn_h[id]) {
+            cn_oob_errs = cn_oob_errs + 1;
+        }
+        b = cn_next[a];
+        while (b >= 0) {
+            if (canvas_rects_overlap(a, b) != 0) {
+                cn_overlap_errs = cn_overlap_errs + 1;
+            }
+            b = cn_next[b];
+        }
+        canvas_verify_node(a);
+        a = cn_next[a];
+    }
+    return 0;
+}
+
+func canvas_verify_layout(root) {
+    cn_overlap_errs = 0;
+    cn_oob_errs = 0;
+    canvas_verify_node(root);
+    return cn_overlap_errs + cn_oob_errs;
+}
+
+// =========================================================================
+// Dirty-Rect Diffing Engine (FNV-1a State Digest)
+// =========================================================================
+func canvas_mix_h(h, v) {
+    h = (h ^ (v & 255)) * 16777619;
+    h = (h ^ ((v >>> 8) & 255)) * 16777619;
+    h = (h ^ ((v >>> 16) & 255)) * 16777619;
+    h = (h ^ ((v >>> 24) & 255)) * 16777619;
+    return h;
+}
+
+func canvas_node_digest(id) {
+    var h = -2128831035;
+    var s = cn_text[id];
+    var i = 0; var c = 0;
+    h = canvas_mix_h(h, cn_type[id]);
+    h = canvas_mix_h(h, cn_x[id]);
+    h = canvas_mix_h(h, cn_y[id]);
+    h = canvas_mix_h(h, cn_w[id]);
+    h = canvas_mix_h(h, cn_h[id]);
+    h = canvas_mix_h(h, cn_val[id]);
+    h = canvas_mix_h(h, cn_eff_theme[id]);
+    h = canvas_mix_h(h, cn_role[id]);
+    if (s != 0) {
+        while (i < 48) {
+            c = r8(s + i);
+            if (c == 0) { break; }
+            h = (h ^ (c & 255)) * 16777619;
+            i = i + 1;
+        }
+    }
+    return h;
+}
+
+func canvas_diff() {
+    var i = 0;
+    var h = 0;
+    cn_dirty_px = 0;
+    cn_dirty_nodes = 0;
+    i = 0;
+    while (i < cn_count) {
+        h = canvas_node_digest(i);
+        cn_hash[i] = h;
+        if (h != cn_prev_hash[i]) {
+            cn_dirty[i] = 1;
+            cn_dirty_nodes = cn_dirty_nodes + 1;
+            // Count dirty leaf/widget pixels (containers wrap children)
+            if (cn_first[i] < 0) {
+                cn_dirty_px = cn_dirty_px + (cn_w[i] * cn_h[i]);
+            }
+        } else {
+            cn_dirty[i] = 0;
+        }
+        i = i + 1;
+    }
+    if (cn_dirty_px > cn_full_px) { cn_dirty_px = cn_full_px; }
+    if (cn_full_px > 0) {
+        cn_saved_pct = ((cn_full_px - cn_dirty_px) * 100) / cn_full_px;
+    } else {
+        cn_saved_pct = 0;
+    }
+    return cn_dirty_nodes;
+}
+
+func canvas_commit_frame() {
+    var i = 0;
+    while (i < cn_count) {
+        cn_prev_hash[i] = cn_hash[i];
+        cn_dirty[i] = 0;
+        i = i + 1;
+    }
+    return 0;
+}

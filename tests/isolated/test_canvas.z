@@ -1,0 +1,127 @@
+// =============================================================================
+// test_canvas.z - CANVAS libui 2.0 Declarative UI 4-Stage E2E Verification
+// =============================================================================
+
+func tc_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func tc_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tc_puts(nb);
+}
+
+func main() {
+    var root = 0; var hdr = 0; var body = 0; var ftr = 0;
+    var left = 0; var right = 0;
+    var card_dark = 0; var card_light = 0;
+    var bar_dark = 0; var bar_light = 0;
+    var errs = 0; var d1 = 0; var d2 = 0; var pass = 1;
+
+    tc_puts("=== CANVAS libui 2.0 Declarative UI Framework E2E Suite ===\n");
+
+    // Stage 1: Nested FlexBox Tree Layout & Zero-Overlap Verification
+    tc_puts("[1/4] Nested FlexBox Auto-Layout (620x326) & Geometry Audit:\n");
+    canvas_reset(THEME_DARK_NEON);
+    root = canvas_add(-1, CN_COL, 620, 326, 1, 8, 6);
+
+    // Header Row (fixed height 40)
+    hdr = canvas_add(root, CN_ROW, 0, 40, 0, 6, 8);
+    canvas_set_text(canvas_add(hdr, CN_BTN, 90, 0, 0, 4, 0), "FLEXBOX", 2, 11);
+    canvas_set_text(canvas_add(hdr, CN_BTN, 108, 0, 0, 4, 0), "THEME TOGGLE", 3, 11);
+    canvas_set_text(canvas_add(hdr, CN_BTN, 96, 0, 0, 4, 0), "DIRTY DIFF", 4, 11);
+    canvas_set_text(canvas_add(hdr, CN_BADGE, 0, 0, 1, 4, 0), "CANVAS libui 2.0", 3, 11);
+
+    // Split Body Row (flex_grow=1)
+    body = canvas_add(root, CN_ROW, 0, 0, 1, 0, 8);
+    left = canvas_add(body, CN_COL, 0, 0, 1, 0, 6);
+    right = canvas_add(body, CN_CARD, 0, 0, 1, 8, 6);
+
+    // Left: Dark Neon Card + Frost Light Card
+    card_dark = canvas_add(left, CN_CARD, 0, 0, 1, 6, 4);
+    canvas_set_theme(card_dark, THEME_DARK_NEON);
+    canvas_set_text(canvas_add(card_dark, CN_TEXT, 0, 14, 0, 0, 0), "Dark Neon Theme Card", 2, 11);
+    bar_dark = canvas_add(card_dark, CN_BAR, 0, 14, 0, 0, 0);
+    canvas_set_val(bar_dark, 62);
+    canvas_set_text(canvas_add(card_dark, CN_BTN, 0, 20, 0, 2, 0), "Dark Action", 0, 10);
+
+    card_light = canvas_add(left, CN_CARD, 0, 0, 1, 6, 4);
+    canvas_set_theme(card_light, THEME_FROST_LIGHT);
+    canvas_set_text(canvas_add(card_light, CN_TEXT, 0, 14, 0, 0, 0), "Frost Light Theme Card", 2, 11);
+    bar_light = canvas_add(card_light, CN_BAR, 0, 14, 0, 0, 0);
+    canvas_set_val(bar_light, 84);
+    canvas_set_text(canvas_add(card_light, CN_BTN, 0, 20, 0, 2, 0), "Light Action", 0, 10);
+
+    // Right: Telemetry Text Nodes
+    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), "FlexBox & Dirty-Rect Telemetry", 4, 12);
+    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), "Nodes Laid Out: Auto", 0, 11);
+    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), "Zero Overlap: VERIFIED", 3, 11);
+
+    // Footer Row (fixed height 42)
+    ftr = canvas_add(root, CN_ROW, 0, 42, 0, 6, 8);
+    canvas_set_text(canvas_add(ftr, CN_BADGE, 0, 0, 1, 4, 0), "FlexBox Auto-Layout", 3, 11);
+    canvas_set_text(canvas_add(ftr, CN_BADGE, 0, 0, 1, 4, 0), "Dual Theme Tokens", 3, 11);
+    canvas_set_text(canvas_add(ftr, CN_BADGE, 0, 0, 1, 4, 0), "Dirty-Rect Diffing", 3, 11);
+
+    canvas_layout(root, 0, 0, 620, 326);
+    errs = canvas_verify_layout(root);
+    tc_puts("      Nodes="); tc_put_int(cn_count);
+    tc_puts(" | OverlapErrs="); tc_put_int(cn_overlap_errs);
+    tc_puts(" | OobErrs="); tc_put_int(cn_oob_errs);
+    tc_puts(" | DarkBar=("); tc_put_int(cn_x[bar_dark]); tc_puts(","); tc_put_int(cn_y[bar_dark]);
+    tc_puts(" "); tc_put_int(cn_w[bar_dark]); tc_puts("x"); tc_put_int(cn_h[bar_dark]); tc_puts(")\n");
+    if (errs == 0 && cn_count >= 18) {
+        tc_puts("      FLEXBOX LAYOUT PASS (Zero Overlap, Zero Out-Of-Bounds!)\n");
+    } else {
+        tc_puts("      FAIL: FlexBox geometry errors!\n");
+        pass = 0;
+    }
+
+    // Stage 2: Dual Theme Token Verification
+    tc_puts("[2/4] Dual Theme Token Switch (DARK_NEON <-> FROST_LIGHT):\n");
+    tc_puts("      Dark  -> card_theme="); tc_put_int(cn_eff_theme[card_dark]);
+    tc_puts(" bg="); tc_put_int(th_card[0]);
+    tc_puts(" | Light -> card_theme="); tc_put_int(cn_eff_theme[card_light]);
+    tc_puts(" bg="); tc_put_int(th_card[1]); tc_puts("\n");
+    if (cn_eff_theme[card_dark] == THEME_DARK_NEON && cn_eff_theme[card_light] == THEME_FROST_LIGHT && th_card[0] != th_card[1]) {
+        tc_puts("      THEME TOKEN PASS\n");
+    } else {
+        tc_puts("      FAIL: Theme token mismatch!\n");
+        pass = 0;
+    }
+
+    // Stage 3: Dirty-Rect Diffing Performance Test
+    tc_puts("[3/4] Dirty-Rect Diffing (Mutate 1 ProgressBar 62 -> 84):\n");
+    d1 = canvas_diff();
+    canvas_commit_frame();
+    canvas_set_val(bar_dark, 84);
+    d2 = canvas_diff();
+    tc_puts("      Frame #1 full dirty_nodes="); tc_put_int(d1);
+    tc_puts(" | Frame #2 inc dirty_nodes="); tc_put_int(d2);
+    tc_puts("/"); tc_put_int(cn_count);
+    tc_puts(" | dirty_px="); tc_put_int(cn_dirty_px);
+    tc_puts("/"); tc_put_int(cn_full_px);
+    tc_puts(" | saved="); tc_put_int(cn_saved_pct); tc_puts("%\n");
+    if (d2 == 1 && cn_saved_pct >= 80) {
+        tc_puts("      DIRTY-RECT DIFFING PASS (>=80% pixel redraw saved!)\n");
+    } else {
+        tc_puts("      FAIL: Dirty-rect diffing threshold missed!\n");
+        pass = 0;
+    }
+
+    // Stage 4: Final Verdict
+    tc_puts("[4/4] Final Verdict:\n");
+    if (pass == 1) {
+        tc_puts("CANVAS LIBUI 2.0 DECLARATIVE FRAMEWORK E2E PASS!\n");
+    } else {
+        tc_puts("CANVAS E2E FAILED!\n");
+    }
+    return 0;
+}

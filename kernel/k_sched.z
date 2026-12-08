@@ -522,7 +522,7 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "epoch"))     { return spawn_user_app_locked("/bin/epoch.app",     640,  60, 380, 220, COL_CYAN,    "EPOCH VCS",        "epoch"); }
     if (str_eq(arg, "atlas"))     { return spawn_user_app_locked("/bin/atlas.app",     626, 236, 620, 326, COL_YELLOW,  "ATLAS 2.0 Governance", "atlas"); }
     if (str_eq(arg, "meridian"))  { return spawn_user_app_locked("/bin/meridian.app",  640, 140, 380, 200, COL_CYAN,    "MERIDIAN Net",     "mrd"); }
-    if (str_eq(arg, "canvas"))    { return spawn_user_app_locked("/bin/canvas.app",    640, 180, 360, 200, COL_MAGENTA, "CANVAS Studio",    "canvas"); }
+    if (str_eq(arg, "canvas"))    { return spawn_user_app_locked("/bin/canvas.app",    626, 236, 620, 326, COL_CYAN,    "CANVAS UI 2.0 Studio", "cnvs2"); }
     if (str_eq(arg, "chronicle")) { return spawn_user_app_locked("/bin/chronicle.app", 626, 240, 620, 340, COL_CYAN,    "CHRONICLE MD",     "chron"); }
     if (str_eq(arg, "oracle"))    { return spawn_user_app_locked("/bin/oracle.app",    626, 250, 620, 290, COL_CYAN,    "ORACLE AI",        "oracle"); }
     if (str_eq(arg, "ledger"))    { return spawn_user_app_locked("/bin/ledger.app",    626, 236, 620, 316, COL_CYAN,    "LEDGER BI",        "ledger"); }
