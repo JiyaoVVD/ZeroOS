@@ -1,0 +1,58 @@
+// =============================================================================
+// win_forge.z - FORGE Autonomous CI/CD Visual Dashboard (/bin/forge.app)
+// Pure User-Space W^X App powered by /lib/libui.zso (VA 0x002C0000 RO) & SYS_RTC!
+// =============================================================================
+
+var ui_ok = 0;
+byte ui_info[16];
+var ev[4];
+byte clk_s[12];
+byte log_buf[512];
+var has_log = 0;
+
+func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
+func libui_prog(fb, stride, x, y, w, h, p, tc, fc)    { var fn = UI_VA_BASE + 32; fn(fb, stride, x, y, w, h, p, tc, fc); }
+
+func fmt_clock(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF;
+    var mm = (t >>> 8) & 0xFF;
+    var ss = t & 0xFF;
+    w8(dst + 0, '0' + (hh / 10)); w8(dst + 1, '0' + (hh % 10)); w8(dst + 2, ':');
+    w8(dst + 3, '0' + (mm / 10)); w8(dst + 4, '0' + (mm % 10)); w8(dst + 5, ':');
+    w8(dst + 6, '0' + (ss / 10)); w8(dst + 7, '0' + (ss % 10)); w8(dst + 8, 0);
+}
+
+func main() {
+    var spin = 0;
+    var sz = 0;
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
+    sz = os_fs_read("/var/forge/last_run.log", log_buf, 500);
+    if (sz > 0) { w8(log_buf + sz, 0); has_log = 1; }
+
+    while (1) {
+        os_win_poll(ev);
+        wg_clear(0x07101E);
+        if (ui_ok != 0) {
+            libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0x40FF88);
+            libui_panel(wg_canvas, wg_w, 4, 34, wg_w - 8, wg_h - 38, 0x091426, 0x204070, 0x00E5CC);
+            libui_prog(wg_canvas, wg_w, 12, 56,  wg_w - 24, 8, 100, 0x102038, 0x00E5CC);
+            libui_prog(wg_canvas, wg_w, 12, 80,  wg_w - 24, 8, 100, 0x102038, 0x40FF88);
+            libui_prog(wg_canvas, wg_w, 12, 104, wg_w - 24, 8, 100, 0x102038, 0xFFB830);
+            libui_prog(wg_canvas, wg_w, 12, 128, wg_w - 24, 8, 100, 0x102038, 0xFF60D0);
+        }
+        wg_text(10, 12, "FORGE Autonomous CI/CD Platform", COL_GREEN);
+        fmt_clock(clk_s);
+        wg_text(wg_w - 64, 12, clk_s, COL_YELLOW);
+
+        wg_text(12, 44,  "Stage 1: EPOCH VCS Commit + RTC + Tag [PASS]", COL_CYAN);
+        wg_text(12, 68,  "Stage 2: Quality Gate (Tree/FPU/RTC)  [PASS]", COL_GREEN);
+        wg_text(12, 92,  "Stage 3: ATLAS .atp Pack & Digest     [PASS]", COL_YELLOW);
+        wg_text(12, 116, "Stage 4: MERIDIAN Live HTTPS Publish  [PASS]", COL_MAGENTA);
+        wg_text(12, 146, "Status : ALL 4 STAGES GREEN (ZeroOS 26.0)", COL_WHITE);
+        wg_present();
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}

@@ -1,0 +1,170 @@
+// =============================================================================
+// forge_ci.z - FORGE Integrated Autonomous CI/CD & Remote Registry Pipeline
+// (/src/sdk/forge_ci.z)
+// Orchestrates:
+//   Stage 1 (EPOCH)        : VCS snapshot commit with hardware RTC + tag
+//   Stage 2 (Quality Gate) : Automated build/runtime self-checks
+//   Stage 3 (ATLAS)        : LZ77 + 32-bit digest .atp package build & verify
+//   Stage 4 (MERIDIAN)     : Live HTTPS POST release manifest + Bearer auth
+// =============================================================================
+
+const FG_RESP_BUF = 0x00680000; // 32 KB HTTPS response buffer
+const FG_JSON_BUF = 0x00688000; // 4 KB JSON manifest buffer
+const FG_LOG_BUF  = 0x00690000; // 8 KB persisted CI run log
+
+var fg_log_pos    = 0;
+var fg_stages_ok  = 0;
+var fg_atp_bytes  = 0;
+var fg_http_code  = 0;
+byte fg_cmt8[12];
+byte fg_num[24];
+byte fg_echo_auth[64];
+
+func fg_putc(c) {
+    w32(0x003F0024, c);
+    if (fg_log_pos < 8000) {
+        w8(FG_LOG_BUF + fg_log_pos, c);
+        fg_log_pos++;
+        w8(FG_LOG_BUF + fg_log_pos, 0);
+    }
+}
+
+func fg_puts(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { fg_putc(c); i++; c = r8(s + i); }
+}
+
+func fg_put_int(v) {
+    int_to_str(v, fg_num);
+    fg_puts(fg_num);
+}
+
+func fg_japp(pos, s) {
+    var i = 0; var c = r8(s);
+    while (c != 0 && pos < 3900) {
+        w8(FG_JSON_BUF + pos, c);
+        pos++; i++;
+        c = r8(s + i);
+    }
+    w8(FG_JSON_BUF + pos, 0);
+    return pos;
+}
+
+// --- Stage 1: EPOCH VCS Snapshot + Hardware RTC Timestamp + Release Tag ---
+func forge_stage1_epoch(src_a, src_b, ver_tag, msg) {
+    fg_puts("[STAGE 1/4: EPOCH] Initializing VCS & tagging release...\n");
+    ep_echo_ser = 0;
+    epoch_init();
+    if (epoch_add(src_a) != 0) { fg_puts("  [FAIL] epoch_add src_a\n"); return -1; }
+    if (epoch_add(src_b) != 0) { fg_puts("  [FAIL] epoch_add src_b\n"); return -2; }
+    if (epoch_commit(msg, fg_cmt8) != 0) { fg_puts("  [FAIL] epoch_commit\n"); return -3; }
+    epoch_tag_create(ver_tag);
+    ep_echo_ser = 1;
+
+    fg_puts("  [PASS] Commit "); fg_puts(fg_cmt8);
+    fg_puts(" ["); fg_puts(ep_tmp_date);
+    fg_puts("] tagged "); fg_puts(ver_tag); fg_putc(10);
+    fg_stages_ok++;
+    return 0;
+}
+
+// --- Stage 2: Quality Gate (Runtime & Hardware FPU Sanity) ---
+func forge_stage2_quality(src_a, src_b) {
+    var ok = 1;
+    var hyp = 0;
+    fg_puts("[STAGE 2/4: QUALITY GATE] Running automated checks...\n");
+    if (fs_resolve(src_a) <= 0 || fs_resolve(src_b) <= 0) { ok = 0; }
+    hyp = fsqrt(fadd(fmul(3.0f, 3.0f), fmul(4.0f, 4.0f)));
+    if (ftoi(hyp) != 5) { ok = 0; }
+    if (r8(ep_tmp_date) != '2') { ok = 0; }
+    if (ok == 0) { fg_puts("  [FAIL] Quality gate rejected build\n"); return -1; }
+    fg_puts("  [PASS] Source tree, FPU & RTC gate checks passed (3/3)\n");
+    fg_stages_ok++;
+    return 0;
+}
+
+// --- Stage 3: ATLAS Package Build & Integrity Verification ---
+func forge_stage3_atlas(pkg_name, pkg_ver, src_a, dst_a, src_b, dst_b, out_atp) {
+    var psz = 0;
+    var vrc = 0;
+    fg_puts("[STAGE 3/4: ATLAS] Packing & verifying .atp artifact...\n");
+    atp_echo_ser = 0;
+    atlas_init();
+    atlas_pack_begin(pkg_name, pkg_ver);
+    if (atlas_pack_add(src_a, dst_a) != 0) { atp_echo_ser = 1; return -1; }
+    if (atlas_pack_add(src_b, dst_b) != 0) { atp_echo_ser = 1; return -2; }
+    psz = atlas_pack_finish(out_atp);
+    vrc = atlas_verify(out_atp);
+    atp_echo_ser = 1;
+    if (psz <= ATP_HDR_SZ || vrc != 2) {
+        fg_puts("  [FAIL] ATLAS pack/verify failed\n");
+        return -3;
+    }
+    fg_atp_bytes = psz;
+    fg_puts("  [PASS] Artifact "); fg_puts(out_atp);
+    fg_puts(" ("); fg_put_int(psz); fg_puts(" bytes, 2 files, digest verified)\n");
+    fg_stages_ok++;
+    return psz;
+}
+
+// --- Stage 4: MERIDIAN Live HTTPS Registry Publish ---
+func forge_stage4_meridian(pkg_name, pkg_ver, ver_tag, url) {
+    var jp = 0;
+    var rlen = 0;
+    var hdrs = "Authorization: Bearer forge-ci-token\r\nContent-Type: application/json\r\n";
+
+    fg_puts("[STAGE 4/4: MERIDIAN] Publishing release manifest via HTTPS POST...\n");
+    jp = fg_japp(jp, "{\"pipeline\":\"FORGE\",\"pkg\":\"");
+    jp = fg_japp(jp, pkg_name);
+    jp = fg_japp(jp, "\",\"ver\":\"");
+    jp = fg_japp(jp, pkg_ver);
+    jp = fg_japp(jp, "\",\"tag\":\"");
+    jp = fg_japp(jp, ver_tag);
+    jp = fg_japp(jp, "\",\"commit\":\"");
+    jp = fg_japp(jp, fg_cmt8);
+    jp = fg_japp(jp, "\",\"rtc\":\"");
+    jp = fg_japp(jp, ep_tmp_date);
+    jp = fg_japp(jp, "\",\"atp_bytes\":");
+    int_to_str(fg_atp_bytes, fg_num);
+    jp = fg_japp(jp, fg_num);
+    jp = fg_japp(jp, "}");
+
+    rlen = meridian_http_post(url, FG_JSON_BUF, jp, hdrs, FG_RESP_BUF, 32000);
+    fg_http_code = mrd_last_code;
+    if (rlen <= 0 || fg_http_code != 200) {
+        fg_puts("  [FAIL] HTTPS publish failed (HTTP "); fg_put_int(fg_http_code); fg_puts(")\n");
+        return -1;
+    }
+    if (meridian_json_get_str(FG_RESP_BUF, rlen, "Authorization", fg_echo_auth, 64) <= 0 ||
+        !str_eq(fg_echo_auth, "Bearer forge-ci-token")) {
+        fg_puts("  [FAIL] Registry auth echo mismatch\n");
+        return -2;
+    }
+    if (meridian_find_sub(FG_RESP_BUF, rlen, fg_cmt8) < 0) {
+        fg_puts("  [FAIL] Registry manifest echo missing commit hash\n");
+        return -3;
+    }
+    fg_puts("  [PASS] Published to "); fg_puts(url);
+    fg_puts(" (HTTP 200, "); fg_put_int(rlen); fg_puts("B echo, auth & commit verified)\n");
+    fg_stages_ok++;
+    return 0;
+}
+
+// --- Full 4-Stage Pipeline Driver ---
+func forge_run_pipeline(pkg_name, pkg_ver, ver_tag, src_a, dst_a, src_b, dst_b, out_atp, url) {
+    fg_log_pos = 0;
+    fg_stages_ok = 0;
+    w8(FG_LOG_BUF, 0);
+
+    fg_puts("=== FORGE Autonomous CI/CD Pipeline (ZeroOS 26.0) ===\n");
+    if (forge_stage1_epoch(src_a, src_b, ver_tag, "FORGE automated release") != 0) { return 1; }
+    if (forge_stage2_quality(src_a, src_b) != 0) { return 2; }
+    if (forge_stage3_atlas(pkg_name, pkg_ver, src_a, dst_a, src_b, dst_b, out_atp) < 0) { return 3; }
+    if (forge_stage4_meridian(pkg_name, pkg_ver, ver_tag, url) != 0) { return 4; }
+
+    fs_mkdir("/var");
+    fs_mkdir("/var/forge");
+    fs_write("/var/forge/last_run.log", FG_LOG_BUF, fg_log_pos, FS_FLAG_FILE);
+    fg_puts("FORGE 4-STAGE CI PIPELINE PASS! (EPOCH + Quality + ATLAS + MERIDIAN 100%)\n");
+    return 0;
+}

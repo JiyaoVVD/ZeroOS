@@ -1,0 +1,77 @@
+// =============================================================================
+// forge.z - FORGE Integrated CI/CD Pipeline Runner (/src/tools/forge.z)
+// Links real fs.z + lz77.z + epoch_vcs.z + atlas_pkg.z + meridian_net.z + forge_ci.z
+// Runs all 4 stages end-to-end with live HTTPS registry publish!
+// =============================================================================
+
+const RAMDISK_BASE = 0x02000000;
+const LOG_CHK_BUF  = 0x00700000;
+
+func memcpy8(dst, src, n) {
+    var i = 0;
+    if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, r8(src + i)); }
+}
+func memset8(dst, val, n) {
+    var i = 0;
+    if (val == 0 && (n & 3) == 0 && (dst & 3) == 0) { fast_memset32(dst, 0, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, val); }
+}
+func hw_blit_fill(dst, val, cnt) { fast_memset32(dst, val, cnt); }
+func strlen(s) { var n = 0; while (r8(s + n) != 0) { n++; } return n; }
+func strcpy(dst, src) {
+    var i = 0; var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i++; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+func strcmp(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (1) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0)  { return 0; }
+        i++;
+    }
+}
+func str_eq(a, b) { return strcmp(a, b) == 0; }
+func int_to_str(val, buf) {
+    var neg = 0; var i = 0; var j = 0; var tmp = 0;
+    if (val == 0) { w8(buf, '0'); w8(buf + 1, 0); return 1; }
+    if (val < 0) { neg = 1; val = -val; }
+    while (val > 0) { w8(buf + i, '0' + (val % 10)); val = val / 10; i++; }
+    if (neg == 1) { w8(buf + i, '-'); i++; }
+    w8(buf + i, 0);
+    j = i - 1; i = 0;
+    while (i < j) { tmp = r8(buf + i); w8(buf + i, r8(buf + j)); w8(buf + j, tmp); i++; j--; }
+    return strlen(buf);
+}
+
+func disk_read(sec, dst)  { fast_memcpy32(dst, RAMDISK_BASE + (sec << 9), 128); }
+func disk_write(sec, src) { fast_memcpy32(RAMDISK_BASE + (sec << 9), src, 128); }
+
+func main() {
+    var rc = 0;
+    var lsz = 0;
+    var mod_code = "// ZeroOS FORGE Release Module\nfunc app_ver() { return 200; }\n";
+    var mod_doc  = "ZeroOS Kit v2.0.0\nBuilt autonomously by FORGE CI\n";
+
+    fs_format();
+    fs_mkdir("/home");
+    fs_mkdir("/home/src");
+    fs_write("/home/src/kit.z", mod_code, strlen(mod_code), FS_FLAG_SRC);
+    fs_write("/home/src/README.txt", mod_doc, strlen(mod_doc), FS_FLAG_FILE);
+
+    rc = forge_run_pipeline(
+        "zeroos-kit", "2.0.0", "v2.0.0",
+        "/home/src/kit.z", "/home/kit.z",
+        "/home/src/README.txt", "/home/README.txt",
+        "/home/forge_release.atp",
+        "https://httpbin.org/post"
+    );
+    if (rc != 0) { return rc; }
+
+    // Verify /var/forge/last_run.log persisted on ZeroFS
+    lsz = fs_read("/var/forge/last_run.log", LOG_CHK_BUF, 8000);
+    if (lsz <= 0 || fg_stages_ok != 4) { return 9; }
+    return 0;
+}
