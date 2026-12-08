@@ -304,3 +304,6 @@ func os_imgdec_load(src, dst_pix, wh_pack, meta_16b) { return os_syscall(SYS_IMG
 
 const SYS_GLYPH = 69;
 func os_win_glyph(x, y, sz_flags, argb, str) { return os_syscall(SYS_GLYPH, (x & 0xFFFF) | ((y & 0xFFFF) << 16), sz_flags, argb, str); }
+
+const SYS_GPU3D = 71;
+func os_gpu3d_submit(vx, vy, vw, vh, ptr_or_col, cmd, cnt) { return os_syscall(SYS_GPU3D, (vx & 0xFFFF) | ((vy & 0xFFFF) << 16), (vw & 0xFFFF) | ((vh & 0xFFFF) << 16), ptr_or_col, ((cmd & 255) << 24) | (cnt & 0xFFFFFF)); }

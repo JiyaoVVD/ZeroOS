@@ -1,0 +1,174 @@
+// =============================================================================
+// titan_3d.z - TITAN 3D Math, Parametric Torus Mesh & Gouraud Lighting SDK
+// (/src/sdk/titan_3d.z) - Feeds HCR-008 GPU3D Batch Rasterizer (36 B / tri)
+// =============================================================================
+
+var t3d_sin[256];
+
+func t3d_init_lut() {
+    // 256-step fixed-point sin table (scale 1024) via Bhaskara-like cubic quarter wave
+    var i = 0; var q = 0; var t = 0; var v = 0;
+    for (i = 0; i < 64; i++) {
+        // Quarter wave 0..63 -> 0..1024: v = round(1024 * sin(i*pi/128))
+        // Smooth quadratic/cubic approx: 1024 * (2*t - t^2) blended
+        t = i;
+        v = (t * (128 - t) * 1024) / 4096;
+        // Refine slight peak curvature for circularity
+        v = (v * 3 + ((t * 1024) / 64)) / 4;
+        if (i == 0) { v = 0; }
+        t3d_sin[i]       = v;
+        t3d_sin[128 - i] = v;
+        t3d_sin[128 + i] = -v;
+        t3d_sin[(256 - i) & 255] = -v;
+    }
+    t3d_sin[64]  = 1024;
+    t3d_sin[192] = -1024;
+}
+
+func t3d_s(a) { return t3d_sin[a & 255]; }
+func t3d_c(a) { return t3d_sin[(a + 64) & 255]; }
+
+func t3d_clamp255(v) {
+    if (v < 0) { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+func t3d_pack_xy(x, y) {
+    return ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+}
+
+// Compute iridescent neon Gouraud vertex color from rotated normal (nx,ny,nz in -1024..1024) & u_ang (0..255)
+func t3d_shade(nx, ny, nz, u_ang) {
+    // Light dir L = (460, -560, -688) (len ~1000)
+    var dot = (nx * 460 - ny * 560 - nz * 688) / 1024;
+    var diff = dot;
+    var spec = 0;
+    var br = 0; var bg = 0; var bb = 0;
+    var r = 0; var g = 0; var b = 0;
+    var ph = u_ang & 255;
+
+    if (diff < 0) { diff = 0; }
+    if (diff > 1024) { diff = 1024; }
+    if (diff > 650) {
+        spec = ((diff - 650) * (diff - 650)) / 1024;
+        if (spec > 220) { spec = 220; }
+    }
+
+    // Tri-color cyber-iridescent base palette around major ring (Cyan -> Purple -> Gold)
+    if (ph < 85) {
+        br = (ph * 180) / 85;
+        bg = 230 - (ph * 140) / 85;
+        bb = 255;
+    } else if (ph < 170) {
+        ph -= 85;
+        br = 180 + (ph * 75) / 85;
+        bg = 90 + (ph * 125) / 85;
+        bb = 255 - (ph * 170) / 85;
+    } else {
+        ph -= 170;
+        br = 255 - (ph * 255) / 86;
+        bg = 215 + (ph * 15) / 86;
+        bb = 85 + (ph * 170) / 86;
+    }
+
+    r = t3d_clamp255(((br * (240 + ((diff * 784) / 1024))) / 1024) + spec);
+    g = t3d_clamp255(((bg * (240 + ((diff * 784) / 1024))) / 1024) + spec);
+    b = t3d_clamp255(((bb * (240 + ((diff * 784) / 1024))) / 1024) + spec);
+    return (r << 16) | (g << 8) | b;
+}
+
+// Build 24x12 = 576-triangle Neon Torus into vbuf (36 B/tri = 20,736 B total)
+// Returns triangle count (576)
+var t3d_vx[288];
+var t3d_vy[288];
+var t3d_vz[288];
+var t3d_vc[288];
+
+func t3d_build_torus(vbuf, vp_w, vp_h, ax, ay) {
+    var nu = 24; var nv = 12;
+    var u = 0; var v = 0; var idx = 0;
+    var ua = 0; var va = 0;
+    var su = 0; var cu = 0; var sv = 0; var cv = 0;
+    var sx = t3d_s(ax); var cx = t3d_c(ax);
+    var sy = t3d_s(ay); var cy = t3d_c(ay);
+    var R = 108; var rr = 44;
+    var rad = 0;
+    var x = 0; var y = 0; var z = 0;
+    var nx = 0; var ny = 0; var nz = 0;
+    var x1 = 0; var y1 = 0; var z1 = 0;
+    var x2 = 0; var y2 = 0; var z2 = 0;
+    var nx1 = 0; var ny1 = 0; var nz1 = 0;
+    var nx2 = 0; var ny2 = 0; var nz2 = 0;
+    var denom = 0;
+    var cx0 = vp_w >> 1; var cy0 = vp_h >> 1;
+    var tri = 0; var u1 = 0; var v1 = 0;
+    var i0 = 0; var i1 = 0; var i2 = 0; var i3 = 0;
+    var p = 0;
+
+    // 1. Transform & shade all 24*12 = 288 vertices
+    for (u = 0; u < nu; u++) {
+        ua = (u * 256) / nu;
+        su = t3d_s(ua); cu = t3d_c(ua);
+        for (v = 0; v < nv; v++) {
+            va = (v * 256) / nv;
+            sv = t3d_s(va); cv = t3d_c(va);
+            rad = R + ((rr * cv) / 1024);
+            x = (rad * cu) / 1024;
+            y = (rr * sv) / 1024;
+            z = (rad * su) / 1024;
+
+            nx = (cv * cu) / 1024;
+            ny = sv;
+            nz = (cv * su) / 1024;
+
+            // Rotate Y then X
+            x1  = (x * cy + z * sy) / 1024;
+            z1  = (-x * sy + z * cy) / 1024;
+            y1  = y;
+            y2  = (y1 * cx - z1 * sx) / 1024;
+            z2  = (y1 * sx + z1 * cx) / 1024;
+            x2  = x1;
+
+            nx1 = (nx * cy + nz * sy) / 1024;
+            nz1 = (-nx * sy + nz * cy) / 1024;
+            ny1 = ny;
+            ny2 = (ny1 * cx - nz1 * sx) / 1024;
+            nz2 = (ny1 * sx + nz1 * cx) / 1024;
+            nx2 = nx1;
+
+            denom = z2 + 390;
+            if (denom < 60) { denom = 60; }
+            idx = u * nv + v;
+            t3d_vx[idx] = cx0 + ((x2 * 290) / denom);
+            t3d_vy[idx] = cy0 - ((y2 * 290) / denom);
+            t3d_vz[idx] = (z2 + 500) << 4;
+            t3d_vc[idx] = t3d_shade(nx2, ny2, nz2, ua);
+        }
+    }
+
+    // 2. Emit 576 triangles (2 per quad) into batch vbuf
+    for (u = 0; u < nu; u++) {
+        u1 = u + 1; if (u1 >= nu) { u1 = 0; }
+        for (v = 0; v < nv; v++) {
+            v1 = v + 1; if (v1 >= nv) { v1 = 0; }
+            i0 = u * nv + v;
+            i1 = u1 * nv + v;
+            i2 = u1 * nv + v1;
+            i3 = u * nv + v1;
+
+            p = vbuf + tri * 36;
+            w32(p + 0,  t3d_pack_xy(t3d_vx[i0], t3d_vy[i0])); w32(p + 4,  t3d_vz[i0]); w32(p + 8,  t3d_vc[i0]);
+            w32(p + 12, t3d_pack_xy(t3d_vx[i1], t3d_vy[i1])); w32(p + 16, t3d_vz[i1]); w32(p + 20, t3d_vc[i1]);
+            w32(p + 24, t3d_pack_xy(t3d_vx[i2], t3d_vy[i2])); w32(p + 28, t3d_vz[i2]); w32(p + 32, t3d_vc[i2]);
+            tri++;
+
+            p = vbuf + tri * 36;
+            w32(p + 0,  t3d_pack_xy(t3d_vx[i0], t3d_vy[i0])); w32(p + 4,  t3d_vz[i0]); w32(p + 8,  t3d_vc[i0]);
+            w32(p + 12, t3d_pack_xy(t3d_vx[i2], t3d_vy[i2])); w32(p + 16, t3d_vz[i2]); w32(p + 20, t3d_vc[i2]);
+            w32(p + 24, t3d_pack_xy(t3d_vx[i3], t3d_vy[i3])); w32(p + 28, t3d_vz[i3]); w32(p + 32, t3d_vc[i3]);
+            tri++;
+        }
+    }
+    return tri;
+}

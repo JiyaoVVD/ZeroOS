@@ -238,6 +238,17 @@
 #define MMIO_IMGDEC_OUT_H    0x003F02FCu /* R:   HCR-007 output/original height */
 #define MMIO_IMGDEC_STATUS   0x003F0300u /* R:   HCR-007 0=Idle, 1=OK, 2=Error */
 #define MMIO_IMGDEC_CAPS     0x003F0304u /* R:   HCR-007 capability sig 0x494D4731 ("IMG1") */
+#define MMIO_GPU3D_FB        0x003F0308u /* R/W: HCR-008 target 32-bit FB guest PA */
+#define MMIO_GPU3D_ZBUF      0x003F030Cu /* R/W: HCR-008 32-bit Z-Buffer guest PA */
+#define MMIO_GPU3D_W         0x003F0310u /* R/W: HCR-008 viewport width */
+#define MMIO_GPU3D_H         0x003F0314u /* R/W: HCR-008 viewport height */
+#define MMIO_GPU3D_STRIDE    0x003F0318u /* R/W: HCR-008 FB row stride (pixels) */
+#define MMIO_GPU3D_CLEAR_COL 0x003F031Cu /* R/W: HCR-008 clear color 0x00RRGGBB */
+#define MMIO_GPU3D_VBUF      0x003F0320u /* R/W: HCR-008 triangle batch guest PA (36B/tri) */
+#define MMIO_GPU3D_TRI_CNT   0x003F0324u /* R/W: HCR-008 triangle count in batch */
+#define MMIO_GPU3D_CMD       0x003F0328u /* W:   HCR-008 1=Clear, 2=Gouraud+ZBuf, 3=Wire */
+#define MMIO_GPU3D_PIX_OUT   0x003F032Cu /* R:   HCR-008 pixels written in last Cmd 2/3 */
+#define MMIO_GPU3D_CAPS      0x003F0330u /* R:   HCR-008 capability sig 0x54495433 ("TIT3") */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -1780,6 +1791,129 @@ static void hcr7_exec_imgdec(VM *vm, uint32_t cmd) {
     ((void (__stdcall *)(void *))(*(void ***)pStream)[2])(pStream);
 }
 
+/* --- HCR-008: Hardware Batch 3D GPU Gouraud Triangle Rasterizer + 32-bit Z-Buffer --- */
+static uint32_t hcr8_fb = 0, hcr8_zbuf = 0, hcr8_w = 0, hcr8_h = 0, hcr8_stride = 0;
+static uint32_t hcr8_clear_col = 0x00081020u, hcr8_vbuf = 0, hcr8_tri_cnt = 0, hcr8_pix_out = 0;
+
+static void hcr8_draw_line(uint32_t *fb, uint32_t stride, int w, int h, int x0, int y0, int x1, int y1, uint32_t col, uint32_t *cnt) {
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        if (x0 >= 0 && x0 < w && y0 >= 0 && y0 < h) {
+            fb[(size_t)y0 * stride + (size_t)x0] = col;
+            (*cnt)++;
+        }
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static void hcr8_exec_gpu3d(VM *vm, uint32_t cmd) {
+    hcr8_pix_out = 0;
+    uint32_t w = hcr8_w, h = hcr8_h;
+    uint32_t stride = (hcr8_stride >= w && hcr8_stride > 0) ? hcr8_stride : w;
+    if (w == 0 || h == 0 || w > 1920u || h > 1080u) return;
+    if ((uint64_t)hcr8_fb + (uint64_t)h * stride * 4u > RAM_SIZE) return;
+    uint32_t *fb = (uint32_t *)(vm->ram + hcr8_fb);
+    int has_z = (hcr8_zbuf != 0 && ((uint64_t)hcr8_zbuf + (uint64_t)w * h * 4u <= RAM_SIZE));
+    uint32_t *zb = has_z ? (uint32_t *)(vm->ram + hcr8_zbuf) : NULL;
+
+    if (cmd == 1u) {
+        uint32_t cc = hcr8_clear_col & 0x00FFFFFFu;
+        for (uint32_t y = 0; y < h; y++) {
+            uint32_t *row = fb + (size_t)y * stride;
+            for (uint32_t x = 0; x < w; x++) row[x] = cc;
+        }
+        if (zb) {
+            size_t nz = (size_t)w * h;
+            for (size_t i = 0; i < nz; i++) zb[i] = 0xFFFFFFFFu;
+        }
+        hcr8_pix_out = w * h;
+        return;
+    }
+
+    if (cmd != 2u && cmd != 3u) return;
+    uint32_t ntri = hcr8_tri_cnt;
+    if (ntri == 0 || ntri > 32768u) return;
+    if ((uint64_t)hcr8_vbuf + (uint64_t)ntri * 36u > RAM_SIZE) return;
+    const uint32_t *vb = (const uint32_t *)(vm->ram + hcr8_vbuf);
+    uint32_t written = 0;
+
+    for (uint32_t t = 0; t < ntri; t++) {
+        const uint32_t *tv = vb + (size_t)t * 9u;
+        int x0 = (int16_t)(tv[0] & 0xFFFFu), y0 = (int16_t)(tv[0] >> 16);
+        uint32_t z0 = tv[1], c0 = tv[2];
+        int x1 = (int16_t)(tv[3] & 0xFFFFu), y1 = (int16_t)(tv[3] >> 16);
+        uint32_t z1 = tv[4], c1 = tv[5];
+        int x2 = (int16_t)(tv[6] & 0xFFFFu), y2 = (int16_t)(tv[6] >> 16);
+        uint32_t z2 = tv[7], c2 = tv[8];
+
+        if (cmd == 3u) {
+            uint32_t wc = c0 & 0x00FFFFFFu;
+            hcr8_draw_line(fb, stride, (int)w, (int)h, x0, y0, x1, y1, wc, &written);
+            hcr8_draw_line(fb, stride, (int)w, (int)h, x1, y1, x2, y2, wc, &written);
+            hcr8_draw_line(fb, stride, (int)w, (int)h, x2, y2, x0, y0, wc, &written);
+            continue;
+        }
+
+        int64_t area = (int64_t)(x1 - x0) * (y2 - y0) - (int64_t)(y1 - y0) * (x2 - x0);
+        if (area == 0) continue;
+        if (area < 0) {
+            int tx = x1; x1 = x2; x2 = tx;
+            int ty = y1; y1 = y2; y2 = ty;
+            uint32_t tz = z1; z1 = z2; z2 = tz;
+            uint32_t tc = c1; c1 = c2; c2 = tc;
+            area = -area;
+        }
+        int minx = x0; if (x1 < minx) minx = x1; if (x2 < minx) minx = x2;
+        int maxx = x0; if (x1 > maxx) maxx = x1; if (x2 > maxx) maxx = x2;
+        int miny = y0; if (y1 < miny) miny = y1; if (y2 < miny) miny = y2;
+        int maxy = y0; if (y1 > maxy) maxy = y1; if (y2 > maxy) maxy = y2;
+        if (minx < 0) minx = 0;
+        if (miny < 0) miny = 0;
+        if (maxx >= (int)w) maxx = (int)w - 1;
+        if (maxy >= (int)h) maxy = (int)h - 1;
+        if (minx > maxx || miny > maxy) continue;
+
+        float inv_a = 1.0f / (float)area;
+        float r0 = (float)((c0 >> 16) & 0xFFu), g0 = (float)((c0 >> 8) & 0xFFu), b0 = (float)(c0 & 0xFFu);
+        float r1 = (float)((c1 >> 16) & 0xFFu), g1 = (float)((c1 >> 8) & 0xFFu), b1 = (float)(c1 & 0xFFu);
+        float r2 = (float)((c2 >> 16) & 0xFFu), g2 = (float)((c2 >> 8) & 0xFFu), b2 = (float)(c2 & 0xFFu);
+        float fz0 = (float)z0, fz1 = (float)z1, fz2 = (float)z2;
+
+        for (int py = miny; py <= maxy; py++) {
+            uint32_t *frow = fb + (size_t)py * stride;
+            uint32_t *zrow = zb ? (zb + (size_t)py * w) : NULL;
+            for (int px = minx; px <= maxx; px++) {
+                int64_t w0 = (int64_t)(x2 - x1) * (py - y1) - (int64_t)(y2 - y1) * (px - x1);
+                int64_t w1 = (int64_t)(x0 - x2) * (py - y2) - (int64_t)(y0 - y2) * (px - x2);
+                int64_t w2 = (int64_t)(x1 - x0) * (py - y0) - (int64_t)(y1 - y0) * (px - x0);
+                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                float l0 = (float)w0 * inv_a;
+                float l1 = (float)w1 * inv_a;
+                float l2 = (float)w2 * inv_a;
+                uint32_t zz = (uint32_t)(l0 * fz0 + l1 * fz1 + l2 * fz2);
+                if (zrow) {
+                    if (zz >= zrow[px]) continue;
+                    zrow[px] = zz;
+                }
+                int rr = (int)(l0 * r0 + l1 * r1 + l2 * r2 + 0.5f);
+                int gg = (int)(l0 * g0 + l1 * g1 + l2 * g2 + 0.5f);
+                int bb = (int)(l0 * b0 + l1 * b1 + l2 * b2 + 0.5f);
+                if (rr > 255) rr = 255;
+                if (gg > 255) gg = 255;
+                if (bb > 255) bb = 255;
+                frow[px] = ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bb;
+                written++;
+            }
+        }
+    }
+    hcr8_pix_out = written;
+}
+
 /* --- MMIO Handlers (Per-Core + Hardware Atomic SMP Spinlocks) --- */
 static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
@@ -2007,6 +2141,16 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_IMGDEC_OUT_H:    return hcr7_out_h;
         case MMIO_IMGDEC_STATUS:   return hcr7_status;
         case MMIO_IMGDEC_CAPS:     return 0x494D4731u;
+        case MMIO_GPU3D_FB:        return hcr8_fb;
+        case MMIO_GPU3D_ZBUF:      return hcr8_zbuf;
+        case MMIO_GPU3D_W:         return hcr8_w;
+        case MMIO_GPU3D_H:         return hcr8_h;
+        case MMIO_GPU3D_STRIDE:    return hcr8_stride;
+        case MMIO_GPU3D_CLEAR_COL: return hcr8_clear_col;
+        case MMIO_GPU3D_VBUF:      return hcr8_vbuf;
+        case MMIO_GPU3D_TRI_CNT:   return hcr8_tri_cnt;
+        case MMIO_GPU3D_PIX_OUT:   return hcr8_pix_out;
+        case MMIO_GPU3D_CAPS:      return 0x54495433u;
         default: return 0;
     }
 }
@@ -2246,6 +2390,15 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_IMGDEC_MAX_W:    hcr7_max_w    = val; break;
         case MMIO_IMGDEC_MAX_H:    hcr7_max_h    = val; break;
         case MMIO_IMGDEC_CMD:      hcr7_exec_imgdec(vm, val); break;
+        case MMIO_GPU3D_FB:        hcr8_fb        = val; break;
+        case MMIO_GPU3D_ZBUF:      hcr8_zbuf      = val; break;
+        case MMIO_GPU3D_W:         hcr8_w         = val; break;
+        case MMIO_GPU3D_H:         hcr8_h         = val; break;
+        case MMIO_GPU3D_STRIDE:    hcr8_stride    = val; break;
+        case MMIO_GPU3D_CLEAR_COL: hcr8_clear_col = val; break;
+        case MMIO_GPU3D_VBUF:      hcr8_vbuf      = val; break;
+        case MMIO_GPU3D_TRI_CNT:   hcr8_tri_cnt   = val; break;
+        case MMIO_GPU3D_CMD:       hcr8_exec_gpu3d(vm, val); break;
         case MMIO_CORE_IDLE:
             cpu->idle_hint = 1;
             break;

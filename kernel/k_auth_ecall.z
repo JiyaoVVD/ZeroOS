@@ -1036,6 +1036,31 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         if (a4 != 0) { copy_to_user(a4, img_meta_tmp, 16); }
         return 1;
     }
+    // --- HCR-008 Hardware 3D GPU Batch Rasterizer + Z-Buffer Syscall (TITAN) ---
+    if (num == SYS_GPU3D) {
+        slot = procs[caller].win_slot;
+        if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
+        if (r32(MMIO_G3D_CAPS) != G3D_MAGIC) { return -1; }
+        e = (a4 >>> 24) & 255;
+        val = a4 & 0xFFFFFF;
+        w32(MMIO_G3D_FB,     wins[slot].fb + ((((a1 >>> 16) & 0xFFFF) * wins[slot].w + (a1 & 0xFFFF)) << 2));
+        w32(MMIO_G3D_ZBUF,   G3D_KZBUF);
+        w32(MMIO_G3D_W,      a2 & 0xFFFF);
+        w32(MMIO_G3D_H,      (a2 >>> 16) & 0xFFFF);
+        w32(MMIO_G3D_STRIDE, wins[slot].w);
+        if (e == 1) {
+            w32(MMIO_G3D_CLEAR, a3);
+            w32(MMIO_G3D_CMD,   1);
+            return 0;
+        }
+        if (val <= 0 || val > 4096) { return 0; }
+        nbytes = val * 36;
+        if (copy_from_user(G3D_KVBUF, a3, nbytes) < 0) { return -1; }
+        w32(MMIO_G3D_VBUF, G3D_KVBUF);
+        w32(MMIO_G3D_CNT,  val);
+        w32(MMIO_G3D_CMD,  e);
+        return r32(MMIO_G3D_PIX);
+    }
     return -1;
 }
 

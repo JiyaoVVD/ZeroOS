@@ -1,0 +1,119 @@
+// =============================================================================
+// test_hcr_008.z - Hardware Verification Test for HCR-008 GPU3D Rasterizer
+// Target MMIO: 0x003F0308 .. 0x003F0330 (Gouraud + 32-bit Z-Buffer + Wireframe)
+// =============================================================================
+
+const GPU3D_FB        = 0x003F0308;
+const GPU3D_ZBUF      = 0x003F030C;
+const GPU3D_W         = 0x003F0310;
+const GPU3D_H         = 0x003F0314;
+const GPU3D_STRIDE    = 0x003F0318;
+const GPU3D_CLEAR_COL = 0x003F031C;
+const GPU3D_VBUF      = 0x003F0320;
+const GPU3D_TRI_CNT   = 0x003F0324;
+const GPU3D_CMD       = 0x003F0328;
+const GPU3D_PIX_OUT   = 0x003F032C;
+const GPU3D_CAPS      = 0x003F0330;
+const GPU3D_MAGIC     = 0x54495433; // "TIT3"
+
+const TEST_FB         = 0x00200000;
+const TEST_ZBUF       = 0x00280000;
+const TEST_VBUF       = 0x00300000;
+
+func t_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func t_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    t_puts(nb);
+}
+
+func pack_xy(x, y) {
+    return ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+}
+
+func write_tri(idx, x0, y0, z0, c0, x1, y1, z1, c1, x2, y2, z2, c2) {
+    var base = TEST_VBUF + idx * 36;
+    w32(base + 0,  pack_xy(x0, y0)); w32(base + 4,  z0); w32(base + 8,  c0);
+    w32(base + 12, pack_xy(x1, y1)); w32(base + 16, z1); w32(base + 20, c1);
+    w32(base + 24, pack_xy(x2, y2)); w32(base + 28, z2); w32(base + 32, c2);
+}
+
+func main() {
+    var caps = 0;
+    var px = 0;
+    var zv = 0;
+    var r = 0;
+    var b = 0;
+    var n_solid = 0;
+    var n_wire = 0;
+
+    t_puts("=== HCR-008 GPU3D Hardware Triangle Rasterizer + Z-Buffer Test ===\n");
+    caps = r32(GPU3D_CAPS);
+    if (caps != GPU3D_MAGIC) {
+        t_puts("[FAIL] GPU3D_CAPS mismatch (got "); t_put_int(caps); t_puts(") - HCR-008 not installed!\n");
+        w32(0x003F0050, 1);
+    }
+    t_puts("[OK] GPU3D_CAPS == 0x54495433 (TIT3)\n");
+
+    w32(GPU3D_FB,        TEST_FB);
+    w32(GPU3D_ZBUF,      TEST_ZBUF);
+    w32(GPU3D_W,         320);
+    w32(GPU3D_H,         200);
+    w32(GPU3D_STRIDE,    320);
+    w32(GPU3D_CLEAR_COL, 0x00081020);
+
+    // 1. Clear FB + Z-Buffer (CMD 1)
+    w32(GPU3D_CMD, 1);
+    px = r32(TEST_FB + ((100 * 320 + 160) << 2)) & 0x00FFFFFF;
+    zv = r32(TEST_ZBUF + ((100 * 320 + 160) << 2));
+    if (px != 0x00081020 || zv != -1) {
+        t_puts("[FAIL] Cmd 1 Clear failed!\n");
+        w32(0x003F0050, 1);
+    }
+    t_puts("[OK] Cmd 1 Clear FB + Z-Buffer PASS\n");
+
+    // 2. Submit NEAR Cyan triangle (z=500) FIRST, then FAR Red triangle (z=2000) SECOND
+    //    If Z-Buffer works, center (160,100) MUST stay Cyan and NOT be overwritten by Red!
+    write_tri(0, 120, 60, 500,  0x0000FFFF,  200, 60, 500,  0x0000E0FF,  160, 150, 500,  0x0000C0FF);
+    write_tri(1, 100, 40, 2000, 0x00FF0000,  220, 40, 2000, 0x00FF2000,  160, 170, 2000, 0x00FF4000);
+    w32(GPU3D_VBUF,    TEST_VBUF);
+    w32(GPU3D_TRI_CNT, 2);
+    w32(GPU3D_CMD,     2);
+    n_solid = r32(GPU3D_PIX_OUT);
+
+    px = r32(TEST_FB + ((100 * 320 + 160) << 2)) & 0x00FFFFFF;
+    zv = r32(TEST_ZBUF + ((100 * 320 + 160) << 2));
+    r = (px >>> 16) & 255;
+    b = px & 255;
+    t_puts("[INFO] Cmd 2 Solid: pix_out="); t_put_int(n_solid);
+    t_puts(" center_R="); t_put_int(r);
+    t_puts(" center_B="); t_put_int(b);
+    t_puts(" center_Z="); t_put_int(zv); t_puts("\n");
+
+    if (n_solid < 5000 || b < 180 || r > 40 || zv > 1000) {
+        t_puts("[FAIL] Cmd 2 Z-Buffer occlusion failed!\n");
+        w32(0x003F0050, 1);
+    }
+    t_puts("[OK] Cmd 2 Gouraud + 32-bit Z-Buffer Occlusion PASS\n");
+
+    // 3. Wireframe overlay (CMD 3)
+    w32(GPU3D_CMD, 3);
+    n_wire = r32(GPU3D_PIX_OUT);
+    t_puts("[INFO] Cmd 3 Wireframe: pix_out="); t_put_int(n_wire); t_puts("\n");
+    if (n_wire < 100) {
+        t_puts("[FAIL] Cmd 3 Wireframe failed!\n");
+        w32(0x003F0050, 1);
+    }
+    t_puts("[OK] Cmd 3 Wireframe Overlay PASS\n");
+    t_puts("HCR-008 GPU3D GOURAUD + Z-BUFFER PASS!\n");
+    w32(0x003F0050, 0);
+}
