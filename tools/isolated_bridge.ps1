@@ -34,6 +34,16 @@ function Export-GuestFile($guestPath, $hostOut) {
     if ($LASTEXITCODE -ne 0) { throw "Guest read failed: $guestPath" }
 }
 
+function Get-GuestZsc3() {
+    $gComp = "$TmpD\zsc3_guest.rom"
+    try {
+        Export-GuestFile "/sys/zsc3.rom" $gComp
+        return $gComp
+    } catch {
+        return "$Build\zsc3.bin"
+    }
+}
+
 switch ($Cmd) {
     "ls" {
         $cmdF = "$TmpD\_l.tmp"
@@ -73,7 +83,8 @@ switch ($Cmd) {
             $inArgs += "--in"; $inArgs += $lf; $idx++
         }
         $crtF = "$TmpD\app_crt0.s"; Export-GuestFile "/src/crt/app_crt0.s" $crtF
-        & $VM --headless "$Build\zsc3.bin" @inArgs --out "$TmpD\app.s"
+        $zsc3Bin = Get-GuestZsc3
+        & $VM --headless $zsc3Bin @inArgs --out "$TmpD\app.s"
         if ($LASTEXITCODE -ne 0) { throw "Guest zsc3 compile failed" }
         & $VM --headless "$Build\zld.bin" --in $crtF --in "$TmpD\app.s" --out "$TmpD\app.bin"
         if ($LASTEXITCODE -ne 0) { throw "Guest zld link failed" }
@@ -90,7 +101,8 @@ switch ($Cmd) {
             $lf = "$TmpD\rin_$idx.z"; Export-GuestFile $gs $lf
             $inArgs += "--in"; $inArgs += $lf; $idx++
         }
-        & $VM --headless "$Build\zsc3.bin" @inArgs --out "$TmpD\rom.s"
+        $zsc3Bin = Get-GuestZsc3
+        & $VM --headless $zsc3Bin @inArgs --out "$TmpD\rom.s"
         if ($LASTEXITCODE -ne 0) { throw "Guest zsc3 compile failed" }
         & $VM --headless "$Build\zsasm2.bin" --in $crtF --in "$TmpD\rom.s" --out "$TmpD\rom.bin"
         if ($LASTEXITCODE -ne 0) { throw "Guest zsasm2 assemble failed" }

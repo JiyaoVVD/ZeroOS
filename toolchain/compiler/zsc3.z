@@ -97,6 +97,8 @@ const TK_HASH      = 168;
 const TK_ENUM      = 169;
 const TK_FLOAT     = 170;
 const TK_DO        = 171;
+const TK_MODULE    = 172;
+const TK_IMPORT    = 173;
 
 const GK_CONST     = 1;
 const GK_VAR       = 2;
@@ -104,6 +106,12 @@ const GK_IARR      = 3;
 const GK_BARR      = 4;
 const GK_STRUCT    = 5;  // global struct instance
 const GK_SARR      = 6;  // global struct array
+const GK_FUNC      = 7;  // module-scoped function symbol
+
+byte cur_mod[24];
+var  mod_brace     = 0;
+byte mod_tmp[64];
+byte mod_rhs[32];
 
 var src_p       = 0;
 var cur_tok     = 0;
@@ -979,6 +987,23 @@ func next_tok() {
         if (z_streq(tok_str, "enum"))     { cur_tok = TK_ENUM; return; }
         if (z_streq(tok_str, "float"))    { cur_tok = TK_FLOAT; return; }
         if (z_streq(tok_str, "do"))       { cur_tok = TK_DO; return; }
+        if (z_streq(tok_str, "module"))   { cur_tok = TK_MODULE; return; }
+        if (z_streq(tok_str, "import"))   { cur_tok = TK_IMPORT; return; }
+        // ZLang 7.0 Qualified Namespace Identifier: mod::sym -> __mod_<mod>__<sym>
+        if (r8(src_p) == ':' && r8(src_p + 1) == ':') {
+            src_p += 2;
+            len = 0;
+            while (is_alpha(r8(src_p)) || is_digit(r8(src_p))) {
+                if (len < 30) { w8(mod_rhs + len, r8(src_p)); len += 1; }
+                src_p += 1;
+            }
+            w8(mod_rhs + len, 0);
+            z_strcpy(mod_tmp, "__mod_");
+            z_strcat(mod_tmp, tok_str);
+            z_strcat(mod_tmp, "__");
+            z_strcat(mod_tmp, mod_rhs);
+            z_strcpy(tok_str, mod_tmp);
+        }
         cur_tok = TK_IDENT;
         return;
     }
@@ -1135,6 +1160,29 @@ func gsym_find(name) {
         e += SYM_STRIDE;
     }
     return 0;
+}
+
+// ZLang 7.0 Module Name Mangling Helpers
+func mod_apply(name) {
+    if (r8(cur_mod) == 0) { return; }
+    if (z_startswith(name, "__mod_")) { return; }
+    z_strcpy(mod_tmp, "__mod_");
+    z_strcat(mod_tmp, cur_mod);
+    z_strcat(mod_tmp, "__");
+    z_strcat(mod_tmp, name);
+    z_strcpy(name, mod_tmp);
+}
+
+func mod_resolve(name) {
+    if (r8(cur_mod) == 0) { return; }
+    if (z_startswith(name, "__mod_")) { return; }
+    z_strcpy(mod_tmp, "__mod_");
+    z_strcat(mod_tmp, cur_mod);
+    z_strcat(mod_tmp, "__");
+    z_strcat(mod_tmp, name);
+    if (gsym_find(mod_tmp) != 0) {
+        z_strcpy(name, mod_tmp);
+    }
 }
 
 func lsym_add_kind(name, kind, off, tinfo) {
@@ -1310,6 +1358,7 @@ func parse_const_atom() {
     }
     if (cur_tok == TK_NUM || cur_tok == TK_FNUM) { v = tok_val; next_tok(); return v; }
     if (cur_tok == TK_IDENT) {
+        mod_resolve(tok_str);
         e = gsym_find(tok_str);
         if (e == 0 || r32(e + 32) != GK_CONST) { fatal("expected const"); return 0; }
         v = r32(e + 36); next_tok(); return v;
@@ -1429,6 +1478,7 @@ func emit_field_read(sid) {
 // --- Expressions ---
 func parse_call_after(name) {
     var argc = 0;
+    mod_resolve(name);
     if (z_streq(name, "r32")) {
         next_tok(); parse_expr(); expect(')');
         emit_s("  LDW R1, R1, 0\n"); return;
@@ -1579,6 +1629,7 @@ func parse_primary() {
                     emit_s("  LDW R1, FP, "); emit_num(r32(e + 36)); emit_nl();
                 }
             } else {
+                mod_resolve(name);
                 e = gsym_find(name);
                 if (e == 0) { fatal("undefined var"); free_name(); return; }
                 k = r32(e + 32);
@@ -2005,6 +2056,7 @@ func parse_simple_stmt() {
                 emit_s("  LDW R1, FP, "); emit_num(r32(e + 36)); emit_nl();
             }
         } else {
+            mod_resolve(name);
             e = gsym_find(name);
             if (e == 0) { fatal("undefined var"); free_name(); return; }
             k = r32(e + 32);
@@ -2065,6 +2117,7 @@ func parse_simple_stmt() {
                 emit_s("  STW R1, FP, "); emit_num(off); emit_nl();
             }
         } else {
+            mod_resolve(name);
             e = gsym_find(name);
             if (e == 0) { fatal("undefined var"); free_name(); return; }
             emit_s("  LA R2, _G_"); emit_s(name); emit_s("\n  LDW R1, R2, 0\n");
@@ -2103,6 +2156,7 @@ func parse_simple_stmt() {
             emit_s("  STW R1, FP, "); emit_num(off); emit_nl();
         }
     } else {
+        mod_resolve(name);
         e = gsym_find(name);
         if (e == 0) { fatal("undefined var"); free_name(); return; }
         emit_s("  LA R2, _G_"); emit_s(name); emit_nl();
@@ -2480,7 +2534,33 @@ func parse_program() {
     var de = 0;
 
     while (cur_tok != TK_EOF && had_err == 0) {
-        if (cur_tok == TK_HASH) {
+        if (cur_tok == '}' && mod_brace != 0) {
+            next_tok();
+            if (cur_tok == ';') { next_tok(); }
+            w8(cur_mod, 0);
+            mod_brace = 0;
+        } else if (cur_tok == TK_MODULE) {
+            next_tok();
+            if (cur_tok != TK_IDENT) { fatal("expected module name"); free_name(); return; }
+            z_strcpy(cur_mod, tok_str);
+            next_tok();
+            if (cur_tok == '{') { mod_brace = 1; next_tok(); }
+            else { mod_brace = 0; expect(';'); }
+        } else if (cur_tok == TK_IMPORT) {
+            next_tok();
+            if (cur_tok == TK_IDENT || cur_tok == TK_STR) {
+                emit_s(";@IMPORT "); emit_s(tok_str); emit_nl();
+                next_tok();
+            }
+            if (cur_tok == ';') { next_tok(); }
+        } else if (cur_tok == TK_IDENT) {
+            if (!z_streq(tok_str, "end")) { fatal("expected top-level decl"); free_name(); return; }
+            next_tok();
+            if (cur_tok == TK_MODULE) { next_tok(); }
+            if (cur_tok == ';') { next_tok(); }
+            w8(cur_mod, 0);
+            mod_brace = 0;
+        } else if (cur_tok == TK_HASH) {
             next_tok();
             if (cur_tok == TK_IDENT && z_streq(tok_str, "define")) {
                 next_tok(); z_strcpy(name, tok_str); next_tok();
@@ -2505,6 +2585,7 @@ func parse_program() {
             v = 0;
             while (cur_tok != '}' && cur_tok != TK_EOF) {
                 z_strcpy(name, tok_str);
+                mod_apply(name);
                 next_tok();
                 if (cur_tok == '=') { next_tok(); v = parse_const_val(); }
                 gsym_add(name, GK_CONST, v, 0);
@@ -2514,12 +2595,12 @@ func parse_program() {
             expect('}');
             if (cur_tok == ';') { next_tok(); }
         } else if (cur_tok == TK_CONST) {
-            next_tok(); z_strcpy(name, tok_str); next_tok();
+            next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
             expect('='); v = parse_const_val();
             gsym_add(name, GK_CONST, v, 0);
             expect(';');
         } else if (cur_tok == TK_VAR || cur_tok == TK_FLOAT) {
-            next_tok(); z_strcpy(name, tok_str); next_tok();
+            next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
             out_mode = 1;
             emit_s(".algn\n_G_"); emit_s(name); emit_s(":\n");
             if (cur_tok == '[') {
@@ -2537,7 +2618,7 @@ func parse_program() {
             out_mode = 0;
             expect(';');
         } else if (cur_tok == TK_BYTE) {
-            next_tok(); z_strcpy(name, tok_str); next_tok();
+            next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
             expect('['); n = parse_const_val(); expect(']');
             gsym_add(name, GK_BARR, 0, 0);
             out_mode = 1;
@@ -2546,7 +2627,7 @@ func parse_program() {
             expect(';');
         } else if (cur_tok == TK_TABLE || cur_tok == TK_BYTES) {
             is_b = (cur_tok == TK_BYTES);
-            next_tok(); z_strcpy(name, tok_str); next_tok();
+            next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
             expect('='); expect('{');
             if (is_b) { gsym_add(name, GK_BARR, 0, 0); }
             else      { gsym_add(name, GK_IARR, 0, 0); }
@@ -2560,7 +2641,8 @@ func parse_program() {
             }
             expect('}'); out_mode = 0; expect(';');
         } else if (cur_tok == TK_FUNC) {
-            next_tok(); z_strcpy(name, tok_str); next_tok();
+            next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
+            if (r8(cur_mod) != 0) { gsym_add(name, GK_FUNC, 0, 0); }
             expect('(');
             n = 0;
             while (cur_tok != ')' && cur_tok != TK_EOF) {
@@ -2614,6 +2696,7 @@ func main() {
     data_p = Z3_DATA_BUF;
     out_mode = 0; line_no = 1; loop_sp = 0; had_err = 0; pp_sp = 0;
     peep_n = 0; peep_len = 0; peep_saved = 0; reg_alloc_cnt = 0;
+    w8(cur_mod, 0); mod_brace = 0;
 
     while (p < Z3_SRC_BUF + Z3_SRC_MAX) {
         c = r32(SER_IN);
@@ -2623,7 +2706,7 @@ func main() {
     w8(p, 0);
     src_p = Z3_SRC_BUF;
 
-    emit_s("; Generated by ZeroStack ZLang 6.0 Optimizing Compiler (zsc3)\n;@MOD\n");
+    emit_s("; Generated by ZeroStack ZLang 7.0 Optimizing Compiler (zsc3)\n;@MOD\n");
     next_tok();
     parse_program();
     if (had_err != 0) { return 1; }

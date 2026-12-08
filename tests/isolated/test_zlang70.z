@@ -1,0 +1,148 @@
+// =============================================================================
+// test_zlang70.z - ZLang 7.0 Module & Namespace Name Mangling E2E Verification
+// =============================================================================
+
+import alpha;
+import beta;
+import ui;
+import math;
+
+func z7_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func z7_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    z7_puts(nb);
+}
+
+// --- Module 1: alpha (semicolon + end module syntax) ---
+module alpha;
+
+const SCALE = 2;
+enum { MODE_A = 1, MODE_B = 2 };
+var state = 0;
+
+func bump(v) {
+    state = state + v;
+    return state;
+}
+
+func calc(x) {
+    var r = x * SCALE + MODE_A;
+    bump(r);
+    return r;
+}
+
+func get_state() {
+    return state;
+}
+
+end module;
+
+// --- Module 2: beta (brace-scoped syntax, INTENTIONAL same names!) ---
+module beta {
+    const SCALE = 5;
+    enum { MODE_A = 7, MODE_B = 9 };
+    var state = 0;
+
+    func bump(v) {
+        state = state + v;
+        return state;
+    }
+
+    func calc(x) {
+        var r = x * SCALE + MODE_A;
+        bump(r);
+        return r;
+    }
+
+    func get_state() {
+        return state;
+    }
+}
+
+// --- Mini Modular SDK Fragments: ui & math ---
+module ui {
+    enum { THEME_DARK = 0, THEME_LIGHT = 1 };
+    func version() { return 20; }
+}
+
+module math {
+    func dot(a, b, c, d) {
+        return a * c + b * d;
+    }
+}
+
+// --- Global Scope: INTENTIONAL same variable & function names! ---
+var state = 1000;
+
+func calc(x) {
+    state = state + x;
+    return state;
+}
+
+func main() {
+    var ra = 0; var rb = 0; var rg = 0;
+    var sa = 0; var sb = 0;
+    var uv = 0; var ut = 0; var md = 0;
+    var pass = 1;
+
+    z7_puts("=== ZLang 7.0 Module & Namespace Isolation E2E Suite ===\n");
+
+    // 1. Call identically named functions across alpha, beta, and global
+    ra = alpha::calc(10);
+    rb = beta::calc(10);
+    rg = calc(10);
+    sa = alpha::get_state();
+    sb = beta::get_state();
+
+    z7_puts("[1/3] Same-Name Conflict Isolation (alpha vs beta vs global):\n");
+    z7_puts("      alpha::calc(10)="); z7_put_int(ra);
+    z7_puts(" | alpha::state="); z7_put_int(alpha::state);
+    z7_puts(" | get_state="); z7_put_int(sa); z7_puts("\n");
+
+    z7_puts("      beta::calc(10) ="); z7_put_int(rb);
+    z7_puts(" | beta::state ="); z7_put_int(beta::state);
+    z7_puts(" | get_state="); z7_put_int(sb); z7_puts("\n");
+
+    z7_puts("      global calc(10)="); z7_put_int(rg);
+    z7_puts(" | global state="); z7_put_int(state); z7_puts("\n");
+
+    if (ra != 21 || sa != 21 || alpha::state != 21) { pass = 0; }
+    if (rb != 57 || sb != 57 || beta::state  != 57) { pass = 0; }
+    if (rg != 1010 || state != 1010)                { pass = 0; }
+
+    // Mutate alpha::state directly via qualified assignment & verify beta/global untouched
+    alpha::state += 100;
+    if (alpha::get_state() != 121 || beta::get_state() != 57 || state != 1010) { pass = 0; }
+    z7_puts("      After alpha::state+=100 -> alpha="); z7_put_int(alpha::get_state());
+    z7_puts(" beta="); z7_put_int(beta::get_state());
+    z7_puts(" global="); z7_put_int(state); z7_puts(" (ZERO COLLISION!)\n");
+
+    // 2. Modular SDK fragments (ui & math)
+    uv = ui::version();
+    ut = ui::THEME_LIGHT;
+    md = math::dot(3, 4, 5, 6);
+    z7_puts("[2/3] Modular SDK Invocation (ui & math):\n");
+    z7_puts("      ui::version()="); z7_put_int(uv);
+    z7_puts(" | ui::THEME_LIGHT="); z7_put_int(ut);
+    z7_puts(" | math::dot(3,4,5,6)="); z7_put_int(md); z7_puts("\n");
+    if (uv != 20 || ut != 1 || md != 39) { pass = 0; }
+
+    // 3. Final Verdict
+    z7_puts("[3/3] Final Verdict:\n");
+    if (pass == 1) {
+        z7_puts("ZLANG 7.0 MODULE & NAMESPACE E2E PASS!\n");
+    } else {
+        z7_puts("ZLANG 7.0 E2E FAILED!\n");
+    }
+    return 0;
+}
