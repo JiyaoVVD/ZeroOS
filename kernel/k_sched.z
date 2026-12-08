@@ -535,6 +535,7 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "aegis"))     { return spawn_user_app_locked("/bin/aegis.app",     626, 236, 620, 326, COL_GREEN,   "AEGIS Security Center","aegis"); }
     if (str_eq(arg, "bridge"))    { return spawn_user_app_locked("/bin/bridge.app",    626, 236, 620, 326, COL_CYAN,    "BRIDGE VFS Explorer", "brdg"); }
     if (str_eq(arg, "cronos"))    { return spawn_user_app_locked("/bin/cronos.app",    626, 236, 620, 326, COL_GREEN,   "CRONOS Service Control","crnos"); }
+    if (str_eq(arg, "lumen"))     { return spawn_user_app_locked("/bin/lumen.app",     626, 236, 620, 326, COL_MAGENTA, "LUMEN Profiler",       "lumen"); }
     if (str_eq(arg, "files")   || str_eq(arg, "zfiles"))   { return spawn_user_app_locked("/bin/zfiles.app",   160,  56, 520, 320, COL_CYAN,    "File Explorer",  "Files"); }
     if (str_eq(arg, "ide")     || str_eq(arg, "zide"))     { return spawn_user_app_locked("/bin/zide.app",     640, 340, 500, 280, COL_CYAN,    "Code IDE 4.5",   "Code IDE"); }
     if (str_eq(arg, "settings")|| str_eq(arg, "zsettings")){ return spawn_user_app_locked("/bin/zsettings.app",660, 120, 420, 260, COL_YELLOW,  "Settings",       "Settings"); }

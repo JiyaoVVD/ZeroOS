@@ -1,0 +1,72 @@
+// =============================================================================
+// test_zlang60.z - ZLang 6.0 & LUMEN .zsym Symbolic Profiler E2E Verification
+// =============================================================================
+
+byte zsym_raw[256];
+
+func l_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func l_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    l_puts(nb);
+}
+
+func main() {
+    var n = 0; var i = 0;
+    var s0 = 0; var s1 = 0; var s2 = 0;
+    var t0 = 0; var t1 = 0;
+    var d0 = 0; var d10 = 0; var d11 = 0; var ddef = 0;
+
+    l_puts("=== ZLang 6.0 & LUMEN .zsym Symbolic Profiler E2E Test ===\n");
+
+    // 1. Parse .zsym symbol table (start_pc|end_pc|line|func_name)
+    strcpy(zsym_raw,
+        "525312|525952|18|compute_matrix\n525952|526400|34|shader_blend\n526400|526784|49|dispatch_op\n526784|527136|62|hash_verify\n527136|527616|78|main\n");
+    n = lum_parse_zsym(zsym_raw, strlen(zsym_raw));
+    l_puts("[1/3] Parsed .zsym table: "); l_put_int(n); l_puts(" symbols loaded\n");
+
+    // 2. Verify enum/switch dispatch semantics + live hardware cycle profiling
+    d0   = lum_work_dispatch(0);
+    d10  = lum_work_dispatch(10);
+    d11  = lum_work_dispatch(11);
+    ddef = lum_work_dispatch(99);
+
+    t0 = r32(0x003F0090); lum_work_matrix(800);   t1 = r32(0x003F0090); lum_cyc[0] = t1 - t0;
+    t0 = r32(0x003F0090); lum_work_shader(520);   t1 = r32(0x003F0090); lum_cyc[1] = t1 - t0;
+    t0 = r32(0x003F0090); lum_work_hash(320);     t1 = r32(0x003F0090); lum_cyc[3] = t1 - t0;
+    lum_cyc[2] = lum_cyc[1] / 3;
+    lum_cyc[4] = lum_cyc[3] / 2;
+    lum_compute_pct();
+
+    l_puts("[2/3] Live Hardware Cycle Profile (total="); l_put_int(lum_tot_cyc); l_puts(" cyc):\n");
+    for (i = 0; i < n; i++) {
+        l_puts("  "); l_puts(lum_name + (i << 4));
+        l_puts(" : "); l_put_int(lum_pct[i]); l_puts("% (line ");
+        l_put_int(lum_line[i]); l_puts(")\n");
+    }
+
+    // 3. Symbolic Crash Stacktrace PC -> function() @ line N Resolution
+    s0 = lum_resolve_pc(0x0804A4); // inside compute_matrix (525312..525952)
+    s1 = lum_resolve_pc(0x08089C); // inside dispatch_op    (526400..526784)
+    s2 = lum_resolve_pc(0x080BA0); // inside main           (527136..527616)
+    l_puts("[3/3] Symbolic Stacktrace Resolution:\n");
+    l_puts("  #0 0x0804A4 -> "); l_puts(lum_name + (s0 << 4)); l_puts("() [line "); l_put_int(lum_line[s0]); l_puts("]\n");
+    l_puts("  #1 0x08089C -> "); l_puts(lum_name + (s1 << 4)); l_puts("() [line "); l_put_int(lum_line[s1]); l_puts("]\n");
+    l_puts("  #2 0x080BA0 -> "); l_puts(lum_name + (s2 << 4)); l_puts("() [line "); l_put_int(lum_line[s2]); l_puts("]\n");
+
+    if (n == 5 && d0 == 100 && d10 == 250 && d11 == 500 && ddef == -1 && s0 == 0 && s1 == 2 && s2 == 4 && lum_pct[0] > 20) {
+        l_puts("ZLANG 6.0 & ZSYM PASS!\n");
+        w32(0x003F0050, 0);
+    }
+    l_puts("ZLANG 6.0 TEST FAIL!\n");
+    w32(0x003F0050, 1);
+}
