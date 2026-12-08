@@ -1,0 +1,632 @@
+// =========================================================================
+// ZeroOS 26.0 - VALENCE Embedded Sandbox Bytecode Compiler & Stack VM v1.0
+// Pure ZLang: .val Script Compiler + Gas Metering + FNV-1a Hot-Reload
+// =========================================================================
+
+var VOP_HALT  = 0;
+var VOP_PUSH  = 1;
+var VOP_LOAD  = 2;
+var VOP_STORE = 3;
+var VOP_ADD   = 4;
+var VOP_SUB   = 5;
+var VOP_MUL   = 6;
+var VOP_DIV   = 7;
+var VOP_LT    = 8;
+var VOP_EQ    = 9;
+var VOP_JZ    = 10;
+var VOP_JMP   = 11;
+var VOP_HCALL = 12;
+var VOP_POP   = 13;
+var VOP_GT    = 14;
+
+var VAL_OK             = 0;
+var VAL_ERR_COMPILE    = -1;
+var VAL_ERR_PC         = -2;
+var VAL_ERR_STACK      = -3;
+var VAL_ERR_DIV0       = -4;
+var VAL_ERR_OUT_OF_GAS = -7;
+
+// Bytecode program & symbol table
+var val_op[256];
+var val_arg[256];
+var val_code_len = 0;
+
+byte val_sym_names[256]; // 16 slots * 16 bytes
+var val_sym_cnt = 0;
+
+// Runtime state
+var val_vars[16];
+var val_stack[64];
+var val_gas_used = 0;
+var val_gas_limit = 0;
+var val_last_err = 0;
+var val_ret_val = 0;
+var val_last_store_slot = -1;
+
+// Host API callback telemetry
+var val_host_log_cnt = 0;
+var val_host_log_last = 0;
+var val_host_nexus_cnt = 0;
+var val_host_nexus_last = 0;
+
+// Hot-reload state
+var val_cur_hash = 0;
+var val_reload_cnt = 0;
+
+// Lexer state
+var vlex_src = 0;
+var vlex_len = 0;
+var vlex_pos = 0;
+var vlex_tok = 0;      // 0=EOF, 1=NUM, 2=IDENT, 3=SYM, 4=EQEQ
+var vlex_num = 0;
+byte vlex_id[32];
+var val_comp_err = 0;
+
+func val_is_space(c) {
+    if (c == 32 || c == 9 || c == 10 || c == 13) { return 1; }
+    return 0;
+}
+
+func val_is_digit(c) {
+    if (c >= 48 && c <= 57) { return 1; }
+    return 0;
+}
+
+func val_is_alpha(c) {
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return 1; }
+    return 0;
+}
+
+func val_streq(a, b) {
+    var i = 0;
+    var ca = 0;
+    var cb = 0;
+    while (i < 31) {
+        ca = r8(a + i);
+        cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func val_sym_find_or_add(name) {
+    var i = 0;
+    var j = 0;
+    var base = 0;
+    var c = 0;
+    while (i < val_sym_cnt) {
+        base = val_sym_names + (i << 4);
+        if (val_streq(base, name)) { return i; }
+        i = i + 1;
+    }
+    if (val_sym_cnt >= 16) { val_comp_err = 1; return 0; }
+    base = val_sym_names + (val_sym_cnt << 4);
+    j = 0;
+    while (j < 15) {
+        c = r8(name + j);
+        w8(base + j, c);
+        if (c == 0) { break; }
+        j = j + 1;
+    }
+    w8(base + 15, 0);
+    i = val_sym_cnt;
+    val_sym_cnt = val_sym_cnt + 1;
+    return i;
+}
+
+func val_sym_lookup(name) {
+    var i = 0;
+    while (i < val_sym_cnt) {
+        if (val_streq(val_sym_names + (i << 4), name)) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func val_emit(op, arg) {
+    if (val_code_len >= 254) { val_comp_err = 1; return 0; }
+    var idx = val_code_len;
+    val_op[idx] = op;
+    val_arg[idx] = arg;
+    val_code_len = val_code_len + 1;
+    return idx;
+}
+
+func vlex_next() {
+    var c = 0;
+    var n = 0;
+    var i = 0;
+    while (vlex_pos < vlex_len) {
+        c = r8(vlex_src + vlex_pos);
+        if (val_is_space(c)) {
+            vlex_pos = vlex_pos + 1;
+            continue;
+        }
+        // Line comment: // or #
+        if (c == 35) {
+            while (vlex_pos < vlex_len && r8(vlex_src + vlex_pos) != 10) {
+                vlex_pos = vlex_pos + 1;
+            }
+            continue;
+        }
+        if (c == 47 && (vlex_pos + 1) < vlex_len && r8(vlex_src + vlex_pos + 1) == 47) {
+            while (vlex_pos < vlex_len && r8(vlex_src + vlex_pos) != 10) {
+                vlex_pos = vlex_pos + 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if (vlex_pos >= vlex_len) {
+        vlex_tok = 0;
+        vlex_num = 0;
+        w8(vlex_id, 0);
+        return 0;
+    }
+    c = r8(vlex_src + vlex_pos);
+    if (val_is_digit(c)) {
+        n = 0;
+        while (vlex_pos < vlex_len && val_is_digit(r8(vlex_src + vlex_pos))) {
+            n = n * 10 + (r8(vlex_src + vlex_pos) - 48);
+            vlex_pos = vlex_pos + 1;
+        }
+        vlex_tok = 1;
+        vlex_num = n;
+        return 1;
+    }
+    if (val_is_alpha(c)) {
+        i = 0;
+        while (vlex_pos < vlex_len) {
+            c = r8(vlex_src + vlex_pos);
+            if (!val_is_alpha(c) && !val_is_digit(c)) { break; }
+            if (i < 30) { w8(vlex_id + i, c); i = i + 1; }
+            vlex_pos = vlex_pos + 1;
+        }
+        w8(vlex_id + i, 0);
+        vlex_tok = 2;
+        return 2;
+    }
+    // Check ==
+    if (c == 61 && (vlex_pos + 1) < vlex_len && r8(vlex_src + vlex_pos + 1) == 61) {
+        vlex_pos = vlex_pos + 2;
+        vlex_tok = 4;
+        vlex_num = 61;
+        return 4;
+    }
+    vlex_pos = vlex_pos + 1;
+    vlex_tok = 3;
+    vlex_num = c;
+    return 3;
+}
+
+func vparse_expect_sym(ch) {
+    if (vlex_tok == 3 && vlex_num == ch) {
+        vlex_next();
+        return 1;
+    }
+    val_comp_err = 1;
+    return 0;
+}
+
+// Forward-ordered expression parser: primary -> mul -> add -> rel
+func vparse_primary() {
+    var slot = 0;
+    var val = 0;
+    if (vlex_tok == 3 && vlex_num == 45) {
+        // Unary minus
+        vlex_next();
+        val_emit(VOP_PUSH, 0);
+        vparse_primary();
+        val_emit(VOP_SUB, 0);
+        return 0;
+    }
+    if (vlex_tok == 1) {
+        val = vlex_num;
+        vlex_next();
+        val_emit(VOP_PUSH, val);
+        return 0;
+    }
+    if (vlex_tok == 2) {
+        slot = val_sym_find_or_add(vlex_id);
+        vlex_next();
+        val_emit(VOP_LOAD, slot);
+        return 0;
+    }
+    if (vlex_tok == 3 && vlex_num == 40) {
+        vlex_next();
+        vparse_expr();
+        vparse_expect_sym(41);
+        return 0;
+    }
+    val_comp_err = 1;
+    return -1;
+}
+
+func vparse_mul() {
+    var op = 0;
+    vparse_primary();
+    while (vlex_tok == 3 && (vlex_num == 42 || vlex_num == 47)) {
+        op = vlex_num;
+        vlex_next();
+        vparse_primary();
+        if (op == 42) { val_emit(VOP_MUL, 0); }
+        else { val_emit(VOP_DIV, 0); }
+    }
+    return 0;
+}
+
+func vparse_add() {
+    var op = 0;
+    vparse_mul();
+    while (vlex_tok == 3 && (vlex_num == 43 || vlex_num == 45)) {
+        op = vlex_num;
+        vlex_next();
+        vparse_mul();
+        if (op == 43) { val_emit(VOP_ADD, 0); }
+        else { val_emit(VOP_SUB, 0); }
+    }
+    return 0;
+}
+
+func vparse_expr() {
+    var op = 0;
+    var is_eq = 0;
+    vparse_add();
+    while ((vlex_tok == 3 && (vlex_num == 60 || vlex_num == 62)) || vlex_tok == 4) {
+        is_eq = (vlex_tok == 4);
+        op = vlex_num;
+        vlex_next();
+        vparse_add();
+        if (is_eq) { val_emit(VOP_EQ, 0); }
+        else if (op == 60) { val_emit(VOP_LT, 0); }
+        else { val_emit(VOP_GT, 0); }
+    }
+    return 0;
+}
+
+func vparse_stmt() {
+    var slot = 0;
+    var loop_start = 0;
+    var jz_idx = 0;
+    var fid = 0;
+
+    if (vlex_tok == 0) { return 0; }
+    // Skip stray semicolons
+    if (vlex_tok == 3 && vlex_num == 59) { vlex_next(); return 0; }
+
+    if (vlex_tok == 2) {
+        // let ident = expr;
+        if (val_streq(vlex_id, "let")) {
+            vlex_next();
+            if (vlex_tok != 2) { val_comp_err = 1; return -1; }
+            slot = val_sym_find_or_add(vlex_id);
+            vlex_next();
+            vparse_expect_sym(61);
+            vparse_expr();
+            val_emit(VOP_STORE, slot);
+            if (vlex_tok == 3 && vlex_num == 59) { vlex_next(); }
+            return 0;
+        }
+        // while (expr) { stmts }
+        if (val_streq(vlex_id, "while")) {
+            vlex_next();
+            vparse_expect_sym(40);
+            loop_start = val_code_len;
+            vparse_expr();
+            vparse_expect_sym(41);
+            jz_idx = val_emit(VOP_JZ, 0);
+            vparse_expect_sym(123);
+            while (vlex_tok != 0 && !(vlex_tok == 3 && vlex_num == 125) && val_comp_err == 0) {
+                vparse_stmt();
+            }
+            vparse_expect_sym(125);
+            val_emit(VOP_JMP, loop_start);
+            val_arg[jz_idx] = val_code_len;
+            return 0;
+        }
+        // if (expr) { stmts }
+        if (val_streq(vlex_id, "if")) {
+            vlex_next();
+            vparse_expect_sym(40);
+            vparse_expr();
+            vparse_expect_sym(41);
+            jz_idx = val_emit(VOP_JZ, 0);
+            vparse_expect_sym(123);
+            while (vlex_tok != 0 && !(vlex_tok == 3 && vlex_num == 125) && val_comp_err == 0) {
+                vparse_stmt();
+            }
+            vparse_expect_sym(125);
+            val_arg[jz_idx] = val_code_len;
+            return 0;
+        }
+        // return expr;
+        if (val_streq(vlex_id, "return")) {
+            vlex_next();
+            vparse_expr();
+            val_emit(VOP_HALT, 0);
+            if (vlex_tok == 3 && vlex_num == 59) { vlex_next(); }
+            return 0;
+        }
+        // host_log(expr); or host_nexus_pub(expr);
+        if (val_streq(vlex_id, "host_log") || val_streq(vlex_id, "host_nexus_pub")) {
+            fid = 0;
+            if (val_streq(vlex_id, "host_nexus_pub")) { fid = 1; }
+            vlex_next();
+            vparse_expect_sym(40);
+            vparse_expr();
+            vparse_expect_sym(41);
+            val_emit(VOP_HCALL, fid);
+            if (vlex_tok == 3 && vlex_num == 59) { vlex_next(); }
+            return 0;
+        }
+        // Assignment: ident = expr;
+        slot = val_sym_find_or_add(vlex_id);
+        vlex_next();
+        vparse_expect_sym(61);
+        vparse_expr();
+        val_emit(VOP_STORE, slot);
+        if (vlex_tok == 3 && vlex_num == 59) { vlex_next(); }
+        return 0;
+    }
+    val_comp_err = 1;
+    return -1;
+}
+
+func val_compile(src_ptr, src_len) {
+    val_code_len = 0;
+    val_sym_cnt = 0;
+    val_comp_err = 0;
+    vlex_src = src_ptr;
+    vlex_len = src_len;
+    vlex_pos = 0;
+    vlex_next();
+    while (vlex_tok != 0 && val_comp_err == 0) {
+        vparse_stmt();
+    }
+    if (val_comp_err != 0) { return VAL_ERR_COMPILE; }
+    if (val_code_len == 0 || val_op[val_code_len - 1] != VOP_HALT) {
+        val_emit(VOP_HALT, 0);
+    }
+    return val_code_len;
+}
+
+// 32-bit FNV-1a hash for hot-reload change detection
+func val_fnv1a(ptr, len) {
+    var h = -2128831035; // 0x811C9DC5
+    var i = 0;
+    var b = 0;
+    while (i < len) {
+        b = r8(ptr + i) & 255;
+        h = (h ^ b) * 16777619;
+        i = i + 1;
+    }
+    return h;
+}
+
+func val_hot_reset() {
+    val_cur_hash = 0;
+    val_reload_cnt = 0;
+    val_code_len = 0;
+    return 0;
+}
+
+// Returns: 1 = recompiled (hot-reloaded), 0 = cache hit, < 0 = compile error
+func val_hot_load(src_ptr, src_len) {
+    var h = val_fnv1a(src_ptr, src_len);
+    var rc = 0;
+    if (val_code_len > 0 && h == val_cur_hash) {
+        return 0;
+    }
+    rc = val_compile(src_ptr, src_len);
+    if (rc < 0) { return rc; }
+    val_cur_hash = h;
+    val_reload_cnt = val_reload_cnt + 1;
+    return 1;
+}
+
+// Deterministic gas-metered stack VM execution
+func val_exec(gas_limit) {
+    var pc = 0;
+    var sp = 0;
+    var op = 0;
+    var arg = 0;
+    var a = 0;
+    var b = 0;
+    var i = 0;
+    var rslot = 0;
+
+    i = 0;
+    while (i < 16) { val_vars[i] = 0; i = i + 1; }
+    val_gas_used = 0;
+    val_gas_limit = gas_limit;
+    val_last_err = VAL_OK;
+    val_ret_val = 0;
+    val_last_store_slot = -1;
+    val_host_log_cnt = 0;
+    val_host_log_last = 0;
+    val_host_nexus_cnt = 0;
+    val_host_nexus_last = 0;
+
+    while (1) {
+        if (val_gas_used >= gas_limit) {
+            val_last_err = VAL_ERR_OUT_OF_GAS;
+            return VAL_ERR_OUT_OF_GAS;
+        }
+        if (pc < 0 || pc >= val_code_len) {
+            val_last_err = VAL_ERR_PC;
+            return VAL_ERR_PC;
+        }
+        op = val_op[pc];
+        arg = val_arg[pc];
+        pc = pc + 1;
+        val_gas_used = val_gas_used + 1;
+
+        if (op == VOP_HALT) {
+            if (sp > 0) {
+                sp = sp - 1;
+                val_ret_val = val_stack[sp];
+            } else {
+                rslot = val_sym_lookup("res");
+                if (rslot >= 0) { val_ret_val = val_vars[rslot]; }
+                else if (val_last_store_slot >= 0) { val_ret_val = val_vars[val_last_store_slot]; }
+            }
+            val_last_err = VAL_OK;
+            return VAL_OK;
+        }
+        if (op == VOP_PUSH) {
+            if (sp >= 64) { val_last_err = VAL_ERR_STACK; return VAL_ERR_STACK; }
+            val_stack[sp] = arg;
+            sp = sp + 1;
+            continue;
+        }
+        if (op == VOP_LOAD) {
+            if (sp >= 64 || arg < 0 || arg >= 16) { val_last_err = VAL_ERR_STACK; return VAL_ERR_STACK; }
+            val_stack[sp] = val_vars[arg];
+            sp = sp + 1;
+            continue;
+        }
+        if (op == VOP_STORE) {
+            if (sp <= 0 || arg < 0 || arg >= 16) { val_last_err = VAL_ERR_STACK; return VAL_ERR_STACK; }
+            sp = sp - 1;
+            val_vars[arg] = val_stack[sp];
+            val_last_store_slot = arg;
+            continue;
+        }
+        if (op == VOP_POP) {
+            if (sp <= 0) { val_last_err = VAL_ERR_STACK; return VAL_ERR_STACK; }
+            sp = sp - 1;
+            continue;
+        }
+        if (op == VOP_ADD || op == VOP_SUB || op == VOP_MUL || op == VOP_DIV || op == VOP_LT || op == VOP_EQ || op == VOP_GT) {
+            if (sp < 2) { val_last_err = VAL_ERR_STACK; return VAL_ERR_STACK; }
+            b = val_stack[sp - 1];
+            a = val_stack[sp - 2];
+            sp = sp - 2;
+            if (op == VOP_ADD) { val_stack[sp] = a + b; }
+            else if (op == VOP_SUB) { val_stack[sp] = a - b; }
+            else if (op == VOP_MUL) { val_stack[sp] = a * b; }
+            else if (op == VOP_DIV) {
+                if (b == 0) { val_last_err = VAL_ERR_DIV0; return VAL_ERR_DIV0; }
+                val_stack[sp] = a / b;
+            }
+            else if (op == VOP_LT) { if (a < b) { val_stack[sp] = 1; } else { val_stack[sp] = 0; } }
+            else if (op == VOP_GT) { if (a > b) { val_stack[sp] = 1; } else { val_stack[sp] = 0; } }
+            else if (op == VOP_EQ) { if (a == b) { val_stack[sp] = 1; } else { val_stack[sp] = 0; } }
+            sp = sp + 1;
+            continue;
+        }
+        if (op == VOP_JZ) {
+            if (sp <= 0) { val_last_err = VAL_ERR_STACK; return VAL_ERR_STACK; }
+            sp = sp - 1;
+            if (val_stack[sp] == 0) { pc = arg; }
+            continue;
+        }
+        if (op == VOP_JMP) {
+            pc = arg;
+            continue;
+        }
+        if (op == VOP_HCALL) {
+            if (sp <= 0) { val_last_err = VAL_ERR_STACK; return VAL_ERR_STACK; }
+            sp = sp - 1;
+            a = val_stack[sp];
+            if (arg == 0) {
+                val_host_log_cnt = val_host_log_cnt + 1;
+                val_host_log_last = a;
+            } else if (arg == 1) {
+                val_host_nexus_cnt = val_host_nexus_cnt + 1;
+                val_host_nexus_last = a;
+            }
+            continue;
+        }
+    }
+    return VAL_OK;
+}
+
+// Helper: append string to out_buf at pos
+func val_append_str(out, pos, s) {
+    var i = 0;
+    var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w8(out + pos, c);
+        pos = pos + 1;
+        i = i + 1;
+    }
+    w8(out + pos, 0);
+    return pos;
+}
+
+func val_append_int(out, pos, n) {
+    byte tmp[16];
+    var ti = 0;
+    if (n < 0) {
+        w8(out + pos, 45);
+        pos = pos + 1;
+        n = 0 - n;
+    }
+    if (n == 0) {
+        w8(out + pos, 48);
+        pos = pos + 1;
+        w8(out + pos, 0);
+        return pos;
+    }
+    while (n > 0 && ti < 15) {
+        w8(tmp + ti, 48 + (n % 10));
+        n = n / 10;
+        ti = ti + 1;
+    }
+    while (ti > 0) {
+        ti = ti - 1;
+        w8(out + pos, r8(tmp + ti));
+        pos = pos + 1;
+    }
+    w8(out + pos, 0);
+    return pos;
+}
+
+// Format readable disassembly line for instruction idx
+func val_disasm_line(idx, out) {
+    var p = 0;
+    var op = 0;
+    var arg = 0;
+    if (idx < 0 || idx >= val_code_len) {
+        w8(out, 0);
+        return 0;
+    }
+    op = val_op[idx];
+    arg = val_arg[idx];
+    if (idx < 10) { w8(out + p, 48); p = p + 1; }
+    p = val_append_int(out, p, idx);
+    p = val_append_str(out, p, ": ");
+
+    if (op == VOP_HALT) { p = val_append_str(out, p, "HALT"); }
+    else if (op == VOP_PUSH) { p = val_append_str(out, p, "PUSH  "); p = val_append_int(out, p, arg); }
+    else if (op == VOP_LOAD) {
+        p = val_append_str(out, p, "LOAD  ");
+        if (arg >= 0 && arg < val_sym_cnt) { p = val_append_str(out, p, val_sym_names + (arg << 4)); }
+        else { p = val_append_int(out, p, arg); }
+    }
+    else if (op == VOP_STORE) {
+        p = val_append_str(out, p, "STORE ");
+        if (arg >= 0 && arg < val_sym_cnt) { p = val_append_str(out, p, val_sym_names + (arg << 4)); }
+        else { p = val_append_int(out, p, arg); }
+    }
+    else if (op == VOP_ADD) { p = val_append_str(out, p, "ADD"); }
+    else if (op == VOP_SUB) { p = val_append_str(out, p, "SUB"); }
+    else if (op == VOP_MUL) { p = val_append_str(out, p, "MUL"); }
+    else if (op == VOP_DIV) { p = val_append_str(out, p, "DIV"); }
+    else if (op == VOP_LT)  { p = val_append_str(out, p, "LT"); }
+    else if (op == VOP_GT)  { p = val_append_str(out, p, "GT"); }
+    else if (op == VOP_EQ)  { p = val_append_str(out, p, "EQ"); }
+    else if (op == VOP_JZ)  { p = val_append_str(out, p, "JZ    @"); p = val_append_int(out, p, arg); }
+    else if (op == VOP_JMP) { p = val_append_str(out, p, "JMP   @"); p = val_append_int(out, p, arg); }
+    else if (op == VOP_HCALL) {
+        if (arg == 0) { p = val_append_str(out, p, "HCALL host_log"); }
+        else { p = val_append_str(out, p, "HCALL nexus_pub"); }
+    }
+    else if (op == VOP_POP) { p = val_append_str(out, p, "POP"); }
+    return p;
+}

@@ -1,0 +1,160 @@
+// =============================================================================
+// test_valence.z - VALENCE Sandbox Bytecode VM 4-Stage E2E Verification CLI
+// =============================================================================
+
+byte tv_buf[1024];
+byte tv_dis[64];
+
+func tv_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func tv_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tv_puts(nb);
+}
+
+func tv_strlen(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { i = i + 1; }
+    return i;
+}
+
+func main() {
+    var n = 0;
+    var rc = 0;
+    var hr = 0;
+    var i = 0;
+    var pass = 1;
+    var v1_res = 0;
+    var v2_res = 0;
+    var v1_gas = 0;
+    var v2_gas = 0;
+    var v1_src = "// VALENCE Plugin: Math Accumulator v1\nlet i = 1;\nlet sum = 0;\nwhile (i < 11) {\n    sum = sum + i * i;\n    i = i + 1;\n}\nhost_log(sum);\nlet res = sum * 2;\nhost_nexus_pub(res);\nreturn res;\n";
+    var v2_src = "// VALENCE Plugin: Math Accumulator v2 (Hot-Reloaded)\nlet i = 1;\nlet sum = 0;\nwhile (i < 13) {\n    sum = sum + i * i;\n    i = i + 1;\n}\nhost_log(sum);\nlet res = sum * 3;\nhost_nexus_pub(res);\nreturn res;\n";
+
+    var mounted = fs_mount();
+    val_hot_reset();
+
+    tv_puts("=== VALENCE Embedded Sandbox Bytecode VM E2E Suite ===\n");
+
+    // Stage 1: Compile & Execute v1 from /etc/valence/plugin_math.val
+    tv_puts("[1/4] Compile & Execute /etc/valence/plugin_math.val (v1) [fs="); tv_put_int(mounted); tv_puts("]:\n");
+    if (mounted) {
+        n = fs_read("/etc/valence/plugin_math.val", tv_buf, 1020);
+    } else {
+        n = tv_strlen(v1_src);
+        memcpy8(tv_buf, v1_src, n);
+    }
+    if (n <= 0) {
+        tv_puts("      FAIL: cannot read /etc/valence/plugin_math.val\n");
+        return 1;
+    }
+    w8(tv_buf + n, 0);
+    hr = val_hot_load(tv_buf, n);
+    if (hr != 1) {
+        tv_puts("      FAIL: compile/hot_load rc="); tv_put_int(hr); tv_puts("\n");
+        return 1;
+    }
+    tv_puts("      Compiled: "); tv_put_int(val_code_len);
+    tv_puts(" instrs | vars="); tv_put_int(val_sym_cnt);
+    tv_puts(" | fnv1a="); tv_put_int(val_cur_hash); tv_puts("\n");
+    i = 0;
+    while (i < 5 && i < val_code_len) {
+        val_disasm_line(i, tv_dis);
+        tv_puts("        "); tv_puts(tv_dis); tv_puts("\n");
+        i = i + 1;
+    }
+    rc = val_exec(2000);
+    v1_res = val_ret_val;
+    v1_gas = val_gas_used;
+    tv_puts("      Exec rc="); tv_put_int(rc);
+    tv_puts(" | res="); tv_put_int(v1_res);
+    tv_puts(" | gas="); tv_put_int(v1_gas);
+    tv_puts("/2000 | callbacks: log="); tv_put_int(val_host_log_cnt);
+    tv_puts("("); tv_put_int(val_host_log_last);
+    tv_puts("), nexus="); tv_put_int(val_host_nexus_cnt);
+    tv_puts("("); tv_put_int(val_host_nexus_last); tv_puts(")\n");
+    if (rc != 0 || v1_res != 770 || val_host_log_cnt != 1 || val_host_nexus_cnt != 1) {
+        tv_puts("      FAIL: Stage 1 mismatch!\n");
+        pass = 0;
+    }
+
+    // Stage 2: Runtime Hot-Reload v1 -> v2 (FNV-1a hash diff)
+    tv_puts("[2/4] Runtime Hot-Reload v1 -> v2 (/etc/valence/plugin_math.val):\n");
+    // Verify cache hit before file modification
+    hr = val_hot_load(tv_buf, n);
+    tv_puts("      Unchanged hash check: hot_load="); tv_put_int(hr); tv_puts(" (0=cache hit)\n");
+    if (hr != 0) { pass = 0; }
+
+    // Write v2 to disk and re-read
+    if (mounted) {
+        fs_write("/etc/valence/plugin_math.val", v2_src, tv_strlen(v2_src), FS_FLAG_SRC);
+        n = fs_read("/etc/valence/plugin_math.val", tv_buf, 1020);
+    } else {
+        n = tv_strlen(v2_src);
+        memcpy8(tv_buf, v2_src, n);
+    }
+    w8(tv_buf + n, 0);
+    hr = val_hot_load(tv_buf, n);
+    rc = val_exec(2000);
+    v2_res = val_ret_val;
+    v2_gas = val_gas_used;
+    tv_puts("      Modified hash detected: hot_load="); tv_put_int(hr);
+    tv_puts(" | reloads="); tv_put_int(val_reload_cnt);
+    tv_puts(" | new_res="); tv_put_int(v2_res);
+    tv_puts(" | gas="); tv_put_int(v2_gas); tv_puts("/2000\n");
+    if (hr == 1 && rc == 0 && v2_res == 1950) {
+        tv_puts("      HOT-RELOAD PASS (v1:770 -> v2:1950, zero restart!)\n");
+    } else {
+        tv_puts("      FAIL: Stage 2 hot-reload mismatch!\n");
+        pass = 0;
+    }
+    // Restore clean v1 script on disk for desktop live demo
+    if (mounted) {
+        fs_write("/etc/valence/plugin_math.val", v1_src, tv_strlen(v1_src), FS_FLAG_SRC);
+    }
+
+    // Stage 3: Malicious Infinite Loop Gas Breaker (/etc/valence/plugin_dos.val)
+    tv_puts("[3/4] Malicious DoS Infinite Loop Gas Metering (/etc/valence/plugin_dos.val):\n");
+    var dos_src = "// VALENCE Plugin: Malicious Infinite Loop DoS Test\nlet x = 0;\nwhile (1) {\n    x = x + 1;\n}\nreturn x;\n";
+    if (mounted) {
+        n = fs_read("/etc/valence/plugin_dos.val", tv_buf, 1020);
+    } else {
+        n = tv_strlen(dos_src);
+        memcpy8(tv_buf, dos_src, n);
+    }
+    if (n <= 0) {
+        tv_puts("      FAIL: cannot read /etc/valence/plugin_dos.val\n");
+        return 1;
+    }
+    w8(tv_buf + n, 0);
+    hr = val_hot_load(tv_buf, n);
+    rc = val_exec(500);
+    tv_puts("      Compiled: "); tv_put_int(val_code_len);
+    tv_puts(" instrs | exec rc="); tv_put_int(rc);
+    tv_puts(" (VAL_ERR_OUT_OF_GAS=-7) | gas="); tv_put_int(val_gas_used);
+    tv_puts("/500 | host_alive=1\n");
+    if (rc == VAL_ERR_OUT_OF_GAS && val_gas_used == 500) {
+        tv_puts("      GAS BREAKER PASS (Killed at exact 500/500 Gas!)\n");
+    } else {
+        tv_puts("      FAIL: Stage 3 gas breaker mismatch!\n");
+        pass = 0;
+    }
+
+    // Stage 4: Final verdict
+    tv_puts("[4/4] Final Verdict:\n");
+    if (pass == 1) {
+        tv_puts("VALENCE SANDBOX BYTECODE VM E2E PASS!\n");
+    } else {
+        tv_puts("VALENCE E2E FAILED!\n");
+    }
+    return 0;
+}
