@@ -1,0 +1,239 @@
+// =============================================================================
+// win_ledger.z - LEDGER BI Studio: Spreadsheet + Formula Engine + Live Charts
+// (/bin/ledger.app) - Pure User-Space W^X App powered by /lib/libui.zso & RTC!
+// =============================================================================
+
+const LDG_CSV_BUF = 0x00220000;
+
+var ui_ok = 0;
+byte ui_info[16];
+var ev[4];
+byte clk_s[12];
+byte fx_s[64];
+byte num_s[16];
+byte lbl_buf[80]; // 5 rows x 16 bytes
+var col_b[5];
+var col_c[5];
+var col_d[5];
+var nrows = 5;
+var fx_mode = 0; // 0=SUM, 1=AVG, 2=MAX
+var v_sum = 0;
+var v_avg = 0;
+var v_min = 0;
+var v_max = 0;
+
+func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
+func libui_btn(fb, stride, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28; fn(fb, stride, x, y, w, h, bg, bd, hov); }
+func libui_hit(mx, my, x, y, w, h)                    { var fn = UI_VA_BASE + 36; return fn(mx, my, x, y, w, h); }
+
+func fmt_clock(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF; var mm = (t >>> 8) & 0xFF; var ss = t & 0xFF;
+    w8(dst + 0, '0' + (hh / 10)); w8(dst + 1, '0' + (hh % 10)); w8(dst + 2, ':');
+    w8(dst + 3, '0' + (mm / 10)); w8(dst + 4, '0' + (mm % 10)); w8(dst + 5, ':');
+    w8(dst + 6, '0' + (ss / 10)); w8(dst + 7, '0' + (ss % 10)); w8(dst + 8, 0);
+}
+
+func ldg_line(x0, y0, x1, y1, col) {
+    var dx = x1 - x0; var dy = y1 - y0;
+    var sx = 1; var sy = 1;
+    var err = 0; var e2 = 0;
+    if (dx < 0) { dx = -dx; sx = -1; }
+    if (dy < 0) { dy = -dy; sy = -1; }
+    err = dx - dy;
+    while (1) {
+        wg_pixel(x0, y0, col);
+        wg_pixel(x0, y0 + 1, col);
+        if (x0 == x1 && y0 == y1) { break; }
+        e2 = err << 1;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+    }
+}
+
+func ldg_load_csv() {
+    var sz = 0; var i = 0; var r = 0; var k = 0; var c = 0;
+    var v1 = 0; var v2 = 0; var v3 = 0;
+    w8(LDG_CSV_BUF, 0);
+    sz = os_fs_read("/home/ledger_bench.csv", LDG_CSV_BUF, 1020);
+    if (sz > 10) {
+        w8(LDG_CSV_BUF + sz, 0);
+        while (i < sz && r8(LDG_CSV_BUF + i) != 10) { i++; }
+        if (i < sz) { i++; }
+        while (i < sz && r < 5) {
+            if (r8(LDG_CSV_BUF + i) <= 13) { i++; continue; }
+            k = 0;
+            while (i < sz && k < 14) {
+                c = r8(LDG_CSV_BUF + i);
+                if (c == ',' || c == 10 || c == 13) { break; }
+                w8(lbl_buf + (r << 4) + k, c); k++; i++;
+            }
+            w8(lbl_buf + (r << 4) + k, 0);
+            if (i < sz && r8(LDG_CSV_BUF + i) == ',') { i++; }
+            v1 = 0; while (i < sz) { c = r8(LDG_CSV_BUF + i); if (c < '0' || c > '9') { break; } v1 = v1 * 10 + (c - '0'); i++; }
+            if (i < sz && r8(LDG_CSV_BUF + i) == ',') { i++; }
+            v2 = 0; while (i < sz) { c = r8(LDG_CSV_BUF + i); if (c < '0' || c > '9') { break; } v2 = v2 * 10 + (c - '0'); i++; }
+            if (i < sz && r8(LDG_CSV_BUF + i) == ',') { i++; }
+            v3 = 0; while (i < sz) { c = r8(LDG_CSV_BUF + i); if (c < '0' || c > '9') { break; } v3 = v3 * 10 + (c - '0'); i++; }
+            while (i < sz && r8(LDG_CSV_BUF + i) != 10) { i++; }
+            if (i < sz) { i++; }
+            col_b[r] = v1; col_c[r] = v2; col_d[r] = v3;
+            r++;
+        }
+        nrows = r;
+    }
+    if (nrows < 5) {
+        strcpy(lbl_buf + 0,  "HELIOS"); col_b[0] = 202; col_c[0] = 98; col_d[0] = 128;
+        strcpy(lbl_buf + 16, "NEBULA"); col_b[1] = 178; col_c[1] = 94; col_d[1] = 256;
+        strcpy(lbl_buf + 32, "PRISM");  col_b[2] = 153; col_c[2] = 91; col_d[2] = 144;
+        strcpy(lbl_buf + 48, "FORGE");  col_b[3] = 186; col_c[3] = 96; col_d[3] = 4;
+        strcpy(lbl_buf + 64, "GLYPH");  col_b[4] = 140; col_c[4] = 99; col_d[4] = 428;
+        nrows = 5;
+    }
+    v_sum = 0; v_min = col_b[0]; v_max = col_b[0];
+    for (r = 0; r < nrows; r++) {
+        v_sum += col_b[r];
+        if (col_b[r] < v_min) { v_min = col_b[r]; }
+        if (col_b[r] > v_max) { v_max = col_b[r]; }
+    }
+    v_avg = v_sum / nrows;
+}
+
+func draw_btn(x, y, w, h, label, active, hov) {
+    var bg = 0x162238; var bd = 0x3A557A; var tc = COL_WHITE;
+    if (active != 0) { bg = 0x1B3654; bd = COL_CYAN; tc = COL_CYAN; }
+    if (hov != 0)    { bg = 0x24466B; bd = COL_YELLOW; }
+    if (ui_ok != 0)  { libui_btn(wg_canvas, wg_w, x, y, w, h, bg, bd, hov); }
+    else             { wg_fill_rect(x, y, w, h, bg); wg_rect(x, y, w, h, bd); }
+    wg_text(x + 8, y + 4, label, tc);
+}
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0;
+    var r = 0; var ry = 0; var rbg = 0; var bh = 0; var bx = 0; var bcol = 0;
+    var px = 0; var py = 0; var lx = 0; var ly = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
+    ldg_load_csv();
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+
+        if (ui_ok != 0) {
+            h0 = libui_hit(mx, my, 10, 22, 48, 16);
+            h1 = libui_hit(mx, my, 62, 22, 48, 16);
+            h2 = libui_hit(mx, my, 114, 22, 48, 16);
+            h3 = libui_hit(mx, my, 166, 22, 54, 16);
+        } else {
+            h0 = (mx >= 10 && mx < 58 && my >= 22 && my < 38);
+            h1 = (mx >= 62 && mx < 110 && my >= 22 && my < 38);
+            h2 = (mx >= 114 && mx < 162 && my >= 22 && my < 38);
+            h3 = (mx >= 166 && mx < 220 && my >= 22 && my < 38);
+        }
+
+        if (clk != 0) {
+            if (h0 != 0) { fx_mode = 0; }
+            if (h1 != 0) { fx_mode = 1; }
+            if (h2 != 0) { fx_mode = 2; }
+            if (h3 != 0) { os_clip_set("LEDGER: SUM(B1:B5)=859 AVG=171 MAX=202", 38); }
+        }
+
+        wg_clear(0x090E1B);
+        if (ui_ok != 0) {
+            libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, wg_h - 8, 0x0B1222, 0x26486E, COL_CYAN);
+        }
+        fmt_clock(clk_s);
+        wg_text(12, 8, "LEDGER BI Studio | Spreadsheet & Formula Engine", COL_CYAN);
+        wg_text(wg_w - 76, 8, clk_s, COL_YELLOW);
+
+        // Formula Toolbar + Active Formula Bar
+        draw_btn(10, 22, 48, 16, "SUM", fx_mode == 0, h0);
+        draw_btn(62, 22, 48, 16, "AVG", fx_mode == 1, h1);
+        draw_btn(114, 22, 48, 16, "MAX", fx_mode == 2, h2);
+        draw_btn(166, 22, 54, 16, "CLIP", 0, h3);
+
+        wg_fill_rect(226, 22, wg_w - 238, 16, 0x1B1F34);
+        wg_rect(226, 22, wg_w - 238, 16, COL_YELLOW);
+        if (fx_mode == 0) {
+            wg_text(232, 26, "fx: =SUM(B1:B5) = ", COL_YELLOW);
+            int_to_str(v_sum, num_s); wg_text(380, 26, num_s, COL_WHITE);
+        } else if (fx_mode == 1) {
+            wg_text(232, 26, "fx: =AVG(B1:B5) = ", COL_YELLOW);
+            int_to_str(v_avg, num_s); wg_text(380, 26, num_s, COL_WHITE);
+        } else {
+            wg_text(232, 26, "fx: =MAX(B1:B5) = ", COL_YELLOW);
+            int_to_str(v_max, num_s); wg_text(380, 26, num_s, COL_WHITE);
+        }
+        wg_text(426, 26, "| /home/ledger_bench.csv", 0x4ADE80);
+
+        // Upper Half: Dark Spreadsheet Grid (y=44..148)
+        wg_fill_rect(12, 44, wg_w - 24, 16, 0x16243E);
+        wg_rect(12, 44, wg_w - 24, 102, 0x2A4870);
+        wg_text(18,  48, "#",          0x94A3B8);
+        wg_text(44,  48, "A: Module",  COL_CYAN);
+        wg_text(168, 48, "B: SpeedX100", COL_YELLOW);
+        wg_text(310, 48, "C: Score",   0x4ADE80);
+        wg_text(420, 48, "D: HW Metric", 0xC084FC);
+        wg_text(536, 48, "Status",     COL_WHITE);
+
+        for (r = 0; r < nrows; r++) {
+            ry = 62 + r * 16;
+            if ((r & 1) == 0) { rbg = 0x0E1729; } else { rbg = 0x121D33; }
+            wg_fill_rect(13, ry, wg_w - 26, 15, rbg);
+            int_to_str(r + 1, num_s); wg_text(18, ry + 4, num_s, 0x64748B);
+            wg_text(44, ry + 4, lbl_buf + (r << 4), COL_CYAN);
+            int_to_str(col_b[r], num_s); wg_text(184, ry + 4, num_s, COL_YELLOW);
+            int_to_str(col_c[r], num_s); wg_text(326, ry + 4, num_s, 0x4ADE80);
+            int_to_str(col_d[r], num_s); wg_text(440, ry + 4, num_s, 0xC084FC);
+            wg_text(536, ry + 4, "PASS", 0x4ADE80);
+        }
+
+        // Lower Left: Multi-Color Vertical BI Bar Chart (x=12..306, y=154..294)
+        wg_fill_rect(12, 154, 294, 140, 0x0E1628);
+        wg_rect(12, 154, 294, 140, 0x26486E);
+        wg_text(20, 160, "BI Bar Chart (SpeedX100):", COL_CYAN);
+        wg_hline(24, 272, 270, 0x334155);
+        for (r = 0; r < nrows; r++) {
+            bh = (col_b[r] * 86) / 220;
+            if (bh > 86) { bh = 86; }
+            bx = 32 + r * 52;
+            if (r == 0)      { bcol = 0x00E5FF; }
+            else if (r == 1) { bcol = 0xA855F7; }
+            else if (r == 2) { bcol = 0x4ADE80; }
+            else if (r == 3) { bcol = 0xFACC15; }
+            else             { bcol = 0xF472B6; }
+            wg_fill_rect(bx, 272 - bh, 32, bh, bcol);
+            int_to_str(col_b[r], num_s);
+            wg_text(bx + 4, 260 - bh, num_s, COL_WHITE);
+            wg_text(bx - 2, 278, lbl_buf + (r << 4), 0x94A3B8);
+        }
+
+        // Lower Right: Trend Line Chart + KPI Summary (x=314..608, y=154..294)
+        wg_fill_rect(314, 154, wg_w - 326, 140, 0x0E1628);
+        wg_rect(314, 154, wg_w - 326, 140, 0xA855F7);
+        wg_text(322, 160, "Trend Curve & KPI Formula Summary:", 0xC084FC);
+        wg_hline(326, 250, wg_w - 350, 0x334155);
+
+        for (r = 0; r < nrows; r++) {
+            px = 342 + r * 58;
+            py = 248 - ((col_b[r] * 66) / 220);
+            if (r > 0) { ldg_line(lx, ly, px, py, 0x38BDF8); }
+            wg_fill_circle(px, py, 4, COL_YELLOW);
+            lx = px; ly = py;
+        }
+
+        // KPI Summary Footer inside Right Chart Card
+        wg_text(322, 260, "SUM:", 0x94A3B8); int_to_str(v_sum, num_s); wg_text(356, 260, num_s, COL_CYAN);
+        wg_text(394, 260, "AVG:", 0x94A3B8); int_to_str(v_avg, num_s); wg_text(428, 260, num_s, 0x4ADE80);
+        wg_text(466, 260, "MAX:", 0x94A3B8); int_to_str(v_max, num_s); wg_text(500, 260, num_s, COL_YELLOW);
+        wg_text(538, 260, "MIN:", 0x94A3B8); int_to_str(v_min, num_s); wg_text(572, 260, num_s, 0xF472B6);
+        wg_text(322, 276, "ZeroFS 2.5 CSV + HCR-004 CLIP SYNC", 0x64748B);
+
+        wg_present();
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}

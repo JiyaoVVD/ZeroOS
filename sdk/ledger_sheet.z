@@ -1,0 +1,188 @@
+// =============================================================================
+// ledger_sheet.z - LEDGER Spreadsheet, Formula Evaluator & CSV Engine
+// (/src/sdk/ledger_sheet.z) - Supports =SUM/=AVG/=MIN/=MAX, ZeroFS CSV & HCR-004
+// =============================================================================
+
+const LDG_MAX_ROWS   = 8;
+const LDG_MAX_COLS   = 4;
+const LDG_HCLIP_ADDR = 0x003F0280;
+const LDG_HCLIP_CAP  = 0x003F0284;
+const LDG_HCLIP_CMD  = 0x003F0288;
+const LDG_HCLIP_LEN  = 0x003F028C;
+
+byte ldg_labels[128]; // 8 rows x 16 bytes
+var  ldg_cells[32];   // 8 rows x 4 cols (int values)
+var  ldg_nrows = 0;
+
+func ldg_append(dst, pos, cap, src) {
+    var i = 0; var c = 0;
+    while (pos + 1 < cap) {
+        c = r8(src + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c); pos++; i++;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func ldg_append_int(dst, pos, cap, v) {
+    byte nb[16];
+    int_to_str(v, nb);
+    return ldg_append(dst, pos, cap, nb);
+}
+
+func ledger_clear() {
+    var i = 0;
+    ldg_nrows = 0;
+    for (i = 0; i < 128; i++) { w8(ldg_labels + i, 0); }
+    for (i = 0; i < 32; i++)  { ldg_cells[i] = 0; }
+}
+
+func ledger_set_row(r, label, c1, c2, c3) {
+    var i = 0; var c = 0;
+    if (r < 0 || r >= LDG_MAX_ROWS) { return; }
+    for (i = 0; i < 15; i++) {
+        c = r8(label + i);
+        w8(ldg_labels + (r << 4) + i, c);
+        if (c == 0) { break; }
+    }
+    w8(ldg_labels + (r << 4) + 15, 0);
+    ldg_cells[(r << 2) + 1] = c1;
+    ldg_cells[(r << 2) + 2] = c2;
+    ldg_cells[(r << 2) + 3] = c3;
+    if (r + 1 > ldg_nrows) { ldg_nrows = r + 1; }
+}
+
+func ledger_get_cell(r, col) {
+    if (r < 0 || r >= LDG_MAX_ROWS || col < 0 || col >= LDG_MAX_COLS) { return 0; }
+    return ldg_cells[(r << 2) + col];
+}
+
+func ldg_match_at(s, pos, pat) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(pat + i);
+        if (c == 0) { return 1; }
+        if (r8(s + pos + i) != c) { return 0; }
+        i++;
+    }
+}
+
+// Evaluate formula: "=SUM(B1:B5)", "=AVG(B1:B5)", "=MIN(B1:B5)", "=MAX(B1:B5)"
+func ledger_eval_formula(fstr) {
+    var op = 0; // 1=SUM, 2=AVG, 3=MIN, 4=MAX
+    var col = 1;
+    var r1 = 0; var r2 = 0;
+    var p = 0; var c = 0;
+    var r = 0; var v = 0;
+    var acc = 0; var cnt = 0;
+
+    if (ldg_match_at(fstr, 0, "=SUM("))      { op = 1; p = 5; }
+    else if (ldg_match_at(fstr, 0, "=AVG(")) { op = 2; p = 5; }
+    else if (ldg_match_at(fstr, 0, "=MIN(")) { op = 3; p = 5; }
+    else if (ldg_match_at(fstr, 0, "=MAX(")) { op = 4; p = 5; }
+    else { return 0; }
+
+    c = r8(fstr + p);
+    if (c >= 'A' && c <= 'D') { col = c - 'A'; p++; }
+    r1 = (r8(fstr + p) - '1'); p++;
+    if (r8(fstr + p) == ':') { p++; }
+    c = r8(fstr + p);
+    if (c >= 'A' && c <= 'D') { p++; }
+    r2 = (r8(fstr + p) - '1');
+
+    if (r1 < 0) { r1 = 0; }
+    if (r2 >= ldg_nrows) { r2 = ldg_nrows - 1; }
+    if (r2 < r1) { return 0; }
+
+    acc = ledger_get_cell(r1, col);
+    if (op == 1 || op == 2) { acc = 0; }
+    for (r = r1; r <= r2; r++) {
+        v = ledger_get_cell(r, col);
+        if (op == 1 || op == 2) { acc += v; }
+        else if (op == 3) { if (v < acc) { acc = v; } }
+        else if (op == 4) { if (v > acc) { acc = v; } }
+        cnt++;
+    }
+    if (op == 2 && cnt > 0) { return acc / cnt; }
+    return acc;
+}
+
+// Export sheet to CSV text buffer
+func ledger_export_csv(dst, cap) {
+    var pos = 0;
+    var r = 0;
+    pos = ldg_append(dst, 0, cap, "Module,SpeedX100,Score,Metric\n");
+    for (r = 0; r < ldg_nrows; r++) {
+        pos = ldg_append(dst, pos, cap, ldg_labels + (r << 4));
+        pos = ldg_append(dst, pos, cap, ",");
+        pos = ldg_append_int(dst, pos, cap, ldg_cells[(r << 2) + 1]);
+        pos = ldg_append(dst, pos, cap, ",");
+        pos = ldg_append_int(dst, pos, cap, ldg_cells[(r << 2) + 2]);
+        pos = ldg_append(dst, pos, cap, ",");
+        pos = ldg_append_int(dst, pos, cap, ldg_cells[(r << 2) + 3]);
+        pos = ldg_append(dst, pos, cap, "\n");
+    }
+    return pos;
+}
+
+// Parse CSV text back into spreadsheet rows (returns row count)
+func ledger_import_csv(src, slen) {
+    var i = 0; var r = 0; var k = 0; var c = 0;
+    var v1 = 0; var v2 = 0; var v3 = 0;
+    byte lbl[16];
+    ledger_clear();
+    // Skip header line
+    while (i < slen && r8(src + i) != 10) { i++; }
+    if (i < slen && r8(src + i) == 10) { i++; }
+
+    while (i < slen && r < LDG_MAX_ROWS) {
+        if (r8(src + i) == 0 || r8(src + i) == 10) { i++; continue; }
+        k = 0;
+        while (i < slen && k < 15) {
+            c = r8(src + i);
+            if (c == ',' || c == 10 || c == 13) { break; }
+            w8(lbl + k, c); k++; i++;
+        }
+        w8(lbl + k, 0);
+        if (i < slen && r8(src + i) == ',') { i++; }
+
+        v1 = 0;
+        while (i < slen) { c = r8(src + i); if (c < '0' || c > '9') { break; } v1 = v1 * 10 + (c - '0'); i++; }
+        if (i < slen && r8(src + i) == ',') { i++; }
+
+        v2 = 0;
+        while (i < slen) { c = r8(src + i); if (c < '0' || c > '9') { break; } v2 = v2 * 10 + (c - '0'); i++; }
+        if (i < slen && r8(src + i) == ',') { i++; }
+
+        v3 = 0;
+        while (i < slen) { c = r8(src + i); if (c < '0' || c > '9') { break; } v3 = v3 * 10 + (c - '0'); i++; }
+
+        while (i < slen && r8(src + i) != 10) { i++; }
+        if (i < slen && r8(src + i) == 10) { i++; }
+        ledger_set_row(r, lbl, v1, v2, v3);
+        r++;
+    }
+    return r;
+}
+
+// HCR-004 Host Clipboard Sync (CMD 2 = Write, CMD 1 = Read)
+func ledger_clip_write(str) {
+    var n = strlen(str);
+    w32(LDG_HCLIP_ADDR, str);
+    w32(LDG_HCLIP_CAP, n);
+    w32(LDG_HCLIP_CMD, 2);
+    return r32(LDG_HCLIP_LEN);
+}
+
+func ledger_clip_read(dst, cap) {
+    var n = 0;
+    w32(LDG_HCLIP_ADDR, dst);
+    w32(LDG_HCLIP_CAP, cap - 1);
+    w32(LDG_HCLIP_CMD, 1);
+    n = r32(LDG_HCLIP_LEN);
+    if (n < 0) { n = 0; }
+    if (n >= cap) { n = cap - 1; }
+    w8(dst + n, 0);
+    return n;
+}

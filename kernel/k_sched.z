@@ -594,6 +594,9 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "oracle")) {
         return spawn_user_app_locked("/bin/oracle.app", 626, 250, 620, 290, COL_CYAN, "ORACLE AI", "oracle");
     }
+    if (str_eq(arg, "ledger")) {
+        return spawn_user_app_locked("/bin/ledger.app", 626, 236, 620, 316, COL_CYAN, "LEDGER BI", "ledger");
+    }
     if (str_eq(arg, "net") || str_eq(arg, "wnet")) {
         return spawn_user_app_locked("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet");
     }
