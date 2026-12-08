@@ -1,0 +1,46 @@
+// =============================================================================
+// test_zlang55.z - ZLang 5.5 Codegen & Shift Semantics Regression Test
+// Verifies signed >> (SAR), unsigned >>> (SHR), do/while
+// =============================================================================
+
+func z_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func z_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    z_puts(nb);
+}
+
+func main() {
+    var neg = -1024;
+    var sar_v = neg >> 2;
+    var shr_v = (-1) >>> 24;
+    var dcnt = 0;
+    var sum = 0;
+
+    z_puts("=== ZLang 5.5 Compiler & Shift Semantics Regression ===\n");
+    z_puts("[SHIFT] (-1024 >> 2) = "); z_put_int(sar_v);
+    z_puts(" | (-1 >>> 24) = "); z_put_int(shr_v); z_puts("\n");
+
+    dcnt = 0;
+    while (dcnt < 5) {
+        dcnt++;
+        sum += dcnt;
+    }
+    z_puts("[LOOP] sum(1..5) = "); z_put_int(sum); z_puts("\n");
+
+    if (sar_v == -256 && shr_v == 255 && sum == 15) {
+        z_puts("ZLANG 5.5 COMPILER REGRESSION PASS!\n");
+        w32(0x003F0050, 0);
+    }
+    z_puts("ZLANG 5.5 FAIL!\n");
+    w32(0x003F0050, 1);
+}

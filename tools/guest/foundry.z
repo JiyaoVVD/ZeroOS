@@ -1,0 +1,61 @@
+// =============================================================================
+// foundry.z - FOUNDRY Incremental DAG Build & Regression CLI (/home/foundry.rom)
+// =============================================================================
+
+func f_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func f_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    f_puts(nb);
+}
+
+func main() {
+    var r1 = 0; var r2 = 0; var r3 = 0;
+    var sar_ok = 0; var shr_ok = 0;
+
+    f_puts("=== FOUNDRY Incremental DAG Build & Regression Orchestrator ===\n");
+    fnd_init_dag();
+
+    // Seed initial content hashes for all 6 ZeroOS modules
+    fnd_set_hash(0, fnd_fnv1a("libcore_so.z v2.0", 17));
+    fnd_set_hash(1, fnd_fnv1a("libmath_so.z v2.0", 17));
+    fnd_set_hash(2, fnd_fnv1a("nexus_bus.z v1.0",  16));
+    fnd_set_hash(3, fnd_fnv1a("titan_3d.z v1.0",   15));
+    fnd_set_hash(4, fnd_fnv1a("kinetic_3d.z v1.0", 17));
+    fnd_set_hash(5, fnd_fnv1a("win_zso_mon.z v2",  16));
+
+    // Pass 1: Cold Build (0 cache hits -> 6 rebuilt)
+    r1 = fnd_run_incremental();
+    f_puts("[PASS 1 Cold] Rebuilt = "); f_put_int(r1); f_puts("/6 (Cache Hit = 0%)\n");
+
+    // Pass 2: Warm Incremental Build (6/6 cache hits -> 0 rebuilt!)
+    r2 = fnd_run_incremental();
+    f_puts("[PASS 2 Warm] Rebuilt = "); f_put_int(r2); f_puts("/6 (Cache Hit = 100%)\n");
+
+    // Pass 3: Touch libmath -> DAG propagates to {libmath, titan, kinetic, zso_mon} = 4 rebuilt, 2 cached!
+    fnd_set_hash(1, fnd_fnv1a("libmath_so.z v2.1", 17));
+    r3 = fnd_run_incremental();
+    f_puts("[PASS 3 Touch libmath] Rebuilt = "); f_put_int(r3);
+    f_puts("/6 (libcore/nexus cached, dirty={libmath,titan,kinetic,zso_mon})\n");
+
+    // ZLang 5.5 Regression check
+    sar_ok = ((-1024 >> 2) == -256);
+    shr_ok = (((-1) >>> 24) == 255);
+    f_puts("[REGR] ZLang 5.5 SAR/SHR: "); f_put_int(sar_ok); f_puts("/"); f_put_int(shr_ok); f_puts("\n");
+
+    if (r1 == 6 && r2 == 0 && r3 == 4 && fnd_dirty[0] == 0 && fnd_dirty[2] == 0 && fnd_dirty[3] == 1 && fnd_dirty[5] == 1 && sar_ok != 0 && shr_ok != 0) {
+        f_puts("FOUNDRY INCREMENTAL BUILD & REGRESSION PASS!\n");
+        w32(0x003F0050, 0);
+    }
+    f_puts("FOUNDRY TEST FAIL!\n");
+    w32(0x003F0050, 1);
+}

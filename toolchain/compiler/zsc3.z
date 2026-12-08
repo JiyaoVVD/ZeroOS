@@ -1344,10 +1344,11 @@ func parse_const_add() {
 func parse_const_val() {
     var v = parse_const_add();
     var op = 0;
-    while (cur_tok == TK_SHL || cur_tok == TK_SAR || cur_tok == '|' || cur_tok == '&') {
+    while (cur_tok == TK_SHL || cur_tok == TK_SAR || cur_tok == TK_SHR || cur_tok == '|' || cur_tok == '&') {
         op = cur_tok; next_tok();
         if (op == TK_SHL) { v = v << parse_const_add(); }
         else if (op == TK_SAR) { v = v >> parse_const_add(); }
+        else if (op == TK_SHR) { v = v >>> parse_const_add(); }
         else if (op == '|') { v = v | parse_const_add(); }
         else { v = v & parse_const_add(); }
     }
