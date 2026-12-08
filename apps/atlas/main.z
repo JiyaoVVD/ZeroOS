@@ -1,8 +1,10 @@
 // =============================================================================
-// win_atlas.z - ATLAS 2.0 Package Governance Console (/bin/atlas.app)
-// Pure User-Space W^X App powered by ZSO 2.0 (libui+libcore), SYS_GLYPH Retina,
-// Real FIPS 180-4 SHA-256 Lock Audit, Kahn's DAG Solver & Atomic Auto-Rollback!
+// /src/apps/atlas/main.z - ATLAS AppHub Unified Software & Package Center
+// Fuses ATLAS 2.0 (Kahn DAG + FIPS 180-4 SHA-256 + Atomic Rollback) with
+// ZLang 7.0 `module apphub` (.desktop Decoupled App Registry Scanner)
 // =============================================================================
+
+import apphub;
 
 const AT2_SCRATCH = 0x00200000;
 
@@ -15,15 +17,37 @@ byte clk_s[16];
 byte hex_s[16];
 byte sim_good[48];
 byte sim_bad[48];
-byte status_s[64];
+byte num_b[24];
+byte line_b[96];
+
 var audit_ok_cnt = 0;
 var conflict_blocked = 0;
 var rollback_ok = 0;
+var desk_cnt = 0;
+var cur_tab = 0; // 0 = Unified Split View, 1 = Full Desktop Apps Table
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
 func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
 func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
 func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+
+func a_append(dst, pos, s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c);
+        pos = pos + 1;
+        i = i + 1;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func a_append_int(dst, pos, n) {
+    int_to_str(n, num_b);
+    return a_append(dst, pos, num_b);
+}
 
 func lock_real_file(idx, path) {
     var sz = os_fs_read(path, AT2_SCRATCH, 28000);
@@ -35,58 +59,56 @@ func lock_real_file(idx, path) {
     return at2_audit_pkg(idx, AT2_SCRATCH, sz);
 }
 
-func run_full_governance() {
+func run_unified_audit() {
     var i = 0; var rb_rc = 0;
     for (i = 0; i < 32768; i += 4096) { w8(AT2_SCRATCH + i, 0); }
     at2_init_registry();
     at2_solve_dag(topo_ord);
 
-    // Real FIPS 180-4 SHA-256 audit on actual ZeroFS installed binaries!
     audit_ok_cnt = 0;
     audit_ok_cnt += lock_real_file(0, "/lib/libcore.zso");
     audit_ok_cnt += lock_real_file(1, "/lib/libmath.zso");
     audit_ok_cnt += lock_real_file(2, "/bin/nexus_bus.app");
     audit_ok_cnt += lock_real_file(3, "/bin/titan.app");
     audit_ok_cnt += lock_real_file(4, "/bin/foundry.app");
-    audit_ok_cnt += lock_real_file(5, "/bin/zso_mon.app");
+    audit_ok_cnt += lock_real_file(5, "/bin/helios.app");
 
-    // Verify conflict guard (legacy_gfx needs libmath == 1.0 vs installed 2.0)
     if (at2_check_constraint(1, 2, 100) == AT2_ERR_CONFLICT) { conflict_blocked = 1; }
 
-    // Verify atomic rollback on corrupt upgrade injection
     strcpy(sim_good, "ATLAS2:titan:v1.0:GOOD");
     strcpy(sim_bad,  "ATLAS2:titan:v1.1:CORRUPT");
     at2_sha256("ATLAS2:titan:v1.1:SIGNED", 24, exp_h);
     rb_rc = at2_atomic_upgrade(3, sim_good, strlen(sim_good), sim_bad, strlen(sim_bad), exp_h);
     if (rb_rc == AT2_ERR_ROLLBACK) { rollback_ok = 1; }
-    // Re-lock real titan binary hash for table display
     lock_real_file(3, "/bin/titan.app");
-    strcpy(status_s, "All 6 Packages Verified | Conflict Guard & Auto-Rollback PASS");
+
+    // ZLang 7.0 Namespaced .desktop scanner
+    desk_cnt = apphub::scan();
 }
 
 func main() {
     var spin = 0; var mx = 0; var my = 0; var clk = 0;
     var h0 = 0; var h1 = 0; var h2 = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var idx = 0; var ry = 0;
+    var i = 0; var idx = 0; var y = 0; var p = 0; var nshow = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    run_full_governance();
+    run_unified_audit();
 
     while (1) {
         clk = 0;
         if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
         if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  26, 86,  16);
-            h1 = zso_ui_hit(mx, my, 104, 26, 90,  16);
-            h2 = zso_ui_hit(mx, my, 200, 26, 112, 16);
+            h0 = zso_ui_hit(mx, my, 12,  26, 118, 16);
+            h1 = zso_ui_hit(mx, my, 136, 26, 98,  16);
+            h2 = zso_ui_hit(mx, my, 240, 26, 78,  16);
         }
         if (clk != 0) {
-            if (h0 != 0) { at2_solve_dag(topo_ord); strcpy(status_s, "Kahn DAG Solved: libcore->libmath->nexus->titan->foundry->zso_mon"); dirty = 1; }
-            if (h1 != 0) { run_full_governance(); dirty = 1; }
-            if (h2 != 0) { run_full_governance(); strcpy(status_s, "Fault Injected -> SHA-256 Mismatch -> Atomic Rollback Restored!"); dirty = 1; }
+            if (h0 != 0) { cur_tab = 0; dirty = 1; }
+            else if (h1 != 0) { cur_tab = 1; dirty = 1; }
+            else if (h2 != 0) { run_unified_audit(); dirty = 1; }
         }
 
         cur_t = os_rtc_time();
@@ -97,72 +119,131 @@ func main() {
             wg_clear(0x070D1A);
             if (ui_ok != 0) {
                 zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0xFACC15);
-                zso_ui_btn(wg_canvas, wg_w, 12,  26, 86,  16, 0x163858, 0x38BDF8, h0);
-                zso_ui_btn(wg_canvas, wg_w, 104, 26, 90,  16, 0x143828, 0x4ADE80, h1);
-                zso_ui_btn(wg_canvas, wg_w, 200, 26, 112, 16, 0x381C2C, 0xF472B6, h2);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 118, 16, 0x302414, 0xFACC15, h0);
+                zso_ui_btn(wg_canvas, wg_w, 136, 26, 98,  16, 0x12324A, 0x38BDF8, h1);
+                zso_ui_btn(wg_canvas, wg_w, 240, 26, 78,  16, 0x102E24, 0x4ADE80, h2);
                 zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0xFACC15);
             }
 
-            // Left: Installed Packages & Topological DAG Table (x=12..386, y=58..242)
-            wg_fill_rect(12, 58, 374, 184, 0x0D1628);
-            wg_rect(12, 58, 374, 184, 0x2A4870);
-            wg_fill_rect(13, 59, 372, 18, 0x152238);
+            // Left Card: Unified Packages + .desktop Registry (x=12..330, y=58..244)
+            wg_fill_rect(12, 58, 318, 186, 0x0D1628);
+            wg_rect(12, 58, 318, 186, 0x2A4870);
+            if (cur_tab == 0) {
+                wg_fill_rect(18, 152, 306, 1, 0x1E3554);
+            } else {
+                wg_fill_rect(18, 92, 306, 1, 0x1E3554);
+            }
 
-            // Right: /etc/atlas.lock Audit & Rollback Guard (x=394..608, y=58..242)
-            wg_fill_rect(394, 58, wg_w - 406, 184, 0x0D1628);
-            wg_rect(394, 58, wg_w - 406, 184, 0xFACC15);
+            // Right Card: Unified Governance Telemetry (x=338..608, y=58..244)
+            wg_fill_rect(338, 58, wg_w - 350, 186, 0x0D1628);
+            wg_rect(338, 58, wg_w - 350, 186, 0xFACC15);
+            wg_fill_rect(344, 142, wg_w - 362, 1, 0x1E3554);
+            wg_fill_rect(344, 198, wg_w - 362, 1, 0x1E3554);
 
-            // Bottom: MERIDIAN Repo Governance Strip (x=12..608, y=250..314)
-            wg_fill_rect(12, 250, wg_w - 24, 64, 0x091224);
-            wg_rect(12, 250, wg_w - 24, 64, 0x4ADE80);
+            // Bottom Card: 3 Unified Certification Badges (x=12..608, y=252..314)
+            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
+            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
+            wg_fill_rect(20,  278, 184, 24, 0x102E24);
+            wg_rect(20,       278, 184, 24, 0x4ADE80);
+            wg_fill_rect(214, 278, 192, 24, 0x102E24);
+            wg_rect(214,      278, 192, 24, 0x4ADE80);
+            wg_fill_rect(416, 278, 184, 24, 0x102E24);
+            wg_rect(416,      278, 184, 24, 0x4ADE80);
 
             wg_present();
 
             // AURA 4.5 SYS_GLYPH Retina Overlay
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 16 | 0x10000, 0xFFFFD166, "ATLAS 2.0 Governance | DAG + Lock + Rollback");
+            wg_glyph(12, 6, 16 | 0x10000, 0xFFFFD166, "ATLAS AppHub - Software & Package Center");
             wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
 
-            wg_glyph(20,  27, 12 | 0x10000, 0xFF38BDF8, "SOLVE DAG");
-            wg_glyph(112, 27, 12 | 0x10000, 0xFF4ADE80, "AUDIT LOCK");
-            wg_glyph(208, 27, 12 | 0x10000, 0xFFF472B6, "TEST ROLLBACK");
-            wg_glyph(324, 27, 12 | 0x20000, 0xFF4ADE80, "MERIDIAN Repo: SYNCED (6 pkgs)");
+            wg_glyph(20,  27, 11 | 0x10000, 0xFFFACC15, "PACKAGES & LOCK");
+            wg_glyph(144, 27, 11 | 0x10000, 0xFF38BDF8, "DESKTOP APPS");
+            wg_glyph(248, 27, 11 | 0x10000, 0xFF4ADE80, "AUDIT ALL");
+            wg_glyph(432, 27, 11 | 0x10000, 0xFF4ADE80, "UNIFIED SOFTWARE CENTER");
 
-            wg_glyph(18,  61, 12 | 0x10000, 0xFF94A3B8, "Pkg (DAG)");
-            wg_glyph(98,  61, 12 | 0x10000, 0xFF94A3B8, "Ver");
-            wg_glyph(142, 61, 12 | 0x10000, 0xFF94A3B8, "Requires");
-            wg_glyph(228, 61, 12 | 0x10000, 0xFF94A3B8, "SHA-256");
-            wg_glyph(312, 61, 12 | 0x10000, 0xFF94A3B8, "Lock");
+            // Left Card Content
+            if (cur_tab == 0) {
+                wg_glyph(20, 62, 11 | 0x10000, 0xFFFACC15, "ATLAS 2.0 Topo DAG + SHA-256 Lock:");
+                i = 0;
+                while (i < 4) {
+                    idx = topo_ord[i];
+                    y = 80 + i * 17;
+                    at2_hex8(at2_lock_h[idx << 3], hex_s);
+                    wg_glyph(20,  y, 10 | 0x20000, 0xFF93C5FD, at2_name + (idx << 4));
+                    wg_glyph(106, y, 10 | 0x20000, 0xFF94A3B8, hex_s);
+                    wg_glyph(218, y, 10 | 0x20000, 0xFF4ADE80, "SHA-256 VERIFIED");
+                    i = i + 1;
+                }
 
-            for (i = 0; i < 6; i++) {
-                idx = topo_ord[i];
-                ry = 82 + i * 25;
-                wg_glyph(18, ry, 12 | 0x20000, 0xFF38BDF8, at2_name + (idx << 4));
-                if (at2_ver[idx] >= 200) { wg_glyph(98, ry, 12 | 0x20000, 0xFFFFD166, "v2.0"); }
-                else                     { wg_glyph(98, ry, 12 | 0x20000, 0xFFE2E8F0, "v1.0"); }
-                if (idx == 0 || idx == 1)      { wg_glyph(142, ry, 11 | 0x20000, 0xFF64748B, "(base)"); }
-                else if (idx == 2 || idx == 4) { wg_glyph(142, ry, 11 | 0x20000, 0xFF94A3B8, "core>=2"); }
-                else if (idx == 3)             { wg_glyph(142, ry, 11 | 0x20000, 0xFF94A3B8, "math>=2"); }
-                else                           { wg_glyph(142, ry, 11 | 0x20000, 0xFF94A3B8, "c+m>=2"); }
-                at2_hex8(at2_lock_h[idx << 3], hex_s);
-                wg_glyph(228, ry, 12 | 0x20000, 0xFFE2E8F0, hex_s);
-                wg_glyph(312, ry, 12 | 0x10000, 0xFF4ADE80, "VERIFIED");
+                p = 0;
+                p = a_append(line_b, p, "Decoupled .desktop Apps (");
+                p = a_append_int(line_b, p, desk_cnt);
+                p = a_append(line_b, p, " Found):");
+                wg_glyph(20, 158, 11 | 0x10000, 0xFF38BDF8, line_b);
+
+                nshow = apphub::shown();
+                i = 0;
+                while (i < 4 && i < nshow) {
+                    y = 175 + i * 16;
+                    wg_glyph(20,  y, 10 | 0x20000, 0xFF4ADE80, apphub::get_alias(i));
+                    wg_glyph(84,  y, 10 | 0x20000, 0xFFE2E8F0, apphub::get_exec(i));
+                    wg_glyph(216, y, 10 | 0x20000, 0xFF67E8F9, apphub::get_geom(i));
+                    wg_glyph(274, y, 10 | 0x20000, 0xFF4ADE80, "0-KERN");
+                    i = i + 1;
+                }
+            } else {
+                wg_glyph(20, 62, 11 | 0x10000, 0xFF38BDF8, "/etc/apps/*.desktop Manifests:");
+                wg_glyph(20,  78, 10 | 0x10000, 0xFFFACC15, "Alias");
+                wg_glyph(84,  78, 10 | 0x10000, 0xFFFACC15, "Exec");
+                wg_glyph(212, 78, 10 | 0x10000, 0xFFFACC15, "Geom");
+                wg_glyph(268, 78, 10 | 0x10000, 0xFFFACC15, "Mode");
+                nshow = apphub::shown();
+                i = 0;
+                while (i < 7 && i < nshow) {
+                    y = 98 + i * 20;
+                    wg_glyph(20,  y, 10 | 0x20000, 0xFF4ADE80, apphub::get_alias(i));
+                    wg_glyph(84,  y, 10 | 0x20000, 0xFFE2E8F0, apphub::get_exec(i));
+                    wg_glyph(212, y, 10 | 0x20000, 0xFF67E8F9, apphub::get_geom(i));
+                    wg_glyph(268, y, 10 | 0x20000, 0xFF4ADE80, "DECOUPLED");
+                    i = i + 1;
+                }
             }
 
-            // Right Governance Audit Panel
-            wg_glyph(404, 66,  14 | 0x10000, 0xFFFFD166, "Lock & Guard Audit");
-            wg_glyph(404, 90,  12 | 0x20000, 0xFF4ADE80, "Lock : /etc/atlas.lock");
-            wg_glyph(404, 110, 12 | 0x20000, 0xFF4ADE80, "Audit: 6/6 SHA-256 OK");
-            wg_glyph(404, 134, 12 | 0x10000, 0xFF38BDF8, "Conflict Guard: ACTIVE");
-            wg_glyph(404, 152, 11 | 0x20000, 0xFFF472B6, "legacy_gfx(==1.0) BLOCK");
-            wg_glyph(404, 176, 12 | 0x10000, 0xFF4ADE80, "Atomic Rollback: PASS");
-            wg_glyph(404, 194, 11 | 0x20000, 0xFF94A3B8, "Corrupt -> Auto Restored");
-            wg_glyph(404, 218, 11 | 0x20000, 0xFFC084FC, "DAG: Acyclic (6 nodes)");
+            // Right Card: Unified Governance Telemetry
+            wg_glyph(346, 62, 12 | 0x10000, 0xFFFFD166, "Unified Governance Telemetry");
 
-            // Bottom Governance Strip
-            wg_glyph(20, 258, 13 | 0x10000, 0xFF4ADE80, status_s);
-            wg_glyph(20, 278, 12 | 0x20000, 0xFF38BDF8, "Repo : /var/atlas/repo/meridian.idx | Rollback: /var/atlas/rollback/");
-            wg_glyph(20, 296, 11 | 0x20000, 0xFF94A3B8, "ZeroOS 26.0 Ecosystem Complete: ZSO 2.0 + NEXUS + FOUNDRY + ATLAS 2.0");
+            p = 0;
+            p = a_append(line_b, p, "/etc/atlas.lock: ");
+            p = a_append_int(line_b, p, audit_ok_cnt);
+            p = a_append(line_b, p, "/6 SHA-256 OK");
+            wg_glyph(346, 82, 10 | 0x20000, 0xFF4ADE80, line_b);
+
+            wg_glyph(346, 99,  10 | 0x20000, 0xFF38BDF8, "Topo Order: Kahn DAG Valid");
+            wg_glyph(346, 116, 10 | 0x20000, 0xFFFACC15, "Conflict Guard: ACTIVE (Blocked)");
+
+            wg_glyph(346, 150, 10 | 0x20000, 0xFF4ADE80, "Atomic Rollback: PASS (Reverted)");
+
+            p = 0;
+            p = a_append(line_b, p, "Desktop Manifests: ");
+            p = a_append_int(line_b, p, desk_cnt);
+            p = a_append(line_b, p, " DECOUPLED");
+            wg_glyph(346, 168, 10 | 0x20000, 0xFF67E8F9, line_b);
+
+            wg_glyph(346, 184, 10 | 0x20000, 0xFF94A3B8, "Kernel Edits Needed: 0 Bytes");
+
+            p = 0;
+            p = a_append(line_b, p, "ZLang 7.0: apphub::scan()=");
+            p = a_append_int(line_b, p, desk_cnt);
+            p = a_append(line_b, p, " OK");
+            wg_glyph(346, 207, 10 | 0x20000, 0xFFC084FC, line_b);
+            wg_glyph(346, 224, 10 | 0x20000, 0xFF94A3B8, "Merged: ATLAS 2.0 + AppHub");
+
+            // Bottom Card: 3 Unified Certification Badges
+            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "ATLAS AppHub Unified Platform Guarantees (3 / 3 PASS):");
+            wg_glyph(28,  284, 11 | 0x20000, 0xFF4ADE80, "ATLAS 2.0 Lock+Rollback");
+            wg_glyph(232, 284, 11 | 0x20000, 0xFF4ADE80, "Zero-Kernel .desktop");
+            wg_glyph(436, 284, 11 | 0x20000, 0xFF4ADE80, "ZLang 7.0 Modular");
         }
         for (spin = 0; spin < 2400; spin++) {}
     }

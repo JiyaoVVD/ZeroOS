@@ -1,0 +1,116 @@
+// =============================================================================
+// /src/apps/apphub/mod_pkg.z - ZLang 7.0 Namespaced .desktop Registry Scanner
+// All symbols isolated inside `module apphub` (__mod_apphub__*)
+// =============================================================================
+
+module apphub {
+    var total_found = 0;
+    var disp_cnt = 0;
+    byte rd_buf[384];
+    byte path_buf[64];
+    byte aliases[128];  // 8 * 16 B
+    byte execs[256];    // 8 * 32 B
+    byte geoms[128];    // 8 * 16 B
+    byte tmp_w[16];
+    byte tmp_h[16];
+
+    func copy_s(dst, src, maxl) {
+        var i = 0; var c = 0;
+        while (i < maxl - 1) {
+            c = r8(src + i);
+            w8(dst + i, c);
+            if (c == 0) { break; }
+            i = i + 1;
+        }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func kv_get(buf, key, out, maxl) {
+        var p = 0; var klen = 0; var i = 0; var c = 0; var m = 0;
+        while (r8(key + klen) != 0) { klen = klen + 1; }
+        w8(out, 0);
+        while (r8(buf + p) != 0) {
+            m = 1;
+            i = 0;
+            while (i < klen) {
+                if (r8(buf + p + i) != r8(key + i)) { m = 0; break; }
+                i = i + 1;
+            }
+            if (m != 0 && r8(buf + p + klen) == 61) {
+                p = p + klen + 1;
+                i = 0;
+                while (i < maxl - 1) {
+                    c = r8(buf + p + i);
+                    if (c == 0 || c == 10 || c == 13) { break; }
+                    w8(out + i, c);
+                    i = i + 1;
+                }
+                w8(out + i, 0);
+                return 1;
+            }
+            while (r8(buf + p) != 0 && r8(buf + p) != 10) { p = p + 1; }
+            if (r8(buf + p) == 10) { p = p + 1; }
+        }
+        return 0;
+    }
+
+    func probe_one(alias, record) {
+        var p = 0; var i = 0; var n = 0; var slot = 0;
+        var gdst = 0; var j = 0;
+        copy_s(path_buf, "/etc/apps/", 64);
+        p = 10;
+        i = 0;
+        while (r8(alias + i) != 0 && p < 50) {
+            w8(path_buf + p, r8(alias + i));
+            p = p + 1; i = i + 1;
+        }
+        copy_s(path_buf + p, ".desktop", 12);
+        n = os_fs_read(path_buf, rd_buf, 380);
+        if (n <= 0) { return 0; }
+        w8(rd_buf + n, 0);
+        total_found = total_found + 1;
+        if (record != 0 && disp_cnt < 7) {
+            slot = disp_cnt;
+            disp_cnt = disp_cnt + 1;
+            copy_s(aliases + (slot << 4), alias, 16);
+            kv_get(rd_buf, "exec", execs + (slot << 5), 32);
+            kv_get(rd_buf, "w", tmp_w, 16);
+            kv_get(rd_buf, "h", tmp_h, 16);
+            gdst = geoms + (slot << 4);
+            j = copy_s(gdst, tmp_w, 8);
+            w8(gdst + j, 120); // 'x'
+            copy_s(gdst + j + 1, tmp_h, 8);
+        }
+        return 1;
+    }
+
+    func scan() {
+        total_found = 0;
+        disp_cnt = 0;
+        probe_one("apphub",   1);
+        probe_one("procmon",  1);
+        probe_one("prism",    1);
+        probe_one("canvas",   1);
+        probe_one("quorum",   1);
+        probe_one("strata2",  1);
+        probe_one("valence",  1);
+        probe_one("symphony", 0);
+        probe_one("shell",    0);
+        probe_one("helios",   0);
+        probe_one("aegis",    0);
+        probe_one("bridge",   0);
+        probe_one("cronos",   0);
+        probe_one("lumen",    0);
+        probe_one("atlas",    0);
+        probe_one("files",    0);
+        probe_one("ide",      0);
+        return total_found;
+    }
+
+    func count() { return total_found; }
+    func shown() { return disp_cnt; }
+    func get_alias(i) { return aliases + (i << 4); }
+    func get_exec(i)  { return execs + (i << 5); }
+    func get_geom(i)  { return geoms + (i << 4); }
+}
