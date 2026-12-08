@@ -17,6 +17,17 @@ const USER_LOAD_ADDR  = 0x00080000;
 const MMIO_RTC_DATE   = 0x003F0200; // HCR-001: [31:16]=year, [15:8]=month, [7:0]=day
 const MMIO_RTC_TIME   = 0x003F0204; // HCR-001: [27:24]=wday, [23:16]=hour, [15:8]=min, [7:0]=sec
 const MMIO_RTC_EPOCH  = 0x003F0208; // HCR-001: 32-bit UNIX timestamp seconds
+const MMIO_GFX2_FB    = 0x003F0290; // HCR-005: GFX2 2D Blur + AA RRect DMA
+const MMIO_GFX2_STRIDE= 0x003F0294;
+const MMIO_GFX2_X     = 0x003F0298;
+const MMIO_GFX2_Y     = 0x003F029C;
+const MMIO_GFX2_W     = 0x003F02A0;
+const MMIO_GFX2_H     = 0x003F02A4;
+const MMIO_GFX2_RADIUS= 0x003F02A8;
+const MMIO_GFX2_COLOR = 0x003F02AC;
+const MMIO_GFX2_CMD   = 0x003F02B0;
+const MMIO_GFX2_CAPS  = 0x003F02B4;
+const GFX2_CAPS_MAGIC = 0x47465832; // "GFX2"
 const USER_MAX_SZ     = 262144;
 const TOOL_LOAD_ADDR  = 0x000C0000;
 const TOOL_MAX_SZ     = 262144;

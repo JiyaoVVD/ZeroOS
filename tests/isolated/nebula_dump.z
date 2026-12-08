@@ -1,0 +1,22 @@
+const NB_FB  = 0x00640000;
+const NB_BMP = 0x00700000;
+func hx(v) { v = v & 15; if (v < 10) { return '0' + v; } return 'A' + (v - 10); }
+func main() {
+    var sz = 0; var i = 0; var b = 0; var step = 0;
+    nebula_init_galaxy(256);
+    nebula_init_backdrop(NB_FB, 256, 144);
+    for (step = 0; step < 18; step++) {
+        nebula_splat_stars(NB_FB, 256, 144, 256, 36 + step * 5);
+        nebula_step_simd(256, 0.042f);
+    }
+    nebula_splat_stars(NB_FB, 256, 144, 256, 200);
+    sz = nebula_encode_bmp24(NB_FB, 256, 144, NB_BMP);
+    w32(MMIO_SER_OUT, '@');
+    for (i = 0; i < sz; i++) {
+        b = r8(NB_BMP + i);
+        w32(MMIO_SER_OUT, hx(b >>> 4));
+        w32(MMIO_SER_OUT, hx(b));
+    }
+    w32(MMIO_SER_OUT, 10);
+    return 0;
+}

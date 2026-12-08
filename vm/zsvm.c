@@ -208,6 +208,16 @@
 #define MMIO_HCLIP_CAP      0x003F0284u /* R/W: HCR-004 clipboard cap / write len */
 #define MMIO_HCLIP_CMD      0x003F0288u /* W:   HCR-004 1=Host->Guest, 2=Guest->Host */
 #define MMIO_HCLIP_LEN      0x003F028Cu /* R:   HCR-004 actual bytes transferred */
+#define MMIO_GFX2_FB_ADDR   0x003F0290u /* R/W: HCR-005 target 32-bit FB guest PA */
+#define MMIO_GFX2_STRIDE    0x003F0294u /* R/W: HCR-005 framebuffer row stride */
+#define MMIO_GFX2_X         0x003F0298u /* R/W: HCR-005 rect X */
+#define MMIO_GFX2_Y         0x003F029Cu /* R/W: HCR-005 rect Y */
+#define MMIO_GFX2_W         0x003F02A0u /* R/W: HCR-005 rect W */
+#define MMIO_GFX2_H         0x003F02A4u /* R/W: HCR-005 rect H */
+#define MMIO_GFX2_RADIUS    0x003F02A8u /* R/W: HCR-005 corner/blur radius */
+#define MMIO_GFX2_COLOR     0x003F02ACu /* R/W: HCR-005 0xAARRGGBB color/tint */
+#define MMIO_GFX2_CMD       0x003F02B0u /* W:   HCR-005 1=AAFill, 2=FrostedBlur, 3=AABorder */
+#define MMIO_GFX2_CAPS      0x003F02B4u /* R:   HCR-005 capability sig 0x47465832 ("GFX2") */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -1425,6 +1435,121 @@ static uint32_t hcr4_dsp_calc_band(int b) {
     return (sum > 255u) ? 255u : sum;
 }
 
+/* --- HCR-005: Hardware 2D AA Rounded-Rect & Real Frosted-Glass Blur DMA --- */
+static uint32_t hcr5_fb = 0, hcr5_stride = 1280, hcr5_x = 0, hcr5_y = 0;
+static uint32_t hcr5_w = 0, hcr5_h = 0, hcr5_radius = 6, hcr5_color = 0xC00C1A32u;
+
+static inline float hcr5_sdf_rrect(float px, float py, float hw, float hh, float r) {
+    float qx = fabsf(px) - (hw - r);
+    float qy = fabsf(py) - (hh - r);
+    float ox = qx > 0.0f ? qx : 0.0f;
+    float oy = qy > 0.0f ? qy : 0.0f;
+    float m  = qx > qy ? qx : qy;
+    return sqrtf(ox * ox + oy * oy) + (m < 0.0f ? m : 0.0f) - r;
+}
+
+static inline uint32_t hcr5_blend(uint32_t dst, uint32_t src_rgb, uint32_t a) {
+    if (a == 0u) return dst;
+    if (a >= 255u) return src_rgb & 0x00FFFFFFu;
+    uint32_t ia = 255u - a;
+    uint32_t r = (((src_rgb >> 16) & 0xFFu) * a + ((dst >> 16) & 0xFFu) * ia) / 255u;
+    uint32_t g = (((src_rgb >> 8)  & 0xFFu) * a + ((dst >> 8)  & 0xFFu) * ia) / 255u;
+    uint32_t b = ((src_rgb         & 0xFFu) * a + (dst         & 0xFFu) * ia) / 255u;
+    return (r << 16) | (g << 8) | b;
+}
+
+static void hcr5_exec_gfx2(VM *vm, uint32_t cmd) {
+    if (hcr5_stride == 0 || hcr5_w == 0 || hcr5_h == 0 || hcr5_w > 1920 || hcr5_h > 1080) return;
+    uint64_t end_off = (uint64_t)hcr5_fb + ((uint64_t)(hcr5_y + hcr5_h) * hcr5_stride) * 4u;
+    if (end_off > RAM_SIZE) return;
+    uint32_t *fb = (uint32_t *)(vm->ram + hcr5_fb);
+    uint32_t alpha = (hcr5_color >> 24) & 0xFFu;
+    if (alpha == 0u && (cmd == 1u || cmd == 3u)) alpha = 255u;
+    uint32_t rgb = hcr5_color & 0x00FFFFFFu;
+    float hw = 0.5f * (float)hcr5_w;
+    float hh = 0.5f * (float)hcr5_h;
+    float r = (float)hcr5_radius;
+    if (r > hw) r = hw;
+    if (r > hh) r = hh;
+
+    if (cmd == 1u || cmd == 3u) {
+        for (uint32_t dy = 0; dy < hcr5_h; dy++) {
+            uint32_t *row = fb + (size_t)(hcr5_y + dy) * hcr5_stride + hcr5_x;
+            float py = ((float)dy + 0.5f) - hh;
+            for (uint32_t dx = 0; dx < hcr5_w; dx++) {
+                float px = ((float)dx + 0.5f) - hw;
+                float d = hcr5_sdf_rrect(px, py, hw, hh, r);
+                float cov = 0.0f;
+                if (cmd == 1u) {
+                    cov = 0.5f - d;
+                } else {
+                    float bd = fabsf(d + 0.5f);
+                    cov = 1.0f - bd;
+                }
+                if (cov <= 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
+                uint32_t ea = (uint32_t)(cov * (float)alpha + 0.5f);
+                row[dx] = hcr5_blend(row[dx], rgb, ea);
+            }
+        }
+    } else if (cmd == 2u) {
+        int br = (int)hcr5_radius;
+        if (br < 1) br = 1;
+        if (br > 12) br = 12;
+        float cr = (float)(br < 10 ? br : 10);
+        if (cr > hw) cr = hw;
+        if (cr > hh) cr = hh;
+        size_t npix = (size_t)hcr5_w * hcr5_h;
+        uint32_t *tmp = (uint32_t *)malloc(npix * 4u);
+        uint32_t *out = (uint32_t *)malloc(npix * 4u);
+        if (!tmp || !out) { free(tmp); free(out); return; }
+        /* Pass 1: Horizontal box blur */
+        for (uint32_t dy = 0; dy < hcr5_h; dy++) {
+            uint32_t *row = fb + (size_t)(hcr5_y + dy) * hcr5_stride + hcr5_x;
+            for (uint32_t dx = 0; dx < hcr5_w; dx++) {
+                uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                int x0 = (int)dx - br; if (x0 < 0) x0 = 0;
+                int x1 = (int)dx + br; if (x1 >= (int)hcr5_w) x1 = (int)hcr5_w - 1;
+                for (int xx = x0; xx <= x1; xx++) {
+                    uint32_t p = row[xx];
+                    sr += (p >> 16) & 0xFFu; sg += (p >> 8) & 0xFFu; sb += p & 0xFFu; cnt++;
+                }
+                tmp[(size_t)dy * hcr5_w + dx] = ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        }
+        /* Pass 2: Vertical box blur */
+        for (uint32_t dy = 0; dy < hcr5_h; dy++) {
+            int y0 = (int)dy - br; if (y0 < 0) y0 = 0;
+            int y1 = (int)dy + br; if (y1 >= (int)hcr5_h) y1 = (int)hcr5_h - 1;
+            for (uint32_t dx = 0; dx < hcr5_w; dx++) {
+                uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int yy = y0; yy <= y1; yy++) {
+                    uint32_t p = tmp[(size_t)yy * hcr5_w + dx];
+                    sr += (p >> 16) & 0xFFu; sg += (p >> 8) & 0xFFu; sb += p & 0xFFu; cnt++;
+                }
+                out[(size_t)dy * hcr5_w + dx] = ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        }
+        /* Composite blurred + glass tint clipped to AA rounded corners */
+        for (uint32_t dy = 0; dy < hcr5_h; dy++) {
+            uint32_t *row = fb + (size_t)(hcr5_y + dy) * hcr5_stride + hcr5_x;
+            float py = ((float)dy + 0.5f) - hh;
+            for (uint32_t dx = 0; dx < hcr5_w; dx++) {
+                float px = ((float)dx + 0.5f) - hw;
+                float d = hcr5_sdf_rrect(px, py, hw, hh, cr);
+                float cov = 0.5f - d;
+                if (cov <= 0.0f) continue;
+                if (cov > 1.0f) cov = 1.0f;
+                uint32_t blurred = out[(size_t)dy * hcr5_w + dx];
+                uint32_t tinted = hcr5_blend(blurred, rgb, alpha);
+                uint32_t ca = (uint32_t)(cov * 255.0f + 0.5f);
+                row[dx] = hcr5_blend(row[dx], tinted, ca);
+            }
+        }
+        free(tmp); free(out);
+    }
+}
+
 /* --- MMIO Handlers (Per-Core + Hardware Atomic SMP Spinlocks) --- */
 static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
@@ -1625,6 +1750,15 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_HCLIP_ADDR:     return hcr4_clip_addr;
         case MMIO_HCLIP_CAP:      return hcr4_clip_cap;
         case MMIO_HCLIP_LEN:      return hcr4_clip_len;
+        case MMIO_GFX2_FB_ADDR:   return hcr5_fb;
+        case MMIO_GFX2_STRIDE:    return hcr5_stride;
+        case MMIO_GFX2_X:         return hcr5_x;
+        case MMIO_GFX2_Y:         return hcr5_y;
+        case MMIO_GFX2_W:         return hcr5_w;
+        case MMIO_GFX2_H:         return hcr5_h;
+        case MMIO_GFX2_RADIUS:    return hcr5_radius;
+        case MMIO_GFX2_COLOR:     return hcr5_color;
+        case MMIO_GFX2_CAPS:      return 0x47465832u;
         default: return 0;
     }
 }
@@ -1841,6 +1975,15 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 } else { hcr4_clip_len = 0; }
             }
             break;
+        case MMIO_GFX2_FB_ADDR: hcr5_fb = val; break;
+        case MMIO_GFX2_STRIDE:  hcr5_stride = val; break;
+        case MMIO_GFX2_X:       hcr5_x = val; break;
+        case MMIO_GFX2_Y:       hcr5_y = val; break;
+        case MMIO_GFX2_W:       hcr5_w = val; break;
+        case MMIO_GFX2_H:       hcr5_h = val; break;
+        case MMIO_GFX2_RADIUS:  hcr5_radius = val; break;
+        case MMIO_GFX2_COLOR:   hcr5_color = val; break;
+        case MMIO_GFX2_CMD:     hcr5_exec_gfx2(vm, val); break;
         case MMIO_CORE_IDLE:
             cpu->idle_hint = 1;
             break;

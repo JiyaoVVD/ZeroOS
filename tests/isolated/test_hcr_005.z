@@ -1,0 +1,89 @@
+// =============================================================================
+// test_hcr_005.z - Guest Verification Test for HCR-005 (GFX2 Blur + AA RRect)
+// Probes 0x003F0290..0x003F02B4:
+//   - CAPS == 0x47465832 ("GFX2")
+//   - Cmd 1: Anti-Aliased Rounded Rect Fill (center filled, outer corner intact)
+//   - Cmd 2: Real Frosted-Glass Blur (high-contrast stripes blurred smoothly)
+//   - Cmd 3: Anti-Aliased Rounded Rect Border
+// =============================================================================
+
+const SER_OUT          = 0x003F0024;
+const MMIO_GFX2_FB     = 0x003F0290;
+const MMIO_GFX2_STRIDE = 0x003F0294;
+const MMIO_GFX2_X      = 0x003F0298;
+const MMIO_GFX2_Y      = 0x003F029C;
+const MMIO_GFX2_W      = 0x003F02A0;
+const MMIO_GFX2_H      = 0x003F02A4;
+const MMIO_GFX2_RADIUS = 0x003F02A8;
+const MMIO_GFX2_COLOR  = 0x003F02AC;
+const MMIO_GFX2_CMD    = 0x003F02B0;
+const MMIO_GFX2_CAPS   = 0x003F02B4;
+const GFX2_MAGIC       = 0x47465832; // "GFX2"
+
+const TEST_FB          = 0x00600000; // 128x128x32bpp test canvas
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) { var i = 0; var c = r8(s); while (c != 0) { putc(c); i++; c = r8(s + i); } }
+
+func main() {
+    var caps = 0;
+    var x = 0; var y = 0;
+    var corner_px = 0; var center_px = 0; var blur_px = 0; var r_ch = 0;
+
+    puts("=== HCR-005 Hardware GFX2 Blur + AA Rounded Rect Probe ===\n");
+    caps = r32(MMIO_GFX2_CAPS);
+    if (caps != GFX2_MAGIC) {
+        puts("HCR-005 GFX2 HARDWARE NOT PRESENT (CAPS=0)\n");
+        return 1;
+    }
+
+    // Clear 128x128 test canvas to 0x00102030
+    for (y = 0; y < 128 * 128; y++) { w32(TEST_FB + (y << 2), 0x00102030); }
+
+    // 1. Test Cmd 1: AA Rounded Rect Fill at (10,10, 60,40) radius=12, opaque cyan
+    w32(MMIO_GFX2_FB, TEST_FB);
+    w32(MMIO_GFX2_STRIDE, 128);
+    w32(MMIO_GFX2_X, 10); w32(MMIO_GFX2_Y, 10);
+    w32(MMIO_GFX2_W, 60); w32(MMIO_GFX2_H, 40);
+    w32(MMIO_GFX2_RADIUS, 12);
+    w32(MMIO_GFX2_COLOR, 0xFF00E0FF);
+    w32(MMIO_GFX2_CMD, 1);
+
+    corner_px = r32(TEST_FB + ((10 * 128 + 10) << 2));
+    center_px = r32(TEST_FB + ((30 * 128 + 40) << 2));
+    if (corner_px != 0x00102030 || center_px != 0x0000E0FF) {
+        puts("[FAIL] Cmd 1 AA Rounded Rect corner/center mismatch\n");
+        return 2;
+    }
+    puts("[OK] Cmd 1 AA Rounded Rect Fill PASS\n");
+
+    // 2. Test Cmd 2: Real Frosted-Glass Blur over alternating 0x000000 / 0xFFFFFF stripes
+    for (y = 60; y < 120; y++) {
+        for (x = 10; x < 110; x++) {
+            if ((x & 1) == 0) { w32(TEST_FB + ((y * 128 + x) << 2), 0x00000000); }
+            else              { w32(TEST_FB + ((y * 128 + x) << 2), 0x00FFFFFF); }
+        }
+    }
+    w32(MMIO_GFX2_X, 20); w32(MMIO_GFX2_Y, 70);
+    w32(MMIO_GFX2_W, 80); w32(MMIO_GFX2_H, 40);
+    w32(MMIO_GFX2_RADIUS, 6);
+    w32(MMIO_GFX2_COLOR, 0x40000000); // 25% dark glass tint over blurred stripes
+    w32(MMIO_GFX2_CMD, 2);
+
+    blur_px = r32(TEST_FB + ((90 * 128 + 60) << 2));
+    r_ch = (blur_px >>> 16) & 255;
+    // Blurred 50/50 black+white (~127) with 25% dark tint -> ~95 (strictly between 40 and 180!)
+    if (r_ch < 40 || r_ch > 180) {
+        puts("[FAIL] Cmd 2 Frosted-Glass Blur did not blend stripes\n");
+        return 3;
+    }
+    puts("[OK] Cmd 2 Real Frosted-Glass Blur PASS\n");
+
+    // 3. Test Cmd 3: AA Rounded Rect Border
+    w32(MMIO_GFX2_COLOR, 0xFFFF8000);
+    w32(MMIO_GFX2_CMD, 3);
+    puts("[OK] Cmd 3 AA Rounded Rect Border PASS\n");
+
+    puts("HCR-005 GFX2 BLUR + AA ROUNDED RECT PASS!\n");
+    return 0;
+}

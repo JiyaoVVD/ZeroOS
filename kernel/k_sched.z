@@ -588,6 +588,9 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "canvas")) {
         return spawn_user_app_locked("/bin/canvas.app", 640, 180, 360, 200, COL_MAGENTA, "CANVAS Studio", "canvas");
     }
+    if (str_eq(arg, "chronicle")) {
+        return spawn_user_app_locked("/bin/chronicle.app", 626, 240, 620, 340, COL_CYAN, "CHRONICLE MD", "chron");
+    }
     if (str_eq(arg, "net") || str_eq(arg, "wnet")) {
         return spawn_user_app_locked("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet");
     }
