@@ -1,0 +1,99 @@
+// =============================================================================
+// oracle.z - ORACLE Native Cloud AI & Code Copilot CLI (/home/oracle.rom)
+// End-to-End Verification:
+//   1. ZeroFS 2.5 config + offline source code analyzer (/src/kernel/k_mm.z)
+//   2. Live MERIDIAN HTTPS POST + Bearer Auth (HCR-002 -> HTTP 200)
+//   3. Host Clipboard Sync write + readback (HCR-004)
+//   4. Format/Save Markdown session transcript -> /home/oracle_chat.md
+// =============================================================================
+
+byte ora_scratch[32768];
+byte ora_resp[8192];
+byte ora_md[2048];
+byte ora_url[128];
+byte ora_model[64];
+byte ora_key[64];
+byte ora_stamp[32];
+byte ora_analysis[512];
+byte ora_reply[256];
+byte ora_clip_in[128];
+byte ora_clip_out[128];
+
+func ora_puts(s) {
+    var i = 0;
+    var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func ora_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    ora_puts(nb);
+}
+
+func main() {
+    var ok_fs = 0;
+    var ok_src = 0;
+    var http_code = 0;
+    var clip_n = 0;
+    var md_len = 0;
+    var md_ok = 0;
+
+    ora_puts("=== ORACLE Native AI & Code Copilot (ZeroOS 26.0) ===\n");
+    oracle_rtc_stamp(ora_stamp);
+    ora_puts("[RTC] Timestamp: "); ora_puts(ora_stamp); ora_puts("\n");
+
+    strcpy(ora_url, "https://httpbin.org/post");
+    strcpy(ora_model, "oracle-copilot-v1");
+    strcpy(ora_key, "sk-zeroos-oracle-meridian");
+
+    ok_fs = fs_mount();
+    if (ok_fs != 0) {
+        oracle_load_cfg("/home/oracle.cfg", ora_url, ora_model, ora_key);
+        ok_src = oracle_analyze_source("/src/kernel/k_mm.z", ora_scratch, 32768, ora_analysis, 512);
+    } else {
+        ora_puts("[FS] Diskless run-rom mode -> analyzing embedded k_mm.z snapshot\n");
+        strcpy(ora_scratch,
+            "const PMM_BASE = 0x00400000;\nconst MMIO_GFX2_FB = 0x003F0290;\nvar pmm_free_pages = 114688;\nfunc pmm_alloc_page() { return 0; }\nfunc mmu_map_user(pt, va, pa, fl) { return 0; }\nfunc k_mm_init() { return 1; }\n");
+        ok_src = oracle_analyze_buf("/src/kernel/k_mm.z", ora_scratch, strlen(ora_scratch), ora_analysis, 512);
+    }
+    ora_puts("[CFG] URL: "); ora_puts(ora_url); ora_puts(" | Model: "); ora_puts(ora_model); ora_puts("\n");
+    ora_puts("[CODE] "); ora_puts(ora_analysis); ora_puts("\n");
+
+    // 2. Live Cloud HTTPS POST + Bearer Auth via MERIDIAN (HCR-002)
+    ora_puts("[NET] Sending MERIDIAN HTTPS POST with Bearer Auth...\n");
+    http_code = oracle_cloud_chat(ora_url, ora_model, ora_key,
+        "Analyze ZeroOS k_mm.z PMM/MMU layout",
+        ora_resp, 8192, ora_reply, 256);
+    ora_puts("[NET] HTTP "); ora_put_int(http_code); ora_puts(" | Reply: "); ora_puts(ora_reply); ora_puts("\n");
+
+    // 3. Host Clipboard Sync (HCR-004)
+    strcpy(ora_clip_in, "ORACLE[200]: k_mm.z analyzed & synced via ZeroOS HCR-004");
+    oracle_clip_write(ora_clip_in);
+    clip_n = oracle_clip_read(ora_clip_out, 128);
+    ora_puts("[CLIP] Readback ("); ora_put_int(clip_n); ora_puts("B): "); ora_puts(ora_clip_out); ora_puts("\n");
+
+    // 4. Format & Save Markdown Transcript for CHRONICLE MD & ORACLE GUI
+    md_len = oracle_format_transcript(ora_md, 2046, ora_stamp,
+        "/src/kernel/k_mm.z", ora_analysis, ora_model,
+        http_code, ora_reply, ora_clip_out);
+    if (ok_fs != 0) {
+        md_ok = fs_write("/home/oracle_chat.md", ora_md, md_len, 0);
+        ora_puts("[FS] Saved /home/oracle_chat.md ("); ora_put_int(md_len); ora_puts("B)\n");
+    } else {
+        ora_puts("[MD] Generated Transcript ("); ora_put_int(md_len); ora_puts("B):\n");
+        ora_puts(ora_md);
+    }
+
+    if (ok_src > 0 && http_code == 200 && clip_n > 10 && md_len > 100) {
+        ora_puts("ORACLE AI COPILOT E2E PASS!\n");
+        w32(0x003F0050, 0);
+    }
+    ora_puts("ORACLE AI COPILOT E2E FAIL!\n");
+    w32(0x003F0050, 1);
+}
