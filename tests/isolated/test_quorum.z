@@ -1,0 +1,95 @@
+// =============================================================================
+// test_quorum.z - QUORUM Encrypted RPC & Raft-lite 5-Stage E2E Verification
+// =============================================================================
+
+func tq_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func tq_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tq_puts(nb);
+}
+
+func tq_streq(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (i < 24) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func main() {
+    var votes = 0; var c1 = 0; var c2 = 0; var c3 = 0; var c4 = 0;
+    var pass = 1;
+    var p2 = 0; var p3 = 0;
+
+    tq_puts("=== QUORUM Authenticated Encrypted RPC & Raft-lite E2E Suite ===\n");
+    qrm_cluster_init();
+
+    // Stage 1: Term 1 Leader Election via encrypted RequestVote
+    tq_puts("[1/5] Term 1 Leader Election (Encrypted RequestVote RPC):\n");
+    votes = qrm_elect(1, 1);
+    tq_puts("      Leader=Node-"); tq_put_int(qrm_cur_leader);
+    tq_puts(" | Term="); tq_put_int(qrm_cur_term);
+    tq_puts(" | Votes="); tq_put_int(votes);
+    tq_puts("/3 | VerifiedRPC="); tq_put_int(qrm_frames_ok); tq_puts("\n");
+    if (votes != 3 || qrm_cur_leader != 1 || qrm_cur_term != 1) { pass = 0; }
+
+    // Stage 2: Encrypted Log Replication & Majority Commit
+    tq_puts("[2/5] Encrypted Log Replication & Majority Commit (AppendEntries):\n");
+    c1 = qrm_append_entry(1, "cfg.ver=30");
+    c2 = qrm_append_entry(1, "mesh.tls=on");
+    c3 = qrm_append_entry(1, "quota=512");
+    tq_puts("      Committed: #1 cfg.ver=30 | #2 mesh.tls=on | #3 quota=512\n");
+    tq_puts("      CommitIdx -> N1:"); tq_put_int(node_commit[1]);
+    tq_puts(" N2:"); tq_put_int(node_commit[2]);
+    tq_puts(" N3:"); tq_put_int(node_commit[3]);
+    tq_puts(" | VerifiedRPC="); tq_put_int(qrm_frames_ok); tq_puts("\n");
+    if (c3 != 3 || node_commit[1] != 3 || node_commit[2] != 3 || node_commit[3] != 3) { pass = 0; }
+
+    // Stage 3: Security Attack Probe (Tamper + Replay)
+    tq_puts("[3/5] Security Attack Probe (HMAC-SHA256 Tamper + Anti-Replay):\n");
+    qrm_run_security_probe(1, 2);
+    tq_puts("      Tamper 1-bit flip -> rc="); tq_put_int(qrm_sec_tamper_rc);
+    tq_puts(" (expect -11 BAD_HMAC) | blocked="); tq_put_int(qrm_tamper_blocked); tq_puts("\n");
+    tq_puts("      Replay old Nonce  -> rc="); tq_put_int(qrm_sec_replay_rc);
+    tq_puts(" (expect -12 REPLAY)   | blocked="); tq_put_int(qrm_replay_blocked); tq_puts("\n");
+    if (qrm_sec_tamper_rc != QRM_ERR_BAD_HMAC || qrm_sec_replay_rc != QRM_ERR_REPLAY) { pass = 0; }
+
+    // Stage 4: Leader Crash & Automatic Term 2 Failover
+    tq_puts("[4/5] Leader Crash (Kill Node-1) & Term 2 Automatic Failover:\n");
+    qrm_kill_node(1);
+    votes = qrm_elect(2, 2);
+    c4 = qrm_append_entry(2, "failover=ok");
+    p2 = node_log_cmd + (((2 << 3) + 3) * 24);
+    p3 = node_log_cmd + (((3 << 3) + 3) * 24);
+    tq_puts("      Node-1 KILLED -> New Leader=Node-"); tq_put_int(qrm_cur_leader);
+    tq_puts(" (Term "); tq_put_int(qrm_cur_term);
+    tq_puts(", Votes "); tq_put_int(votes); tq_puts("/3)\n");
+    tq_puts("      Append #4 -> N2:'"); tq_puts(p2);
+    tq_puts("' | N3:'"); tq_puts(p3);
+    tq_puts("' | CommitIdx="); tq_put_int(node_commit[2]);
+    tq_puts(" | TotalVerifiedRPC="); tq_put_int(qrm_frames_ok); tq_puts("\n");
+    if (votes != 2 || qrm_cur_leader != 2 || qrm_cur_term != 2 || c4 != 4 || node_commit[2] != 4 || node_commit[3] != 4) { pass = 0; }
+    if (!tq_streq(p2, p3)) { pass = 0; }
+
+    // Stage 5: Final Verdict
+    tq_puts("[5/5] Final Verdict:\n");
+    if (pass == 1) {
+        tq_puts("QUORUM ENCRYPTED RPC & RAFT-LITE E2E PASS!\n");
+    } else {
+        tq_puts("QUORUM E2E FAILED!\n");
+    }
+    return 0;
+}

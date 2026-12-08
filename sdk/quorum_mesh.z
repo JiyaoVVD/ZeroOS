@@ -1,0 +1,495 @@
+// =========================================================================
+// ZeroOS 26.0 - QUORUM Authenticated Encrypted RPC & Raft-lite Consensus
+// Pure ZLang: FIPS 180-4 HMAC-SHA256 + Keystream Cipher + 3-Node Raft-lite
+// =========================================================================
+
+var QRM_MAGIC          = 0x51524D31; // "QRM1"
+var QRM_TYPE_VOTE      = 1;
+var QRM_TYPE_APPEND    = 2;
+var QRM_TYPE_PING      = 3;
+
+var QRM_OK             = 0;
+var QRM_ERR_BAD_MAGIC  = -10;
+var QRM_ERR_BAD_HMAC   = -11;
+var QRM_ERR_REPLAY     = -12;
+
+var ROLE_FOLLOWER      = 0;
+var ROLE_CANDIDATE     = 1;
+var ROLE_LEADER        = 2;
+var ROLE_DEAD          = 3;
+
+// =========================================================================
+// Pure ZLang SHA-256 + HMAC-SHA256
+// =========================================================================
+var qsha_k[64];
+var qsha_h[8];
+var qsha_w[64];
+var qsha_inited = 0;
+byte qsha_blk[128];
+byte qhmac_ikey[64];
+byte qhmac_okey[64];
+byte qhmac_ibuf[256];
+byte qhmac_obuf[128];
+byte qhmac_inner[32];
+byte qhmac_out[32];
+byte qks_seed[48];
+byte qks_stream[32];
+byte qrm_psk[16];
+
+func qsha_init_k() {
+    if (qsha_inited != 0) { return 0; }
+    qsha_inited = 1;
+    qsha_k[0]=0x428a2f98;  qsha_k[1]=0x71374491;  qsha_k[2]=0xb5c0fbcf;  qsha_k[3]=0xe9b5dba5;
+    qsha_k[4]=0x3956c25b;  qsha_k[5]=0x59f111f1;  qsha_k[6]=0x923f82a4;  qsha_k[7]=0xab1c5ed5;
+    qsha_k[8]=0xd807aa98;  qsha_k[9]=0x12835b01;  qsha_k[10]=0x243185be; qsha_k[11]=0x550c7dc3;
+    qsha_k[12]=0x72be5d74; qsha_k[13]=0x80deb1fe; qsha_k[14]=0x9bdc06a7; qsha_k[15]=0xc19bf174;
+    qsha_k[16]=0xe49b69c1; qsha_k[17]=0xefbe4786; qsha_k[18]=0x0fc19dc6; qsha_k[19]=0x240ca1cc;
+    qsha_k[20]=0x2de92c6f; qsha_k[21]=0x4a7484aa; qsha_k[22]=0x5cb0a9dc; qsha_k[23]=0x76f988da;
+    qsha_k[24]=0x983e5152; qsha_k[25]=0xa831c66d; qsha_k[26]=0xb00327c8; qsha_k[27]=0xbf597fc7;
+    qsha_k[28]=0xc6e00bf3; qsha_k[29]=0xd5a79147; qsha_k[30]=0x06ca6351; qsha_k[31]=0x14292967;
+    qsha_k[32]=0x27b70a85; qsha_k[33]=0x2e1b2138; qsha_k[34]=0x4d2c6dfc; qsha_k[35]=0x53380d13;
+    qsha_k[36]=0x650a7354; qsha_k[37]=0x766a0abb; qsha_k[38]=0x81c2c92e; qsha_k[39]=0x92722c85;
+    qsha_k[40]=0xa2bfe8a1; qsha_k[41]=0xa81a664b; qsha_k[42]=0xc24b8b70; qsha_k[43]=0xc76c51a3;
+    qsha_k[44]=0xd192e819; qsha_k[45]=0xd6990624; qsha_k[46]=0xf40e3585; qsha_k[47]=0x106aa070;
+    qsha_k[48]=0x19a4c116; qsha_k[49]=0x1e376c08; qsha_k[50]=0x2748774c; qsha_k[51]=0x34b0bcb5;
+    qsha_k[52]=0x391c0cb3; qsha_k[53]=0x4ed8aa4a; qsha_k[54]=0x5b9cca4f; qsha_k[55]=0x682e6ff3;
+    qsha_k[56]=0x748f82ee; qsha_k[57]=0x78a5636f; qsha_k[58]=0x84c87814; qsha_k[59]=0x8cc70208;
+    qsha_k[60]=0x90befffa; qsha_k[61]=0xa4506ceb; qsha_k[62]=0xbef9a3f7; qsha_k[63]=0xc67178f2;
+
+    // 16-byte cluster pre-shared key ("QUORUM-MESH-2026")
+    w8(qrm_psk+0, 81);  w8(qrm_psk+1, 85);  w8(qrm_psk+2, 79);  w8(qrm_psk+3, 82);
+    w8(qrm_psk+4, 85);  w8(qrm_psk+5, 77);  w8(qrm_psk+6, 45);  w8(qrm_psk+7, 77);
+    w8(qrm_psk+8, 69);  w8(qrm_psk+9, 83);  w8(qrm_psk+10, 72); w8(qrm_psk+11, 45);
+    w8(qrm_psk+12, 50); w8(qrm_psk+13, 48); w8(qrm_psk+14, 50); w8(qrm_psk+15, 54);
+    return 0;
+}
+
+func qsha_rotr(x, n) {
+    return (x >>> n) | (x << (32 - n));
+}
+
+func qsha_compress(blk_ptr) {
+    var i = 0; var s0 = 0; var s1 = 0;
+    var a = 0; var b = 0; var c = 0; var d = 0;
+    var e = 0; var f = 0; var g = 0; var h = 0;
+    var t1 = 0; var t2 = 0; var ch = 0; var maj = 0;
+
+    i = 0;
+    while (i < 16) {
+        qsha_w[i] = ((r8(blk_ptr + (i << 2) + 0) & 255) << 24)
+                  | ((r8(blk_ptr + (i << 2) + 1) & 255) << 16)
+                  | ((r8(blk_ptr + (i << 2) + 2) & 255) << 8)
+                  |  (r8(blk_ptr + (i << 2) + 3) & 255);
+        i = i + 1;
+    }
+    i = 16;
+    while (i < 64) {
+        s0 = qsha_rotr(qsha_w[i - 15], 7) ^ qsha_rotr(qsha_w[i - 15], 18) ^ (qsha_w[i - 15] >>> 3);
+        s1 = qsha_rotr(qsha_w[i - 2], 17) ^ qsha_rotr(qsha_w[i - 2], 19) ^ (qsha_w[i - 2] >>> 10);
+        qsha_w[i] = qsha_w[i - 16] + s0 + qsha_w[i - 7] + s1;
+        i = i + 1;
+    }
+    a = qsha_h[0]; b = qsha_h[1]; c = qsha_h[2]; d = qsha_h[3];
+    e = qsha_h[4]; f = qsha_h[5]; g = qsha_h[6]; h = qsha_h[7];
+
+    i = 0;
+    while (i < 64) {
+        s1 = qsha_rotr(e, 6) ^ qsha_rotr(e, 11) ^ qsha_rotr(e, 25);
+        ch = (e & f) ^ ((~e) & g);
+        t1 = h + s1 + ch + qsha_k[i] + qsha_w[i];
+        s0 = qsha_rotr(a, 2) ^ qsha_rotr(a, 13) ^ qsha_rotr(a, 22);
+        maj = (a & b) ^ (a & c) ^ (b & c);
+        t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+        i = i + 1;
+    }
+    qsha_h[0] = qsha_h[0] + a; qsha_h[1] = qsha_h[1] + b;
+    qsha_h[2] = qsha_h[2] + c; qsha_h[3] = qsha_h[3] + d;
+    qsha_h[4] = qsha_h[4] + e; qsha_h[5] = qsha_h[5] + f;
+    qsha_h[6] = qsha_h[6] + g; qsha_h[7] = qsha_h[7] + h;
+    return 0;
+}
+
+func qsha256(msg, len, out32) {
+    var off = 0; var rem = 0; var i = 0; var bitlen = len << 3;
+    qsha_init_k();
+    qsha_h[0]=0x6a09e667; qsha_h[1]=0xbb67ae85; qsha_h[2]=0x3c6ef372; qsha_h[3]=0xa54ff53a;
+    qsha_h[4]=0x510e527f; qsha_h[5]=0x9b05688c; qsha_h[6]=0x1f83d9ab; qsha_h[7]=0x5be0cd19;
+
+    while (off + 64 <= len) {
+        qsha_compress(msg + off);
+        off = off + 64;
+    }
+    rem = len - off;
+    i = 0;
+    while (i < 128) { w8(qsha_blk + i, 0); i = i + 1; }
+    i = 0;
+    while (i < rem) { w8(qsha_blk + i, r8(msg + off + i)); i = i + 1; }
+    w8(qsha_blk + rem, 0x80);
+    if (rem < 56) {
+        w8(qsha_blk + 60, (bitlen >>> 24) & 255);
+        w8(qsha_blk + 61, (bitlen >>> 16) & 255);
+        w8(qsha_blk + 62, (bitlen >>> 8) & 255);
+        w8(qsha_blk + 63, bitlen & 255);
+        qsha_compress(qsha_blk);
+    } else {
+        w8(qsha_blk + 124, (bitlen >>> 24) & 255);
+        w8(qsha_blk + 125, (bitlen >>> 16) & 255);
+        w8(qsha_blk + 126, (bitlen >>> 8) & 255);
+        w8(qsha_blk + 127, bitlen & 255);
+        qsha_compress(qsha_blk);
+        qsha_compress(qsha_blk + 64);
+    }
+    i = 0;
+    while (i < 8) {
+        w8(out32 + (i << 2) + 0, (qsha_h[i] >>> 24) & 255);
+        w8(out32 + (i << 2) + 1, (qsha_h[i] >>> 16) & 255);
+        w8(out32 + (i << 2) + 2, (qsha_h[i] >>> 8) & 255);
+        w8(out32 + (i << 2) + 3, qsha_h[i] & 255);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func qhmac_sha256(msg, len, out32) {
+    var i = 0; var kb = 0;
+    qsha_init_k();
+    i = 0;
+    while (i < 64) {
+        if (i < 16) { kb = r8(qrm_psk + i) & 255; } else { kb = 0; }
+        w8(qhmac_ikey + i, kb ^ 0x36);
+        w8(qhmac_okey + i, kb ^ 0x5C);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 64) { w8(qhmac_ibuf + i, r8(qhmac_ikey + i)); i = i + 1; }
+    i = 0;
+    while (i < len && i < 180) { w8(qhmac_ibuf + 64 + i, r8(msg + i)); i = i + 1; }
+    qsha256(qhmac_ibuf, 64 + i, qhmac_inner);
+
+    i = 0;
+    while (i < 64) { w8(qhmac_obuf + i, r8(qhmac_okey + i)); i = i + 1; }
+    i = 0;
+    while (i < 32) { w8(qhmac_obuf + 64 + i, r8(qhmac_inner + i)); i = i + 1; }
+    qsha256(qhmac_obuf, 96, out32);
+    return 0;
+}
+
+func qrm_gen_keystream(src, dst, nonce) {
+    var i = 0;
+    qsha_init_k();
+    i = 0;
+    while (i < 16) { w8(qks_seed + i, r8(qrm_psk + i)); i = i + 1; }
+    w8(qks_seed + 16, src & 255);
+    w8(qks_seed + 17, dst & 255);
+    w8(qks_seed + 18, (nonce >>> 24) & 255);
+    w8(qks_seed + 19, (nonce >>> 16) & 255);
+    w8(qks_seed + 20, (nonce >>> 8) & 255);
+    w8(qks_seed + 21, nonce & 255);
+    qsha256(qks_seed, 22, qks_stream);
+    return 0;
+}
+
+// =========================================================================
+// QUORUM Wire Protocol Frame Codec + Anti-Replay & Tamper Guard
+// [MAGIC 4B | SRC 2B | DST 2B | TERM 4B | NONCE 4B | TYPE 2B | LEN 2B | CIPHER | HMAC 8B]
+// =========================================================================
+byte qrm_wire[128];
+byte qrm_plain_rx[64];
+var qrm_tx_nonce[16];     // [src * 4 + dst]
+var qrm_seen_nonce[16];   // [dst * 4 + src]
+var qrm_frames_ok = 0;
+var qrm_tamper_blocked = 0;
+var qrm_replay_blocked = 0;
+var qrm_rx_type = 0;
+var qrm_rx_term = 0;
+var qrm_rx_src = 0;
+var qrm_rx_len = 0;
+
+func qrm_w32(buf, off, v) {
+    w8(buf + off + 0, v & 255);
+    w8(buf + off + 1, (v >>> 8) & 255);
+    w8(buf + off + 2, (v >>> 16) & 255);
+    w8(buf + off + 3, (v >>> 24) & 255);
+}
+
+func qrm_r32(buf, off) {
+    return (r8(buf + off + 0) & 255)
+         | ((r8(buf + off + 1) & 255) << 8)
+         | ((r8(buf + off + 2) & 255) << 16)
+         | ((r8(buf + off + 3) & 255) << 24);
+}
+
+func qrm_w16(buf, off, v) {
+    w8(buf + off + 0, v & 255);
+    w8(buf + off + 1, (v >>> 8) & 255);
+}
+
+func qrm_r16(buf, off) {
+    return (r8(buf + off + 0) & 255) | ((r8(buf + off + 1) & 255) << 8);
+}
+
+// Build authenticated encrypted frame into out_buf, returns total frame bytes
+func qrm_build_frame(out_buf, src, dst, term, mtype, payload, plen) {
+    var slot = (src << 2) + dst;
+    var nonce = 0;
+    var i = 0;
+    if (plen > 32) { plen = 32; }
+    qrm_tx_nonce[slot] = qrm_tx_nonce[slot] + 1;
+    nonce = qrm_tx_nonce[slot];
+
+    qrm_w32(out_buf, 0,  QRM_MAGIC);
+    qrm_w16(out_buf, 4,  src);
+    qrm_w16(out_buf, 6,  dst);
+    qrm_w32(out_buf, 8,  term);
+    qrm_w32(out_buf, 12, nonce);
+    qrm_w16(out_buf, 16, mtype);
+    qrm_w16(out_buf, 18, plen);
+
+    // Encrypt payload with SHA256-derived keystream
+    qrm_gen_keystream(src, dst, nonce);
+    i = 0;
+    while (i < plen) {
+        w8(out_buf + 20 + i, (r8(payload + i) ^ r8(qks_stream + i)) & 255);
+        i = i + 1;
+    }
+
+    // Compute HMAC-SHA256 over header + ciphertext (20 + plen bytes), append 8B tag
+    qhmac_sha256(out_buf, 20 + plen, qhmac_out);
+    i = 0;
+    while (i < 8) {
+        w8(out_buf + 20 + plen + i, r8(qhmac_out + i));
+        i = i + 1;
+    }
+    return 28 + plen;
+}
+
+// Verify HMAC-SHA256 + Anti-Replay Nonce + Decrypt payload into qrm_plain_rx
+func qrm_recv_frame(in_buf, frame_len, expect_dst) {
+    var magic = 0; var src = 0; var dst = 0; var term = 0;
+    var nonce = 0; var mtype = 0; var plen = 0; var slot = 0;
+    var i = 0; var bad = 0;
+
+    if (frame_len < 28) { return QRM_ERR_BAD_MAGIC; }
+    magic = qrm_r32(in_buf, 0);
+    if (magic != QRM_MAGIC) { return QRM_ERR_BAD_MAGIC; }
+
+    src   = qrm_r16(in_buf, 4);
+    dst   = qrm_r16(in_buf, 6);
+    term  = qrm_r32(in_buf, 8);
+    nonce = qrm_r32(in_buf, 12);
+    mtype = qrm_r16(in_buf, 16);
+    plen  = qrm_r16(in_buf, 18);
+    if (plen > 32 || frame_len != 28 + plen) { return QRM_ERR_BAD_MAGIC; }
+    if (dst != expect_dst || src < 1 || src > 3 || dst < 1 || dst > 3) { return QRM_ERR_BAD_MAGIC; }
+
+    // 1. Verify 8-byte HMAC-SHA256 tag
+    qhmac_sha256(in_buf, 20 + plen, qhmac_out);
+    i = 0; bad = 0;
+    while (i < 8) {
+        if ((r8(in_buf + 20 + plen + i) & 255) != (r8(qhmac_out + i) & 255)) { bad = 1; }
+        i = i + 1;
+    }
+    if (bad != 0) {
+        qrm_tamper_blocked = qrm_tamper_blocked + 1;
+        return QRM_ERR_BAD_HMAC;
+    }
+
+    // 2. Anti-Replay monotonic nonce check
+    slot = (dst << 2) + src;
+    if (nonce <= qrm_seen_nonce[slot]) {
+        qrm_replay_blocked = qrm_replay_blocked + 1;
+        return QRM_ERR_REPLAY;
+    }
+    qrm_seen_nonce[slot] = nonce;
+
+    // 3. Decrypt ciphertext with keystream
+    qrm_gen_keystream(src, dst, nonce);
+    i = 0;
+    while (i < plen) {
+        w8(qrm_plain_rx + i, (r8(in_buf + 20 + i) ^ r8(qks_stream + i)) & 255);
+        i = i + 1;
+    }
+    w8(qrm_plain_rx + plen, 0);
+
+    qrm_rx_type = mtype;
+    qrm_rx_term = term;
+    qrm_rx_src  = src;
+    qrm_rx_len  = plen;
+    qrm_frames_ok = qrm_frames_ok + 1;
+    return QRM_OK;
+}
+
+// =========================================================================
+// 3-Node Raft-lite Consensus Cluster (Node-1, Node-2, Node-3)
+// =========================================================================
+var node_alive[4];
+var node_role[4];
+var node_term[4];
+var node_voted_for[4];
+var node_commit[4];
+var node_log_len[4];
+var node_log_term[32];    // 4 nodes * 8 entries
+byte node_log_cmd[768];   // 4 nodes * 8 entries * 24 bytes
+var qrm_cur_leader = 0;
+var qrm_cur_term = 0;
+var qrm_last_votes = 0;
+
+func qrm_copy24(dst, src) {
+    var i = 0; var c = 0;
+    while (i < 23) {
+        c = r8(src + i);
+        w8(dst + i, c);
+        if (c == 0) { break; }
+        i = i + 1;
+    }
+    while (i < 24) { w8(dst + i, 0); i = i + 1; }
+    return 0;
+}
+
+func qrm_strlen(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { i = i + 1; }
+    return i;
+}
+
+func qrm_cluster_init() {
+    var i = 0;
+    qsha_init_k();
+    qrm_frames_ok = 0;
+    qrm_tamper_blocked = 0;
+    qrm_replay_blocked = 0;
+    qrm_cur_leader = 0;
+    qrm_cur_term = 0;
+    qrm_last_votes = 0;
+
+    i = 0;
+    while (i < 16) {
+        qrm_tx_nonce[i] = 0;
+        qrm_seen_nonce[i] = 0;
+        i = i + 1;
+    }
+    i = 1;
+    while (i <= 3) {
+        node_alive[i] = 1;
+        node_role[i] = ROLE_FOLLOWER;
+        node_term[i] = 0;
+        node_voted_for[i] = 0;
+        node_commit[i] = 0;
+        node_log_len[i] = 0;
+        i = i + 1;
+    }
+    return 0;
+}
+
+func qrm_elect(cand, new_term) {
+    var dst = 1; var flen = 0; var rc = 0; var votes = 0;
+    var req_msg = "VOTE";
+    if (node_alive[cand] == 0) { return 0; }
+
+    node_term[cand] = new_term;
+    node_role[cand] = ROLE_CANDIDATE;
+    node_voted_for[cand] = cand;
+    votes = 1; // self-vote
+
+    dst = 1;
+    while (dst <= 3) {
+        if (dst != cand && node_alive[dst] != 0) {
+            flen = qrm_build_frame(qrm_wire, cand, dst, new_term, QRM_TYPE_VOTE, req_msg, 4);
+            rc = qrm_recv_frame(qrm_wire, flen, dst);
+            if (rc == QRM_OK && new_term > node_term[dst]) {
+                node_term[dst] = new_term;
+                node_role[dst] = ROLE_FOLLOWER;
+                node_voted_for[dst] = cand;
+                votes = votes + 1;
+            }
+        }
+        dst = dst + 1;
+    }
+
+    qrm_last_votes = votes;
+    if (votes >= 2) {
+        node_role[cand] = ROLE_LEADER;
+        qrm_cur_leader = cand;
+        qrm_cur_term = new_term;
+        return votes;
+    }
+    return 0;
+}
+
+func qrm_append_entry(leader, cmd_str) {
+    var idx = 0; var dst = 1; var flen = 0; var rc = 0; var acks = 1;
+    var clen = qrm_strlen(cmd_str);
+    var term = node_term[leader];
+    if (node_alive[leader] == 0 || node_role[leader] != ROLE_LEADER) { return -1; }
+    if (clen > 23) { clen = 23; }
+    idx = node_log_len[leader];
+    if (idx >= 8) { return -1; }
+
+    // Append to Leader's local log
+    node_log_term[(leader << 3) + idx] = term;
+    qrm_copy24(node_log_cmd + (((leader << 3) + idx) * 24), cmd_str);
+    node_log_len[leader] = idx + 1;
+
+    // Replicate via authenticated encrypted AppendEntries RPC to all alive Followers
+    dst = 1;
+    while (dst <= 3) {
+        if (dst != leader && node_alive[dst] != 0) {
+            flen = qrm_build_frame(qrm_wire, leader, dst, term, QRM_TYPE_APPEND, cmd_str, clen);
+            rc = qrm_recv_frame(qrm_wire, flen, dst);
+            if (rc == QRM_OK) {
+                node_term[dst] = term;
+                node_log_term[(dst << 3) + idx] = term;
+                qrm_copy24(node_log_cmd + (((dst << 3) + idx) * 24), qrm_plain_rx);
+                node_log_len[dst] = idx + 1;
+                acks = acks + 1;
+            }
+        }
+        dst = dst + 1;
+    }
+
+    // Majority commit (>= 2 of 3 nodes)
+    if (acks >= 2) {
+        dst = 1;
+        while (dst <= 3) {
+            if (node_alive[dst] != 0) { node_commit[dst] = idx + 1; }
+            dst = dst + 1;
+        }
+        return idx + 1;
+    }
+    return -1;
+}
+
+func qrm_kill_node(nid) {
+    if (nid < 1 || nid > 3) { return -1; }
+    node_alive[nid] = 0;
+    node_role[nid] = ROLE_DEAD;
+    if (qrm_cur_leader == nid) { qrm_cur_leader = 0; }
+    return 0;
+}
+
+// Active security probe: test 1 tampered frame (-11) + 1 replayed frame (-12)
+var qrm_sec_tamper_rc = 0;
+var qrm_sec_replay_rc = 0;
+
+func qrm_run_security_probe(src, dst) {
+    byte saved_frame[64];
+    var flen = 0; var i = 0; var ok_rc = 0;
+    var msg = "PING:SEC_PROBE";
+
+    // Build valid encrypted RPC frame and deliver once (records nonce)
+    flen = qrm_build_frame(qrm_wire, src, dst, qrm_cur_term, QRM_TYPE_PING, msg, 14);
+    i = 0;
+    while (i < flen) { w8(saved_frame + i, r8(qrm_wire + i)); i = i + 1; }
+    ok_rc = qrm_recv_frame(qrm_wire, flen, dst);
+
+    // Attack 1: Replay exact same valid frame -> must be blocked with -12 (REPLAY)
+    qrm_sec_replay_rc = qrm_recv_frame(saved_frame, flen, dst);
+
+    // Attack 2: Flip 1 bit in ciphertext of a fresh frame -> must be blocked with -11 (BAD_HMAC)
+    flen = qrm_build_frame(qrm_wire, src, dst, qrm_cur_term, QRM_TYPE_PING, msg, 14);
+    w8(qrm_wire + 22, (r8(qrm_wire + 22) ^ 0x01) & 255);
+    qrm_sec_tamper_rc = qrm_recv_frame(qrm_wire, flen, dst);
+    return ok_rc;
+}
