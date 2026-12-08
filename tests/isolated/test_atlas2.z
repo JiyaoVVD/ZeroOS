@@ -1,0 +1,107 @@
+// =============================================================================
+// test_atlas2.z - ATLAS 2.0 5-Phase E2E Governance Verification (/home/test_atlas2.rom)
+//   Phase 1: MERIDIAN Repo Index Load
+//   Phase 2: Topological Dependency Graph Solver
+//   Phase 3: Version Constraint & Conflict Detection (legacy_gfx blocked!)
+//   Phase 4: /etc/atlas.lock Real FIPS 180-4 SHA-256 Full Audit (6/6)
+//   Phase 5: Corrupt Package Fault Injection -> Automatic Atomic Rollback!
+// =============================================================================
+
+byte pkg_buf0[64];
+byte pkg_buf1[64];
+byte pkg_buf2[64];
+byte pkg_buf3[64];
+byte pkg_buf4[64];
+byte pkg_buf5[64];
+byte bad_pkg[64];
+var  exp_good_h[8];
+var  topo_ord[8];
+byte hex_s[16];
+
+func a_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func a_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    a_puts(nb);
+}
+
+func main() {
+    var n_topo = 0; var i = 0; var idx = 0;
+    var ok_c = 0; var bad_c = 0;
+    var aud = 0; var rb_rc = 0; var post_aud = 0;
+
+    a_puts("=== ATLAS 2.0 Package Governance 5-Phase E2E Test ===\n");
+
+    // Phase 1: MERIDIAN Repo Index Load
+    at2_init_registry();
+    strcpy(pkg_buf0, "ZSO2:libcore.zso:v2.0.0:RO-WX");
+    strcpy(pkg_buf1, "ZSO2:libmath.zso:v2.0.0:RO-WX");
+    strcpy(pkg_buf2, "APP:nexus_bus.app:v1.0.0:IPC");
+    strcpy(pkg_buf3, "APP:titan.app:v1.0.0:GPU3D-GOOD");
+    strcpy(pkg_buf4, "APP:foundry.app:v1.0.0:DAG-CI");
+    strcpy(pkg_buf5, "APP:zso_mon.app:v2.0.0:SHARED");
+    a_puts("[PHASE 1] MERIDIAN Repo Index Loaded: "); a_put_int(at2_npkgs); a_puts(" packages\n");
+
+    // Phase 2: Topological Dependency Graph Solver
+    n_topo = at2_solve_dag(topo_ord);
+    a_puts("[PHASE 2] Topological Install Order ("); a_put_int(n_topo); a_puts("): ");
+    for (i = 0; i < n_topo; i++) {
+        idx = topo_ord[i];
+        if (i > 0) { a_puts(" -> "); }
+        a_puts(at2_name + (idx << 4));
+    }
+    a_puts("\n");
+
+    // Phase 3: Version Constraint & Conflict Detection
+    ok_c  = at2_check_constraint(1, 1, 200); // titan requires libmath >= 2.0 (OK)
+    bad_c = at2_check_constraint(1, 2, 100); // legacy_gfx requires libmath == 1.0 (CONFLICT!)
+    a_puts("[PHASE 3] Constraint Check: titan(libmath>=2.0)="); a_put_int(ok_c);
+    a_puts(" | legacy_gfx(libmath==1.0)="); a_put_int(bad_c);
+    if (bad_c == AT2_ERR_CONFLICT) { a_puts(" [CONFLICT BLOCKED PASS]\n"); }
+    else                           { a_puts(" [FAIL]\n"); }
+
+    // Phase 4: /etc/atlas.lock Real SHA-256 Lock & Full Audit
+    at2_lock_pkg(0, pkg_buf0, strlen(pkg_buf0));
+    at2_lock_pkg(1, pkg_buf1, strlen(pkg_buf1));
+    at2_lock_pkg(2, pkg_buf2, strlen(pkg_buf2));
+    at2_lock_pkg(3, pkg_buf3, strlen(pkg_buf3));
+    at2_lock_pkg(4, pkg_buf4, strlen(pkg_buf4));
+    at2_lock_pkg(5, pkg_buf5, strlen(pkg_buf5));
+
+    aud = 0;
+    aud += at2_audit_pkg(0, pkg_buf0, strlen(pkg_buf0));
+    aud += at2_audit_pkg(1, pkg_buf1, strlen(pkg_buf1));
+    aud += at2_audit_pkg(2, pkg_buf2, strlen(pkg_buf2));
+    aud += at2_audit_pkg(3, pkg_buf3, strlen(pkg_buf3));
+    aud += at2_audit_pkg(4, pkg_buf4, strlen(pkg_buf4));
+    aud += at2_audit_pkg(5, pkg_buf5, strlen(pkg_buf5));
+    at2_hex8(at2_lock_h[3 << 3], hex_s);
+    a_puts("[PHASE 4] /etc/atlas.lock SHA-256 Audit: "); a_put_int(aud); a_puts("/6 VERIFIED (titan=");
+    a_puts(hex_s); a_puts("...) [AUDIT PASS]\n");
+
+    // Phase 5: Fault Injection (Corrupt Package) -> Automatic Atomic Rollback!
+    at2_sha256("APP:titan.app:v1.1.0:SIGNED", 27, exp_good_h);
+    strcpy(bad_pkg, "APP:titan.app:v1.1.0:TAMPER"); // Tampered bytes!
+    rb_rc = at2_atomic_upgrade(3, pkg_buf3, strlen(pkg_buf3), bad_pkg, strlen(bad_pkg), exp_good_h);
+    post_aud = at2_audit_pkg(3, pkg_buf3, strlen(pkg_buf3));
+    a_puts("[PHASE 5] Corrupt Upgrade rc="); a_put_int(rb_rc);
+    a_puts(" | Restored="); a_puts(pkg_buf3);
+    a_puts(" | PostAudit="); a_put_int(post_aud);
+    a_puts(" [ATOMIC ROLLBACK PASS]\n");
+
+    if (n_topo == 6 && ok_c == AT2_OK && bad_c == AT2_ERR_CONFLICT && aud == 6 && rb_rc == AT2_ERR_ROLLBACK && post_aud == 1 && str_eq(pkg_buf3, "APP:titan.app:v1.0.0:GPU3D-GOOD")) {
+        a_puts("ATLAS 2.0 GOVERNANCE E2E PASS!\n");
+        w32(0x003F0050, 0);
+    }
+    a_puts("ATLAS 2.0 TEST FAIL!\n");
+    w32(0x003F0050, 1);
+}

@@ -1,0 +1,228 @@
+// =============================================================================
+// atlas_v2.z - ATLAS 2.0 Package Governance Engine (/src/sdk/atlas_v2.z)
+// Features:
+//   1. Real FIPS 180-4 SHA-256 Integrity Digest
+//   2. Kahn's Topological Dependency Graph Solver
+//   3. Version Constraint (>=, ==) & Conflict Detection
+//   4. /etc/atlas.lock Persistence & Full Audit
+//   5. Atomic Upgrade / Corrupt-Package Auto-Rollback Transaction
+// =============================================================================
+
+const AT2_MAX_PKGS     = 8;
+const AT2_OK           = 0;
+const AT2_ERR_CYCLE    = -1;
+const AT2_ERR_CONFLICT = -2;
+const AT2_ERR_ROLLBACK = -3;
+
+var at2_k[64];
+var at2_w[64];
+var at2_h[8];
+var at2_done[8];
+var at2_rb_h[8];
+var at2_new_h[8];
+byte at2_blk[64];
+
+byte at2_name[128];     // 8 x 16 B
+var  at2_ver[8];        // Version x 100 (e.g. 200 = v2.0)
+var  at2_dep_mask[8];   // Bitmask of required dependency package indices
+var  at2_req_ver[8];    // Minimum required version for deps
+var  at2_lock_h[64];    // 8 packages x 8 words (32B SHA-256 each)
+var  at2_cur_h[64];     // 8 packages x 8 words (live audited SHA-256)
+var  at2_audited[8];    // 1 = VERIFIED, 0 = MISMATCH
+var  at2_npkgs = 0;
+var  at2_rollbacks = 0;
+var  at2_conflicts = 0;
+
+func at2_rotr(x, n) {
+    return (x >>> n) | (x << (32 - n));
+}
+
+func at2_sha256_init_k() {
+    at2_k[0]=0x428A2F98;  at2_k[1]=0x71374491;  at2_k[2]=0xB5C0FBCF;  at2_k[3]=0xE9B5DBA5;
+    at2_k[4]=0x3956C25B;  at2_k[5]=0x59F111F1;  at2_k[6]=0x923F82A4;  at2_k[7]=0xAB1C5ED5;
+    at2_k[8]=0xD807AA98;  at2_k[9]=0x12835B01;  at2_k[10]=0x243185BE; at2_k[11]=0x550C7DC3;
+    at2_k[12]=0x72BE5D74; at2_k[13]=0x80DEB1FE; at2_k[14]=0x9BDC06A7; at2_k[15]=0xC19BF174;
+    at2_k[16]=0xE49B69C1; at2_k[17]=0xEFBE4786; at2_k[18]=0x0FC19DC6; at2_k[19]=0x240CA1CC;
+    at2_k[20]=0x2DE92C6F; at2_k[21]=0x4A7484AA; at2_k[22]=0x5CB0A9DC; at2_k[23]=0x76F988DA;
+    at2_k[24]=0x983E5152; at2_k[25]=0xA831C66D; at2_k[26]=0xB00327C8; at2_k[27]=0xBF597FC7;
+    at2_k[28]=0xC6E00BF3; at2_k[29]=0xD5A79147; at2_k[30]=0x06CA6351; at2_k[31]=0x14292967;
+    at2_k[32]=0x27B70A85; at2_k[33]=0x2E1B2138; at2_k[34]=0x4D2C6DFC; at2_k[35]=0x53380D13;
+    at2_k[36]=0x650A7354; at2_k[37]=0x766A0ABB; at2_k[38]=0x81C2C92E; at2_k[39]=0x92722C85;
+    at2_k[40]=0xA2BFE8A1; at2_k[41]=0xA81A664B; at2_k[42]=0xC24B8B70; at2_k[43]=0xC76C51A3;
+    at2_k[44]=0xD192E819; at2_k[45]=0xD6990624; at2_k[46]=0xF40E3585; at2_k[47]=0x106AA070;
+    at2_k[48]=0x19A4C116; at2_k[49]=0x1E376C08; at2_k[50]=0x2748774C; at2_k[51]=0x34B0BCB5;
+    at2_k[52]=0x391C0CB3; at2_k[53]=0x4ED8AA4A; at2_k[54]=0x5B9CCA4F; at2_k[55]=0x682E6FF3;
+    at2_k[56]=0x748F82EE; at2_k[57]=0x78A5636F; at2_k[58]=0x84C87814; at2_k[59]=0x8CC70208;
+    at2_k[60]=0x90BEFFFA; at2_k[61]=0xA4506CEB; at2_k[62]=0xBEF9A3F7; at2_k[63]=0xC67178F2;
+}
+
+func at2_sha256_compress(blk) {
+    var i = 0; var s0 = 0; var s1 = 0; var ch = 0; var maj = 0;
+    var t1 = 0; var t2 = 0;
+    var a = at2_h[0]; var b = at2_h[1]; var c = at2_h[2]; var d = at2_h[3];
+    var e = at2_h[4]; var f = at2_h[5]; var g = at2_h[6]; var hh = at2_h[7];
+
+    for (i = 0; i < 16; i++) {
+        at2_w[i] = ((r8(blk + (i << 2) + 0) & 255) << 24) |
+                   ((r8(blk + (i << 2) + 1) & 255) << 16) |
+                   ((r8(blk + (i << 2) + 2) & 255) << 8)  |
+                   (r8(blk + (i << 2) + 3) & 255);
+    }
+    for (i = 16; i < 64; i++) {
+        s0 = at2_rotr(at2_w[i - 15], 7) ^ at2_rotr(at2_w[i - 15], 18) ^ (at2_w[i - 15] >>> 3);
+        s1 = at2_rotr(at2_w[i - 2], 17) ^ at2_rotr(at2_w[i - 2], 19)  ^ (at2_w[i - 2] >>> 10);
+        at2_w[i] = at2_w[i - 16] + s0 + at2_w[i - 7] + s1;
+    }
+    for (i = 0; i < 64; i++) {
+        s1  = at2_rotr(e, 6) ^ at2_rotr(e, 11) ^ at2_rotr(e, 25);
+        ch  = (e & f) ^ ((~e) & g);
+        t1  = hh + s1 + ch + at2_k[i] + at2_w[i];
+        s0  = at2_rotr(a, 2) ^ at2_rotr(a, 13) ^ at2_rotr(a, 22);
+        maj = (a & b) ^ (a & c) ^ (b & c);
+        t2  = s0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    at2_h[0] += a; at2_h[1] += b; at2_h[2] += c; at2_h[3] += d;
+    at2_h[4] += e; at2_h[5] += f; at2_h[6] += g; at2_h[7] += hh;
+}
+
+// Compute real FIPS 180-4 SHA-256 into out_8words (32 bytes)
+func at2_sha256(buf, len, out_8w) {
+    var pos = 0; var rem = 0; var i = 0; var bits = len << 3;
+    at2_sha256_init_k();
+    at2_h[0]=0x6A09E667; at2_h[1]=0xBB67AE85; at2_h[2]=0x3C6EF372; at2_h[3]=0xA54FF53A;
+    at2_h[4]=0x510E527F; at2_h[5]=0x9B05688C; at2_h[6]=0x1F83D9AB; at2_h[7]=0x5BE0CD19;
+
+    while (pos + 64 <= len) {
+        at2_sha256_compress(buf + pos);
+        pos += 64;
+    }
+    rem = len - pos;
+    for (i = 0; i < 64; i++) { w8(at2_blk + i, 0); }
+    for (i = 0; i < rem; i++) { w8(at2_blk + i, r8(buf + pos + i)); }
+    w8(at2_blk + rem, 0x80);
+    if (rem >= 56) {
+        at2_sha256_compress(at2_blk);
+        for (i = 0; i < 64; i++) { w8(at2_blk + i, 0); }
+    }
+    w8(at2_blk + 60, (bits >>> 24) & 255);
+    w8(at2_blk + 61, (bits >>> 16) & 255);
+    w8(at2_blk + 62, (bits >>> 8)  & 255);
+    w8(at2_blk + 63, bits & 255);
+    at2_sha256_compress(at2_blk);
+
+    for (i = 0; i < 8; i++) { w32(out_8w + (i << 2), at2_h[i]); }
+}
+
+func at2_hex8(val, dst) {
+    var i = 0; var nib = 0;
+    for (i = 0; i < 8; i++) {
+        nib = (val >>> ((7 - i) << 2)) & 15;
+        if (nib < 10) { w8(dst + i, 48 + nib); }
+        else          { w8(dst + i, 87 + nib); } // lowercase hex
+    }
+    w8(dst + 8, 0);
+}
+
+func at2_hash_eq(h1, h2) {
+    var i = 0;
+    for (i = 0; i < 8; i++) {
+        if (r32(h1 + (i << 2)) != r32(h2 + (i << 2))) { return 0; }
+    }
+    return 1;
+}
+
+// Initialize 6-package ZeroOS 26.0 ATLAS 2.0 Governance Registry
+func at2_init_registry() {
+    var i = 0;
+    at2_npkgs = 6;
+    at2_rollbacks = 0;
+    at2_conflicts = 0;
+    for (i = 0; i < 8; i++) { at2_audited[i] = 0; }
+    strcpy(at2_name + 0,  "libcore"); at2_ver[0] = 200; at2_dep_mask[0] = 0; at2_req_ver[0] = 0;
+    strcpy(at2_name + 16, "libmath"); at2_ver[1] = 200; at2_dep_mask[1] = 0; at2_req_ver[1] = 0;
+    strcpy(at2_name + 32, "nexus");   at2_ver[2] = 100; at2_dep_mask[2] = 1; at2_req_ver[2] = 200;
+    strcpy(at2_name + 48, "titan");   at2_ver[3] = 100; at2_dep_mask[3] = 2; at2_req_ver[3] = 200;
+    strcpy(at2_name + 64, "foundry"); at2_ver[4] = 100; at2_dep_mask[4] = 1; at2_req_ver[4] = 200;
+    strcpy(at2_name + 80, "zso_mon"); at2_ver[5] = 200; at2_dep_mask[5] = 3; at2_req_ver[5] = 200;
+}
+
+// Kahn's Topological Dependency Graph Solver -> fills out_order[0..n-1], returns count or AT2_ERR_CYCLE
+func at2_solve_dag(out_order) {
+    var cnt = 0; var pass = 0; var i = 0; var j = 0; var ready = 0;
+    for (i = 0; i < 8; i++) { at2_done[i] = 0; }
+    for (pass = 0; pass < at2_npkgs; pass++) {
+        for (i = 0; i < at2_npkgs; i++) {
+            if (at2_done[i] != 0) { continue; }
+            ready = 1;
+            for (j = 0; j < at2_npkgs; j++) {
+                if ((at2_dep_mask[i] & (1 << j)) != 0 && at2_done[j] == 0) { ready = 0; break; }
+            }
+            if (ready != 0) {
+                at2_done[i] = 1;
+                w32(out_order + (cnt << 2), i);
+                cnt++;
+            }
+        }
+    }
+    if (cnt != at2_npkgs) { return AT2_ERR_CYCLE; }
+    return cnt;
+}
+
+// Version Constraint & Conflict Checker (op: 1 = >=, 2 = ==)
+func at2_check_constraint(dep_idx, op, req_ver) {
+    var cur = 0;
+    if (dep_idx < 0 || dep_idx >= at2_npkgs) { at2_conflicts++; return AT2_ERR_CONFLICT; }
+    cur = at2_ver[dep_idx];
+    if (op == 1 && cur >= req_ver) { return AT2_OK; }
+    if (op == 2 && cur == req_ver) { return AT2_OK; }
+    at2_conflicts++;
+    return AT2_ERR_CONFLICT;
+}
+
+// Lock package SHA-256 into /etc/atlas.lock table
+func at2_lock_pkg(idx, buf, len) {
+    at2_sha256(buf, len, at2_lock_h + (idx << 5));
+    at2_sha256(buf, len, at2_cur_h + (idx << 5));
+    at2_audited[idx] = 1;
+}
+
+// Audit package payload against locked SHA-256
+func at2_audit_pkg(idx, buf, len) {
+    at2_sha256(buf, len, at2_cur_h + (idx << 5));
+    if (at2_hash_eq(at2_cur_h + (idx << 5), at2_lock_h + (idx << 5)) != 0) {
+        at2_audited[idx] = 1;
+        return 1;
+    }
+    at2_audited[idx] = 0;
+    return 0;
+}
+
+// Atomic Upgrade Transaction with Automatic Rollback on SHA-256 Mismatch!
+func at2_atomic_upgrade(idx, active_buf, old_len, new_buf, new_len, expected_h) {
+    byte rb_buf[128];
+    var  i = 0;
+    var  cp = old_len;
+    if (cp > 128) { cp = 128; }
+
+    // 1. Snapshot old good state to rollback buffer
+    for (i = 0; i < cp; i++) { w8(rb_buf + i, r8(active_buf + i)); }
+    for (i = 0; i < 8; i++)  { at2_rb_h[i] = at2_lock_h[(idx << 3) + i]; }
+
+    // 2. Stage new payload & compute its real SHA-256
+    for (i = 0; i < new_len && i < 128; i++) { w8(active_buf + i, r8(new_buf + i)); }
+    at2_sha256(active_buf, new_len, at2_new_h);
+
+    // 3. Verify against expected SHA-256; on tampering -> AUTOMATIC ATOMIC ROLLBACK!
+    if (at2_hash_eq(at2_new_h, expected_h) == 0) {
+        for (i = 0; i < cp; i++) { w8(active_buf + i, r8(rb_buf + i)); }
+        for (i = 0; i < 8; i++)  { at2_lock_h[(idx << 3) + i] = at2_rb_h[i]; }
+        at2_audit_pkg(idx, active_buf, old_len);
+        at2_rollbacks++;
+        return AT2_ERR_ROLLBACK;
+    }
+    for (i = 0; i < 8; i++) { at2_lock_h[(idx << 3) + i] = at2_new_h[i]; }
+    at2_audit_pkg(idx, active_buf, new_len);
+    return AT2_OK;
+}
