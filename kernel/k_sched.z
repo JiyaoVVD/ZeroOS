@@ -511,43 +511,90 @@ func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
     return rc;
 }
 
+// =============================================================================
+// Release 33: Declarative /etc/apps/<alias>.desktop Launcher (0 Hardcoded Apps!)
+// =============================================================================
+byte dsk_path[64];
+byte dsk_buf[384];
+byte dsk_exec[48];
+byte dsk_title[48];
+byte dsk_name[24];
+byte dsk_val[32];
+
+func dsk_parse_int(s, defv) {
+    var i = 0; var v = 0; var c = 0; var got = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c < '0' || c > '9') { break; }
+        v = v * 10 + (c - '0');
+        got = 1;
+        i += 1;
+    }
+    if (got == 0) { return defv; }
+    return v;
+}
+
+func dsk_kv_get(buf, key, out, maxl) {
+    var p = 0; var klen = 0; var i = 0; var c = 0; var m = 0;
+    while (r8(key + klen) != 0) { klen += 1; }
+    w8(out, 0);
+    while (r8(buf + p) != 0) {
+        m = 1;
+        for (i = 0; i < klen; i += 1) {
+            if (r8(buf + p + i) != r8(key + i)) { m = 0; break; }
+        }
+        if (m != 0 && r8(buf + p + klen) == '=') {
+            p += klen + 1;
+            i = 0;
+            while (i < maxl - 1) {
+                c = r8(buf + p + i);
+                if (c == 0 || c == 10 || c == 13) { break; }
+                w8(out + i, c);
+                i += 1;
+            }
+            w8(out + i, 0);
+            return 1;
+        }
+        while (r8(buf + p) != 0 && r8(buf + p) != 10) { p += 1; }
+        if (r8(buf + p) == 10) { p += 1; }
+    }
+    return 0;
+}
+
 func spawn_by_alias_locked(arg, custom_title) {
-    if (str_eq(arg, "horizon"))  { pulse_open = 1; return 0; }
-    if (str_eq(arg, "procmon") || str_eq(arg, "wprocmon")) { return spawn_user_app_locked("/bin/wprocmon.app", 150,  42, 460, 240, COL_YELLOW,  "System Monitor", "Monitor"); }
-    if (str_eq(arg, "shell")   || str_eq(arg, "wshell"))   { return spawn_user_app_locked("/bin/wshell.app",   150, 312, 480, 280, COL_GREEN,   "Terminal",       "Terminal"); }
-    if (str_eq(arg, "prism"))     { return spawn_user_app_locked("/bin/prism.app",     626,  40, 320, 180, COL_CYAN,    "PRISM Ray3D",      "prism"); }
-    if (str_eq(arg, "symphony"))  { return spawn_user_app_locked("/bin/symphony.app",  150, 312, 340, 152, COL_MAGENTA, "SYMPHONY DAW",     "symph"); }
-    if (str_eq(arg, "forge"))     { return spawn_user_app_locked("/bin/forge.app",     626, 250, 390, 166, COL_GREEN,   "FORGE CI/CD",      "forge"); }
-    if (str_eq(arg, "nebula"))    { return spawn_user_app_locked("/bin/nebula.app",    626, 444, 320, 206, COL_MAGENTA, "NEBULA Galaxy",    "nebula"); }
-    if (str_eq(arg, "epoch"))     { return spawn_user_app_locked("/bin/epoch.app",     640,  60, 380, 220, COL_CYAN,    "EPOCH VCS",        "epoch"); }
-    if (str_eq(arg, "atlas"))     { return spawn_user_app_locked("/bin/atlas.app",     626, 236, 620, 326, COL_YELLOW,  "ATLAS 2.0 Governance", "atlas"); }
-    if (str_eq(arg, "meridian"))  { return spawn_user_app_locked("/bin/meridian.app",  640, 140, 380, 200, COL_CYAN,    "MERIDIAN Net",     "mrd"); }
-    if (str_eq(arg, "canvas"))    { return spawn_user_app_locked("/bin/canvas.app",    626, 236, 620, 326, COL_CYAN,    "CANVAS UI 2.0 Studio", "cnvs2"); }
-    if (str_eq(arg, "chronicle")) { return spawn_user_app_locked("/bin/chronicle.app", 626, 240, 620, 340, COL_CYAN,    "CHRONICLE MD",     "chron"); }
-    if (str_eq(arg, "oracle"))    { return spawn_user_app_locked("/bin/oracle.app",    626, 250, 620, 290, COL_CYAN,    "ORACLE AI",        "oracle"); }
-    if (str_eq(arg, "ledger"))    { return spawn_user_app_locked("/bin/ledger.app",    626, 236, 620, 316, COL_CYAN,    "LEDGER BI",        "ledger"); }
-    if (str_eq(arg, "spectrum"))  { return spawn_user_app_locked("/bin/spectrum.app",  626, 236, 620, 326, COL_CYAN,    "SPECTRUM Gallery", "spec"); }
-    if (str_eq(arg, "titan"))     { return spawn_user_app_locked("/bin/titan.app",     626, 236, 620, 326, COL_CYAN,    "TITAN 3D Studio",  "titan"); }
-    if (str_eq(arg, "kinetic"))   { return spawn_user_app_locked("/bin/kinetic.app",   626, 236, 620, 326, COL_CYAN,    "KINETIC 3D Maze",  "kinet"); }
-    if (str_eq(arg, "zsomon"))    { return spawn_user_app_locked("/bin/zso_mon.app",   626, 236, 620, 326, COL_CYAN,    "ZSO 2.0 Runtime",  "zsomn"); }
-    if (str_eq(arg, "nexusbus"))  { return spawn_user_app_locked("/bin/nexus_bus.app", 626, 236, 620, 326, COL_CYAN,    "NEXUS Service Bus","nexus"); }
-    if (str_eq(arg, "foundry"))   { return spawn_user_app_locked("/bin/foundry.app",   626, 236, 620, 326, COL_GREEN,   "FOUNDRY Build",    "fndry"); }
-    if (str_eq(arg, "aegis"))     { return spawn_user_app_locked("/bin/aegis.app",     626, 236, 620, 326, COL_GREEN,   "AEGIS Security Center","aegis"); }
-    if (str_eq(arg, "bridge"))    { return spawn_user_app_locked("/bin/bridge.app",    626, 236, 620, 326, COL_CYAN,    "BRIDGE VFS Explorer", "brdg"); }
-    if (str_eq(arg, "cronos"))    { return spawn_user_app_locked("/bin/cronos.app",    626, 236, 620, 326, COL_GREEN,   "CRONOS Service Control","crnos"); }
-    if (str_eq(arg, "lumen"))     { return spawn_user_app_locked("/bin/lumen.app",     626, 236, 620, 326, COL_MAGENTA, "LUMEN Profiler",       "lumen"); }
-    if (str_eq(arg, "helios"))    { return spawn_user_app_locked("/bin/helios.app",    626, 236, 620, 326, COL_YELLOW,  "HELIOS Kernel Map",    "helios"); }
-    if (str_eq(arg, "valence"))   { return spawn_user_app_locked("/bin/valence.app",   626, 236, 620, 326, COL_CYAN,    "VALENCE Script Studio","valnc"); }
-    if (str_eq(arg, "strata2"))   { return spawn_user_app_locked("/bin/strata2.app",   626, 236, 620, 326, COL_CYAN,    "STRATA 2.0 Engine",    "strt2"); }
-    if (str_eq(arg, "quorum"))    { return spawn_user_app_locked("/bin/quorum.app",    626, 236, 620, 326, COL_CYAN,    "QUORUM Mesh Console",  "quorm"); }
-    if (str_eq(arg, "files")   || str_eq(arg, "zfiles"))   { return spawn_user_app_locked("/bin/zfiles.app",   160,  56, 520, 320, COL_CYAN,    "File Explorer",  "Files"); }
-    if (str_eq(arg, "ide")     || str_eq(arg, "zide"))     { return spawn_user_app_locked("/bin/zide.app",     640, 340, 500, 280, COL_CYAN,    "Code IDE 4.5",   "Code IDE"); }
-    if (str_eq(arg, "settings")|| str_eq(arg, "zsettings")){ return spawn_user_app_locked("/bin/zsettings.app",660, 120, 420, 260, COL_YELLOW,  "Settings",       "Settings"); }
-    if (str_eq(arg, "dbg")     || str_eq(arg, "zdbg"))     { return spawn_user_app_locked("/bin/zdbg.app",     640,  60, 340, 210, COL_YELLOW,  "Debugger",       "Debugger"); }
-    if (str_eq(arg, "strata")  || str_eq(arg, "sql"))      { return spawn_user_app_locked("/bin/strata.app",   660, 368, 520, 280, COL_CYAN,    "STRATA SQL",     "STRATA"); }
-    if (str_eq(arg, "synapse") || str_eq(arg, "ai"))       { return spawn_user_app_locked("/bin/synapse.app",  640,  42, 540, 300, COL_MAGENTA, "SYNAPSE AI Lab", "SYNAPSE"); }
-    if (str_eq(arg, "vortex")  || str_eq(arg, "fluid"))    { return spawn_user_app_locked("/bin/vortex.app",   140,  34, 560, 336, COL_CYAN,    "VORTEX Fluid",   "VORTEX"); }
-    if (r8(custom_title) != 0) { return spawn_user_app_locked(arg, 298, 20, 240, 160, COL_CYAN, custom_title, custom_title); }
-    return spawn_user_app_locked(arg, 298, 20, 240, 160, COL_CYAN, arg, arg);
+    var n = 0; var i = 0; var p = 0;
+    var dx = 626; var dy = 236; var dw = 620; var dh = 326; var dacc = COL_CYAN;
+
+    if (str_eq(arg, "horizon")) { pulse_open = 1; return 0; }
+
+    // Build declarative manifest path: /etc/apps/<arg>.desktop
+    strcpy(dsk_path, "/etc/apps/");
+    p = 10;
+    i = 0;
+    while (r8(arg + i) != 0 && p < 52) { w8(dsk_path + p, r8(arg + i)); p += 1; i += 1; }
+    strcpy(dsk_path + p, ".desktop");
+
+    n = fs_read(dsk_path, dsk_buf, 380);
+    if (n > 0) {
+        w8(dsk_buf + n, 0);
+        if (dsk_kv_get(dsk_buf, "exec", dsk_exec, 48) != 0) {
+            if (dsk_kv_get(dsk_buf, "x", dsk_val, 16) != 0) { dx = dsk_parse_int(dsk_val, dx); }
+            if (dsk_kv_get(dsk_buf, "y", dsk_val, 16) != 0) { dy = dsk_parse_int(dsk_val, dy); }
+            if (dsk_kv_get(dsk_buf, "w", dsk_val, 16) != 0) { dw = dsk_parse_int(dsk_val, dw); }
+            if (dsk_kv_get(dsk_buf, "h", dsk_val, 16) != 0) { dh = dsk_parse_int(dsk_val, dh); }
+            if (dsk_kv_get(dsk_buf, "accent", dsk_val, 16) != 0) {
+                if (str_eq(dsk_val, "yellow"))  { dacc = COL_YELLOW; }
+                if (str_eq(dsk_val, "green"))   { dacc = COL_GREEN; }
+                if (str_eq(dsk_val, "magenta")) { dacc = COL_MAGENTA; }
+            }
+            if (r8(custom_title) != 0) { strcpy(dsk_title, custom_title); }
+            else if (dsk_kv_get(dsk_buf, "title", dsk_title, 48) == 0) { strcpy(dsk_title, arg); }
+            if (dsk_kv_get(dsk_buf, "name", dsk_name, 24) == 0) { strcpy(dsk_name, arg); }
+            return spawn_user_app_locked(dsk_exec, dx, dy, dw, dh, dacc, dsk_title, dsk_name);
+        }
+    }
+
+    if (r8(custom_title) != 0) { return spawn_user_app_locked(arg, 298, 20, 480, 280, COL_CYAN, custom_title, custom_title); }
+    return spawn_user_app_locked(arg, 298, 20, 480, 280, COL_CYAN, arg, arg);
 }
 func kernel_build_z(src_name, out_app) { return -1; }
