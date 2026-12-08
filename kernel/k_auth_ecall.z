@@ -249,6 +249,23 @@ func kernel_ptrace_locked(caller, op, target, a1, a2) {
     return -1;
 }
 
+func aegis_deny(pid, sc, reason) {
+    aegis_stats[0] = aegis_stats[0] + 1;
+    aegis_stats[1] = pid;
+    aegis_stats[2] = sc;
+    aegis_stats[3] = reason;
+    return -13;
+}
+
+func aegis_path_ok(pid, p) {
+    if (pid <= 0 || pid >= MAX_PROCS || proc_jail[pid] == 0) { return 1; }
+    // Jailed process may ONLY access /var/sandbox/*
+    if (r8(p+0)=='/' && r8(p+1)=='v' && r8(p+2)=='a' && r8(p+3)=='r' && r8(p+4)=='/' &&
+        r8(p+5)=='s' && r8(p+6)=='a' && r8(p+7)=='n' && r8(p+8)=='d' && r8(p+9)=='b' &&
+        r8(p+10)=='o' && r8(p+11)=='x' && r8(p+12)=='/') { return 1; }
+    return 0;
+}
+
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
     var caller = 0;
     var slot = 0;
@@ -425,6 +442,8 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     if (num == SYS_FS_READ) {
         if (r32(MMIO_PREV_PRIV) == PRIV_KERN) { return fs_read(a1, a2, a3); }
         if (copy_str_from_user(u_arg1, a1, 60) < 0) { return -1; }
+        if (caller > 0 && (proc_cap[caller] & CAP_FS_READ) == 0) { return aegis_deny(caller, num, 1); }
+        if (caller > 0 && aegis_path_ok(caller, u_arg1) == 0) { return aegis_deny(caller, num, 2); }
         if (caller > 0 && proc_uid[caller] != 0) {
             e = fs_resolve(u_arg1);
             if (e > 0 && fs_check_access(e, proc_uid[caller], 4) == 0) { return -2; }
@@ -437,6 +456,8 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     if (num == SYS_FS_WRITE) {
         if (r32(MMIO_PREV_PRIV) == PRIV_KERN) { return fs_write(a1, a2, a3, a4); }
         if (copy_str_from_user(u_arg1, a1, 60) < 0) { return -1; }
+        if (caller > 0 && (proc_cap[caller] & CAP_FS_WRITE) == 0) { return aegis_deny(caller, num, 1); }
+        if (caller > 0 && aegis_path_ok(caller, u_arg1) == 0) { return aegis_deny(caller, num, 2); }
         if (caller > 0 && proc_uid[caller] != 0) {
             e = fs_resolve(u_arg1);
             if (e > 0) {
@@ -1063,6 +1084,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     }
     // --- NEXUS System-Level IPC Service Bus & Pub/Sub Syscall (Release 20) ---
     if (num == SYS_NEXUS) {
+        if ((a1 == 0 || a1 == 2) && caller > 0 && (proc_cap[caller] & CAP_NEXUS) == 0) { return aegis_deny(caller, num, 1); }
         if (a1 == 0) { // register(name)
             if (copy_str_from_user(nex_tmp_a, a2, 22) < 0) { return -1; }
             slot = -1;
@@ -1120,6 +1142,29 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
             if (a2 < 0 || a2 >= 8) { return -1; }
             if (a3 != 0) { copy_to_user(a3, nex_svc_name + a2 * 24, 24); }
             return nex_svc_pid[a2];
+        }
+        return -1;
+    }
+    // --- AEGIS Capability Security & Sandbox Syscall (Release 23) ---
+    if (num == SYS_AEGIS) {
+        slot = a2;
+        if (slot <= 0) { slot = caller; }
+        if (a1 == 3) { // get_stats(out_16b)
+            if (a2 != 0) { copy_to_user(a2, aegis_stats, 16); }
+            return aegis_stats[0];
+        }
+        if (slot <= 0 || slot >= MAX_PROCS) { return -1; }
+        if (a1 == 0) { // set_cap(pid_or_0, mask)
+            if ((proc_cap[caller] & CAP_ADMIN) == 0) { proc_cap[slot] = proc_cap[slot] & (a3 & 63); }
+            else { proc_cap[slot] = a3 & 63; }
+            return proc_cap[slot];
+        }
+        if (a1 == 1) { // get_cap(pid_or_0)
+            return proc_cap[slot] | (proc_jail[slot] << 8);
+        }
+        if (a1 == 2) { // enable_sandbox(pid_or_0)
+            proc_jail[slot] = 1;
+            return 1;
         }
         return -1;
     }

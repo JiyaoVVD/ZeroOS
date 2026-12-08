@@ -319,3 +319,10 @@ func os_nexus_lookup(name) { return os_syscall(SYS_NEXUS, 1, name, 0, 0); }
 func os_nexus_pub(topic, payload) { return os_syscall(SYS_NEXUS, 2, topic, payload, 0); }
 func os_nexus_evt(idx, out_64b) { return os_syscall(SYS_NEXUS, 3, idx, out_64b, 0); }
 func os_nexus_svc(idx, out_24b) { return os_syscall(SYS_NEXUS, 4, idx, out_24b, 0); }
+
+const SYS_AEGIS = 73;
+const CAP_FS_READ = 1; const CAP_FS_WRITE = 2; const CAP_NET = 4; const CAP_NEXUS = 8; const CAP_AUDIO = 16; const CAP_ADMIN = 32;
+func os_aegis_set_cap(pid, mask) { return os_syscall(SYS_AEGIS, 0, pid, mask, 0); }
+func os_aegis_get_cap(pid) { return os_syscall(SYS_AEGIS, 1, pid, 0, 0); }
+func os_aegis_jail(pid) { return os_syscall(SYS_AEGIS, 2, pid, 0, 0); }
+func os_aegis_stats(out_16b) { return os_syscall(SYS_AEGIS, 3, out_16b, 0, 0); }

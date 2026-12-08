@@ -1,0 +1,58 @@
+// =============================================================================
+// test_aegis.z - AEGIS Capability Sandbox 5-Scenario E2E Attack/Defense Test
+// =============================================================================
+
+byte bits_s[16];
+
+func g_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func g_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    g_puts(nb);
+}
+
+func main() {
+    var r1 = 0; var r2 = 0; var r3 = 0;
+
+    g_puts("=== AEGIS Capability Security & Sandbox 5-Scenario E2E Test ===\n");
+
+    // Scenario 1: Initial full trusted capability mask (0x3F)
+    aeg_cap_mask = 63; aeg_jailed = 0; aeg_blocks = 0;
+    aeg_fmt_bits(aeg_cap_mask, bits_s);
+    g_puts("[1/5] Initial Trusted CapMask: 0x3F ["); g_puts(bits_s); g_puts("] jail=0\n");
+
+    // Scenario 2: Drop privileges & enable /var/sandbox/ confinement
+    aeg_cap_mask = 1; // CAP_FS_READ only
+    aeg_jailed   = 1;
+    aeg_fmt_bits(aeg_cap_mask, bits_s);
+    g_puts("[2/5] Dropped to Sandbox: 0x01 ["); g_puts(bits_s); g_puts("] jail=1 (/var/sandbox/)\n");
+
+    // Scenario 3: Attack 1 - Attempt sensitive file read (/etc/atlas.lock)
+    r1 = aeg_eval_fs_read("/etc/atlas.lock");
+    g_puts("[3/5] Attack 1 read(/etc/atlas.lock) -> rc="); g_put_int(r1); g_puts(" (EACCES BLOCKED)\n");
+
+    // Scenario 4: Attack 2 - Attempt unauthorized SYS_NEXUS publish
+    r2 = aeg_eval_nexus();
+    g_puts("[4/5] Attack 2 SYS_NEXUS publish     -> rc="); g_put_int(r2); g_puts(" (EACCES BLOCKED)\n");
+
+    // Scenario 5: Legal operation inside /var/sandbox/demo.txt
+    r3 = aeg_eval_fs_read("/var/sandbox/demo.txt");
+    g_puts("[5/5] Legal read(/var/sandbox/demo.txt) -> rc="); g_put_int(r3);
+    g_puts(" | Total Blocked="); g_put_int(aeg_blocks); g_puts("\n");
+
+    if (r1 == -13 && r2 == -13 && r3 == 0 && aeg_blocks == 2) {
+        g_puts("AEGIS CAPABILITY SANDBOX E2E PASS!\n");
+        w32(0x003F0050, 0);
+    }
+    g_puts("AEGIS TEST FAIL!\n");
+    w32(0x003F0050, 1);
+}

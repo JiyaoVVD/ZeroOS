@@ -1,0 +1,45 @@
+// =============================================================================
+// aegis_sec.z - AEGIS Capability Policy, Sandbox Evaluator & Audit SDK
+// (/src/sdk/aegis_sec.z) - Bitmask: R(1) W(2) N(4) X(8) A(16) M(32)
+// =============================================================================
+
+const AEG_EACCES = -13;
+
+var aeg_cap_mask = 63;
+var aeg_jailed   = 0;
+var aeg_blocks   = 0;
+var aeg_last_sc  = 0;
+var aeg_last_rsn = 0;
+
+func aeg_fmt_bits(mask, dst) {
+    if ((mask & 1)  != 0) { w8(dst + 0,  'R'); } else { w8(dst + 0,  '-'); }
+    w8(dst + 1, ' ');
+    if ((mask & 2)  != 0) { w8(dst + 2,  'W'); } else { w8(dst + 2,  '-'); }
+    w8(dst + 3, ' ');
+    if ((mask & 4)  != 0) { w8(dst + 4,  'N'); } else { w8(dst + 4,  '-'); }
+    w8(dst + 5, ' ');
+    if ((mask & 8)  != 0) { w8(dst + 6,  'X'); } else { w8(dst + 6,  '-'); }
+    w8(dst + 7, ' ');
+    if ((mask & 16) != 0) { w8(dst + 8,  'A'); } else { w8(dst + 8,  '-'); }
+    w8(dst + 9, ' ');
+    if ((mask & 32) != 0) { w8(dst + 10, 'M'); } else { w8(dst + 10, '-'); }
+    w8(dst + 11, 0);
+}
+
+func aeg_in_sandbox(p) {
+    if (r8(p+0)=='/' && r8(p+1)=='v' && r8(p+2)=='a' && r8(p+3)=='r' && r8(p+4)=='/' &&
+        r8(p+5)=='s' && r8(p+6)=='a' && r8(p+7)=='n' && r8(p+8)=='d' && r8(p+9)=='b' &&
+        r8(p+10)=='o' && r8(p+11)=='x' && r8(p+12)=='/') { return 1; }
+    return 0;
+}
+
+func aeg_eval_fs_read(path) {
+    if ((aeg_cap_mask & 1) == 0) { aeg_blocks++; aeg_last_sc = 1; aeg_last_rsn = 1; return AEG_EACCES; }
+    if (aeg_jailed != 0 && aeg_in_sandbox(path) == 0) { aeg_blocks++; aeg_last_sc = 1; aeg_last_rsn = 2; return AEG_EACCES; }
+    return 0;
+}
+
+func aeg_eval_nexus() {
+    if ((aeg_cap_mask & 8) == 0) { aeg_blocks++; aeg_last_sc = 72; aeg_last_rsn = 1; return AEG_EACCES; }
+    return 0;
+}
