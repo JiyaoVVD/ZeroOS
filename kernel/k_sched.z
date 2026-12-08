@@ -511,177 +511,31 @@ func spawn_user_app(filename, x, y, w, h, accent, title, pname) {
 }
 
 func spawn_by_alias_locked(arg, custom_title) {
-    if (gfx_w >= 1200) {
-        if (str_eq(arg, "procmon") || str_eq(arg, "wprocmon")) {
-            return spawn_user_app_locked("/bin/wprocmon.app", 150, 42, 460, 240, COL_YELLOW, "System Monitor", "Monitor");
-        }
-        if (str_eq(arg, "bounce") || str_eq(arg, "wbounce")) {
-            return spawn_user_app_locked("/bin/wbounce.app", 960, 42, 290, 200, COL_ORANGE, "Physics Bounce", "Bounce");
-        }
-        if (str_eq(arg, "shell") || str_eq(arg, "wshell")) {
-            return spawn_user_app_locked("/bin/wshell.app", 150, 312, 480, 280, COL_GREEN, "Terminal", "Terminal");
-        }
-        if (str_eq(arg, "synapse") || str_eq(arg, "nn") || str_eq(arg, "ai")) {
-            return spawn_user_app_locked("/bin/synapse.app", 640, 42, 540, 300, COL_MAGENTA, "SYNAPSE AI Lab", "SYNAPSE");
-        }
-        if (str_eq(arg, "strata") || str_eq(arg, "db") || str_eq(arg, "sql")) {
-            return spawn_user_app_locked("/bin/strata.app", 660, 368, 520, 280, COL_CYAN, "STRATA SQL Studio", "STRATA");
-        }
-        if (str_eq(arg, "ide") || str_eq(arg, "zide")) {
-            return spawn_user_app_locked("/bin/zide.app", 640, 340, 500, 280, COL_CYAN, "Code IDE 4.0", "Code IDE");
-        }
-        if (str_eq(arg, "browser") || str_eq(arg, "zbrowser") || str_eq(arg, "brw")) {
-            return spawn_user_app_locked("/bin/zbrowser.app", 640, 48, 480, 280, COL_CYAN, "Web Browser", "Browser");
-        }
-        if (str_eq(arg, "settings") || str_eq(arg, "zsettings") || str_eq(arg, "cfg")) {
-            return spawn_user_app_locked("/bin/zsettings.app", 680, 120, 340, 200, COL_YELLOW, "Settings", "Settings");
-        }
-    }
-    if (str_eq(arg, "bounce") || str_eq(arg, "wbounce")) {
-        return spawn_user_app_locked("/bin/wbounce.app", 464, 20, 158, 120, COL_ORANGE, "BOUNCE [USR]", "wbounce");
-    }
-    if (str_eq(arg, "wave") || str_eq(arg, "wwave")) {
-        return spawn_user_app_locked("/bin/wwave.app", 140, 72, 132, 84, COL_MAGENTA, "WAVE [USR]", "wwave");
-    }
-    if (str_eq(arg, "plasma") || str_eq(arg, "wplasma")) {
-        return spawn_user_app_locked("/bin/wplasma.app", 110, 42, 128, 84, COL_CYAN, "PLASMA [USR]", "wplasma");
-    }
-    if (str_eq(arg, "paint") || str_eq(arg, "wpaint")) {
-        return spawn_user_app_locked("/bin/wpaint.app", 64, 24, 152, 100, COL_CYAN, "PAINT [USR]", "wpaint");
-    }
-    if (str_eq(arg, "ipc") || str_eq(arg, "wipc")) {
-        return spawn_user_app_locked("/bin/wipc.app", 156, 72, 154, 96, COL_MAGENTA, "IPC BUS [USR]", "wipc");
-    }
-    if (str_eq(arg, "fault") || str_eq(arg, "wfault")) {
-        return spawn_user_app_locked("/bin/wfault.app", 96, 48, 160, 68, COL_RED, "FAULT [USR]", "wfault");
-    }
-    if (str_eq(arg, "wx") || str_eq(arg, "wwxfault")) {
-        return spawn_user_app_locked("/bin/wwxfault.app", 96, 48, 160, 68, COL_RED, "W^X TEST [USR]", "wwxfault");
-    }
-    if (str_eq(arg, "procmon") || str_eq(arg, "wprocmon")) {
-        return spawn_user_app_locked("/bin/wprocmon.app", 52, 20, 232, 132, COL_YELLOW, "PROCMON [USR]", "wprocmon");
-    }
-    if (str_eq(arg, "shell") || str_eq(arg, "wshell")) {
-        return spawn_user_app_locked("/bin/wshell.app", 52, 174, 240, 140, COL_GREEN, "SHELL [USR]", "wshell");
-    }
-    if (str_eq(arg, "prism")) {
-        return spawn_user_app_locked("/bin/prism.app", 626, 40, 320, 180, COL_CYAN, "PRISM Ray3D", "prism");
-    }
-    if (str_eq(arg, "symphony")) {
-        return spawn_user_app_locked("/bin/symphony.app", 150, 312, 340, 152, COL_MAGENTA, "SYMPHONY DAW", "symph");
-    }
-    if (str_eq(arg, "forge")) {
-        return spawn_user_app_locked("/bin/forge.app", 626, 250, 390, 166, COL_GREEN, "FORGE CI/CD", "forge");
-    }
-    if (str_eq(arg, "nebula")) {
-        return spawn_user_app_locked("/bin/nebula.app", 626, 444, 320, 206, COL_MAGENTA, "NEBULA Galaxy", "nebula");
-    }
-    if (str_eq(arg, "epoch")) {
-        return spawn_user_app_locked("/bin/epoch.app", 640, 60, 380, 220, COL_CYAN, "EPOCH VCS", "epoch");
-    }
-    if (str_eq(arg, "atlas")) {
-        return spawn_user_app_locked("/bin/atlas.app", 640, 100, 360, 200, COL_YELLOW, "ATLAS Pkg", "atlas");
-    }
-    if (str_eq(arg, "meridian")) {
-        return spawn_user_app_locked("/bin/meridian.app", 640, 140, 380, 200, COL_CYAN, "MERIDIAN Net", "mrd");
-    }
-    if (str_eq(arg, "canvas")) {
-        return spawn_user_app_locked("/bin/canvas.app", 640, 180, 360, 200, COL_MAGENTA, "CANVAS Studio", "canvas");
-    }
-    if (str_eq(arg, "chronicle")) {
-        return spawn_user_app_locked("/bin/chronicle.app", 626, 240, 620, 340, COL_CYAN, "CHRONICLE MD", "chron");
-    }
-    if (str_eq(arg, "oracle")) {
-        return spawn_user_app_locked("/bin/oracle.app", 626, 250, 620, 290, COL_CYAN, "ORACLE AI", "oracle");
-    }
-    if (str_eq(arg, "ledger")) {
-        return spawn_user_app_locked("/bin/ledger.app", 626, 236, 620, 316, COL_CYAN, "LEDGER BI", "ledger");
-    }
-    if (str_eq(arg, "spectrum")) {
-        return spawn_user_app_locked("/bin/spectrum.app", 626, 236, 620, 326, COL_CYAN, "SPECTRUM Gallery", "spec");
-    }
-    if (str_eq(arg, "net") || str_eq(arg, "wnet")) {
-        return spawn_user_app_locked("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet");
-    }
-    if (str_eq(arg, "3d") || str_eq(arg, "w3d")) {
-        return spawn_user_app_locked("/bin/w3d.app", 174, 68, 136, 98, COL_MAGENTA, "ZERO3D [USR]", "w3d");
-    }
-    if (str_eq(arg, "vmm") || str_eq(arg, "wvmm") || str_eq(arg, "pmm")) {
-        return spawn_user_app_locked("/bin/wvmm.app", 306, 20, 220, 148, COL_CYAN, "VMM/PMM [USR]", "wvmm");
-    }
-    if (str_eq(arg, "fork") || str_eq(arg, "wfork") || str_eq(arg, "cow")) {
-        return spawn_user_app_locked("/bin/wfork.app", 54, 22, 126, 94, COL_CYAN, "COW PARENT", "wfork");
-    }
-    if (str_eq(arg, "pipe") || str_eq(arg, "wpipe") || str_eq(arg, "unix")) {
-        return spawn_user_app_locked("/bin/wpipe.app", 136, 20, 174, 92, COL_YELLOW, "UNIX PIPE [USR]", "wpipe");
-    }
-    if (str_eq(arg, "script") || str_eq(arg, "zscript") || str_eq(arg, "repl")) {
-        return spawn_user_app_locked("/bin/zscript.app", 134, 22, 176, 92, COL_MAGENTA, "ZEROSCRIPT [USR]", "zscr");
-    }
-    if (str_eq(arg, "files") || str_eq(arg, "zfiles") || str_eq(arg, "fm")) {
-        return spawn_user_app_locked("/bin/zfiles.app", 136, 22, 174, 92, COL_CYAN, "FILES [USR]", "zfile");
-    }
-    if (str_eq(arg, "httpd") || str_eq(arg, "zhttpd") || str_eq(arg, "http") || str_eq(arg, "web")) {
-        return spawn_user_app_locked("/bin/zhttpd.app", 320, 210, 220, 130, COL_GREEN, "HTTPD [USR]", "zhttp");
-    }
-    if (str_eq(arg, "synth") || str_eq(arg, "zsynth") || str_eq(arg, "music")) {
-        return spawn_user_app_locked("/bin/zsynth.app", 138, 22, 172, 94, COL_MAGENTA, "SYNTH [USR]", "zsyn");
-    }
-    if (str_eq(arg, "shm") || str_eq(arg, "wshm")) {
-        if (shm_mask[0] != 0) {
-            return spawn_user_app_locked("/bin/wshm.app", 184, 38, 128, 94, COL_GREEN, "SHM RD [USR]", "wshm");
-        }
-        return spawn_user_app_locked("/bin/wshm.app", 52, 38, 128, 94, COL_CYAN, "SHM WR [USR]", "wshm");
-    }
-    if (str_eq(arg, "ray") || str_eq(arg, "zray") || str_eq(arg, "fpu") || str_eq(arg, "fractal")) {
-        return spawn_user_app_locked("/bin/zray.app", 306, 20, 296, 172, COL_ORANGE, "FPU RAY3D [USR]", "zray");
-    }
-    if (str_eq(arg, "bench") || str_eq(arg, "zbench")) {
-        return spawn_user_app_locked("/bin/zbench.app", 138, 22, 172, 94, COL_CYAN, "ZBENCH [USR]", "zbnch");
-    }
-    if (str_eq(arg, "ide") || str_eq(arg, "zide")) {
-        return spawn_user_app_locked("/bin/zide.app", 300, 168, 328, 196, COL_CYAN, "ZIDE 4.0 [USR]", "zide");
-    }
-    if (str_eq(arg, "browser") || str_eq(arg, "zbrowser") || str_eq(arg, "brw")) {
-        return spawn_user_app_locked("/bin/zbrowser.app", 298, 20, 326, 184, COL_CYAN, "ZEROBROWSER [USR]", "zbrw");
-    }
-    if (str_eq(arg, "thread") || str_eq(arg, "wthread") || str_eq(arg, "pthread")) {
-        return spawn_user_app_locked("/bin/wthread.app", 300, 174, 260, 152, COL_MAGENTA, "THREADS [USR]", "wthr");
-    }
-    if (str_eq(arg, "settings") || str_eq(arg, "zsettings") || str_eq(arg, "cfg")) {
-        return spawn_user_app_locked("/bin/zsettings.app", 300, 168, 286, 174, COL_YELLOW, "SETTINGS [USR]", "zcfg");
-    }
-    if (str_eq(arg, "store") || str_eq(arg, "zstore") || str_eq(arg, "pkg") || str_eq(arg, "zpkg")) {
-        return spawn_user_app_locked("/bin/zstore.app", 298, 168, 296, 184, COL_CYAN, "STORE [USR]", "zstor");
-    }
-    if (str_eq(arg, "gl") || str_eq(arg, "zgl3d") || str_eq(arg, "gl3d") || str_eq(arg, "zerogl")) {
-        return spawn_user_app_locked("/bin/zgl3d.app", 298, 168, 304, 184, COL_CYAN, "ZEROGL 3D [USR]", "zgl3d");
-    }
-    if (str_eq(arg, "dbg") || str_eq(arg, "zdbg") || str_eq(arg, "zerodbg")) {
-        return spawn_user_app_locked("/bin/zdbg.app", 290, 168, 320, 192, COL_YELLOW, "ZERODBG [USR]", "zdbg");
-    }
-    if (str_eq(arg, "strata") || str_eq(arg, "db") || str_eq(arg, "sql")) {
-        return spawn_user_app_locked("/bin/strata.app", 290, 168, 320, 192, COL_CYAN, "STRATA [USR]", "strat");
-    }
-    if (str_eq(arg, "synapse") || str_eq(arg, "nn") || str_eq(arg, "ai")) {
-        if (gfx_w >= 1200) { return spawn_user_app_locked("/bin/synapse.app", 640, 42, 540, 300, COL_MAGENTA, "SYNAPSE AI Lab", "SYNAPSE"); }
-        return spawn_user_app_locked("/bin/synapse.app", 290, 168, 320, 192, COL_MAGENTA, "SYNAPSE [USR]", "synap");
-    }
-    if (str_eq(arg, "vortex") || str_eq(arg, "fluid") || str_eq(arg, "physics")) {
-        if (gfx_w >= 1200) { return spawn_user_app_locked("/bin/vortex.app", 140, 34, 560, 336, COL_CYAN, "VORTEX Fluid Lab", "VORTEX"); }
-        return spawn_user_app_locked("/bin/vortex.app", 290, 168, 320, 192, COL_CYAN, "VORTEX [USR]", "vortx");
-    }
-    if (r8(custom_title) != 0) {
-        return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, custom_title, custom_title);
-    }
-    return spawn_user_app_locked(arg, 298, 20, 158, 132, COL_CYAN, arg, arg);
+    if (str_eq(arg, "horizon"))  { pulse_open = 1; return 0; }
+    if (str_eq(arg, "procmon") || str_eq(arg, "wprocmon")) { return spawn_user_app_locked("/bin/wprocmon.app", 150,  42, 460, 240, COL_YELLOW,  "System Monitor", "Monitor"); }
+    if (str_eq(arg, "shell")   || str_eq(arg, "wshell"))   { return spawn_user_app_locked("/bin/wshell.app",   150, 312, 480, 280, COL_GREEN,   "Terminal",       "Terminal"); }
+    if (str_eq(arg, "prism"))     { return spawn_user_app_locked("/bin/prism.app",     626,  40, 320, 180, COL_CYAN,    "PRISM Ray3D",      "prism"); }
+    if (str_eq(arg, "symphony"))  { return spawn_user_app_locked("/bin/symphony.app",  150, 312, 340, 152, COL_MAGENTA, "SYMPHONY DAW",     "symph"); }
+    if (str_eq(arg, "forge"))     { return spawn_user_app_locked("/bin/forge.app",     626, 250, 390, 166, COL_GREEN,   "FORGE CI/CD",      "forge"); }
+    if (str_eq(arg, "nebula"))    { return spawn_user_app_locked("/bin/nebula.app",    626, 444, 320, 206, COL_MAGENTA, "NEBULA Galaxy",    "nebula"); }
+    if (str_eq(arg, "epoch"))     { return spawn_user_app_locked("/bin/epoch.app",     640,  60, 380, 220, COL_CYAN,    "EPOCH VCS",        "epoch"); }
+    if (str_eq(arg, "atlas"))     { return spawn_user_app_locked("/bin/atlas.app",     640, 100, 360, 200, COL_YELLOW,  "ATLAS Pkg",        "atlas"); }
+    if (str_eq(arg, "meridian"))  { return spawn_user_app_locked("/bin/meridian.app",  640, 140, 380, 200, COL_CYAN,    "MERIDIAN Net",     "mrd"); }
+    if (str_eq(arg, "canvas"))    { return spawn_user_app_locked("/bin/canvas.app",    640, 180, 360, 200, COL_MAGENTA, "CANVAS Studio",    "canvas"); }
+    if (str_eq(arg, "chronicle")) { return spawn_user_app_locked("/bin/chronicle.app", 626, 240, 620, 340, COL_CYAN,    "CHRONICLE MD",     "chron"); }
+    if (str_eq(arg, "oracle"))    { return spawn_user_app_locked("/bin/oracle.app",    626, 250, 620, 290, COL_CYAN,    "ORACLE AI",        "oracle"); }
+    if (str_eq(arg, "ledger"))    { return spawn_user_app_locked("/bin/ledger.app",    626, 236, 620, 316, COL_CYAN,    "LEDGER BI",        "ledger"); }
+    if (str_eq(arg, "spectrum"))  { return spawn_user_app_locked("/bin/spectrum.app",  626, 236, 620, 326, COL_CYAN,    "SPECTRUM Gallery", "spec"); }
+    if (str_eq(arg, "files")   || str_eq(arg, "zfiles"))   { return spawn_user_app_locked("/bin/zfiles.app",   160,  56, 520, 320, COL_CYAN,    "File Explorer",  "Files"); }
+    if (str_eq(arg, "ide")     || str_eq(arg, "zide"))     { return spawn_user_app_locked("/bin/zide.app",     640, 340, 500, 280, COL_CYAN,    "Code IDE 4.5",   "Code IDE"); }
+    if (str_eq(arg, "settings")|| str_eq(arg, "zsettings")){ return spawn_user_app_locked("/bin/zsettings.app",660, 120, 420, 260, COL_YELLOW,  "Settings",       "Settings"); }
+    if (str_eq(arg, "dbg")     || str_eq(arg, "zdbg"))     { return spawn_user_app_locked("/bin/zdbg.app",     640,  60, 340, 210, COL_YELLOW,  "Debugger",       "Debugger"); }
+    if (str_eq(arg, "strata")  || str_eq(arg, "sql"))      { return spawn_user_app_locked("/bin/strata.app",   660, 368, 520, 280, COL_CYAN,    "STRATA SQL",     "STRATA"); }
+    if (str_eq(arg, "synapse") || str_eq(arg, "ai"))       { return spawn_user_app_locked("/bin/synapse.app",  640,  42, 540, 300, COL_MAGENTA, "SYNAPSE AI Lab", "SYNAPSE"); }
+    if (str_eq(arg, "vortex")  || str_eq(arg, "fluid"))    { return spawn_user_app_locked("/bin/vortex.app",   140,  34, 560, 336, COL_CYAN,    "VORTEX Fluid",   "VORTEX"); }
+    if (r8(custom_title) != 0) { return spawn_user_app_locked(arg, 298, 20, 240, 160, COL_CYAN, custom_title, custom_title); }
+    return spawn_user_app_locked(arg, 298, 20, 240, 160, COL_CYAN, arg, arg);
 }
-
-// =============================================================================
-// In-OS Self-Hosted .zexe Build Pipeline (/sys/zsc3.tool -> /sys/zld.tool!)
-// ZeroOS 7.0: Supports native #include "/path" expansion from ZeroFS 2.0!
-// (Legacy files without #include auto-prepend /sys/sdk.z for 100% compat.)
-// =============================================================================
 byte inc_path[64];
 
 func pp_expand_into(src_buf, src_len, dst_buf, dst_pos, dst_cap) {
