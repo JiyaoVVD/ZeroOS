@@ -83,19 +83,24 @@ func aura_notify(title, body) {
 
 func win_apply_resize_locked(slot, nx, ny, nw, nh) {
     var max_px = 65000;
-    if (gfx_w >= 1200) { max_px = 192000; }
+    if (gfx_w >= 1200) { max_px = 212000; }
     if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return; }
     nw = clamp(nw, 100, gfx_w - desk_left - 8);
     nh = clamp(nh, 64, gfx_h - desk_top - desk_bot - win_bar_h - 4);
-    if (nw * nh > max_px) { nh = max_px / nw; }
-    if (nh < 64) { nh = 64; nw = max_px / 64; }
+    while (nw * nh > max_px && (nw > 100 || nh > 64)) {
+        if (nw > 100) { nw = (nw * 31) >> 5; if (nw < 100) { nw = 100; } }
+        if (nw * nh > max_px && nh > 64) { nh = (nh * 31) >> 5; if (nh < 64) { nh = 64; } }
+    }
     nx = clamp(nx, desk_left + 1, gfx_w - 24);
     ny = clamp(ny, desk_top + 1, gfx_h - desk_bot - 14);
     if (nx + nw + 2 > gfx_w) { nw = gfx_w - nx - 2; }
     if (ny + win_bar_h + nh + 2 > gfx_h - desk_bot) { nh = (gfx_h - desk_bot) - ny - win_bar_h - 2; }
     if (nw < 100) { nw = 100; }
     if (nh < 64)  { nh = 64; }
-    if (nw * nh > max_px) { nh = max_px / nw; }
+    while (nw * nh > max_px && (nw > 100 || nh > 64)) {
+        if (nw > 100) { nw = (nw * 31) >> 5; if (nw < 100) { nw = 100; } }
+        if (nw * nh > max_px && nh > 64) { nh = (nh * 31) >> 5; if (nh < 64) { nh = 64; } }
+    }
     wins[slot].x = nx;
     wins[slot].y = ny;
     wins[slot].w = nw;
@@ -344,8 +349,8 @@ func handle_window_mouse() {
         return 1;
     }
 
-    // Bottom-right corner drag resize handle (8x8 px)
-    if (ui_mx >= wx + ww - 6 && ui_mx < wx + ww + 2 && ui_my >= wy + win_bar_h + wh - 6 && ui_my < wy + win_bar_h + wh + 2) {
+    // Bottom-right corner drag resize handle (12x12 px)
+    if (ui_mx >= wx + ww - 10 && ui_mx < wx + ww + 2 && ui_my >= wy + win_bar_h + wh - 10 && ui_my < wy + win_bar_h + wh + 2) {
         resize_win = hit;
         resize_sx  = ui_mx;
         resize_sy  = ui_my;
@@ -564,15 +569,15 @@ func draw_horizon_spotlight() {
 
     hor_card(gx,          gy + 56,  cw, ch, "SYMPHONY",  "8-Ch FM/DSP DAW",   0xFFC084FC, "symphony");
     hor_card(gx + 210,    gy + 56,  cw, ch, "NEBULA",    "SIMD N-Body Sim",   0xFFC084FC, "nebula");
-    hor_card(gx + 420,    gy + 56,  cw, ch, "CANVAS",    "24-bit Wallpaper",  0xFFF472B6, "canvas");
+    hor_card(gx + 420,    gy + 56,  cw, ch, "CANVAS",    "Declarative UI 2.0",0xFFF472B6, "canvas");
 
     hor_card(gx,          gy + 112, cw, ch, "LEDGER BI", "Sheets & Charts",   0xFFFFD166, "ledger");
     hor_card(gx + 210,    gy + 112, cw, ch, "CHRONICLE", "Retina Markdown",   0xFF38BDF8, "chronicle");
-    hor_card(gx + 420,    gy + 112, cw, ch, "FORGE CI",  "4-Stage Pipeline",  0xFF4ADE80, "forge");
+    hor_card(gx + 420,    gy + 112, cw, ch, "FOUNDRY",   "DAG Build + Test",  0xFF4ADE80, "foundry");
 
     hor_card(gx,          gy + 168, cw, ch, "MERIDIAN",  "DNS + HTTPS TLS",   0xFF38BDF8, "meridian");
     hor_card(gx + 210,    gy + 168, cw, ch, "EPOCH VCS", "Snapshot VCS",      0xFF38BDF8, "epoch");
-    hor_card(gx + 420,    gy + 168, cw, ch, "ATLAS Pkg", "Native Packages",   0xFFFFD166, "atlas");
+    hor_card(gx + 420,    gy + 168, cw, ch, "ATLAS Hub", "Pkg + .desktop",    0xFFFFD166, "atlas");
 
     // Bottom Quick Actions & Hardware Telemetry Strip
     gfx_hline(px + 20, py + 314, pw - 40, 0x244870);
@@ -687,35 +692,35 @@ func draw_desktop_aura() {
     // 2. Left AURA 3.0 Hardware Frosted-Glass Sidebar Dock (x=0..134)
     aura_frosted_glass(0, desk_top, desk_left, work_h, 6, 0x8C081224, 0x70264878);
 
-    if (aura_dock_item(36,  ICO_TERM,  "Terminal",   "Shell+VCS",  COL_GREEN,   "Open Terminal Shell (CHRONO VCS, STRATA SQL, SYNAPSE CLI)")) {
-        spawn_user_app("/bin/wshell.app", 150, 312, 480, 280, COL_GREEN, "Terminal", "Terminal");
+    if (aura_dock_item(36,  ICO_TERM,  "Terminal",   "Shell+VCS",  COL_GREEN,   "Open Terminal Shell")) {
+        spawn_alias_safe("shell");
     }
-    if (aura_dock_item(84,  ICO_AI,    "SYNAPSE",    "Neural AI",  COL_MAGENTA, "Open SYNAPSE 3-Core FPU Neural Network Studio")) {
-        spawn_user_app("/bin/synapse.app", 640, 42, 540, 300, COL_MAGENTA, "SYNAPSE AI Lab", "SYNAPSE");
+    if (aura_dock_item(84,  ICO_AI,    "ORACLE AI",  "Cloud AI",   COL_MAGENTA, "Open ORACLE Cloud AI & Code Copilot")) {
+        spawn_alias_safe("oracle");
     }
-    if (aura_dock_item(132, ICO_SQL,   "STRATA",     "SQL Studio", COL_CYAN,    "Open STRATA Relational SQL Database Studio")) {
-        spawn_user_app("/bin/strata.app", 660, 368, 520, 280, COL_CYAN, "STRATA SQL Studio", "STRATA");
+    if (aura_dock_item(132, ICO_SQL,   "STRATA 2",   "WAL+BTree",  COL_CYAN,    "Open STRATA 2.0 ACID WAL+B-Tree SQL Engine")) {
+        spawn_alias_safe("strata2");
     }
-    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 4.5",  COL_CYAN,    "Open ZIDE 4.5 HD Code Editor & In-OS Compiler")) {
-        spawn_user_app("/bin/zide.app", 710, 34, 540, 336, COL_CYAN, "Code IDE 4.5", "Code IDE");
+    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 7.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
+        spawn_alias_safe("ide");
     }
-    if (aura_dock_item(228, ICO_WEB,   "Browser",    "Web + Img",  COL_BLUE,    "Open ZeroBrowser 2.0 HD Web Client")) {
-        spawn_user_app("/bin/zbrowser.app", 710, 34, 540, 336, COL_CYAN, "Web Browser", "Browser");
+    if (aura_dock_item(228, ICO_WEB,   "MERIDIAN",   "HTTPS+DNS",  COL_BLUE,    "Open MERIDIAN TLS/HTTPS Network Client")) {
+        spawn_alias_safe("meridian");
     }
-    if (aura_dock_item(276, ICO_FILES, "Files",      "ZeroFS 128M", COL_YELLOW, "Open HD Dual-Pane 128 MB ZeroFS 2.0 Explorer")) {
-        spawn_user_app("/bin/zfiles.app", 160, 56, 520, 320, COL_CYAN, "File Explorer", "Files");
+    if (aura_dock_item(276, ICO_FILES, "Files",      "ZeroFS 128M",COL_YELLOW,  "Open Dual-Pane ZeroFS 2.0 File Explorer")) {
+        spawn_alias_safe("files");
     }
-    if (aura_dock_item(324, ICO_3D,    "ZeroGL 3D",  "3D Engine",  COL_CYAN,    "Launch Multi-Core ZeroGL 3D HD Studio & Terrain")) {
-        spawn_user_app("/bin/zgl3d.app", 740, 52, 440, 260, COL_CYAN, "ZeroGL 3D", "ZeroGL");
+    if (aura_dock_item(324, ICO_3D,    "TITAN 3D",   "GPU3D HW",   COL_CYAN,    "Launch TITAN Hardware 3D Z-Buffer Studio")) {
+        spawn_alias_safe("titan");
     }
-    if (aura_dock_item(372, ICO_DBG,   "Debugger",   "HW Trace",   COL_ORANGE,  "Open ZeroDBG Hardware Breakpoint & Step Debugger")) {
-        spawn_user_app("/bin/zdbg.app", 640, 60, 340, 210, COL_YELLOW, "ZeroDBG Debugger", "Debugger");
+    if (aura_dock_item(372, ICO_DBG,   "LUMEN",      "Profiler",   COL_ORANGE,  "Open LUMEN Symbolic Profiler & Flamegraph")) {
+        spawn_alias_safe("lumen");
     }
-    if (aura_dock_item(420, ICO_FLUID, "VORTEX",     "8C Fluid",   COL_CYAN,    "Launch VORTEX 8-Core Navier-Stokes Fluid & Particle Sandbox")) {
-        spawn_user_app("/bin/vortex.app", 680, 42, 560, 336, COL_CYAN, "VORTEX Fluid Lab", "VORTEX");
+    if (aura_dock_item(420, ICO_FLUID, "KINETIC",    "3D Maze",    COL_CYAN,    "Launch KINETIC 3D Textured Raycaster")) {
+        spawn_alias_safe("kinetic");
     }
-    if (aura_dock_item(468, ICO_GEAR,  "Settings",   "Themes",     COL_YELLOW,  "Open HD Settings Studio: Theme, Wallpaper & Boot Script")) {
-        spawn_user_app("/bin/zsettings.app", 710, 348, 500, 320, COL_YELLOW, "Settings", "Settings");
+    if (aura_dock_item(468, ICO_GEAR,  "Settings",   "Themes",     COL_YELLOW,  "Open Settings Studio: Theme & Wallpaper")) {
+        spawn_alias_safe("settings");
     }
 
     // Bottom Dock Hardware Telemetry Card

@@ -328,7 +328,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
             return val;
         }
         nbytes = (wins[slot].w * wins[slot].h) << 2;
-        if (nbytes > 786432) { nbytes = 786432; }
+        if (nbytes > 851968) { nbytes = 851968; }
         if (copy_from_user(wins[slot].fb, a1, nbytes) < 0) { return -1; }
         wins[slot].fb_w = wins[slot].w;
         wins[slot].fb_h = wins[slot].h;

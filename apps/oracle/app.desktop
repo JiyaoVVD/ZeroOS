@@ -1,0 +1,8 @@
+exec=/bin/oracle.app
+x=626
+y=250
+w=620
+h=290
+accent=cyan
+title=ORACLE AI
+name=oracle

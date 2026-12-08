@@ -1,0 +1,8 @@
+exec=/bin/ledger.app
+x=626
+y=236
+w=620
+h=316
+accent=cyan
+title=LEDGER BI
+name=ledger

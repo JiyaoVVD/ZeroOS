@@ -21,6 +21,7 @@ func clear_pid_from_cores_locked(pid) {
 
 func pick_next_ap_locked(cid) {
     var i = 0;
+    byte nf_msg[64];
     var nxt = 0;
     var base = smp_rr_cursor;
     cur_pid_core[cid] = 0;
@@ -89,6 +90,7 @@ func mutex_release_pid_locked(pid) {
 func kill_pid_locked(pid) {
     var slot = 0;
     var i = 0;
+    byte nf_msg[64];
     if (pid <= 0 || pid >= MAX_PROCS) { return -1; }
     if (procs[pid].state == 0) { return -1; }
     slot = procs[pid].win_slot;
@@ -286,6 +288,7 @@ func kernel_user_exit(code) {
     var pp = 0;
     var slot = 0;
     var i = 0;
+    byte nf_msg[64];
     if (cid < 1 || cid >= MAX_CORES_OS) { return; }
     spin_lock();
     pid = cur_pid_core[cid];
@@ -371,6 +374,7 @@ func ipc_push_locked(src, dst, tag, src_pa, len) {
 // =============================================================================
 func find_free_pid_and_slot(out_pid, out_slot) {
     var i = 0;
+    byte nf_msg[64];
     var pid = -1;
     var slot = -1;
     for (i = 1; i < MAX_PROCS; i++) {
@@ -387,6 +391,7 @@ func find_free_pid_and_slot(out_pid, out_slot) {
 
 func adjust_overlap_xy(px, py, w, h) {
     var i = 0;
+    byte nf_msg[64];
     var x = r32(px);
     var y = r32(py);
     var bumped = 1;
@@ -421,6 +426,7 @@ func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
     var wx = x;
     var wy = y;
     var i = 0;
+    byte nf_msg[64];
 
     if (!find_free_pid_and_slot(&pid, &slot)) {
         set_toast("MAX 8 CONCURRENT WINDOWS!");
@@ -429,9 +435,15 @@ func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
 
     pt = PT_BASE + slot * PT_STRIDE;
 
+    if (fs_resolve(filename) <= 0) {
+        strcpy(nf_msg, "APP NOT FOUND: ");
+        strcpy(nf_msg + 15, filename);
+        set_err_toast(nf_msg);
+        return -1;
+    }
     sz = load_zexe_pmm_locked(filename, pt, &arena);
     if (sz <= 0) {
-        set_err_toast("USER APP LOAD / PMM OOM!");
+        set_err_toast("PMM OOM!");
         return -1;
     }
 

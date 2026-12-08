@@ -1,0 +1,8 @@
+exec=/bin/zsettings.app
+x=660
+y=120
+w=420
+h=260
+accent=yellow
+title=Settings
+name=Settings

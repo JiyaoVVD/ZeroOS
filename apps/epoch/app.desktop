@@ -1,0 +1,8 @@
+exec=/bin/epoch.app
+x=640
+y=60
+w=380
+h=220
+accent=cyan
+title=EPOCH VCS
+name=epoch
