@@ -299,6 +299,5 @@ func zspr_draw(x, y, buf, scale) {
     gfx_sprite(x, y, zspr_pix_ptr(buf), zspr_w(buf), zspr_h(buf), zspr_pal_ptr(buf), scale);
 }
 
-func zspr_draw_flash(x, y, buf, flash_col, scale) {
-    gfx_sprite_flash(x, y, zspr_pix_ptr(buf), zspr_w(buf), zspr_h(buf), flash_col, scale);
-}
+const SYS_GLYPH = 69;
+func os_win_glyph(x, y, sz_flags, argb, str) { return os_syscall(SYS_GLYPH, (x & 0xFFFF) | ((y & 0xFFFF) << 16), sz_flags, argb, str); }

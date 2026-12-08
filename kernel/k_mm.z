@@ -39,6 +39,8 @@ const MMIO_GLYPH_CMD   = 0x003F02D4;
 const MMIO_GLYPH_OUT_W = 0x003F02D8;
 const MMIO_GLYPH_CAPS  = 0x003F02DC;
 const GLYPH_CAPS_MAGIC = 0x474C5950; // "GLYP"
+const SYS_GLYPH       = 69;
+byte u_glyph_str[128];
 const USER_MAX_SZ     = 262144;
 const TOOL_LOAD_ADDR  = 0x000C0000;
 const TOOL_MAX_SZ     = 262144;

@@ -978,6 +978,22 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         if (a1 == 1) { return r32(MMIO_RTC_TIME); }
         return r32(MMIO_RTC_EPOCH);
     }
+    // --- HCR-006 Hardware GLYPH AA Vector Font Syscall (AURA 4.0) ---
+    if (num == SYS_GLYPH) {
+        slot = procs[caller].win_slot;
+        if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
+        if (r32(MMIO_GLYPH_CAPS) != GLYPH_CAPS_MAGIC) { return -1; }
+        if (copy_str_from_user(u_glyph_str, a4, 120) < 0) { return -1; }
+        w32(MMIO_GLYPH_FB,     wins[slot].fb);
+        w32(MMIO_GLYPH_STRIDE, wins[slot].w);
+        w32(MMIO_GLYPH_X,      a1 & 0xFFFF);
+        w32(MMIO_GLYPH_Y,      (a1 >>> 16) & 0xFFFF);
+        w32(MMIO_GLYPH_SIZE,   a2);
+        w32(MMIO_GLYPH_COLOR,  a3);
+        w32(MMIO_GLYPH_STR,    u_glyph_str);
+        w32(MMIO_GLYPH_CMD,    1);
+        return r32(MMIO_GLYPH_OUT_W);
+    }
     return -1;
 }
 

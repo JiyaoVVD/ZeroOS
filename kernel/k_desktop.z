@@ -62,7 +62,9 @@ func aura_frosted_glass(x, y, w, h, rad, tint_argb, border_argb) {
 
 // AURA 3.5 Hardware Anti-Aliased Vector Typography (HCR-006 GLYPH DMA)
 func aura_glyph_draw(x, y, px_flags, argb, str) {
+    var out_w = 0;
     if (r32(MMIO_GLYPH_CAPS) == GLYPH_CAPS_MAGIC) {
+        spin_lock();
         w32(MMIO_GLYPH_FB,     gfx_back);
         w32(MMIO_GLYPH_STRIDE, gfx_w);
         w32(MMIO_GLYPH_X,      x);
@@ -71,7 +73,9 @@ func aura_glyph_draw(x, y, px_flags, argb, str) {
         w32(MMIO_GLYPH_COLOR,  argb);
         w32(MMIO_GLYPH_STR,    str);
         w32(MMIO_GLYPH_CMD,    1);
-        return r32(MMIO_GLYPH_OUT_W);
+        out_w = r32(MMIO_GLYPH_OUT_W);
+        spin_unlock();
+        return out_w;
     }
     gfx_text(x, y, str, argb & 0xFFFFFF, 1);
     return strlen(str) * 8;
@@ -98,7 +102,7 @@ func aura_draw_clock_card() {
     w8(d_str + 2, 48 + ((yr / 10) % 10)); w8(d_str + 3, 48 + (yr % 10)); w8(d_str + 4, 45);
     w8(d_str + 5, 48 + (mo / 10)); w8(d_str + 6, 48 + (mo % 10)); w8(d_str + 7, 45);
     w8(d_str + 8, 48 + (dy / 10)); w8(d_str + 9, 48 + (dy % 10)); w8(d_str + 10, 0);
-    strcpy(d_str + 10, "  |  AURA 3.5 HYPERION");
+    strcpy(d_str + 10, "  |  AURA 4.0 HYPERION");
 
     aura_frosted_glass(150, 514, 386, 148, 16, 0x8A0A1428, 0xD800E5FF);
     gfx_fill_rect(162, 530, 4, 114, COL_CYAN);
@@ -187,7 +191,9 @@ func blit_window(struct Win* win, is_focused) {
     // Clip title text cleanly before the window control buttons when window is narrow
     if (gfx_w >= 1200 && ww >= 180) { cw = (ww - 74) >> 3; }
     else                            { cw = (ww - 50) >> 3; }
-    if (cw > 0) {
+    if (gfx_w >= 1200 && r32(MMIO_GLYPH_CAPS) == GLYPH_CAPS_MAGIC) {
+        aura_glyph_draw(wx + 11, wy + 1, 14 | 0x10000, 0xFFF8FAFC, win->title);
+    } else if (cw > 0) {
         if (cw > 24) { cw = 24; }
         for (row = 0; row < cw && r8(win->title + row) != 0; row++) {
             gfx_char(wx + 10 + (row << 3), wy + ty_off, r8(win->title + row), COL_WHITE, 1);
@@ -849,7 +855,7 @@ func draw_desktop_aura() {
     gfx_text(14, 606, "128 MB Disk", COL_CYAN, 1);
     gfx_text(14, 622, "JIT + GPU2D", COL_MAGENTA, 1);
     gfx_hline(14, 640, 106, 0x1E365C);
-    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 3.5 HD");
+    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 4.0 HD");
     aura_glyph_draw(14, 661, 12,           0xFF94A3B8, "GLYPH + GFX2");
 
     // 2.5 AURA 3.5 Frosted-Glass Aurora Big Clock Card (GLYPH 46px AA)
@@ -1124,7 +1130,7 @@ func main() {
         fs_format();
         set_toast("ZeroFS 2.0 formatted (16384 KB)");
     } else {
-        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 3.5 | HCR-006 GLYPH Retina Typography | GFX2 Frosted Glass"); aura_notify("AURA 3.5 | GLYPH Retina", "HCR-006 AA Vector Font + GFX2 Glass"); }
+        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 4.0 | SYS_GLYPH Full-System Retina Typography | GFX2 Glass"); aura_notify("AURA 4.0 | Retina Userland", "SYS_GLYPH Userland + GFX2 Glass Ready"); }
         else             { set_toast("ZEROOS 26.0 HYPERION + VORTEX"); }
     }
     load_sys_cfg();

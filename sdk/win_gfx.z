@@ -2,7 +2,7 @@
 // ZeroOS 3.0 User-Space Windowed Graphics Library (sdk/win_gfx.z)
 // Renders into the process's private MMU-mapped virtual canvas (0x001C0000)
 // and submits frames to the Microkernel compositor via ECALL (SYS_WIN_BLIT).
-// ZERO direct MMIO or VRAM access — 100% PRIV_USER hardware isolated!
+// ZERO direct MMIO or VRAM access 鈥?100% PRIV_USER hardware isolated!
 // =============================================================================
 
 const WIN_CANVAS    = 0x001C0000; // Legacy 256 KB MMU-mapped User Canvas (<= 65,536 px)
@@ -169,3 +169,5 @@ func wg_num(x, y, val, col) {
     int_to_str(val, nb);
     wg_text(x, y, nb, col);
 }
+
+func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
