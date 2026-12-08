@@ -1,0 +1,112 @@
+// =============================================================================
+// test_strata2.z - STRATA 2.0 ACID WAL + B-Tree SQL 5-Stage E2E Verification
+// =============================================================================
+
+func ts_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func ts_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    ts_puts(nb);
+}
+
+func main() {
+    var tx1 = 0; var tx2 = 0; var tx3 = 0; var tx4 = 0;
+    var r = 0; var i = 0; var idx = 0;
+    var pass = 1;
+
+    ts_puts("=== STRATA 2.0 ACID WAL + Order-4 B-Tree SQL E2E Suite ===\n");
+
+    // Stage 1: CREATE TABLE + TX #1 BEGIN -> INSERT 5 -> COMMIT
+    ts_puts("[1/5] CREATE TABLE metrics & TX #1 (INSERT 5 -> COMMIT):\n");
+    sdb_create_table("metrics");
+    tx1 = sdb_begin();
+    sdb_insert(101, "core_mm",    82);
+    sdb_insert(102, "bridge_vfs", 64);
+    sdb_insert(103, "nexus_bus",  45);
+    sdb_insert(104, "aegis_sec",  91);
+    sdb_insert(105, "valence_vm", 73);
+    sdb_commit();
+    ts_puts("      TX #"); ts_put_int(tx1);
+    ts_puts(" COMMITTED | rows="); ts_put_int(sdb_row_cnt);
+    ts_puts(" | btree_h="); ts_put_int(bt_height);
+    ts_puts(" | wal="); ts_put_int(sdb_wal_len);
+    ts_puts(" B | db="); ts_put_int(sdb_db_len); ts_puts(" B\n");
+    if (sdb_row_cnt != 5 || bt_height < 2) { pass = 0; }
+
+    // Stage 2: Explicit ROLLBACK
+    ts_puts("[2/5] Explicit ROLLBACK Test (TX #2 INSERT dirty_row -> ROLLBACK):\n");
+    tx2 = sdb_begin();
+    sdb_insert(200, "dirty_row", 999);
+    sdb_rollback();
+    r = bt_search(200);
+    ts_puts("      TX #"); ts_put_int(tx2);
+    ts_puts(" ROLLED BACK | bt_search(200)="); ts_put_int(r);
+    ts_puts(" (expect -1) | rows="); ts_put_int(sdb_row_cnt); ts_puts("\n");
+    if (r != -1 || sdb_row_cnt != 5) { pass = 0; }
+
+    // Stage 3: Simulated Power-Loss Crash + WAL Crash Recovery Replay
+    ts_puts("[3/5] Power-Loss Crash Simulation & WAL Recovery Replay:\n");
+    tx3 = sdb_begin();
+    sdb_insert(106, "cronos_svc", 88);
+    sdb_commit();
+    tx4 = sdb_begin();
+    sdb_insert(999, "crashed_tx", 777);
+    // Intentionally DO NOT commit TX #4! Simulate crash & cold WAL replay:
+    ts_puts("      TX #"); ts_put_int(tx3); ts_puts(" COMMITTED | TX #"); ts_put_int(tx4);
+    ts_puts(" UNCOMMITTED (CRASH!) | wal="); ts_put_int(sdb_wal_len); ts_puts(" B\n");
+
+    r = sdb_recover_from_wal(sdb_wal_buf, sdb_wal_len);
+    ts_puts("      WAL Replay -> replayed_tx="); ts_put_int(sdb_replayed_txs);
+    ts_puts(" | reverted_tx="); ts_put_int(sdb_reverted_txs);
+    ts_puts(" | rows="); ts_put_int(sdb_row_cnt);
+    ts_puts(" | key(106)="); ts_put_int(bt_search(106));
+    ts_puts(" | key(999)="); ts_put_int(bt_search(999)); ts_puts("\n");
+    if (bt_search(106) >= 0 && bt_search(999) == -1 && bt_search(200) == -1 && sdb_row_cnt == 6) {
+        ts_puts("      CRASH RECOVERY PASS (TX #3 kept, TX #4 auto-reverted!)\n");
+    } else {
+        ts_puts("      FAIL: Crash recovery mismatch!\n");
+        pass = 0;
+    }
+
+    // Stage 4: B-Tree Point Lookup & SQL SELECT WHERE val >= 50 ORDER BY val DESC + AGG
+    ts_puts("[4/5] SQL: SELECT * FROM metrics WHERE val >= 50 ORDER BY val DESC:\n");
+    sdb_sql_select(50, 1);
+    i = 0;
+    while (i < sdb_q_cnt) {
+        idx = sdb_q_rows[i];
+        ts_puts("      ROW id="); ts_put_int(sdb_row_id[idx]);
+        ts_puts(" | svc="); ts_puts(sdb_row_names + (idx << 4));
+        ts_puts(" | val="); ts_put_int(sdb_row_val[idx]);
+        ts_puts(" | tx=#"); ts_put_int(sdb_row_txid[idx]); ts_puts("\n");
+        i = i + 1;
+    }
+    sdb_checkpoint();
+    ts_puts("      AGG: COUNT="); ts_put_int(sdb_agg_count);
+    ts_puts(" | SUM="); ts_put_int(sdb_agg_sum);
+    ts_puts(" | AVG="); ts_put_int(sdb_agg_avg);
+    ts_puts(" | B-Tree h="); ts_put_int(bt_height);
+    ts_puts(" keys="); ts_put_int(bt_total_keys);
+    ts_puts(" | ckpt_db="); ts_put_int(sdb_db_len); ts_puts(" B\n");
+    if (sdb_agg_count != 5 || sdb_agg_sum != 398 || sdb_agg_avg != 79) {
+        ts_puts("      FAIL: SQL aggregate mismatch!\n");
+        pass = 0;
+    }
+
+    // Stage 5: Final Verdict
+    ts_puts("[5/5] Final Verdict:\n");
+    if (pass == 1) {
+        ts_puts("STRATA 2.0 ACID WAL+BTREE E2E PASS!\n");
+    } else {
+        ts_puts("STRATA 2.0 E2E FAILED!\n");
+    }
+    return 0;
+}

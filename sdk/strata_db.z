@@ -1,548 +1,523 @@
-// =============================================================================
-// STRATA - Native Embedded Relational SQL Database Engine (sdk/strata_db.z)
-// ZeroOS 23.0 Clean-Room First-Principles Implementation (Zero Third-Party Code)
-//
-// Persistent On-Disk Table Format (/var/strata/<table>.sdb, max 2128 B):
-//   [0..3]    Magic 0x31424453 ("SDB1")
-//   [4..7]    ncols (1..4)
-//   [8..11]   nrows (0..32)
-//   [12..15]  reserved
-//   [16..79]  4 column headers x 16 B: [0..11] name (upper), [12..15] type (0=INT, 1=TEXT)
-//   [80..]    nrows x 64 B rows (4 cells x 16 B; INT at cell+0, TEXT NUL-terminated)
-//
-// Supported SQL Statements:
-//   CREATE TABLE <t> (<c1> [INT|TEXT], ...)
-//   INSERT INTO <t> VALUES (<v1>, <v2>, ...)
-//   SELECT <*|COUNT,SUM,AVG|SUM(c)|AVG(c)|COUNT(*)> FROM <t> [WHERE c op v] [ORDER BY c [ASC|DESC]] [LIMIT n]
-//   UPDATE <t> SET c = v [WHERE c op v]
-//   DELETE FROM <t> [WHERE c op v]
-//   TABLES
-// =============================================================================
+// =========================================================================
+// ZeroOS 26.0 - STRATA 2.0 Persistent WAL Transaction & B-Tree SQL Engine
+// Pure ZLang: ACID WAL + Crash Recovery Replay + Order-4 B-Tree + SQL
+// =========================================================================
 
-const SDB_MAGIC    = 0x31424453; // "SDB1"
-const SDB_MAX_COLS = 4;
-const SDB_MAX_ROWS = 32;
-const SDB_HDR_SZ   = 80;
-const SDB_ROW_SZ   = 64;
-const SDB_CELL_SZ  = 16;
+var SDB_WAL_MAGIC = 0x57414C32; // "WAL2"
+var SDB_DB_MAGIC  = 0x53444232; // "SDB2"
+var SDB_REC_BEGIN    = 1;
+var SDB_REC_INSERT   = 2;
+var SDB_REC_COMMIT   = 3;
+var SDB_REC_ROLLBACK = 4;
 
-byte sdb_tbl_buf[2200];
-byte sdb_cur_tbl[16];
-byte sdb_path[48];
-byte sdb_tok[32];
-byte sdb_t2[32];
-byte sdb_t3[32];
-byte sdb_wcol[16];
-byte sdb_wop[4];
-byte sdb_wval[24];
-byte sdb_ocol[16];
-byte sdb_scol[16];
-byte sdb_sval[24];
-byte sdb_nb[16];
-byte sdb_res_msg[64];
-byte sdb_agg_col[16];
-byte sdb_dir_ent[64];
+// Table storage (up to 64 rows)
+byte sdb_tbl_name[32];
+var sdb_row_id[64];
+var sdb_row_val[64];
+var sdb_row_txid[64];
+var sdb_row_active[64];
+byte sdb_row_names[1024]; // 64 * 16 bytes
+var sdb_row_cnt = 0;
 
-var  sdb_res_ok    = 0;
-var  sdb_res_kind  = 0; // 0=MSG, 1=ROWS, 2=AGG
-var  sdb_res_ncols = 0;
-var  sdb_res_nrows = 0;
-var  sdb_res_rows[32];
-var  sdb_agg_cnt   = 0;
-var  sdb_agg_sum   = 0;
-var  sdb_agg_avg   = 0;
-var  sdb_sql_p     = 0;
+// Uncommitted staging buffer for active transaction
+var sdb_stg_id[16];
+var sdb_stg_val[16];
+byte sdb_stg_names[256]; // 16 * 16 bytes
+var sdb_stg_cnt = 0;
+var sdb_cur_txid = 0;
+var sdb_next_txid = 1;
+var sdb_in_tx = 0;
 
-func sdb_up(c) {
-    if (c >= 'a' && c <= 'z') { return c - 32; }
-    return c;
-}
+// Order-4 B-Tree Index (max 3 keys per node, split on 4th; max 32 nodes)
+var bt_nkeys[32];
+var bt_leaf[32];
+var bt_keys[128];   // 32 * 4
+var bt_vals[128];   // 32 * 4 (row index)
+var bt_child[160];  // 32 * 5
+var bt_root = 0;
+var bt_nodes = 0;
+var bt_height = 1;
+var bt_total_keys = 0;
 
-func sdb_lo(c) {
-    if (c >= 'A' && c <= 'Z') { return c + 32; }
-    return c;
-}
+// Persistent WAL & DB page buffers (4 KB each)
+byte sdb_wal_buf[4096];
+var sdb_wal_len = 0;
+byte sdb_db_buf[4096];
+var sdb_db_len = 0;
 
-func sdb_ieq(a, b) {
+// Recovery & transaction telemetry
+var sdb_committed_txs = 0;
+var sdb_rollback_txs = 0;
+var sdb_replayed_txs = 0;
+var sdb_reverted_txs = 0;
+var sdb_replayed_rows = 0;
+var sdb_ckpt_cnt = 0;
+var sdb_wal_frames = 0;
+var sdb_tx_committed_map[64]; // txid -> 1 if COMMIT present
+var sdb_tx_seen_map[64];      // txid -> 1 if seen in WAL
+
+// SQL query result & aggregates
+var sdb_q_rows[64];
+var sdb_q_cnt = 0;
+var sdb_agg_count = 0;
+var sdb_agg_sum = 0;
+var sdb_agg_avg = 0;
+
+func sdb_fnv1a(ptr, len) {
+    var h = -2128831035;
     var i = 0;
-    var ca = 0;
-    var cb = 0;
-    while (1) {
-        ca = sdb_up(r8(a + i));
-        cb = sdb_up(r8(b + i));
-        if (ca != cb) { return 0; }
-        if (ca == 0)  { return 1; }
-        i++;
+    var b = 0;
+    while (i < len) {
+        b = r8(ptr + i) & 255;
+        h = (h ^ b) * 16777619;
+        i = i + 1;
     }
+    return h;
 }
 
-func sdb_icmp(a, b) {
-    var i = 0;
-    var ca = 0;
-    var cb = 0;
-    while (1) {
-        ca = sdb_up(r8(a + i));
-        cb = sdb_up(r8(b + i));
-        if (ca != cb) { return ca - cb; }
-        if (ca == 0)  { return 0; }
-        i++;
-    }
-}
-
-func sdb_app(dst, src, cap) {
-    var i = strlen(dst);
-    var j = 0;
-    while (i < cap - 1 && r8(src + j) != 0) {
-        w8(dst + i, r8(src + j));
-        i++; j++;
-    }
-    w8(dst + i, 0);
-}
-
-func sdb_atoi(s) {
-    var i = 0;
-    var neg = 0;
-    var v = 0;
-    var c = 0;
-    if (r8(s) == '-') { neg = 1; i = 1; }
-    else if (r8(s) == '+') { i = 1; }
-    while (1) {
-        c = r8(s + i);
-        if (c < '0' || c > '9') { break; }
-        v = v * 10 + (c - '0');
-        i++;
-    }
-    if (neg != 0) { return -v; }
-    return v;
-}
-
-func sdb_make_path(tname) {
+func sdb_copy16(dst, src) {
     var i = 0;
     var c = 0;
-    strcpy(sdb_path, "/var/strata/");
-    for (i = 0; i < 12 && r8(tname + i) != 0; i++) {
-        c = sdb_lo(r8(tname + i));
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
-            w8(sdb_path + 12 + i, c);
-        } else {
-            break;
-        }
+    while (i < 15) {
+        c = r8(src + i);
+        w8(dst + i, c);
+        if (c == 0) { break; }
+        i = i + 1;
     }
-    w8(sdb_path + 12 + i, 0);
-    sdb_app(sdb_path, ".sdb", 46);
-}
-
-func sdb_load_table(tname) {
-    var sz = 0;
-    var i = 0;
-    sdb_make_path(tname);
-    sz = os_fs_read(sdb_path, sdb_tbl_buf, 2200);
-    if (sz < SDB_HDR_SZ || r32(sdb_tbl_buf) != SDB_MAGIC) { return 0; }
-    for (i = 0; i < 15 && r8(tname + i) != 0; i++) { w8(sdb_cur_tbl + i, sdb_up(r8(tname + i))); }
-    w8(sdb_cur_tbl + i, 0);
-    return 1;
-}
-
-func sdb_save_table(tname) {
-    var nr = r32(sdb_tbl_buf + 8);
-    var sz = SDB_HDR_SZ + nr * SDB_ROW_SZ;
-    sdb_make_path(tname);
-    return os_fs_write(sdb_path, sdb_tbl_buf, sz, FS_FLAG_FILE);
-}
-
-func sdb_col_name(c) { return sdb_tbl_buf + 16 + (c << 4); }
-func sdb_col_type(c) { return r32(sdb_tbl_buf + 16 + (c << 4) + 12); }
-func sdb_cell_ptr(r, c) { return sdb_tbl_buf + SDB_HDR_SZ + r * SDB_ROW_SZ + (c << 4); }
-
-func sdb_find_col(name) {
-    var nc = r32(sdb_tbl_buf + 4);
-    var c = 0;
-    for (c = 0; c < nc; c++) {
-        if (sdb_ieq(sdb_col_name(c), name)) { return c; }
+    while (i < 16) {
+        w8(dst + i, 0);
+        i = i + 1;
     }
-    return -1;
-}
-
-// Lex next SQL token from sdb_sql_p into dst (max_n). Returns 1 if token read, 0 on EOF.
-func sdb_next_tok(dst, max_n) {
-    var c = 0;
-    var n = 0;
-    var q = 0;
-    w8(dst, 0);
-    while (1) {
-        c = r8(sdb_sql_p);
-        if (c == 0) { return 0; }
-        if (c == ' ' || c == 9 || c == 10 || c == 13 || c == ',' || c == ';') {
-            sdb_sql_p++;
-        } else {
-            break;
-        }
-    }
-    c = r8(sdb_sql_p);
-    if (c == '(' || c == ')') {
-        w8(dst, c); w8(dst + 1, 0);
-        sdb_sql_p++;
-        return 1;
-    }
-    if (c == 39 || c == 34) { // Single or double quoted string literal
-        q = c;
-        sdb_sql_p++;
-        while (1) {
-            c = r8(sdb_sql_p);
-            if (c == 0 || c == q) {
-                if (c == q) { sdb_sql_p++; }
-                break;
-            }
-            if (n < max_n - 1) { w8(dst + n, c); n++; }
-            sdb_sql_p++;
-        }
-        w8(dst + n, 0);
-        return 1;
-    }
-    if (c == '=' || c == '!' || c == '<' || c == '>') {
-        w8(dst, c); n = 1; sdb_sql_p++;
-        c = r8(sdb_sql_p);
-        if (c == '=' || c == '>') { w8(dst + 1, c); n = 2; sdb_sql_p++; }
-        w8(dst + n, 0);
-        return 1;
-    }
-    while (1) {
-        c = r8(sdb_sql_p);
-        if (c == 0 || c == ' ' || c == 9 || c == 10 || c == 13 || c == ',' || c == ';' ||
-            c == '(' || c == ')' || c == '=' || c == '!' || c == '<' || c == '>') {
-            break;
-        }
-        if (n < max_n - 1) { w8(dst + n, c); n++; }
-        sdb_sql_p++;
-    }
-    w8(dst + n, 0);
-    return (n > 0);
-}
-
-func sdb_eval_where(row_i, wci, wop, wval) {
-    var cp = 0;
-    var ct = 0;
-    var rv = 0;
-    var tv = 0;
-    var cmp = 0;
-    if (wci < 0) { return 1; }
-    cp = sdb_cell_ptr(row_i, wci);
-    ct = sdb_col_type(wci);
-    if (ct == 0) {
-        rv = r32(cp);
-        tv = sdb_atoi(wval);
-        cmp = rv - tv;
-    } else {
-        cmp = sdb_icmp(cp, wval);
-    }
-    if (str_eq(wop, "=") || str_eq(wop, "=="))  { return (cmp == 0); }
-    if (str_eq(wop, "!=") || str_eq(wop, "<>")) { return (cmp != 0); }
-    if (str_eq(wop, "<"))                       { return (cmp < 0); }
-    if (str_eq(wop, "<="))                      { return (cmp <= 0); }
-    if (str_eq(wop, ">"))                       { return (cmp > 0); }
-    if (str_eq(wop, ">="))                      { return (cmp >= 0); }
     return 0;
 }
 
-func sdb_row_cmp(ra, rb, oci) {
-    var ct = sdb_col_type(oci);
-    var pa = sdb_cell_ptr(ra, oci);
-    var pb = sdb_cell_ptr(rb, oci);
-    if (ct == 0) { return r32(pa) - r32(pb); }
-    return sdb_icmp(pa, pb);
+func sdb_w32_buf(buf, off, v) {
+    w8(buf + off + 0, v & 255);
+    w8(buf + off + 1, (v >>> 8) & 255);
+    w8(buf + off + 2, (v >>> 16) & 255);
+    w8(buf + off + 3, (v >>> 24) & 255);
 }
 
-func strata_exec(sql_str) {
-    var nc = 0;
-    var nr = 0;
+func sdb_r32_buf(buf, off) {
+    var b0 = r8(buf + off + 0) & 255;
+    var b1 = r8(buf + off + 1) & 255;
+    var b2 = r8(buf + off + 2) & 255;
+    var b3 = r8(buf + off + 3) & 255;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// =========================================================================
+// Order-4 B-Tree Primary Key Index
+// =========================================================================
+func bt_alloc_node(is_leaf) {
+    var id = bt_nodes;
     var i = 0;
+    if (id >= 32) { return 31; }
+    bt_nodes = bt_nodes + 1;
+    bt_nkeys[id] = 0;
+    bt_leaf[id] = is_leaf;
+    i = 0;
+    while (i < 4) {
+        bt_keys[(id << 2) + i] = 0;
+        bt_vals[(id << 2) + i] = -1;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 5) {
+        bt_child[id * 5 + i] = -1;
+        i = i + 1;
+    }
+    return id;
+}
+
+func bt_init() {
+    bt_nodes = 0;
+    bt_root = bt_alloc_node(1);
+    bt_height = 1;
+    bt_total_keys = 0;
+    return 0;
+}
+
+func bt_split_child(parent, cidx) {
+    var full = bt_child[parent * 5 + cidx];
+    var right = bt_alloc_node(bt_leaf[full]);
     var j = 0;
+    var mid_k = bt_keys[(full << 2) + 1];
+    var mid_v = bt_vals[(full << 2) + 1];
+
+    // Right node gets key[2]
+    bt_nkeys[right] = 1;
+    bt_keys[(right << 2) + 0] = bt_keys[(full << 2) + 2];
+    bt_vals[(right << 2) + 0] = bt_vals[(full << 2) + 2];
+    if (bt_leaf[full] == 0) {
+        bt_child[right * 5 + 0] = bt_child[full * 5 + 2];
+        bt_child[right * 5 + 1] = bt_child[full * 5 + 3];
+    }
+    bt_nkeys[full] = 1;
+
+    // Shift parent children right
+    j = bt_nkeys[parent];
+    while (j >= cidx + 1) {
+        bt_child[parent * 5 + j + 1] = bt_child[parent * 5 + j];
+        j = j - 1;
+    }
+    bt_child[parent * 5 + cidx + 1] = right;
+
+    // Shift parent keys right
+    j = bt_nkeys[parent] - 1;
+    while (j >= cidx) {
+        bt_keys[(parent << 2) + j + 1] = bt_keys[(parent << 2) + j];
+        bt_vals[(parent << 2) + j + 1] = bt_vals[(parent << 2) + j];
+        j = j - 1;
+    }
+    bt_keys[(parent << 2) + cidx] = mid_k;
+    bt_vals[(parent << 2) + cidx] = mid_v;
+    bt_nkeys[parent] = bt_nkeys[parent] + 1;
+    return 0;
+}
+
+func bt_insert_nonfull(node, key, row_idx) {
+    var i = bt_nkeys[node] - 1;
     var c = 0;
-    var wci = -1;
-    var oci = -1;
-    var odesc = 0;
-    var lim = SDB_MAX_ROWS;
-    var is_agg = 0;
-    var agg_ci = -1;
-    var cnt = 0;
-    var sum = 0;
-    var tmp = 0;
-    var cp = 0;
-    var save_p = 0;
-    var sci = -1;
-    var changed = 0;
-    var keep = 0;
-
-    sdb_res_ok    = 0;
-    sdb_res_kind  = 0;
-    sdb_res_nrows = 0;
-    sdb_res_ncols = 0;
-    sdb_agg_cnt   = 0;
-    sdb_agg_sum   = 0;
-    sdb_agg_avg   = 0;
-    w8(sdb_res_msg, 0);
-    sdb_sql_p = sql_str;
-
-    if (!sdb_next_tok(sdb_tok, 30)) {
-        strcpy(sdb_res_msg, "EMPTY SQL");
+    if (bt_leaf[node] != 0) {
+        while (i >= 0 && key < bt_keys[(node << 2) + i]) {
+            bt_keys[(node << 2) + i + 1] = bt_keys[(node << 2) + i];
+            bt_vals[(node << 2) + i + 1] = bt_vals[(node << 2) + i];
+            i = i - 1;
+        }
+        bt_keys[(node << 2) + i + 1] = key;
+        bt_vals[(node << 2) + i + 1] = row_idx;
+        bt_nkeys[node] = bt_nkeys[node] + 1;
         return 0;
     }
-
-    // --- TABLES / SHOW TABLES ---
-    if (sdb_ieq(sdb_tok, "TABLES") || sdb_ieq(sdb_tok, "SHOW")) {
-        strcpy(sdb_res_msg, "TABLES:");
-        i = 0;
-        while (i < 16 && os_fs_cmd(FSCMD_DIR_AT, "/var/strata", i, sdb_dir_ent) > 0) {
-            sdb_app(sdb_res_msg, " ", 62);
-            sdb_app(sdb_res_msg, sdb_dir_ent, 62);
-            i++;
-        }
-        if (i == 0) { sdb_app(sdb_res_msg, " (NONE)", 62); }
-        sdb_res_ok = 1;
-        return 1;
+    while (i >= 0 && key < bt_keys[(node << 2) + i]) {
+        i = i - 1;
     }
-
-    // --- CREATE TABLE <name> (<c1> [INT|TEXT], ...) ---
-    if (sdb_ieq(sdb_tok, "CREATE")) {
-        if (!sdb_next_tok(sdb_tok, 30) || !sdb_ieq(sdb_tok, "TABLE")) {
-            strcpy(sdb_res_msg, "ERR: EXPECT TABLE"); return 0;
+    i = i + 1;
+    c = bt_child[node * 5 + i];
+    if (bt_nkeys[c] == 3) {
+        bt_split_child(node, i);
+        if (key > bt_keys[(node << 2) + i]) {
+            i = i + 1;
         }
-        if (!sdb_next_tok(sdb_t2, 16)) { strcpy(sdb_res_msg, "ERR: TABLE NAME"); return 0; }
-        memset8(sdb_tbl_buf, 0, SDB_HDR_SZ);
-        w32(sdb_tbl_buf + 0, SDB_MAGIC);
-        nc = 0;
-        sdb_next_tok(sdb_tok, 30); // '('
-        while (nc < SDB_MAX_COLS && sdb_next_tok(sdb_tok, 30)) {
-            if (str_eq(sdb_tok, ")")) { break; }
-            for (i = 0; i < 11 && r8(sdb_tok + i) != 0; i++) {
-                w8(sdb_col_name(nc) + i, sdb_up(r8(sdb_tok + i)));
-            }
-            w8(sdb_col_name(nc) + i, 0);
-            save_p = sdb_sql_p;
-            if (sdb_next_tok(sdb_t3, 16)) {
-                if (sdb_ieq(sdb_t3, "TEXT") || sdb_ieq(sdb_t3, "STR")) {
-                    w32(sdb_col_name(nc) + 12, 1);
-                } else if (sdb_ieq(sdb_t3, "INT")) {
-                    w32(sdb_col_name(nc) + 12, 0);
-                } else {
-                    sdb_sql_p = save_p; // No explicit type -> default INT
-                }
-            }
-            nc++;
-        }
-        if (nc <= 0) { strcpy(sdb_res_msg, "ERR: NO COLUMNS"); return 0; }
-        w32(sdb_tbl_buf + 4, nc);
-        w32(sdb_tbl_buf + 8, 0);
-        if (sdb_save_table(sdb_t2) < 0) { strcpy(sdb_res_msg, "ERR: FS WRITE"); return 0; }
-        sdb_load_table(sdb_t2);
-        sdb_res_ok = 1;
-        sdb_res_ncols = nc;
-        strcpy(sdb_res_msg, "CREATED "); sdb_app(sdb_res_msg, sdb_cur_tbl, 60);
-        sdb_app(sdb_res_msg, " (", 60); int_to_str(nc, sdb_nb); sdb_app(sdb_res_msg, sdb_nb, 60);
-        sdb_app(sdb_res_msg, " COLS)", 60);
-        return 1;
     }
-
-    // --- INSERT INTO <name> VALUES (<v1>, <v2>, ...) ---
-    if (sdb_ieq(sdb_tok, "INSERT")) {
-        sdb_next_tok(sdb_tok, 30); // INTO
-        if (!sdb_next_tok(sdb_t2, 16)) { strcpy(sdb_res_msg, "ERR: TABLE NAME"); return 0; }
-        if (!sdb_load_table(sdb_t2)) { strcpy(sdb_res_msg, "ERR: TABLE NOT FOUND"); return 0; }
-        nc = r32(sdb_tbl_buf + 4);
-        nr = r32(sdb_tbl_buf + 8);
-        if (nr >= SDB_MAX_ROWS) { strcpy(sdb_res_msg, "ERR: TABLE FULL (32)"); return 0; }
-        sdb_next_tok(sdb_tok, 30); // VALUES
-        sdb_next_tok(sdb_tok, 30); // '('
-        memset8(sdb_tbl_buf + SDB_HDR_SZ + nr * SDB_ROW_SZ, 0, SDB_ROW_SZ);
-        for (c = 0; c < nc; c++) {
-            if (!sdb_next_tok(sdb_tok, 24) || str_eq(sdb_tok, ")")) { break; }
-            cp = sdb_cell_ptr(nr, c);
-            if (sdb_col_type(c) == 0) {
-                w32(cp, sdb_atoi(sdb_tok));
-            } else {
-                for (i = 0; i < 15 && r8(sdb_tok + i) != 0; i++) { w8(cp + i, r8(sdb_tok + i)); }
-                w8(cp + i, 0);
-            }
-        }
-        w32(sdb_tbl_buf + 8, nr + 1);
-        if (sdb_save_table(sdb_t2) < 0) { strcpy(sdb_res_msg, "ERR: FS WRITE"); return 0; }
-        sdb_res_ok = 1;
-        strcpy(sdb_res_msg, "INSERTED ROW #"); int_to_str(nr + 1, sdb_nb); sdb_app(sdb_res_msg, sdb_nb, 60);
-        return 1;
-    }
-
-    // --- UPDATE <name> SET <col> = <val> [WHERE <col> <op> <val>] ---
-    if (sdb_ieq(sdb_tok, "UPDATE")) {
-        if (!sdb_next_tok(sdb_t2, 16) || !sdb_load_table(sdb_t2)) {
-            strcpy(sdb_res_msg, "ERR: TABLE NOT FOUND"); return 0;
-        }
-        nr = r32(sdb_tbl_buf + 8);
-        sdb_next_tok(sdb_tok, 16); // SET
-        sdb_next_tok(sdb_scol, 16);
-        sdb_next_tok(sdb_tok, 8);  // '='
-        sdb_next_tok(sdb_sval, 24);
-        sci = sdb_find_col(sdb_scol);
-        if (sci < 0) { strcpy(sdb_res_msg, "ERR: BAD SET COL"); return 0; }
-        wci = -1;
-        if (sdb_next_tok(sdb_tok, 16) && sdb_ieq(sdb_tok, "WHERE")) {
-            sdb_next_tok(sdb_wcol, 16);
-            sdb_next_tok(sdb_wop, 4);
-            sdb_next_tok(sdb_wval, 24);
-            wci = sdb_find_col(sdb_wcol);
-        }
-        changed = 0;
-        for (i = 0; i < nr; i++) {
-            if (sdb_eval_where(i, wci, sdb_wop, sdb_wval)) {
-                cp = sdb_cell_ptr(i, sci);
-                if (sdb_col_type(sci) == 0) { w32(cp, sdb_atoi(sdb_sval)); }
-                else {
-                    memset8(cp, 0, SDB_CELL_SZ);
-                    for (j = 0; j < 15 && r8(sdb_sval + j) != 0; j++) { w8(cp + j, r8(sdb_sval + j)); }
-                }
-                changed++;
-            }
-        }
-        sdb_save_table(sdb_t2);
-        sdb_res_ok = 1;
-        strcpy(sdb_res_msg, "UPDATED "); int_to_str(changed, sdb_nb); sdb_app(sdb_res_msg, sdb_nb, 60);
-        sdb_app(sdb_res_msg, " ROW(S)", 60);
-        return 1;
-    }
-
-    // --- DELETE FROM <name> [WHERE <col> <op> <val>] ---
-    if (sdb_ieq(sdb_tok, "DELETE")) {
-        sdb_next_tok(sdb_tok, 16); // FROM
-        if (!sdb_next_tok(sdb_t2, 16) || !sdb_load_table(sdb_t2)) {
-            strcpy(sdb_res_msg, "ERR: TABLE NOT FOUND"); return 0;
-        }
-        nr = r32(sdb_tbl_buf + 8);
-        wci = -1;
-        if (sdb_next_tok(sdb_tok, 16) && sdb_ieq(sdb_tok, "WHERE")) {
-            sdb_next_tok(sdb_wcol, 16);
-            sdb_next_tok(sdb_wop, 4);
-            sdb_next_tok(sdb_wval, 24);
-            wci = sdb_find_col(sdb_wcol);
-        }
-        keep = 0; changed = 0;
-        for (i = 0; i < nr; i++) {
-            if (sdb_eval_where(i, wci, sdb_wop, sdb_wval)) {
-                changed++;
-            } else {
-                if (keep != i) {
-                    memcpy8(sdb_tbl_buf + SDB_HDR_SZ + keep * SDB_ROW_SZ,
-                            sdb_tbl_buf + SDB_HDR_SZ + i * SDB_ROW_SZ, SDB_ROW_SZ);
-                }
-                keep++;
-            }
-        }
-        w32(sdb_tbl_buf + 8, keep);
-        sdb_save_table(sdb_t2);
-        sdb_res_ok = 1;
-        strcpy(sdb_res_msg, "DELETED "); int_to_str(changed, sdb_nb); sdb_app(sdb_res_msg, sdb_nb, 60);
-        sdb_app(sdb_res_msg, " ROW(S)", 60);
-        return 1;
-    }
-
-    // --- SELECT <*|AGG|COUNT|SUM|AVG> FROM <name> [WHERE ...] [ORDER BY ...] [LIMIT n] ---
-    if (sdb_ieq(sdb_tok, "SELECT")) {
-        is_agg = 0;
-        w8(sdb_agg_col, 0);
-        while (sdb_next_tok(sdb_tok, 24)) {
-            if (sdb_ieq(sdb_tok, "FROM")) { break; }
-            if (sdb_ieq(sdb_tok, "AGG") || sdb_ieq(sdb_tok, "COUNT") || sdb_ieq(sdb_tok, "SUM") || sdb_ieq(sdb_tok, "AVG")) {
-                is_agg = 1;
-            }
-        }
-        if (!sdb_next_tok(sdb_t2, 16) || !sdb_load_table(sdb_t2)) {
-            strcpy(sdb_res_msg, "ERR: TABLE NOT FOUND"); return 0;
-        }
-        nc = r32(sdb_tbl_buf + 4);
-        nr = r32(sdb_tbl_buf + 8);
-        wci = -1; oci = -1; odesc = 0; lim = SDB_MAX_ROWS;
-
-        while (sdb_next_tok(sdb_tok, 24)) {
-            if (sdb_ieq(sdb_tok, "WHERE")) {
-                sdb_next_tok(sdb_wcol, 16);
-                sdb_next_tok(sdb_wop, 4);
-                sdb_next_tok(sdb_wval, 24);
-                wci = sdb_find_col(sdb_wcol);
-            } else if (sdb_ieq(sdb_tok, "ORDER")) {
-                sdb_next_tok(sdb_tok, 16); // BY
-                sdb_next_tok(sdb_ocol, 16);
-                oci = sdb_find_col(sdb_ocol);
-                save_p = sdb_sql_p;
-                if (sdb_next_tok(sdb_t3, 16)) {
-                    if (sdb_ieq(sdb_t3, "DESC"))     { odesc = 1; }
-                    else if (sdb_ieq(sdb_t3, "ASC")) { odesc = 0; }
-                    else                             { sdb_sql_p = save_p; }
-                }
-            } else if (sdb_ieq(sdb_tok, "LIMIT")) {
-                if (sdb_next_tok(sdb_t3, 16)) { lim = sdb_atoi(sdb_t3); }
-            }
-        }
-
-        // Filter matching rows
-        cnt = 0;
-        for (i = 0; i < nr; i++) {
-            if (sdb_eval_where(i, wci, sdb_wop, sdb_wval)) {
-                sdb_res_rows[cnt] = i;
-                cnt++;
-            }
-        }
-
-        // Sort if ORDER BY present
-        if (oci >= 0 && cnt > 1) {
-            for (i = 0; i < cnt; i++) {
-                for (j = i + 1; j < cnt; j++) {
-                    c = sdb_row_cmp(sdb_res_rows[j], sdb_res_rows[i], oci);
-                    if ((odesc == 0 && c < 0) || (odesc != 0 && c > 0)) {
-                        tmp = sdb_res_rows[i]; sdb_res_rows[i] = sdb_res_rows[j]; sdb_res_rows[j] = tmp;
-                    }
-                }
-            }
-        }
-
-        if (lim < cnt) { cnt = lim; }
-        sdb_res_ok    = 1;
-        sdb_res_ncols = nc;
-        sdb_res_nrows = cnt;
-
-        // Compute aggregates over last INT column (e.g. score / pts / val)
-        agg_ci = -1;
-        for (c = nc - 1; c >= 0; c--) {
-            if (sdb_col_type(c) == 0) { agg_ci = c; break; }
-        }
-        sum = 0;
-        if (agg_ci >= 0) {
-            strcpy(sdb_agg_col, sdb_col_name(agg_ci));
-            for (i = 0; i < cnt; i++) { sum += r32(sdb_cell_ptr(sdb_res_rows[i], agg_ci)); }
-        }
-        sdb_agg_cnt = cnt;
-        sdb_agg_sum = sum;
-        if (cnt > 0) { sdb_agg_avg = sum / cnt; } else { sdb_agg_avg = 0; }
-
-        if (is_agg != 0) {
-            sdb_res_kind = 2;
-            strcpy(sdb_res_msg, "CNT:"); int_to_str(cnt, sdb_nb); sdb_app(sdb_res_msg, sdb_nb, 60);
-            sdb_app(sdb_res_msg, " SUM:", 60); int_to_str(sum, sdb_nb); sdb_app(sdb_res_msg, sdb_nb, 60);
-            sdb_app(sdb_res_msg, " AVG:", 60); int_to_str(sdb_agg_avg, sdb_nb); sdb_app(sdb_res_msg, sdb_nb, 60);
-        } else {
-            sdb_res_kind = 1;
-            strcpy(sdb_res_msg, "OK: "); int_to_str(cnt, sdb_nb); sdb_app(sdb_res_msg, sdb_nb, 60);
-            sdb_app(sdb_res_msg, " ROW(S)", 60);
-        }
-        return 1;
-    }
-
-    strcpy(sdb_res_msg, "ERR: UNKNOWN SQL");
+    bt_insert_nonfull(bt_child[node * 5 + i], key, row_idx);
     return 0;
 }
 
-func strata_ensure_demo() {
-    if (sdb_load_table("nodes")) { return; }
-    strata_exec("CREATE TABLE nodes (id INT, name TEXT, score INT)");
-    strata_exec("INSERT INTO nodes VALUES (1, 'ALPHA', 92)");
-    strata_exec("INSERT INTO nodes VALUES (2, 'ORION', 78)");
-    strata_exec("INSERT INTO nodes VALUES (3, 'LYRA', 96)");
-    strata_exec("INSERT INTO nodes VALUES (4, 'VEGA', 84)");
+func bt_insert(key, row_idx) {
+    var r = bt_root;
+    var s = 0;
+    if (bt_nkeys[r] == 3) {
+        s = bt_alloc_node(0);
+        bt_root = s;
+        bt_child[s * 5 + 0] = r;
+        bt_split_child(s, 0);
+        bt_height = bt_height + 1;
+        bt_insert_nonfull(s, key, row_idx);
+    } else {
+        bt_insert_nonfull(r, key, row_idx);
+    }
+    bt_total_keys = bt_total_keys + 1;
+    return 0;
+}
+
+func bt_search_node(node, key) {
+    var i = 0;
+    var nk = bt_nkeys[node];
+    while (i < nk && key > bt_keys[(node << 2) + i]) {
+        i = i + 1;
+    }
+    if (i < nk && key == bt_keys[(node << 2) + i]) {
+        return bt_vals[(node << 2) + i];
+    }
+    if (bt_leaf[node] != 0) { return -1; }
+    return bt_search_node(bt_child[node * 5 + i], key);
+}
+
+func bt_search(key) {
+    if (bt_nodes == 0) { return -1; }
+    return bt_search_node(bt_root, key);
+}
+
+// =========================================================================
+// WAL Append & Persistent Page Serialization
+// =========================================================================
+func sdb_wal_append(rec_type, txid, row_id, row_val, name_ptr) {
+    var off = sdb_wal_len;
+    var csum = 0;
+    if (off + 40 > 4096) { return -1; }
+    sdb_w32_buf(sdb_wal_buf, off + 0,  SDB_WAL_MAGIC);
+    sdb_w32_buf(sdb_wal_buf, off + 4,  rec_type);
+    sdb_w32_buf(sdb_wal_buf, off + 8,  txid);
+    sdb_w32_buf(sdb_wal_buf, off + 12, row_id);
+    sdb_w32_buf(sdb_wal_buf, off + 16, row_val);
+    if (name_ptr != 0) { sdb_copy16(sdb_wal_buf + off + 24, name_ptr); }
+    else { sdb_copy16(sdb_wal_buf + off + 24, ""); }
+    sdb_w32_buf(sdb_wal_buf, off + 20, 0);
+    csum = sdb_fnv1a(sdb_wal_buf + off, 40);
+    sdb_w32_buf(sdb_wal_buf, off + 20, csum);
+    sdb_wal_len = off + 40;
+    sdb_wal_frames = sdb_wal_frames + 1;
+    return 0;
+}
+
+func sdb_pack_db_page() {
+    var off = 16;
+    var i = 0;
+    var active_cnt = 0;
+    var csum = 0;
+    i = 0;
+    while (i < sdb_row_cnt) {
+        if (sdb_row_active[i] != 0 && off + 32 <= 4096) {
+            sdb_w32_buf(sdb_db_buf, off + 0,  sdb_row_id[i]);
+            sdb_w32_buf(sdb_db_buf, off + 4,  sdb_row_val[i]);
+            sdb_w32_buf(sdb_db_buf, off + 8,  sdb_row_txid[i]);
+            sdb_w32_buf(sdb_db_buf, off + 12, 1);
+            sdb_copy16(sdb_db_buf + off + 16, sdb_row_names + (i << 4));
+            off = off + 32;
+            active_cnt = active_cnt + 1;
+        }
+        i = i + 1;
+    }
+    sdb_w32_buf(sdb_db_buf, 0,  SDB_DB_MAGIC);
+    sdb_w32_buf(sdb_db_buf, 4,  active_cnt);
+    sdb_w32_buf(sdb_db_buf, 8,  sdb_next_txid - 1);
+    sdb_w32_buf(sdb_db_buf, 12, 0);
+    csum = sdb_fnv1a(sdb_db_buf, off);
+    sdb_w32_buf(sdb_db_buf, 12, csum);
+    sdb_db_len = off;
+    return off;
+}
+
+// =========================================================================
+// Core Table & ACID Transaction Engine
+// =========================================================================
+func sdb_apply_row(id, name_ptr, val, txid) {
+    var existing = bt_search(id);
+    var idx = 0;
+    if (existing >= 0) {
+        sdb_row_val[existing] = val;
+        sdb_row_txid[existing] = txid;
+        sdb_row_active[existing] = 1;
+        sdb_copy16(sdb_row_names + (existing << 4), name_ptr);
+        return existing;
+    }
+    if (sdb_row_cnt >= 64) { return -1; }
+    idx = sdb_row_cnt;
+    sdb_row_cnt = sdb_row_cnt + 1;
+    sdb_row_id[idx] = id;
+    sdb_row_val[idx] = val;
+    sdb_row_txid[idx] = txid;
+    sdb_row_active[idx] = 1;
+    sdb_copy16(sdb_row_names + (idx << 4), name_ptr);
+    bt_insert(id, idx);
+    return idx;
+}
+
+func sdb_create_table(tbl_name) {
+    sdb_copy16(sdb_tbl_name, tbl_name);
+    sdb_row_cnt = 0;
+    sdb_stg_cnt = 0;
+    sdb_in_tx = 0;
+    sdb_cur_txid = 0;
+    sdb_next_txid = 1;
+    sdb_wal_len = 0;
+    sdb_wal_frames = 0;
+    sdb_committed_txs = 0;
+    sdb_rollback_txs = 0;
+    sdb_replayed_txs = 0;
+    sdb_reverted_txs = 0;
+    sdb_replayed_rows = 0;
+    sdb_ckpt_cnt = 0;
+    bt_init();
+    sdb_pack_db_page();
+    return 0;
+}
+
+func sdb_begin() {
+    sdb_cur_txid = sdb_next_txid;
+    sdb_next_txid = sdb_next_txid + 1;
+    sdb_stg_cnt = 0;
+    sdb_in_tx = 1;
+    sdb_wal_append(SDB_REC_BEGIN, sdb_cur_txid, 0, 0, 0);
+    return sdb_cur_txid;
+}
+
+func sdb_insert(id, name_ptr, val) {
+    var idx = 0;
+    if (sdb_in_tx == 0) {
+        sdb_begin();
+        sdb_insert(id, name_ptr, val);
+        sdb_commit();
+        return 0;
+    }
+    if (sdb_stg_cnt >= 16) { return -1; }
+    idx = sdb_stg_cnt;
+    sdb_stg_cnt = sdb_stg_cnt + 1;
+    sdb_stg_id[idx] = id;
+    sdb_stg_val[idx] = val;
+    sdb_copy16(sdb_stg_names + (idx << 4), name_ptr);
+    sdb_wal_append(SDB_REC_INSERT, sdb_cur_txid, id, val, name_ptr);
+    return 0;
+}
+
+func sdb_commit() {
+    var i = 0;
+    if (sdb_in_tx == 0) { return -1; }
+    sdb_wal_append(SDB_REC_COMMIT, sdb_cur_txid, 0, 0, 0);
+    i = 0;
+    while (i < sdb_stg_cnt) {
+        sdb_apply_row(sdb_stg_id[i], sdb_stg_names + (i << 4), sdb_stg_val[i], sdb_cur_txid);
+        i = i + 1;
+    }
+    sdb_stg_cnt = 0;
+    sdb_in_tx = 0;
+    sdb_committed_txs = sdb_committed_txs + 1;
+    sdb_pack_db_page();
+    return 0;
+}
+
+func sdb_rollback() {
+    if (sdb_in_tx == 0) { return -1; }
+    sdb_wal_append(SDB_REC_ROLLBACK, sdb_cur_txid, 0, 0, 0);
+    sdb_stg_cnt = 0;
+    sdb_in_tx = 0;
+    sdb_rollback_txs = sdb_rollback_txs + 1;
+    return 0;
+}
+
+// Simulate sudden power-loss crash and perform 2-pass WAL Crash Recovery Replay
+func sdb_recover_from_wal(wal_ptr, wal_bytes) {
+    var off = 0;
+    var rtype = 0;
+    var txid = 0;
+    var rid = 0;
+    var rval = 0;
+    var i = 0;
+
+    // Wipe volatile memory table & B-Tree (simulating cold restart after crash)
+    sdb_row_cnt = 0;
+    sdb_stg_cnt = 0;
+    sdb_in_tx = 0;
+    sdb_replayed_txs = 0;
+    sdb_reverted_txs = 0;
+    sdb_replayed_rows = 0;
+    bt_init();
+
+    i = 0;
+    while (i < 64) {
+        sdb_tx_committed_map[i] = 0;
+        sdb_tx_seen_map[i] = 0;
+        i = i + 1;
+    }
+
+    // Pass 1: Scan WAL for COMMITTED transactions
+    off = 0;
+    while (off + 40 <= wal_bytes) {
+        if (sdb_r32_buf(wal_ptr, off) == SDB_WAL_MAGIC) {
+            rtype = sdb_r32_buf(wal_ptr, off + 4);
+            txid  = sdb_r32_buf(wal_ptr, off + 8);
+            if (txid > 0 && txid < 64) {
+                sdb_tx_seen_map[txid] = 1;
+                if (rtype == SDB_REC_COMMIT) {
+                    sdb_tx_committed_map[txid] = 1;
+                }
+            }
+        }
+        off = off + 40;
+    }
+
+    // Count committed vs uncommitted/rolled-back TXs
+    i = 1;
+    while (i < 64) {
+        if (sdb_tx_seen_map[i] != 0) {
+            if (sdb_tx_committed_map[i] != 0) {
+                sdb_replayed_txs = sdb_replayed_txs + 1;
+            } else {
+                sdb_reverted_txs = sdb_reverted_txs + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    // Pass 2: Replay ONLY COMMITTED INSERT records into table & B-Tree
+    off = 0;
+    while (off + 40 <= wal_bytes) {
+        if (sdb_r32_buf(wal_ptr, off) == SDB_WAL_MAGIC) {
+            rtype = sdb_r32_buf(wal_ptr, off + 4);
+            txid  = sdb_r32_buf(wal_ptr, off + 8);
+            if (rtype == SDB_REC_INSERT && txid > 0 && txid < 64 && sdb_tx_committed_map[txid] != 0) {
+                rid  = sdb_r32_buf(wal_ptr, off + 12);
+                rval = sdb_r32_buf(wal_ptr, off + 16);
+                sdb_apply_row(rid, wal_ptr + off + 24, rval, txid);
+                sdb_replayed_rows = sdb_replayed_rows + 1;
+            }
+        }
+        off = off + 40;
+    }
+
+    sdb_pack_db_page();
+    return sdb_replayed_rows;
+}
+
+func sdb_checkpoint() {
+    sdb_pack_db_page();
+    sdb_ckpt_cnt = sdb_ckpt_cnt + 1;
+    return sdb_db_len;
+}
+
+// =========================================================================
+// Lightweight SQL SELECT ... WHERE val >= min_val ORDER BY val DESC/ASC + AGG
+// =========================================================================
+func sdb_sql_select(min_val, desc_order) {
+    var i = 0;
+    var j = 0;
+    var tmp = 0;
+    var va = 0;
+    var vb = 0;
+    var swap = 0;
+
+    sdb_q_cnt = 0;
+    sdb_agg_count = 0;
+    sdb_agg_sum = 0;
+    sdb_agg_avg = 0;
+
+    i = 0;
+    while (i < sdb_row_cnt) {
+        if (sdb_row_active[i] != 0 && sdb_row_val[i] >= min_val) {
+            sdb_q_rows[sdb_q_cnt] = i;
+            sdb_q_cnt = sdb_q_cnt + 1;
+            sdb_agg_count = sdb_agg_count + 1;
+            sdb_agg_sum = sdb_agg_sum + sdb_row_val[i];
+        }
+        i = i + 1;
+    }
+    if (sdb_agg_count > 0) {
+        sdb_agg_avg = sdb_agg_sum / sdb_agg_count;
+    }
+
+    // Insertion/bubble sort by val
+    i = 0;
+    while (i < sdb_q_cnt) {
+        j = i + 1;
+        while (j < sdb_q_cnt) {
+            va = sdb_row_val[sdb_q_rows[i]];
+            vb = sdb_row_val[sdb_q_rows[j]];
+            swap = 0;
+            if (desc_order != 0) {
+                if (vb > va) { swap = 1; }
+            } else {
+                if (vb < va) { swap = 1; }
+            }
+            if (swap != 0) {
+                tmp = sdb_q_rows[i];
+                sdb_q_rows[i] = sdb_q_rows[j];
+                sdb_q_rows[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return sdb_q_cnt;
 }
