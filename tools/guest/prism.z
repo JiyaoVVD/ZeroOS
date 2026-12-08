@@ -1,0 +1,87 @@
+// =============================================================================
+// prism.z - PRISM 128-bit SIMD 3D Raytracer CLI & Benchmark (/src/tools/prism.z)
+// Links /src/crt/simd_crt0.s + /src/sdk/sys.z + /src/sdk/fs.z + /src/sdk/prism_3d.z
+// =============================================================================
+
+const PR_FB_SC  = 0x00600000; // Scalar benchmark framebuffer
+const PR_FB_SM  = 0x00640000; // SIMD benchmark & render framebuffer
+const PR_BMP    = 0x00700000; // 24-bit BMP output buffer (up to 512 KB)
+
+const PR_BM_W   = 32;
+const PR_BM_H   = 24;
+const PR_OUT_W  = 128;
+const PR_OUT_H  = 96;
+
+byte pr_num[24];
+
+func p_putc(c) { w32(MMIO_SER_OUT, c); }
+func p_puts(s) { var i = 0; var c = r8(s); while (c != 0) { p_putc(c); i++; c = r8(s + i); } }
+func p_put_int(v) { int_to_str(v, pr_num); p_puts(pr_num); }
+
+func p_put_ratio(num, den) {
+    var x100 = 0;
+    if (den <= 0) { p_puts("N/A"); return; }
+    x100 = (num * 100) / den;
+    p_put_int(x100 / 100);
+    p_putc('.');
+    p_putc('0' + ((x100 / 10) % 10));
+    p_putc('0' + (x100 % 10));
+    p_putc('x');
+}
+
+func p_hex_ch(v) {
+    v = v & 15;
+    if (v < 10) { return '0' + v; }
+    return 'A' + (v - 10);
+}
+
+func main() {
+    var t0 = 0; var t1 = 0;
+    var cyc_sc = 0; var cyc_sm = 0; var cyc_hi = 0;
+    var i = 0; var match = 1; var bmp_sz = 0;
+    var mounted = 0;
+
+    p_puts("=== PRISM 128-bit SIMD 3D Raytracer & BMP24 Renderer ===\n");
+    prism_scene_init();
+
+    // 1. Matched Scalar FPU vs 128-bit SIMD Benchmark (48x36 = 1728 rays)
+    t0 = r32(MMIO_CYCLES_LO);
+    prism_render_frame(PR_FB_SC, PR_BM_W, PR_BM_H, 0);
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sc = t1 - t0;
+
+    t0 = r32(MMIO_CYCLES_LO);
+    prism_render_frame(PR_FB_SM, PR_BM_W, PR_BM_H, 1);
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_sm = t1 - t0;
+
+    for (i = 0; i < PR_BM_W * PR_BM_H; i++) {
+        if (r32(PR_FB_SC + (i << 2)) != r32(PR_FB_SM + (i << 2))) { match = 0; break; }
+    }
+    p_puts("[Bench 32x24] Scalar="); p_put_int(cyc_sc);
+    p_puts(" cyc | SIMD="); p_put_int(cyc_sm);
+    p_puts(" cyc | Speedup="); p_put_ratio(cyc_sc, cyc_sm); p_putc(10);
+
+    // 2. Render 128x96 3-Sphere Neon Raytraced Scene using 128-bit SIMD
+    t0 = r32(MMIO_CYCLES_LO);
+    prism_render_frame(PR_FB_SM, PR_OUT_W, PR_OUT_H, 1);
+    t1 = r32(MMIO_CYCLES_LO);
+    cyc_hi = t1 - t0;
+
+    bmp_sz = prism_encode_bmp24(PR_FB_SM, PR_OUT_W, PR_OUT_H, PR_BMP);
+    p_puts("[Render 128x96 SIMD] "); p_put_int(cyc_hi);
+    p_puts(" cyc | BMP24="); p_put_int(bmp_sz); p_puts(" bytes\n");
+
+    mounted = fs_mount();
+    if (mounted != 0) {
+        fs_write("/home/prism.bmp", PR_BMP, bmp_sz, FS_FLAG_FILE);
+        p_puts("[ZeroFS] Saved /home/prism.bmp\n");
+    }
+
+    if (match == 1 && bmp_sz == 36918 && r8(PR_BMP) == 'B' && r8(PR_BMP + 1) == 'M') {
+        p_puts("PRISM 128-BIT SIMD RAYTRACER TEST PASS! (pixel-exact & valid 24-bit BMP)\n");
+        return 0;
+    }
+    p_puts("PRISM TEST FAIL!\n");
+    return 1;
+}

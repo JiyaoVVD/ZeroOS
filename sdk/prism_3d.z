@@ -1,0 +1,360 @@
+// =============================================================================
+// prism_3d.z - PRISM 128-bit SIMD 3D Raytracer & 24-bit BMP Renderer
+// (/src/sdk/prism_3d.z) - Powered by HCR-003 (VADD4/VSUB4/VMUL4/VDOT4/VSCALE4)
+//
+// Features:
+//   - 3 neon spheres + infinite perspective checkerboard floor
+//   - Real shadow rays + Lambert diffuse + Blinn-Phong specular highlights
+//   - Matched Scalar FPU vs 128-bit SIMD renderers for cycle speedup comparison
+//   - Standard 24-bit BGR BMP encoder for ZeroFS 2.5 export (/home/prism.bmp)
+// =============================================================================
+
+// 3 Spheres: center vec4 {x,y,z,0}, radius, radius^2, color vec4 {r,g,b,0}
+var pr_sc[12];  // 3 * 4 floats
+var pr_sr[3];   // radii
+var pr_sr2[3];  // r^2
+var pr_col[12]; // 3 * 4 floats (RGB in 0..1)
+
+// Scene vectors (4-wide aligned for 128-bit SIMD)
+var pr_cam[4];
+var pr_lpos[4];
+var pr_ray[4];
+var pr_oc[4];
+var pr_hit[4];
+var pr_nrm[4];
+var pr_ldir[4];
+var pr_vdir[4];
+var pr_hvec[4];
+var pr_tmp[4];
+var pr_rgb[4];
+var pr_amb[4];
+var pr_spc[4];
+
+func prism_scene_init() {
+    // Camera at (0.0, 1.15, -4.0)
+    pr_cam[0] = 0.0f; pr_cam[1] = 1.15f; pr_cam[2] = -4.0f; pr_cam[3] = 0.0f;
+    // Key light at (-2.5, 4.8, -2.2)
+    pr_lpos[0] = -2.5f; pr_lpos[1] = 4.8f; pr_lpos[2] = -2.2f; pr_lpos[3] = 0.0f;
+
+    // Sphere 0: Center Cyan Sphere (0.0, 0.90, 0.40), r=1.0
+    pr_sc[0] = 0.0f;   pr_sc[1] = 0.90f; pr_sc[2] = 0.40f; pr_sc[3] = 0.0f;
+    pr_sr[0] = 1.0f;   pr_sr2[0] = 1.0f;
+    pr_col[0] = 0.12f; pr_col[1] = 0.85f; pr_col[2] = 0.95f; pr_col[3] = 0.0f;
+
+    // Sphere 1: Left Magenta Sphere (-1.75, 0.65, 1.10), r=0.75
+    pr_sc[4] = -1.75f; pr_sc[5] = 0.65f; pr_sc[6] = 1.10f; pr_sc[7] = 0.0f;
+    pr_sr[1] = 0.75f;  pr_sr2[1] = 0.5625f;
+    pr_col[4] = 0.94f; pr_col[5] = 0.24f; pr_col[6] = 0.72f; pr_col[7] = 0.0f;
+
+    // Sphere 2: Right Amber-Gold Sphere (1.65, 0.55, 0.85), r=0.65
+    pr_sc[8] = 1.65f;  pr_sc[9] = 0.55f; pr_sc[10] = 0.85f; pr_sc[11] = 0.0f;
+    pr_sr[2] = 0.65f;  pr_sr2[2] = 0.4225f;
+    pr_col[8] = 1.00f; pr_col[9] = 0.72f; pr_col[10] = 0.16f; pr_col[11] = 0.0f;
+}
+
+func pr_clamp255(fval) {
+    var v = ftoi(fmul(fval, 255.0f));
+    if (v < 0)   { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+func pr_pack_rgb(vec_rgb) {
+    var r = pr_clamp255(r32(vec_rgb + 0));
+    var g = pr_clamp255(r32(vec_rgb + 4));
+    var b = pr_clamp255(r32(vec_rgb + 8));
+    return (r << 16) | (g << 8) | b;
+}
+
+// =============================================================================
+// 128-bit SIMD Raytracer Kernel (VADD4 / VSUB4 / VMUL4 / VDOT4 / VSCALE4)
+// =============================================================================
+func prism_trace_pixel_simd(fx, fy) {
+    var inv_l = 0;
+    var best_t = 1000.0f;
+    var hit_id = -1; // 0..2 = sphere, 3 = floor
+    var i = 0;
+    var b = 0; var c = 0; var disc = 0; var t = 0;
+    var sc_ptr = 0;
+    var diff = 0; var spec = 0; var sh = 1.0f;
+    var gx = 0; var gz = 0; var chk = 0;
+
+    // Primary ray direction: normalize(fx, fy, 1.8)
+    pr_ray[0] = fx; pr_ray[1] = fy; pr_ray[2] = 1.8f; pr_ray[3] = 0.0f;
+    inv_l = fdiv(1.0f, fsqrt(simd_vdot4(pr_ray, pr_ray)));
+    simd_vscale4(pr_ray, pr_ray, inv_l);
+
+    // Intersect 3 spheres via SIMD VSUB4 + VDOT4
+    for (i = 0; i < 3; i++) {
+        sc_ptr = pr_sc + (i << 4);
+        simd_vsub4(pr_oc, pr_cam, sc_ptr);
+        b = simd_vdot4(pr_oc, pr_ray);
+        c = fsub(simd_vdot4(pr_oc, pr_oc), pr_sr2[i]);
+        disc = fsub(fmul(b, b), c);
+        if (flt(0.0f, disc)) {
+            t = fsub(fneg(b), fsqrt(disc));
+            if (flt(0.01f, t) && flt(t, best_t)) {
+                best_t = t;
+                hit_id = i;
+            }
+        }
+    }
+
+    // Intersect floor plane y = -0.10
+    if (flt(pr_ray[1], -0.001f)) {
+        t = fdiv(fsub(-0.10f, pr_cam[1]), pr_ray[1]);
+        if (flt(0.01f, t) && flt(t, best_t) && flt(t, 28.0f)) {
+            best_t = t;
+            hit_id = 3;
+        }
+    }
+
+    // Sky gradient if miss
+    if (hit_id < 0) {
+        t = fadd(fmul(fy, 0.6f), 0.5f);
+        if (flt(t, 0.0f)) { t = 0.0f; }
+        if (flt(1.0f, t)) { t = 1.0f; }
+        pr_rgb[0] = fadd(0.03f, fmul(t, 0.06f));
+        pr_rgb[1] = fadd(0.06f, fmul(t, 0.14f));
+        pr_rgb[2] = fadd(0.14f, fmul(t, 0.28f));
+        return pr_pack_rgb(pr_rgb);
+    }
+
+    // Hit point: P = cam + ray * best_t
+    simd_vscale4(pr_tmp, pr_ray, best_t);
+    simd_vadd4(pr_hit, pr_cam, pr_tmp);
+
+    // Surface normal & base albedo
+    if (hit_id == 3) {
+        pr_nrm[0] = 0.0f; pr_nrm[1] = 1.0f; pr_nrm[2] = 0.0f; pr_nrm[3] = 0.0f;
+        gx = ftoi(fadd(pr_hit[0], 64.0f));
+        gz = ftoi(fadd(pr_hit[2], 64.0f));
+        chk = (gx + gz) & 1;
+        if (chk == 0) { pr_rgb[0] = 0.10f; pr_rgb[1] = 0.16f; pr_rgb[2] = 0.28f; }
+        else          { pr_rgb[0] = 0.26f; pr_rgb[1] = 0.36f; pr_rgb[2] = 0.52f; }
+        pr_rgb[3] = 0.0f;
+    } else {
+        sc_ptr = pr_sc + (hit_id << 4);
+        simd_vsub4(pr_nrm, pr_hit, sc_ptr);
+        inv_l = fdiv(1.0f, pr_sr[hit_id]);
+        simd_vscale4(pr_nrm, pr_nrm, inv_l);
+        sc_ptr = pr_col + (hit_id << 4);
+        pr_rgb[0] = r32(sc_ptr); pr_rgb[1] = r32(sc_ptr + 4); pr_rgb[2] = r32(sc_ptr + 8); pr_rgb[3] = 0.0f;
+    }
+
+    // Light vector L = normalize(lpos - hit)
+    simd_vsub4(pr_ldir, pr_lpos, pr_hit);
+    inv_l = fdiv(1.0f, fsqrt(simd_vdot4(pr_ldir, pr_ldir)));
+    simd_vscale4(pr_ldir, pr_ldir, inv_l);
+
+    // Shadow ray check against 3 spheres
+    for (i = 0; i < 3; i++) {
+        if (i == hit_id) { continue; }
+        sc_ptr = pr_sc + (i << 4);
+        simd_vsub4(pr_oc, pr_hit, sc_ptr);
+        b = simd_vdot4(pr_oc, pr_ldir);
+        if (flt(b, 0.0f)) {
+            c = fsub(simd_vdot4(pr_oc, pr_oc), pr_sr2[i]);
+            disc = fsub(fmul(b, b), c);
+            if (flt(0.0f, disc)) { sh = 0.22f; break; }
+        }
+    }
+
+    // Lambert diffuse + Blinn-Phong specular
+    diff = simd_vdot4(pr_nrm, pr_ldir);
+    if (flt(diff, 0.0f)) { diff = 0.0f; }
+    diff = fadd(0.16f, fmul(fmul(diff, 0.84f), sh));
+
+    // Half vector H = normalize(L - ray)
+    simd_vsub4(pr_hvec, pr_ldir, pr_ray);
+    inv_l = fdiv(1.0f, fsqrt(simd_vdot4(pr_hvec, pr_hvec)));
+    simd_vscale4(pr_hvec, pr_hvec, inv_l);
+    spec = simd_vdot4(pr_nrm, pr_hvec);
+    if (flt(spec, 0.0f) || flt(sh, 0.5f)) { spec = 0.0f; }
+    else {
+        spec = fmul(spec, spec); // ^2
+        spec = fmul(spec, spec); // ^4
+        spec = fmul(spec, spec); // ^8
+        spec = fmul(spec, spec); // ^16
+        if (hit_id == 3) { spec = fmul(spec, 0.20f); }
+        else             { spec = fmul(spec, 0.75f); }
+    }
+
+    simd_vscale4(pr_rgb, pr_rgb, diff);
+    pr_spc[0] = spec; pr_spc[1] = spec; pr_spc[2] = spec; pr_spc[3] = 0.0f;
+    simd_vadd4(pr_rgb, pr_rgb, pr_spc);
+    return pr_pack_rgb(pr_rgb);
+}
+
+// =============================================================================
+// Matched Scalar FPU Raytracer Kernel (for exact cycle speedup benchmark)
+// =============================================================================
+func pr_dot3_sc(a, b) {
+    return fadd(fadd(fmul(r32(a), r32(b)), fmul(r32(a + 4), r32(b + 4))), fmul(r32(a + 8), r32(b + 8)));
+}
+
+func prism_trace_pixel_scalar(fx, fy) {
+    var inv_l = 0; var best_t = 1000.0f; var hit_id = -1;
+    var i = 0; var b = 0; var c = 0; var disc = 0; var t = 0;
+    var sc_ptr = 0; var diff = 0; var spec = 0; var sh = 1.0f;
+    var gx = 0; var gz = 0; var chk = 0;
+
+    pr_ray[0] = fx; pr_ray[1] = fy; pr_ray[2] = 1.8f;
+    inv_l = fdiv(1.0f, fsqrt(pr_dot3_sc(pr_ray, pr_ray)));
+    pr_ray[0] = fmul(pr_ray[0], inv_l);
+    pr_ray[1] = fmul(pr_ray[1], inv_l);
+    pr_ray[2] = fmul(pr_ray[2], inv_l);
+
+    for (i = 0; i < 3; i++) {
+        sc_ptr = pr_sc + (i << 4);
+        pr_oc[0] = fsub(pr_cam[0], r32(sc_ptr));
+        pr_oc[1] = fsub(pr_cam[1], r32(sc_ptr + 4));
+        pr_oc[2] = fsub(pr_cam[2], r32(sc_ptr + 8));
+        b = pr_dot3_sc(pr_oc, pr_ray);
+        c = fsub(pr_dot3_sc(pr_oc, pr_oc), pr_sr2[i]);
+        disc = fsub(fmul(b, b), c);
+        if (flt(0.0f, disc)) {
+            t = fsub(fneg(b), fsqrt(disc));
+            if (flt(0.01f, t) && flt(t, best_t)) { best_t = t; hit_id = i; }
+        }
+    }
+    if (flt(pr_ray[1], -0.001f)) {
+        t = fdiv(fsub(-0.10f, pr_cam[1]), pr_ray[1]);
+        if (flt(0.01f, t) && flt(t, best_t) && flt(t, 28.0f)) { best_t = t; hit_id = 3; }
+    }
+    if (hit_id < 0) {
+        t = fadd(fmul(fy, 0.6f), 0.5f);
+        if (flt(t, 0.0f)) { t = 0.0f; }
+        if (flt(1.0f, t)) { t = 1.0f; }
+        pr_rgb[0] = fadd(0.03f, fmul(t, 0.06f));
+        pr_rgb[1] = fadd(0.06f, fmul(t, 0.14f));
+        pr_rgb[2] = fadd(0.14f, fmul(t, 0.28f));
+        return pr_pack_rgb(pr_rgb);
+    }
+
+    pr_hit[0] = fadd(pr_cam[0], fmul(pr_ray[0], best_t));
+    pr_hit[1] = fadd(pr_cam[1], fmul(pr_ray[1], best_t));
+    pr_hit[2] = fadd(pr_cam[2], fmul(pr_ray[2], best_t));
+
+    if (hit_id == 3) {
+        pr_nrm[0] = 0.0f; pr_nrm[1] = 1.0f; pr_nrm[2] = 0.0f;
+        gx = ftoi(fadd(pr_hit[0], 64.0f)); gz = ftoi(fadd(pr_hit[2], 64.0f));
+        chk = (gx + gz) & 1;
+        if (chk == 0) { pr_rgb[0] = 0.10f; pr_rgb[1] = 0.16f; pr_rgb[2] = 0.28f; }
+        else          { pr_rgb[0] = 0.26f; pr_rgb[1] = 0.36f; pr_rgb[2] = 0.52f; }
+    } else {
+        sc_ptr = pr_sc + (hit_id << 4);
+        inv_l = fdiv(1.0f, pr_sr[hit_id]);
+        pr_nrm[0] = fmul(fsub(pr_hit[0], r32(sc_ptr)), inv_l);
+        pr_nrm[1] = fmul(fsub(pr_hit[1], r32(sc_ptr + 4)), inv_l);
+        pr_nrm[2] = fmul(fsub(pr_hit[2], r32(sc_ptr + 8)), inv_l);
+        sc_ptr = pr_col + (hit_id << 4);
+        pr_rgb[0] = r32(sc_ptr); pr_rgb[1] = r32(sc_ptr + 4); pr_rgb[2] = r32(sc_ptr + 8);
+    }
+
+    pr_ldir[0] = fsub(pr_lpos[0], pr_hit[0]);
+    pr_ldir[1] = fsub(pr_lpos[1], pr_hit[1]);
+    pr_ldir[2] = fsub(pr_lpos[2], pr_hit[2]);
+    inv_l = fdiv(1.0f, fsqrt(pr_dot3_sc(pr_ldir, pr_ldir)));
+    pr_ldir[0] = fmul(pr_ldir[0], inv_l);
+    pr_ldir[1] = fmul(pr_ldir[1], inv_l);
+    pr_ldir[2] = fmul(pr_ldir[2], inv_l);
+
+    for (i = 0; i < 3; i++) {
+        if (i == hit_id) { continue; }
+        sc_ptr = pr_sc + (i << 4);
+        pr_oc[0] = fsub(pr_hit[0], r32(sc_ptr));
+        pr_oc[1] = fsub(pr_hit[1], r32(sc_ptr + 4));
+        pr_oc[2] = fsub(pr_hit[2], r32(sc_ptr + 8));
+        b = pr_dot3_sc(pr_oc, pr_ldir);
+        if (flt(b, 0.0f)) {
+            c = fsub(pr_dot3_sc(pr_oc, pr_oc), pr_sr2[i]);
+            disc = fsub(fmul(b, b), c);
+            if (flt(0.0f, disc)) { sh = 0.22f; break; }
+        }
+    }
+
+    diff = pr_dot3_sc(pr_nrm, pr_ldir);
+    if (flt(diff, 0.0f)) { diff = 0.0f; }
+    diff = fadd(0.16f, fmul(fmul(diff, 0.84f), sh));
+
+    pr_hvec[0] = fsub(pr_ldir[0], pr_ray[0]);
+    pr_hvec[1] = fsub(pr_ldir[1], pr_ray[1]);
+    pr_hvec[2] = fsub(pr_ldir[2], pr_ray[2]);
+    inv_l = fdiv(1.0f, fsqrt(pr_dot3_sc(pr_hvec, pr_hvec)));
+    pr_hvec[0] = fmul(pr_hvec[0], inv_l);
+    pr_hvec[1] = fmul(pr_hvec[1], inv_l);
+    pr_hvec[2] = fmul(pr_hvec[2], inv_l);
+    spec = pr_dot3_sc(pr_nrm, pr_hvec);
+    if (flt(spec, 0.0f) || flt(sh, 0.5f)) { spec = 0.0f; }
+    else {
+        spec = fmul(spec, spec); spec = fmul(spec, spec);
+        spec = fmul(spec, spec); spec = fmul(spec, spec);
+        if (hit_id == 3) { spec = fmul(spec, 0.20f); }
+        else             { spec = fmul(spec, 0.75f); }
+    }
+
+    pr_rgb[0] = fadd(fmul(pr_rgb[0], diff), spec);
+    pr_rgb[1] = fadd(fmul(pr_rgb[1], diff), spec);
+    pr_rgb[2] = fadd(fmul(pr_rgb[2], diff), spec);
+    return pr_pack_rgb(pr_rgb);
+}
+
+// --- Render Frame into 32bpp RGB Buffer (use_simd: 1=SIMD, 0=Scalar) ---
+func prism_render_frame(fb32, w, h, use_simd) {
+    var x = 0; var y = 0;
+    var inv_h = fdiv(2.0f, itof(h));
+    var half_w = fmul(itof(w), 0.5f);
+    var half_h = fmul(itof(h), 0.5f);
+    var fx = 0; var fy = 0; var col = 0;
+    for (y = 0; y < h; y++) {
+        fy = fmul(fsub(half_h, itof(y)), inv_h);
+        for (x = 0; x < w; x++) {
+            fx = fmul(fsub(itof(x), half_w), inv_h);
+            if (use_simd != 0) { col = prism_trace_pixel_simd(fx, fy); }
+            else               { col = prism_trace_pixel_scalar(fx, fy); }
+            w32(fb32 + ((y * w + x) << 2), col);
+        }
+    }
+}
+
+// --- Encode 32bpp RGB Framebuffer to Standard 24-bit BGR BMP ---
+func prism_encode_bmp24(fb32, w, h, out_bmp) {
+    var row_stride = ((w * 3) + 3) & -4;
+    var img_sz = row_stride * h;
+    var file_sz = 54 + img_sz;
+    var y = 0; var x = 0; var col = 0; var dp = 0;
+    var i = 0;
+
+    for (i = 0; i < 54; i++) { w8(out_bmp + i, 0); }
+    // BITMAPFILEHEADER (14 bytes)
+    w8(out_bmp + 0, 'B'); w8(out_bmp + 1, 'M');
+    w8(out_bmp + 2,  file_sz & 255);
+    w8(out_bmp + 3, (file_sz >>> 8) & 255);
+    w8(out_bmp + 4, (file_sz >>> 16) & 255);
+    w8(out_bmp + 5, (file_sz >>> 24) & 255);
+    w8(out_bmp + 10, 54); // bfOffBits
+
+    // BITMAPINFOHEADER (40 bytes)
+    w8(out_bmp + 14, 40);
+    w8(out_bmp + 18, w & 255); w8(out_bmp + 19, (w >>> 8) & 255);
+    w8(out_bmp + 22, h & 255); w8(out_bmp + 23, (h >>> 8) & 255);
+    w8(out_bmp + 26, 1);  // planes
+    w8(out_bmp + 28, 24); // 24bpp
+    w8(out_bmp + 34, img_sz & 255);
+    w8(out_bmp + 35, (img_sz >>> 8) & 255);
+    w8(out_bmp + 36, (img_sz >>> 16) & 255);
+    w8(out_bmp + 37, (img_sz >>> 24) & 255);
+
+    // Bottom-up BGR rows
+    for (y = 0; y < h; y++) {
+        dp = out_bmp + 54 + (h - 1 - y) * row_stride;
+        for (x = 0; x < w; x++) {
+            col = r32(fb32 + ((y * w + x) << 2));
+            w8(dp + x * 3 + 0, col & 255);         // B
+            w8(dp + x * 3 + 1, (col >>> 8) & 255); // G
+            w8(dp + x * 3 + 2, (col >>> 16) & 255);// R
+        }
+    }
+    return file_sz;
+}
