@@ -266,6 +266,125 @@ func aegis_path_ok(pid, p) {
     return 0;
 }
 
+func vfs_cat(dst, pos, src) {
+    var i = 0; var c = 0;
+    while (pos < 500) { c = r8(src + i); if (c == 0) { break; } w8(dst + pos, c); pos++; i++; }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func vfs_cat_int(dst, pos, v) {
+    byte nb[16];
+    int_to_str(v, nb);
+    return vfs_cat(dst, pos, nb);
+}
+
+func vfs_read_hook(p, dst, max_len) {
+    var i = 0; var n = 0; var d = 0; var t = 0; var seed = 0;
+    if (r8(p) != '/') { return -99; }
+    // --- 1. /proc/ ProcFS ---
+    if (r8(p+1)=='p' && r8(p+2)=='r' && r8(p+3)=='o' && r8(p+4)=='c' && r8(p+5)=='/') {
+        if (str_eq(p, "/proc/mounts")) {
+            n = vfs_cat(dst, 0, "/ ZeroFS rw\n/proc ProcFS ro\n/tmp RamFS rw\n/dev DevFS rw\n");
+            return n;
+        }
+        if (str_eq(p, "/proc/cpuinfo")) {
+            n = vfs_cat(dst, 0, "Arch: ZS-32 v14.0\nCores: 16C MT+JIT\nISA: RISC+SSE2\n");
+            return n;
+        }
+        if (str_eq(p, "/proc/meminfo")) {
+            n = vfs_cat(dst, 0, "MemTotal: 512 MB\nPagesUsed: ");
+            n = vfs_cat_int(dst, n, pmm_used);
+            n = vfs_cat(dst, n, "\nPagesFree: ");
+            n = vfs_cat_int(dst, n, 114688 - pmm_used);
+            n = vfs_cat(dst, n, "\n");
+            return n;
+        }
+        if (str_eq(p, "/proc/uptime")) {
+            n = vfs_cat(dst, 0, "Ticks: ");
+            n = vfs_cat_int(dst, n, procs[0].ticks);
+            n = vfs_cat(dst, n, "\nEpoch: ");
+            n = vfs_cat_int(dst, n, r32(MMIO_RTC_EPOCH));
+            n = vfs_cat(dst, n, "\n");
+            return n;
+        }
+        if (str_eq(p, "/proc/procs")) {
+            n = 0;
+            for (i = 0; i < MAX_PROCS && n < 420; i++) {
+                if (procs[i].state != 0) {
+                    n = vfs_cat_int(dst, n, i); n = vfs_cat(dst, n, ":");
+                    n = vfs_cat(dst, n, procs[i].name); n = vfs_cat(dst, n, "\n");
+                }
+            }
+            return n;
+        }
+        return -1;
+    }
+    // --- 2. /tmp/ RamFS (Zero Disk I/O) ---
+    if (r8(p+1)=='t' && r8(p+2)=='m' && r8(p+3)=='p' && r8(p+4)=='/') {
+        for (i = 0; i < 8; i++) {
+            if (ramfs_len[i] > 0 && str_eq(ramfs_name + (i << 4), p + 5)) {
+                n = ramfs_len[i];
+                if (n > max_len) { n = max_len; }
+                memcpy8(dst, RAMFS_BASE + (i << 12), n);
+                return n;
+            }
+        }
+        return -1;
+    }
+    // --- 3. /dev/ DevFS ---
+    if (r8(p+1)=='d' && r8(p+2)=='e' && r8(p+3)=='v' && r8(p+4)=='/') {
+        if (str_eq(p, "/dev/null")) { return 0; }
+        if (str_eq(p, "/dev/zero")) {
+            n = max_len; if (n > 256) { n = 256; }
+            for (i = 0; i < n; i++) { w8(dst + i, 0); }
+            return n;
+        }
+        if (str_eq(p, "/dev/random")) {
+            n = max_len; if (n > 64) { n = 64; }
+            seed = r32(0x003F0014) ^ (procs[0].ticks * 2654435761);
+            for (i = 0; i < n; i++) {
+                seed = seed * 1664525 + 1013904223;
+                w8(dst + i, (seed >>> 16) & 255);
+            }
+            return n;
+        }
+        if (str_eq(p, "/dev/rtc")) {
+            d = r32(MMIO_RTC_DATE); t = r32(MMIO_RTC_TIME);
+            w8(dst+0, 48+(((d>>>16)&65535)/1000)); w8(dst+1, 48+((((d>>>16)&65535)/100)%10));
+            w8(dst+2, 48+((((d>>>16)&65535)/10)%10)); w8(dst+3, 48+(((d>>>16)&65535)%10)); w8(dst+4, 45);
+            w8(dst+5, 48+(((d>>>8)&255)/10)); w8(dst+6, 48+(((d>>>8)&255)%10)); w8(dst+7, 45);
+            w8(dst+8, 48+((d&255)/10)); w8(dst+9, 48+((d&255)%10)); w8(dst+10, 32);
+            w8(dst+11, 48+(((t>>>16)&255)/10)); w8(dst+12, 48+(((t>>>16)&255)%10)); w8(dst+13, 58);
+            w8(dst+14, 48+(((t>>>8)&255)/10)); w8(dst+15, 48+(((t>>>8)&255)%10)); w8(dst+16, 58);
+            w8(dst+17, 48+((t&255)/10)); w8(dst+18, 48+((t&255)%10)); w8(dst+19, 0);
+            return 19;
+        }
+        return -1;
+    }
+    return -99;
+}
+
+func vfs_write_hook(p, src, len) {
+    var i = 0; var sl = -1; var n = len;
+    if (r8(p) != '/') { return -99; }
+    if (str_eq(p, "/dev/null")) { return len; }
+    if (r8(p+1)=='t' && r8(p+2)=='m' && r8(p+3)=='p' && r8(p+4)=='/') {
+        if (n > 4096) { n = 4096; }
+        for (i = 0; i < 8; i++) {
+            if (ramfs_len[i] > 0 && str_eq(ramfs_name + (i << 4), p + 5)) { sl = i; break; }
+            if (ramfs_len[i] == 0 && sl < 0) { sl = i; }
+        }
+        if (sl < 0) { return -1; }
+        for (i = 0; i < 15 && r8(p + 5 + i) != 0; i++) { w8(ramfs_name + (sl << 4) + i, r8(p + 5 + i)); }
+        w8(ramfs_name + (sl << 4) + i, 0);
+        memcpy8(RAMFS_BASE + (sl << 12), src, n);
+        ramfs_len[sl] = n;
+        return n;
+    }
+    return -99;
+}
+
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
     var caller = 0;
     var slot = 0;
@@ -449,7 +568,8 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
             if (e > 0 && fs_check_access(e, proc_uid[caller], 4) == 0) { return -2; }
         }
         if (a3 > PIPE_CAP) { a3 = PIPE_CAP; }
-        sz = fs_read(u_arg1, PIPE_A_ADDR, a3);
+        sz = vfs_read_hook(u_arg1, PIPE_A_ADDR, a3);
+        if (sz == -99) { sz = fs_read(u_arg1, PIPE_A_ADDR, a3); }
         if (sz > 0 && copy_to_user(a2, PIPE_A_ADDR, sz) < 0) { return -1; }
         return sz;
     }
@@ -458,6 +578,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         if (copy_str_from_user(u_arg1, a1, 60) < 0) { return -1; }
         if (caller > 0 && (proc_cap[caller] & CAP_FS_WRITE) == 0) { return aegis_deny(caller, num, 1); }
         if (caller > 0 && aegis_path_ok(caller, u_arg1) == 0) { return aegis_deny(caller, num, 2); }
+        if (a3 <= PIPE_CAP && copy_from_user(PIPE_A_ADDR, a2, a3) >= 0) { sz = vfs_write_hook(u_arg1, PIPE_A_ADDR, a3); if (sz != -99) { return sz; } }
         if (caller > 0 && proc_uid[caller] != 0) {
             e = fs_resolve(u_arg1);
             if (e > 0) {

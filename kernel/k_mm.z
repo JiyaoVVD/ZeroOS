@@ -97,6 +97,9 @@ const CAP_ALL         = 63;
 var proc_cap[17];
 var proc_jail[17];
 var aegis_stats[4]; // [0]=blocks, [1]=last_pid, [2]=last_sc, [3]=last_reason(1=CAP,2=JAIL)
+const RAMFS_BASE      = 0x03900000; // 8 slots x 4 KB = 32 KB zero-disk-IO RamFS
+byte ramfs_name[128];               // 8 x 16 B
+var  ramfs_len[8];
 const USER_MAX_SZ     = 262144;
 const TOOL_LOAD_ADDR  = 0x000C0000;
 const TOOL_MAX_SZ     = 262144;
