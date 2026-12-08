@@ -994,6 +994,48 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         w32(MMIO_GLYPH_CMD,    1);
         return r32(MMIO_GLYPH_OUT_W);
     }
+    // --- HCR-007 Hardware PNG/JPEG Image Decode Syscall (SPECTRUM) ---
+    if (num == SYS_IMGDEC) {
+        if (r32(MMIO_IMGDEC_CAPS) != IMGDEC_MAGIC) { return -1; }
+        if (copy_str_from_user(u_glyph_str, a1, 120) < 0) { return -1; }
+        val = 0;
+        if (r8(u_glyph_str) == 'h' && r8(u_glyph_str + 1) == 't') {
+            w32(MMIO_KHTTP_URL,  u_glyph_str);
+            w32(MMIO_KHTTP_BLEN, 0);
+            w32(MMIO_KHTTP_HDR,  0);
+            w32(MMIO_KHTTP_RESP, SPEC_KRAW);
+            w32(MMIO_KHTTP_CAP,  131072);
+            w32(MMIO_KHTTP_CMD,  1);
+            spin_unlock();
+            e = 0;
+            while (r32(MMIO_KHTTP_STAT) == 1 && e < 4000000) { e++; }
+            spin_lock();
+            if (r32(MMIO_KHTTP_STAT) == 2) { val = r32(MMIO_KHTTP_RLEN); }
+        } else {
+            val = fs_read(u_glyph_str, SPEC_KRAW, 131072);
+        }
+        if (val <= 16) { return -1; }
+        w32(MMIO_IMGDEC_SRC, SPEC_KRAW);
+        w32(MMIO_IMGDEC_LEN, val);
+        w32(MMIO_IMGDEC_DST, SPEC_KPIX);
+        w32(MMIO_IMGDEC_MW,  0);
+        w32(MMIO_IMGDEC_MH,  0);
+        w32(MMIO_IMGDEC_CMD, 2);
+        if (r32(MMIO_IMGDEC_ST) != 1) { return -1; }
+        img_meta_tmp[0] = r32(MMIO_IMGDEC_OW);
+        img_meta_tmp[1] = r32(MMIO_IMGDEC_OH);
+        img_meta_tmp[2] = val;
+        w32(MMIO_IMGDEC_MW,  (a3 >>> 16) & 0xFFFF);
+        w32(MMIO_IMGDEC_MH,  a3 & 0xFFFF);
+        w32(MMIO_IMGDEC_CMD, 1);
+        if (r32(MMIO_IMGDEC_ST) != 1) { return -1; }
+        nbytes = (r32(MMIO_IMGDEC_OW) * r32(MMIO_IMGDEC_OH)) << 2;
+        img_meta_tmp[3] = (r32(MMIO_IMGDEC_OW) << 16) | (r32(MMIO_IMGDEC_OH) & 0xFFFF);
+        if (nbytes > 400000) { nbytes = 400000; }
+        if (copy_to_user(a2, SPEC_KPIX, nbytes) < 0) { return -1; }
+        if (a4 != 0) { copy_to_user(a4, img_meta_tmp, 16); }
+        return 1;
+    }
     return -1;
 }
 

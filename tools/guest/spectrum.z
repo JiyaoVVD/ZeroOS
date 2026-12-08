@@ -1,0 +1,67 @@
+// =============================================================================
+// spectrum.z - SPECTRUM Live PNG/JPEG Hardware Decode & RGB Histogram CLI
+// (/home/spectrum.rom) - Verifies MERIDIAN HTTPS + HCR-007 IMGDEC (PNG & JPEG)
+// =============================================================================
+
+const SPEC_RAW_BUF = 0x00200000;
+const SPEC_PIX_BUF = 0x00280000;
+
+var hist_r[16];
+var hist_g[16];
+var hist_b[16];
+
+func s_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func s_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    s_puts(nb);
+}
+
+func main() {
+    var ok_png = 0;
+    var ok_jpg = 0;
+    var n_px = 0;
+    var i = 0;
+    var r_sum = 0;
+
+    s_puts("=== SPECTRUM Live PNG/JPEG Hardware Gallery CLI (ZeroOS 26.0) ===\n");
+    if (spec_is_ready() == 0) {
+        s_puts("[ERR] HCR-007 IMGDEC not available!\n");
+        w32(0x003F0050, 1);
+    }
+
+    // 1. Live HTTPS PNG Decode
+    s_puts("[1/2] Fetching & Decoding https://httpbin.org/image/png ...\n");
+    ok_png = spec_fetch_and_decode("https://httpbin.org/image/png", SPEC_RAW_BUF, 65536, SPEC_PIX_BUF, 220, 150);
+    s_puts("      PNG: raw="); s_put_int(spec_raw_sz);
+    s_puts("B orig="); s_put_int(spec_orig_w); s_puts("x"); s_put_int(spec_orig_h);
+    s_puts(" -> out="); s_put_int(spec_out_w); s_puts("x"); s_put_int(spec_out_h); s_puts("\n");
+
+    // 2. Live HTTPS JPEG Decode + 16-bin RGB Histogram
+    s_puts("[2/2] Fetching & Decoding https://httpbin.org/image/jpeg ...\n");
+    ok_jpg = spec_fetch_and_decode("https://httpbin.org/image/jpeg", SPEC_RAW_BUF, 65536, SPEC_PIX_BUF, 220, 150);
+    s_puts("      JPG: raw="); s_put_int(spec_raw_sz);
+    s_puts("B orig="); s_put_int(spec_orig_w); s_puts("x"); s_put_int(spec_orig_h);
+    s_puts(" -> out="); s_put_int(spec_out_w); s_puts("x"); s_put_int(spec_out_h); s_puts("\n");
+
+    n_px = spec_calc_hist(SPEC_PIX_BUF, spec_out_w, spec_out_h, hist_r, hist_g, hist_b);
+    for (i = 0; i < 16; i++) { r_sum += hist_r[i]; }
+    s_puts("[HIST] 16-bin RGB calculated over "); s_put_int(n_px);
+    s_puts(" px (sum_R="); s_put_int(r_sum); s_puts(")\n");
+
+    if (ok_png != 0 && ok_jpg != 0 && r_sum == n_px && n_px == 33000) {
+        s_puts("SPECTRUM PNG+JPEG HARDWARE GALLERY PASS!\n");
+        w32(0x003F0050, 0);
+    }
+    s_puts("SPECTRUM TEST FAIL!\n");
+    w32(0x003F0050, 1);
+}

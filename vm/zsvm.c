@@ -228,6 +228,16 @@
 #define MMIO_GLYPH_CMD      0x003F02D4u /* W:   HCR-006 1=Draw AA text, 2=Measure width */
 #define MMIO_GLYPH_OUT_W    0x003F02D8u /* R:   HCR-006 pixel width of last text */
 #define MMIO_GLYPH_CAPS     0x003F02DCu /* R:   HCR-006 capability sig 0x474C5950 ("GLYP") */
+#define MMIO_IMGDEC_SRC_ADDR 0x003F02E0u /* R/W: HCR-007 compressed PNG/JPEG guest PA */
+#define MMIO_IMGDEC_SRC_LEN  0x003F02E4u /* R/W: HCR-007 compressed byte length */
+#define MMIO_IMGDEC_DST_ADDR 0x003F02E8u /* R/W: HCR-007 decoded 0x00RRGGBB dest PA */
+#define MMIO_IMGDEC_MAX_W    0x003F02ECu /* R/W: HCR-007 target width (0=orig) */
+#define MMIO_IMGDEC_MAX_H    0x003F02F0u /* R/W: HCR-007 target height (0=orig) */
+#define MMIO_IMGDEC_CMD      0x003F02F4u /* W:   HCR-007 1=Decode+Scale, 2=Probe */
+#define MMIO_IMGDEC_OUT_W    0x003F02F8u /* R:   HCR-007 output/original width */
+#define MMIO_IMGDEC_OUT_H    0x003F02FCu /* R:   HCR-007 output/original height */
+#define MMIO_IMGDEC_STATUS   0x003F0300u /* R:   HCR-007 0=Idle, 1=OK, 2=Error */
+#define MMIO_IMGDEC_CAPS     0x003F0304u /* R:   HCR-007 capability sig 0x494D4731 ("IMG1") */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -1654,6 +1664,122 @@ static void hcr6_exec_glyph(VM *vm, uint32_t cmd) {
     DeleteObject(hf);
 }
 
+/* --- HCR-007: Hardware PNG/JPEG/GIF/BMP Image Decoder & Scaler (IMGDEC via GDI+) --- */
+static uint32_t hcr7_src_addr = 0, hcr7_src_len = 0, hcr7_dst_addr = 0;
+static uint32_t hcr7_max_w = 0, hcr7_max_h = 0, hcr7_out_w = 0, hcr7_out_h = 0, hcr7_status = 0;
+
+typedef struct { uint32_t GdiplusVersion; void *DebugEventCallback; int SuppressBackgroundThread; int SuppressExternalCodecs; } Hcr7GpStartupInput;
+typedef int (__stdcall *PFN_GdiplusStartup)(ULONG_PTR *, const Hcr7GpStartupInput *, void *);
+typedef int (__stdcall *PFN_GdipCreateBitmapFromStream)(void *, void **);
+typedef int (__stdcall *PFN_GdipGetImageWidth)(void *, uint32_t *);
+typedef int (__stdcall *PFN_GdipGetImageHeight)(void *, uint32_t *);
+typedef int (__stdcall *PFN_GdipCreateBitmapFromScan0)(int, int, int, int, uint8_t *, void **);
+typedef int (__stdcall *PFN_GdipGetImageGraphicsContext)(void *, void **);
+typedef int (__stdcall *PFN_GdipSetInterpolationMode)(void *, int);
+typedef int (__stdcall *PFN_GdipDrawImageRectI)(void *, void *, int, int, int, int);
+typedef int (__stdcall *PFN_GdipDeleteGraphics)(void *);
+typedef int (__stdcall *PFN_GdipDisposeImage)(void *);
+typedef HRESULT (__stdcall *PFN_CreateStreamOnHGlobal)(HGLOBAL, BOOL, void **);
+
+static int hcr7_gp_ready = 0;
+static PFN_GdipCreateBitmapFromStream  pGdipCreateBitmapFromStream = NULL;
+static PFN_GdipGetImageWidth           pGdipGetImageWidth = NULL;
+static PFN_GdipGetImageHeight          pGdipGetImageHeight = NULL;
+static PFN_GdipCreateBitmapFromScan0   pGdipCreateBitmapFromScan0 = NULL;
+static PFN_GdipGetImageGraphicsContext pGdipGetImageGraphicsContext = NULL;
+static PFN_GdipSetInterpolationMode    pGdipSetInterpolationMode = NULL;
+static PFN_GdipDrawImageRectI          pGdipDrawImageRectI = NULL;
+static PFN_GdipDeleteGraphics          pGdipDeleteGraphics = NULL;
+static PFN_GdipDisposeImage            pGdipDisposeImage = NULL;
+static PFN_CreateStreamOnHGlobal       pCreateStreamOnHGlobal = NULL;
+
+static int hcr7_init_gdiplus(void) {
+    if (hcr7_gp_ready) return 1;
+    HMODULE hOle = LoadLibraryA("ole32.dll");
+    HMODULE hGp  = LoadLibraryA("gdiplus.dll");
+    if (!hOle || !hGp) return 0;
+    pCreateStreamOnHGlobal       = (PFN_CreateStreamOnHGlobal)(void *)GetProcAddress(hOle, "CreateStreamOnHGlobal");
+    PFN_GdiplusStartup pStartup  = (PFN_GdiplusStartup)(void *)GetProcAddress(hGp, "GdiplusStartup");
+    pGdipCreateBitmapFromStream  = (PFN_GdipCreateBitmapFromStream)(void *)GetProcAddress(hGp, "GdipCreateBitmapFromStream");
+    pGdipGetImageWidth           = (PFN_GdipGetImageWidth)(void *)GetProcAddress(hGp, "GdipGetImageWidth");
+    pGdipGetImageHeight          = (PFN_GdipGetImageHeight)(void *)GetProcAddress(hGp, "GdipGetImageHeight");
+    pGdipCreateBitmapFromScan0   = (PFN_GdipCreateBitmapFromScan0)(void *)GetProcAddress(hGp, "GdipCreateBitmapFromScan0");
+    pGdipGetImageGraphicsContext = (PFN_GdipGetImageGraphicsContext)(void *)GetProcAddress(hGp, "GdipGetImageGraphicsContext");
+    pGdipSetInterpolationMode    = (PFN_GdipSetInterpolationMode)(void *)GetProcAddress(hGp, "GdipSetInterpolationMode");
+    pGdipDrawImageRectI          = (PFN_GdipDrawImageRectI)(void *)GetProcAddress(hGp, "GdipDrawImageRectI");
+    pGdipDeleteGraphics          = (PFN_GdipDeleteGraphics)(void *)GetProcAddress(hGp, "GdipDeleteGraphics");
+    pGdipDisposeImage            = (PFN_GdipDisposeImage)(void *)GetProcAddress(hGp, "GdipDisposeImage");
+    if (!pCreateStreamOnHGlobal || !pStartup || !pGdipCreateBitmapFromStream || !pGdipGetImageWidth ||
+        !pGdipGetImageHeight || !pGdipCreateBitmapFromScan0 || !pGdipGetImageGraphicsContext ||
+        !pGdipDrawImageRectI || !pGdipDeleteGraphics || !pGdipDisposeImage) return 0;
+    ULONG_PTR tok = 0;
+    Hcr7GpStartupInput inp = { 1, NULL, 0, 0 };
+    if (pStartup(&tok, &inp, NULL) != 0) return 0;
+    hcr7_gp_ready = 1;
+    return 1;
+}
+
+static void hcr7_exec_imgdec(VM *vm, uint32_t cmd) {
+    hcr7_out_w = 0; hcr7_out_h = 0; hcr7_status = 2;
+    if (cmd != 1u && cmd != 2u) return;
+    if (hcr7_src_len == 0 || hcr7_src_len > (16u * 1024u * 1024u)) return;
+    if ((uint64_t)hcr7_src_addr + hcr7_src_len > RAM_SIZE) return;
+    if (!hcr7_init_gdiplus()) return;
+
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, hcr7_src_len);
+    if (!hMem) return;
+    void *pBuf = GlobalLock(hMem);
+    if (!pBuf) { GlobalFree(hMem); return; }
+    memcpy(pBuf, vm->ram + hcr7_src_addr, hcr7_src_len);
+    GlobalUnlock(hMem);
+
+    void *pStream = NULL;
+    if (FAILED(pCreateStreamOnHGlobal(hMem, TRUE, &pStream)) || !pStream) {
+        GlobalFree(hMem); return;
+    }
+    void *srcBmp = NULL;
+    if (pGdipCreateBitmapFromStream(pStream, &srcBmp) != 0 || !srcBmp) {
+        ((void (__stdcall *)(void *))(*(void ***)pStream)[2])(pStream); /* IStream::Release */
+        return;
+    }
+    uint32_t orig_w = 0, orig_h = 0;
+    pGdipGetImageWidth(srcBmp, &orig_w);
+    pGdipGetImageHeight(srcBmp, &orig_h);
+    if (orig_w == 0 || orig_h == 0) {
+        pGdipDisposeImage(srcBmp);
+        ((void (__stdcall *)(void *))(*(void ***)pStream)[2])(pStream);
+        return;
+    }
+    if (cmd == 2u) {
+        hcr7_out_w = orig_w; hcr7_out_h = orig_h; hcr7_status = 1;
+    } else {
+        uint32_t ow = (hcr7_max_w > 0) ? hcr7_max_w : orig_w;
+        uint32_t oh = (hcr7_max_h > 0) ? hcr7_max_h : orig_h;
+        if (ow > 1920u) ow = 1920u;
+        if (oh > 1080u) oh = 1080u;
+        if ((uint64_t)hcr7_dst_addr + (uint64_t)ow * oh * 4u <= RAM_SIZE) {
+            uint8_t *dst_ptr = vm->ram + hcr7_dst_addr;
+            memset(dst_ptr, 0, (size_t)ow * oh * 4u);
+            void *dstBmp = NULL;
+            if (pGdipCreateBitmapFromScan0((int)ow, (int)oh, (int)(ow * 4u), 0x0026200A, dst_ptr, &dstBmp) == 0 && dstBmp) {
+                void *gfx = NULL;
+                if (pGdipGetImageGraphicsContext(dstBmp, &gfx) == 0 && gfx) {
+                    if (pGdipSetInterpolationMode) pGdipSetInterpolationMode(gfx, 7);
+                    pGdipDrawImageRectI(gfx, srcBmp, 0, 0, (int)ow, (int)oh);
+                    pGdipDeleteGraphics(gfx);
+                    uint32_t *px = (uint32_t *)dst_ptr;
+                    size_t np = (size_t)ow * oh;
+                    for (size_t i = 0; i < np; i++) px[i] &= 0x00FFFFFFu;
+                    hcr7_out_w = ow; hcr7_out_h = oh; hcr7_status = 1;
+                }
+                pGdipDisposeImage(dstBmp);
+            }
+        }
+    }
+    pGdipDisposeImage(srcBmp);
+    ((void (__stdcall *)(void *))(*(void ***)pStream)[2])(pStream);
+}
+
 /* --- MMIO Handlers (Per-Core + Hardware Atomic SMP Spinlocks) --- */
 static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
@@ -1872,6 +1998,15 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_GLYPH_STR_ADDR: return hcr6_str_addr;
         case MMIO_GLYPH_OUT_W:    return hcr6_out_w;
         case MMIO_GLYPH_CAPS:     return 0x474C5950u;
+        case MMIO_IMGDEC_SRC_ADDR: return hcr7_src_addr;
+        case MMIO_IMGDEC_SRC_LEN:  return hcr7_src_len;
+        case MMIO_IMGDEC_DST_ADDR: return hcr7_dst_addr;
+        case MMIO_IMGDEC_MAX_W:    return hcr7_max_w;
+        case MMIO_IMGDEC_MAX_H:    return hcr7_max_h;
+        case MMIO_IMGDEC_OUT_W:    return hcr7_out_w;
+        case MMIO_IMGDEC_OUT_H:    return hcr7_out_h;
+        case MMIO_IMGDEC_STATUS:   return hcr7_status;
+        case MMIO_IMGDEC_CAPS:     return 0x494D4731u;
         default: return 0;
     }
 }
@@ -2105,6 +2240,12 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_GLYPH_COLOR:    hcr6_color = val; break;
         case MMIO_GLYPH_STR_ADDR: hcr6_str_addr = val; break;
         case MMIO_GLYPH_CMD:      hcr6_exec_glyph(vm, val); break;
+        case MMIO_IMGDEC_SRC_ADDR: hcr7_src_addr = val; break;
+        case MMIO_IMGDEC_SRC_LEN:  hcr7_src_len  = val; break;
+        case MMIO_IMGDEC_DST_ADDR: hcr7_dst_addr = val; break;
+        case MMIO_IMGDEC_MAX_W:    hcr7_max_w    = val; break;
+        case MMIO_IMGDEC_MAX_H:    hcr7_max_h    = val; break;
+        case MMIO_IMGDEC_CMD:      hcr7_exec_imgdec(vm, val); break;
         case MMIO_CORE_IDLE:
             cpu->idle_hint = 1;
             break;

@@ -1,0 +1,217 @@
+// =============================================================================
+// win_spectrum.z - SPECTRUM Live PNG/JPEG Hardware Photo Gallery (/bin/spectrum.app)
+// Pure User-Space W^X App powered by SYS_IMGDEC (HCR-007 + MERIDIAN HTTPS),
+// SYS_GLYPH (AURA 4.0 Retina AA), /lib/libui.zso & SYS_RTC!
+// =============================================================================
+
+const SPEC_PIX_VA = 0x00200000; // Demand-paged heap (0x00200000..0x0023FFFF = 256 KB)
+const VIEW_W      = 240;
+const VIEW_H      = 180;
+
+var ui_ok = 0;
+byte ui_info[16];
+var ev[4];
+byte clk_s[12];
+byte meta_s1[64];
+byte meta_s2[64];
+byte meta_s3[64];
+var meta_w[4]; // [orig_w, orig_h, raw_bytes, out_wh]
+var hist_r[16];
+var hist_g[16];
+var hist_b[16];
+var hist_max = 1;
+var img_id = 0; // 0=JPEG, 1=PNG, 2=NEBULA, 3=PRISM
+var img_ok = 0;
+
+func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
+func libui_btn(fb, stride, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28; fn(fb, stride, x, y, w, h, bg, bd, hov); }
+func libui_hit(mx, my, x, y, w, h)                    { var fn = UI_VA_BASE + 36; return fn(mx, my, x, y, w, h); }
+
+func fmt_clock(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF; var mm = (t >>> 8) & 0xFF; var ss = t & 0xFF;
+    w8(dst + 0, '0' + (hh / 10)); w8(dst + 1, '0' + (hh % 10)); w8(dst + 2, ':');
+    w8(dst + 3, '0' + (mm / 10)); w8(dst + 4, '0' + (mm % 10)); w8(dst + 5, ':');
+    w8(dst + 6, '0' + (ss / 10)); w8(dst + 7, '0' + (ss % 10)); w8(dst + 8, 0);
+}
+
+func sp_cat(dst, pos, cap, src) {
+    var i = 0; var c = 0;
+    while (pos + 1 < cap) {
+        c = r8(src + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c); pos++; i++;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func sp_cat_int(dst, pos, cap, v) {
+    byte nb[16];
+    int_to_str(v, nb);
+    return sp_cat(dst, pos, cap, nb);
+}
+
+func sp_load_img(id) {
+    var i = 0; var n = VIEW_W * VIEW_H;
+    var px = 0; var r = 0; var g = 0; var b = 0;
+    var p = 0;
+    img_id = id;
+    // Pre-touch 180 KB inside 0x00200000..0x0022CFFF (safely within 256 KB heap)
+    for (i = 0; i < 180224; i += 4096) { w8(SPEC_PIX_VA + i, 0); }
+
+    if (id == 0) {
+        img_ok = os_imgdec_load("https://httpbin.org/image/jpeg", SPEC_PIX_VA, (VIEW_W << 16) | VIEW_H, meta_w);
+        strcpy(meta_s1, "URL : https://httpbin.org/image/jpeg");
+    } else if (id == 1) {
+        img_ok = os_imgdec_load("https://httpbin.org/image/png", SPEC_PIX_VA, (VIEW_W << 16) | VIEW_H, meta_w);
+        strcpy(meta_s1, "URL : https://httpbin.org/image/png");
+    } else if (id == 2) {
+        img_ok = os_imgdec_load("/home/nebula.bmp", SPEC_PIX_VA, (VIEW_W << 16) | VIEW_H, meta_w);
+        strcpy(meta_s1, "FILE: /home/nebula.bmp (ZeroFS 2.5)");
+    } else {
+        img_ok = os_imgdec_load("/home/prism.bmp", SPEC_PIX_VA, (VIEW_W << 16) | VIEW_H, meta_w);
+        strcpy(meta_s1, "FILE: /home/prism.bmp (ZeroFS 2.5)");
+    }
+
+    if (img_ok <= 0 && id < 2) {
+        img_ok = os_imgdec_load("/home/nebula.bmp", SPEC_PIX_VA, (VIEW_W << 16) | VIEW_H, meta_w);
+        strcpy(meta_s1, "FILE: /home/nebula.bmp (Offline Fallback)");
+    }
+
+    p = sp_cat(meta_s2, 0, 62, "Orig: ");
+    p = sp_cat_int(meta_s2, p, 62, meta_w[0]);
+    p = sp_cat(meta_s2, p, 62, "x");
+    p = sp_cat_int(meta_s2, p, 62, meta_w[1]);
+    p = sp_cat(meta_s2, p, 62, " | Raw: ");
+    p = sp_cat_int(meta_s2, p, 62, meta_w[2]);
+    p = sp_cat(meta_s2, p, 62, " B");
+
+    strcpy(meta_s3, "Out : 240x180 Bicubic (HCR-007 IMGDEC)");
+
+    for (i = 0; i < 16; i++) { hist_r[i] = 0; hist_g[i] = 0; hist_b[i] = 0; }
+    hist_max = 1;
+    if (img_ok > 0) {
+        for (i = 0; i < n; i += 2) {
+            px = r32(SPEC_PIX_VA + (i << 2));
+            r = (px >>> 20) & 15;
+            g = (px >>> 12) & 15;
+            b = (px >>> 4)  & 15;
+            hist_r[r] = hist_r[r] + 1;
+            hist_g[g] = hist_g[g] + 1;
+            hist_b[b] = hist_b[b] + 1;
+            if (hist_r[r] > hist_max) { hist_max = hist_r[r]; }
+            if (hist_g[g] > hist_max) { hist_max = hist_g[g]; }
+            if (hist_b[b] > hist_max) { hist_max = hist_b[b]; }
+        }
+    }
+}
+
+func sp_blit_photo(dx, dy) {
+    var y = 0; var x = 0;
+    var src = 0; var dst = 0;
+    if (img_ok <= 0) { return; }
+    for (y = 0; y < VIEW_H; y++) {
+        src = SPEC_PIX_VA + ((y * VIEW_W) << 2);
+        dst = wg_canvas + (((dy + y) * wg_w + dx) << 2);
+        for (x = 0; x < VIEW_W; x++) {
+            w32(dst + (x << 2), r32(src + (x << 2)));
+        }
+    }
+}
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var i = 0; var bh = 0; var bx = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
+    sp_load_img(0);
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (ui_ok != 0) {
+            h0 = libui_hit(mx, my, 12,  26, 82, 16);
+            h1 = libui_hit(mx, my, 100, 26, 76, 16);
+            h2 = libui_hit(mx, my, 182, 26, 68, 16);
+            h3 = libui_hit(mx, my, 256, 26, 64, 16);
+        }
+        if (clk != 0) {
+            if (h0 != 0) { sp_load_img(0); dirty = 1; }
+            if (h1 != 0) { sp_load_img(1); dirty = 1; }
+            if (h2 != 0) { sp_load_img(2); dirty = 1; }
+            if (h3 != 0) { sp_load_img(3); dirty = 1; }
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x070D1A);
+            if (ui_ok != 0) {
+                libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x00E5CC);
+                libui_btn(wg_canvas, wg_w, 12,  26, 82, 16, 0x163858, 0x38BDF8, h0);
+                libui_btn(wg_canvas, wg_w, 100, 26, 76, 16, 0x143828, 0x4ADE80, h1);
+                libui_btn(wg_canvas, wg_w, 182, 26, 68, 16, 0x261B48, 0xA855F7, h2);
+                libui_btn(wg_canvas, wg_w, 256, 26, 64, 16, 0x302414, 0xFACC15, h3);
+                libui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0xA855F7);
+            }
+
+            // Left Photo Frame + Decoded 240x180 True-Color Image
+            wg_rect(13, 62, VIEW_W + 2, VIEW_H + 2, 0x38BDF8);
+            sp_blit_photo(14, 63);
+
+            // Right Metadata & RGB Histogram Card
+            wg_fill_rect(266, 62, wg_w - 278, 184, 0x0D1629);
+            wg_rect(266, 62, wg_w - 278, 184, 0x2A4870);
+
+            // 16-bin RGB Histogram Bars (y=152..240)
+            wg_fill_rect(276, 152, 322, 86, 0x080F1D);
+            wg_rect(276, 152, 322, 86, 0x1E3352);
+            for (i = 0; i < 16; i++) {
+                bx = 282 + i * 19;
+                bh = (hist_r[i] * 74) / hist_max;
+                if (bh > 74) { bh = 74; }
+                wg_fill_rect(bx,      234 - bh, 5, bh, 0xF43F5E);
+                bh = (hist_g[i] * 74) / hist_max;
+                if (bh > 74) { bh = 74; }
+                wg_fill_rect(bx + 5,  234 - bh, 5, bh, 0x4ADE80);
+                bh = (hist_b[i] * 74) / hist_max;
+                if (bh > 74) { bh = 74; }
+                wg_fill_rect(bx + 10, 234 - bh, 5, bh, 0x38BDF8);
+            }
+
+            // Bottom Pipeline Status Strip
+            wg_fill_rect(13, 258, wg_w - 26, 52, 0x0D172A);
+            wg_rect(13, 258, wg_w - 26, 52, 0xA855F7);
+
+            wg_present();
+
+            // AURA 4.0 SYS_GLYPH Retina Anti-Aliased Typography Overlay!
+            fmt_clock(clk_s);
+            wg_glyph(12, 6, 16 | 0x10000, 0xFF38BDF8, "SPECTRUM Live PNG/JPEG Gallery");
+            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFFFFD166, clk_s);
+
+            wg_glyph(20,  27, 12 | 0x10000, 0xFF38BDF8, "LIVE JPEG");
+            wg_glyph(110, 27, 12 | 0x10000, 0xFF4ADE80, "LIVE PNG");
+            wg_glyph(192, 27, 12 | 0x10000, 0xFFC084FC, "NEBULA");
+            wg_glyph(268, 27, 12 | 0x10000, 0xFFFACC15, "PRISM");
+            wg_glyph(334, 27, 12 | 0x20000, 0xFF4ADE80, "HCR-007 IMGDEC + MERIDIAN TLS");
+
+            wg_glyph(276, 68,  14 | 0x10000, 0xFFFFD166, "Image Telemetry & RGB Histogram");
+            wg_glyph(276, 88,  12 | 0x20000, 0xFFF1F5F9, meta_s1);
+            wg_glyph(276, 106, 12 | 0x20000, 0xFF38BDF8, meta_s2);
+            wg_glyph(276, 122, 12 | 0x20000, 0xFF4ADE80, meta_s3);
+            wg_glyph(276, 137, 11 | 0x10000, 0xFF94A3B8, "16-Bin Live R / G / B Distribution:");
+
+            wg_glyph(22, 266, 13 | 0x10000, 0xFFC084FC, "Hardware Media Pipeline Active (ZeroOS 26.0 AURA 4.0)");
+            wg_glyph(22, 286, 12 | 0x20000, 0xFF94A3B8, "MERIDIAN HTTPS TLS -> HCR-007 GDI+ Decode -> SYS_GLYPH Retina");
+        }
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}

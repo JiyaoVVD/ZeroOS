@@ -299,5 +299,8 @@ func zspr_draw(x, y, buf, scale) {
     gfx_sprite(x, y, zspr_pix_ptr(buf), zspr_w(buf), zspr_h(buf), zspr_pal_ptr(buf), scale);
 }
 
+const SYS_IMGDEC = 70;
+func os_imgdec_load(src, dst_pix, wh_pack, meta_16b) { return os_syscall(SYS_IMGDEC, src, dst_pix, wh_pack, meta_16b); }
+
 const SYS_GLYPH = 69;
 func os_win_glyph(x, y, sz_flags, argb, str) { return os_syscall(SYS_GLYPH, (x & 0xFFFF) | ((y & 0xFFFF) << 16), sz_flags, argb, str); }

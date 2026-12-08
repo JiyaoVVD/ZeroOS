@@ -32,9 +32,10 @@
 - `0x003F0250..0x003F028C`: **HCR-004 Symphony DSP + Clipboard** (`MMIO_DSP_*` 8-Ch FM/16-Band Spectrum + `MMIO_HCLIP_*`) — **ACTIVE**
 - `0x003F0290..0x003F02B4`: **HCR-005 GFX2 Glass Engine** (`MMIO_GFX2_*` AA Rounded-Rect + Real Frosted-Glass Blur DMA) — **ACTIVE**
 - `0x003F02B8..0x003F02DC`: **HCR-006 GLYPH Vector Font Engine** (`MMIO_GLYPH_*` 10..64px AA Segoe UI/Consolas Rasterizer) — **ACTIVE**
+- `0x003F02E0..0x003F0304`: **HCR-007 IMGDEC PNG/JPEG Engine** (`MMIO_IMGDEC_*` Hardware PNG/JPEG/GIF/BMP Decoder & Bicubic Scaler) — **ACTIVE**
 
 ## 3. FREE MMIO Address Space for Future HCRs
-- **`0x003F02E0 .. 0x003FFFFC`** is completely UNASSIGNED!
+- **`0x003F0308 .. 0x003FFFFC`** is completely UNASSIGNED!
 - **Notable Missing Hardware** (requires VM HCR if needed):
   - 8-Channel FM/DSP Audio + 16-Band Spectrum
   - Hardware DNS Resolver (`getaddrinfo`)
