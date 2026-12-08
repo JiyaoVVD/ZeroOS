@@ -1,0 +1,195 @@
+// =============================================================================
+// kinetic_3d.z - KINETIC First-Person 3D Textured DDA Raycaster Engine
+// (/src/sdk/kinetic_3d.z) - 16x16 Cyber-Maze, 4 Procedural Neon Textures, Fog
+// =============================================================================
+
+var kin_sin[256];
+byte kin_map[256];
+
+func kin_init_lut() {
+    var i = 0; var t = 0; var v = 0;
+    for (i = 0; i < 64; i++) {
+        t = i;
+        v = (t * (128 - t) * 1024) / 4096;
+        v = (v * 3 + ((t * 1024) / 64)) / 4;
+        if (i == 0) { v = 0; }
+        kin_sin[i]       = v;
+        kin_sin[128 - i] = v;
+        kin_sin[128 + i] = -v;
+        kin_sin[(256 - i) & 255] = -v;
+    }
+    kin_sin[64]  = 1024;
+    kin_sin[192] = -1024;
+}
+
+func kin_s(a) { return kin_sin[a & 255]; }
+func kin_c(a) { return kin_sin[(a + 64) & 255]; }
+
+func kin_set_row(row, s) {
+    var i = 0; var c = 0;
+    for (i = 0; i < 16; i++) {
+        c = r8(s + i);
+        if (c >= '0' && c <= '4') { w8(kin_map + (row << 4) + i, c - '0'); }
+        else                      { w8(kin_map + (row << 4) + i, 0); }
+    }
+}
+
+func kin_init_map() {
+    // 1=Cyan Circuit, 2=Magenta Energy Pillar, 3=Gold Security Gate, 4=Blue Data Wall
+    kin_set_row(0,  "1111111111111111");
+    kin_set_row(1,  "1000004000000001");
+    kin_set_row(2,  "1020004002003001");
+    kin_set_row(3,  "1000000000003001");
+    kin_set_row(4,  "1000200004000001");
+    kin_set_row(5,  "1440000004002001");
+    kin_set_row(6,  "1000003300000001");
+    kin_set_row(7,  "1020000000044001");
+    kin_set_row(8,  "1000000000000001");
+    kin_set_row(9,  "1004400200003001");
+    kin_set_row(10, "1004000000203001");
+    kin_set_row(11, "1000000000000001");
+    kin_set_row(12, "1033004400020001");
+    kin_set_row(13, "1000000000000001");
+    kin_set_row(14, "1000200003000001");
+    kin_set_row(15, "1111111111111111");
+}
+
+func kin_cell(mx, my) {
+    if (mx < 0 || mx >= 16 || my < 0 || my >= 16) { return 1; }
+    return r8(kin_map + (my << 4) + mx);
+}
+
+// Procedural neon cyber-wall texel (wall=1..4, u=0..63, v=0..63, side=0/1, shade=40..255)
+func kin_texel(wall, u, v, side, shade) {
+    var r = 16; var g = 24; var b = 44;
+    var edge = 0; var grid = 0;
+    if (u < 3 || u > 60 || v < 3 || v > 60) { edge = 1; }
+    if (((u & 15) == 0) || ((v & 15) == 0)) { grid = 1; }
+
+    if (wall == 1) {
+        // Cyan Circuit Board
+        r = 10; g = 34; b = 56;
+        if (grid != 0 || edge != 0) { r = 0; g = 220; b = 255; }
+        else if ((v >= 28 && v <= 34) && ((u & 7) < 5)) { r = 40; g = 245; b = 255; }
+    } else if (wall == 2) {
+        // Magenta Energy Pillar
+        r = 44; g = 12; b = 58;
+        if (edge != 0) { r = 245; g = 60; b = 230; }
+        else if (u >= 22 && u <= 42) { r = 255; g = 90; b = 240; }
+        else if ((v & 7) == 0) { r = 180; g = 40; b = 220; }
+    } else if (wall == 3) {
+        // Gold Security Gate
+        r = 52; g = 36; b = 12;
+        if (edge != 0 || ((u + v) & 15) < 4) { r = 255; g = 205; b = 60; }
+        else if (v >= 26 && v <= 38) { r = 255; g = 140; b = 30; }
+    } else {
+        // Electric Blue Data Wall
+        r = 14; g = 24; b = 64;
+        if (edge != 0 || grid != 0) { r = 70; g = 155; b = 255; }
+        else if (((u ^ v) & 12) == 0) { r = 100; g = 210; b = 255; }
+    }
+
+    if (side != 0) { shade = (shade * 178) / 256; }
+    r = (r * shade) / 256;
+    g = (g * shade) / 256;
+    b = (b * shade) / 256;
+    return (r << 16) | (g << 8) | b;
+}
+
+// Render 1st-person 3D textured view into wg_canvas at (vx, vy, vw, vh)
+// px, py in 16.10 fixed point (1 tile = 1024), yaw in 0..255
+func kin_render_3d(fb, stride, vx, vy, vw, vh, px, py, yaw) {
+    var col = 0; var y = 0;
+    var half_h = vh >> 1;
+    var dir_x = kin_c(yaw);
+    var dir_y = kin_s(yaw);
+    // Camera plane perpendicular to dir (FOV ~66 deg: scale ~680/1024)
+    var pln_x = (-dir_y * 680) / 1024;
+    var pln_y = (dir_x * 680) / 1024;
+    var cam_x = 0;
+    var rdx = 0; var rdy = 0;
+    var mx = 0; var my = 0;
+    var ddx = 0; var ddy = 0;
+    var sdx = 0; var sdy = 0;
+    var step_x = 0; var step_y = 0;
+    var hit = 0; var side = 0; var steps = 0;
+    var perp = 0; var lh = 0;
+    var ds = 0; var de = 0;
+    var shade = 0; var wall_x = 0; var tx = 0; var ty = 0;
+    var c_col = 0; var f_col = 0; var w_col = 0;
+    var dst = 0; var d_off = 0;
+
+    for (col = 0; col < vw; col += 2) {
+        // cam_x in -1024..+1024
+        cam_x = ((col * 2048) / vw) - 1024;
+        rdx = dir_x + ((pln_x * cam_x) / 1024);
+        rdy = dir_y + ((pln_y * cam_x) / 1024);
+        if (rdx == 0) { rdx = 1; }
+        if (rdy == 0) { rdy = 1; }
+
+        mx = px / 1024;
+        my = py / 1024;
+
+        if (rdx < 0) { ddx = (-1048576) / rdx; step_x = -1; sdx = ((px - mx * 1024) * ddx) / 1024; }
+        else         { ddx = 1048576 / rdx;    step_x = 1;  sdx = (((mx + 1) * 1024 - px) * ddx) / 1024; }
+        if (rdy < 0) { ddy = (-1048576) / rdy; step_y = -1; sdy = ((py - my * 1024) * ddy) / 1024; }
+        else         { ddy = 1048576 / rdy;    step_y = 1;  sdy = (((my + 1) * 1024 - py) * ddy) / 1024; }
+
+        hit = 0; side = 0; steps = 0;
+        while (hit == 0 && steps < 28) {
+            if (sdx < sdy) { sdx += ddx; mx += step_x; side = 0; }
+            else           { sdy += ddy; my += step_y; side = 1; }
+            hit = kin_cell(mx, my);
+            steps++;
+        }
+
+        if (side == 0) { perp = sdx - ddx; }
+        else           { perp = sdy - ddy; }
+        if (perp < 128) { perp = 128; }
+
+        lh = (vh * 1024) / perp;
+        ds = half_h - (lh >> 1);
+        de = half_h + (lh >> 1);
+        if (ds < 0) { ds = 0; }
+        if (de > vh) { de = vh; }
+
+        // Distance fog shading (255 near -> 55 far)
+        shade = 255 - (perp / 26);
+        if (shade < 55) { shade = 55; }
+        if (shade > 255) { shade = 255; }
+
+        // Texture X coordinate (0..63)
+        if (side == 0) { wall_x = py + ((perp * rdy) / 1024); }
+        else           { wall_x = px + ((perp * rdx) / 1024); }
+        tx = ((wall_x & 1023) * 64) / 1024;
+        if (tx < 0) { tx = 0; }
+        if (tx > 63) { tx = 63; }
+
+        // 1. Ceiling gradient (0..ds)
+        for (y = 0; y < ds; y++) {
+            d_off = (y * 28) / half_h;
+            c_col = ((6 + (d_off >> 1)) << 16) | ((10 + d_off) << 8) | (24 + d_off * 2);
+            dst = fb + (((vy + y) * stride + vx + col) << 2);
+            w32(dst, c_col); w32(dst + 4, c_col);
+        }
+
+        // 2. Textured cyber-wall column (ds..de)
+        for (y = ds; y < de; y++) {
+            ty = ((y - (half_h - (lh >> 1))) * 64) / lh;
+            if (ty < 0) { ty = 0; }
+            if (ty > 63) { ty = 63; }
+            w_col = kin_texel(hit, tx, ty, side, shade);
+            dst = fb + (((vy + y) * stride + vx + col) << 2);
+            w32(dst, w_col); w32(dst + 4, w_col);
+        }
+
+        // 3. Floor gradient with cyber horizon glow (de..vh)
+        for (y = de; y < vh; y++) {
+            d_off = ((y - half_h) * 32) / half_h;
+            if ((y & 7) == 0 && d_off > 12) { f_col = 0x162A4A; }
+            else { f_col = ((10 + (d_off >> 2)) << 16) | ((14 + (d_off >> 1)) << 8) | (28 + d_off); }
+            dst = fb + (((vy + y) * stride + vx + col) << 2);
+            w32(dst, f_col); w32(dst + 4, f_col);
+        }
+    }
+}

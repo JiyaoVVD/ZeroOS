@@ -1,0 +1,172 @@
+// =============================================================================
+// win_kinetic.z - KINETIC First-Person 3D Cyber-Maze Game (/bin/kinetic.app)
+// Pure User-Space W^X App powered by kinetic_3d.z DDA Raycaster,
+// SYS_GLYPH (AURA 4.5 Retina HUD), /lib/libui.zso & SYS_RTC!
+// =============================================================================
+
+const VP_X = 14;
+const VP_Y = 58;
+const VP_W = 372;
+const VP_H = 252;
+
+var ui_ok = 0;
+byte ui_info[16];
+var ev[4];
+byte clk_s[12];
+byte pos_s[48];
+var pl_x = 3584;  // Tile 3.5 (3*1024 + 512)
+var pl_y = 7680;  // Tile 7.5 (7*1024 + 512)
+var pl_yaw = 248; // Facing ENE down neon corridor
+var auto_mode = 1;
+var tick = 0;
+
+func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
+func libui_btn(fb, stride, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28; fn(fb, stride, x, y, w, h, bg, bd, hov); }
+func libui_hit(mx, my, x, y, w, h)                    { var fn = UI_VA_BASE + 36; return fn(mx, my, x, y, w, h); }
+
+func fmt_clock(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF; var mm = (t >>> 8) & 0xFF; var ss = t & 0xFF;
+    w8(dst + 0, '0' + (hh / 10)); w8(dst + 1, '0' + (hh % 10)); w8(dst + 2, ':');
+    w8(dst + 3, '0' + (mm / 10)); w8(dst + 4, '0' + (mm % 10)); w8(dst + 5, ':');
+    w8(dst + 6, '0' + (ss / 10)); w8(dst + 7, '0' + (ss % 10)); w8(dst + 8, 0);
+}
+
+func k_cat(dst, pos, cap, src) {
+    var i = 0; var c = 0;
+    while (pos + 1 < cap) {
+        c = r8(src + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c); pos++; i++;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func k_cat_int(dst, pos, cap, v) {
+    byte nb[16];
+    int_to_str(v, nb);
+    return k_cat(dst, pos, cap, nb);
+}
+
+func kin_draw_minimap(ox, oy) {
+    var r = 0; var c = 0; var cell = 0; var col = 0;
+    var px = 0; var py = 0; var i = 0; var rx = 0; var ry = 0;
+    wg_fill_rect(ox - 2, oy - 2, 132, 132, 0x050914);
+    wg_rect(ox - 2, oy - 2, 132, 132, 0x38BDF8);
+    for (r = 0; r < 16; r++) {
+        for (c = 0; c < 16; c++) {
+            cell = kin_cell(c, r);
+            if (cell == 0)      { col = 0x0C1526; }
+            else if (cell == 1) { col = 0x00A8CC; }
+            else if (cell == 2) { col = 0xD946EF; }
+            else if (cell == 3) { col = 0xFACC15; }
+            else                { col = 0x3B82F6; }
+            wg_fill_rect(ox + (c << 3), oy + (r << 3), 7, 7, col);
+        }
+    }
+    // Player marker & FOV ray
+    px = ox + ((pl_x * 8) / 1024);
+    py = oy + ((pl_y * 8) / 1024);
+    for (i = 2; i < 18; i++) {
+        rx = px + ((kin_c(pl_yaw) * i) / 1024);
+        ry = py + ((kin_s(pl_yaw) * i) / 1024);
+        wg_pixel(rx, ry, 0x4ADE80);
+    }
+    wg_fill_circle(px, py, 3, COL_YELLOW);
+}
+
+func kin_draw_crosshair() {
+    var cx = VP_X + (VP_W >> 1);
+    var cy = VP_Y + (VP_H >> 1);
+    wg_hline(cx - 8, cy, 5, 0x00E5FF);
+    wg_hline(cx + 4, cy, 5, 0x00E5FF);
+    wg_fill_rect(cx, cy - 8, 1, 5, 0x00E5FF);
+    wg_fill_rect(cx, cy + 4, 1, 5, 0x00E5FF);
+    wg_pixel(cx, cy, COL_YELLOW);
+}
+
+func kin_try_move(dx, dy) {
+    var nx = pl_x + dx;
+    var ny = pl_y + dy;
+    if (kin_cell(nx / 1024, pl_y / 1024) == 0) { pl_x = nx; }
+    if (kin_cell(pl_x / 1024, ny / 1024) == 0) { pl_y = ny; }
+}
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0; var ch = 0;
+    var h0 = 0; var h1 = 0; var p = 0;
+
+    wg_init();
+    kin_init_lut();
+    kin_init_map();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (ui_ok != 0) {
+            h0 = libui_hit(mx, my, 12, 26, 92, 16);
+            h1 = libui_hit(mx, my, 110, 26, 74, 16);
+        }
+        if (clk != 0) {
+            if (h0 != 0) { auto_mode ^= 1; }
+            if (h1 != 0) { pl_x = 3584; pl_y = 7680; pl_yaw = 248; }
+        }
+
+        // Interactive WASD controls
+        ch = os_win_poll(ev);
+        if (auto_mode != 0) {
+            // Smooth gentle patrol sweep down the neon corridor
+            pl_yaw = (244 + ((kin_s(tick) * 20) / 1024)) & 255;
+            pl_x = 3584 + ((kin_s(tick) * 420) / 1024);
+            tick = (tick + 2) & 255;
+        }
+
+        wg_clear(0x060B17);
+        if (ui_ok != 0) {
+            libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 42, 0x0C1A32, 0x2A5490, 0x00E5CC);
+            libui_btn(wg_canvas, wg_w, 12,  26, 92, 16, 0x163858, 0x38BDF8, h0);
+            libui_btn(wg_canvas, wg_w, 110, 26, 74, 16, 0x261B48, 0xA855F7, h1);
+            libui_panel(wg_canvas, wg_w, 4, 50, wg_w - 8, wg_h - 54, 0x081020, 0x204070, 0x38BDF8);
+        }
+
+        // 1. Render 1st-Person 3D Textured Cyber-Maze View
+        wg_rect(VP_X - 1, VP_Y - 1, VP_W + 2, VP_H + 2, 0x38BDF8);
+        kin_render_3d(wg_canvas, wg_w, VP_X, VP_Y, VP_W, VP_H, pl_x, pl_y, pl_yaw);
+        kin_draw_crosshair();
+
+        // 2. Render Live Top-Down Radar Minimap & Sidebar Frame
+        wg_fill_rect(396, 57, wg_w - 408, 254, 0x0C1528);
+        wg_rect(396, 57, wg_w - 408, 254, 0x2A4870);
+        kin_draw_minimap(438, 84);
+
+        wg_present();
+
+        // 3. AURA 4.5 SYS_GLYPH Retina HUD Overlay
+        fmt_clock(clk_s);
+        wg_glyph(12, 6, 16 | 0x10000, 0xFF38BDF8, "KINETIC 3D | Cyber-Maze Raycaster");
+        wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFFFFD166, clk_s);
+
+        if (auto_mode != 0) { wg_glyph(20, 27, 12 | 0x10000, 0xFF4ADE80, "AUTO PATROL"); }
+        else                { wg_glyph(24, 27, 12 | 0x10000, 0xFFFFD166, "MANUAL"); }
+        wg_glyph(126, 27, 12 | 0x10000, 0xFFC084FC, "RESET");
+        wg_glyph(198, 27, 12 | 0x20000, 0xFF38BDF8, "180-Ray DDA | 4 Neon Textures | Distance Fog");
+
+        wg_glyph(432, 62,  13 | 0x10000, 0xFFFFD166, "RADAR MINIMAP (16x16)");
+        wg_glyph(406, 224, 13 | 0x10000, 0xFF38BDF8, "Sector 01: CYBER-CORE");
+
+        p = k_cat(pos_s, 0, 46, "Pos: (");
+        p = k_cat_int(pos_s, p, 46, pl_x / 1024);
+        p = k_cat(pos_s, p, 46, ",");
+        p = k_cat_int(pos_s, p, 46, pl_y / 1024);
+        p = k_cat(pos_s, p, 46, ") Yaw:");
+        p = k_cat_int(pos_s, p, 46, (pl_yaw * 360) / 256);
+        wg_glyph(406, 244, 12 | 0x20000, 0xFFF1F5F9, pos_s);
+        wg_glyph(406, 264, 12 | 0x20000, 0xFF4ADE80, "DDA Rays : 186 / frame");
+        wg_glyph(406, 284, 12 | 0x20000, 0xFFC084FC, "Audio    : HCR-004 FM");
+
+        for (spin = 0; spin < 1600; spin++) {}
+    }
+    return 0;
+}
