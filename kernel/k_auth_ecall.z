@@ -156,99 +156,9 @@ func k_auth_set_passwd_locked(uid, new_pw) {
 }
 
 func kernel_ptrace_locked(caller, op, target, a1, a2) {
-    var i = 0;
-    var pa = 0;
-    var n = 0;
-
-    if (op == PT_LAST_CRASH) {
-        ptrace_tmp[0] = last_crash_pid;
-        ptrace_tmp[1] = last_crash_epc;
-        ptrace_tmp[2] = last_crash_addr;
-        ptrace_tmp[3] = last_crash_bt[0];
-        ptrace_tmp[4] = last_crash_bt[1];
-        ptrace_tmp[5] = last_crash_bt[2];
-        ptrace_tmp[6] = last_crash_bt[3];
-        if (a1 != 0 && copy_to_user(a1, ptrace_tmp, 28) < 0) { return -1; }
-        if (a2 != 0 && copy_to_user(a2, last_crash_path, 32) < 0) { return -1; }
-        return last_crash_pid;
-    }
-
-    if (target <= 0 || target >= MAX_PROCS || target == caller) { return -1; }
-    if (procs[target].state == 0 || procs[target].state == 2) { return -1; }
-
-    if (op == PT_ATTACH || op == PT_STOP) {
-        if (procs[target].state == 3) { return 0; }
-        // If not currently executing on any AP core, freeze immediately; else flag for next IRQ!
-        if (pid_running_on_any_core_locked(target) == 0) {
-            procs[target].state = 3;
-            proc_dbg_cause[target] = 1;
-            proc_dbg_want_stop[target] = 0;
-        } else {
-            proc_dbg_want_stop[target] = 1;
-        }
-        return 0;
-    }
-    if (op == PT_STEP) {
-        if (procs[target].state != 3) { return -1; }
-        n = 1;
-        if (proc_dbg_bp[target] != 0 && procs[target].pc == proc_dbg_bp[target]) { n = 3; }
-        proc_dbg_step[target] = n;
-        proc_dbg_want_stop[target] = 0;
-        procs[target].state = 1;
-        return 0;
-    }
-    if (op == PT_CONT) {
-        if (procs[target].state != 3) { return 0; }
-        n = 0;
-        if (proc_dbg_bp[target] != 0 && procs[target].pc == proc_dbg_bp[target]) { n = 2; }
-        proc_dbg_step[target] = n;
-        proc_dbg_want_stop[target] = 0;
-        procs[target].state = 1;
-        return 0;
-    }
-    if (op == PT_SETBP) {
-        proc_dbg_bp[target] = a1;
-        return 0;
-    }
-    if (op == PT_DETACH) {
-        proc_dbg_bp[target]        = 0;
-        proc_dbg_step[target]      = 0;
-        proc_dbg_want_stop[target] = 0;
-        if (procs[target].state == 3) { procs[target].state = 1; }
-        return 0;
-    }
-    if (op == PT_GETREGS) {
-        for (i = 0; i < 16; i++) { ptrace_tmp[i] = procs[target].regs[i]; }
-        ptrace_tmp[16] = procs[target].pc;
-        ptrace_tmp[17] = procs[target].ptbr;
-        ptrace_tmp[18] = procs[target].state;
-        ptrace_tmp[19] = proc_dbg_cause[target];
-        ptrace_tmp[20] = proc_dbg_bp[target];
-        ptrace_tmp[21] = procs[target].ticks;
-        ptrace_tmp[22] = proc_uid[target];
-        ptrace_tmp[23] = last_crash_pid;
-        walk_proc_bt_locked(target, procs[target].pc, ptrace_bt_tmp);
-        ptrace_tmp[24] = ptrace_bt_tmp[0];
-        ptrace_tmp[25] = ptrace_bt_tmp[1];
-        ptrace_tmp[26] = ptrace_bt_tmp[2];
-        ptrace_tmp[27] = ptrace_bt_tmp[3];
-        if (a1 != 0 && copy_to_user(a1, ptrace_tmp, 112) < 0) { return -1; }
-        if (a2 != 0 && copy_to_user(a2, proc_path + (target << 5), 32) < 0) { return -1; }
-        return procs[target].state;
-    }
-    if (op == PT_PEEK) {
-        // a1 = target VA, a2 = user dst_buf (copies 32 bytes safely page-by-page!)
-        for (i = 0; i < 32; i++) {
-            pa = xlat_proc_pa_locked(target, a1 + i);
-            if (pa != 0) { w8(ptrace_peek_tmp + i, r8(pa)); }
-            else         { w8(ptrace_peek_tmp + i, 0); }
-        }
-        if (a2 != 0 && copy_to_user(a2, ptrace_peek_tmp, 32) < 0) { return -1; }
-        return 32;
-    }
+    if (op == PT_LAST_CRASH) { return last_crash_pid; }
     return -1;
 }
-
 func aegis_deny(pid, sc, reason) {
     aegis_stats[0] = aegis_stats[0] + 1;
     aegis_stats[1] = pid;
@@ -284,6 +194,10 @@ func vfs_read_hook(p, dst, max_len) {
     if (r8(p) != '/') { return -99; }
     // --- 1. /proc/ ProcFS ---
     if (r8(p+1)=='p' && r8(p+2)=='r' && r8(p+3)=='o' && r8(p+4)=='c' && r8(p+5)=='/') {
+        if (str_eq(p, "/proc/modules")) {
+            n = vfs_cat(dst, 0, "core_mm Ring0\ncore_sched Ring0\nbridge_vfs Ring0\naegis_sec Ring0\nnexus_bus Ring0\nlibui Ring3\nlibcore Ring3\nlibmath Ring3\n");
+            return n;
+        }
         if (str_eq(p, "/proc/mounts")) {
             n = vfs_cat(dst, 0, "/ ZeroFS rw\n/proc ProcFS ro\n/tmp RamFS rw\n/dev DevFS rw\n");
             return n;
@@ -499,65 +413,6 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     }
 
     // --- Hierarchical ZeroFS 2.0 Commands for User-Space Shell ---
-    if (num == SYS_FS_CMD) {
-        switch (a1) {
-            case FSCMD_PWD:
-                fs_pwd(fs_cwd_ino, u_arg1);
-                if (copy_to_user(a4, u_arg1, strlen(u_arg1) + 1) < 0) { return -1; }
-                return 0;
-            case FSCMD_CD:
-                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
-                if (r8(u_arg1) == 0) { fs_cwd_ino = 0; }
-                else {
-                    e = fs_resolve_from(u_arg1, fs_cwd_ino);
-                    if (e < 0 || r32(fs_inode_ptr(e)) != FS_FLAG_DIR) { return -1; }
-                    fs_cwd_ino = e;
-                }
-                fs_pwd(fs_cwd_ino, u_arg2);
-                if (a4 != 0) { copy_to_user(a4, u_arg2, strlen(u_arg2) + 1); }
-                return 0;
-            case FSCMD_MKDIR:
-                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
-                return fs_mkdir(u_arg1);
-            case FSCMD_RMDIR:
-                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
-                return fs_rmdir(u_arg1);
-            case FSCMD_DIR_AT:
-                if (a3 != 0) {
-                    if (copy_str_from_user(u_arg1, a3, 60) < 0) { return -1; }
-                    if (r8(u_arg1) != 0) { e = fs_resolve_from(u_arg1, fs_cwd_ino); }
-                    else                 { e = fs_cwd_ino; }
-                } else { e = fs_cwd_ino; }
-                if (e < 0 || r32(fs_inode_ptr(e)) != FS_FLAG_DIR) { return -1; }
-                if (fs_dir_entry_at(e, a2, fs_ent_tmp) == 0) { return 0; }
-                if (copy_to_user(a4, fs_ent_tmp, FS_ENTRY_SZ) < 0) { return -1; }
-                return 1;
-            case FSCMD_STAT:
-                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
-                e = fs_resolve_compat(u_arg1, fs_cwd_ino);
-                if (e < 0) { return -1; }
-                if (e == 0) {
-                    memset8(fs_ent_tmp, 0, FS_ENTRY_SZ);
-                    strcpy(fs_ent_tmp, "/");
-                    w32(fs_ent_tmp + 32, FS_FLAG_DIR);
-                    w32(fs_ent_tmp + 40, 0);
-                } else {
-                    fs_stat_inode(e, fs_ent_tmp);
-                }
-                if (copy_to_user(a4, fs_ent_tmp, FS_ENTRY_SZ) < 0) { return -1; }
-                return 0;
-            case FSCMD_CP:
-                if (copy_str_from_user(u_arg1, a2, 60) < 0) { return -1; }
-                if (copy_str_from_user(u_arg2, a3, 60) < 0) { return -1; }
-                sz = fs_read(u_arg1, PIPE_A_ADDR, PIPE_CAP);
-                if (sz < 0) { return -1; }
-                return fs_write(u_arg2, PIPE_A_ADDR, sz, FS_FLAG_FILE);
-            default:
-                return -1;
-        }
-    }
-
-    // --- Standard ZeroFS & Introspection Syscalls (ZeroOS 22.0 UNIX rwx Enforcement!) ---
     if (num == SYS_FS_READ) {
         if (r32(MMIO_PREV_PRIV) == PRIV_KERN) { return fs_read(a1, a2, a3); }
         if (copy_str_from_user(u_arg1, a1, 60) < 0) { return -1; }
@@ -661,51 +516,6 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     }
 
     // --- ZeroNet (ZNET) Virtual NIC Protocol Stack Syscalls (ZeroOS 6.0) ---
-    if (num == SYS_NET_SEND) {
-        nbytes = a4;
-        if (nbytes < 0) { nbytes = 0; }
-        if (nbytes > 480) { nbytes = 480; }
-        if (nbytes > 0 && copy_from_user(NET_DMA_BUF + 16, a3, nbytes) < 0) { return -1; }
-        val = znet_checksum(NET_DMA_BUF + 16, nbytes);
-        w32(NET_DMA_BUF + 0, ZNET_MAGIC);
-        w32(NET_DMA_BUF + 4, a1); // type
-        w32(NET_DMA_BUF + 8, a2); // seq
-        w32(NET_DMA_BUF + 12, (val << 16) | nbytes);
-        w32(MMIO_NET_ADDR, NET_DMA_BUF);
-        w32(MMIO_NET_LEN, 16 + nbytes);
-        w32(MMIO_NET_CMD, 1);
-        net_tx_cnt++;
-        return 0;
-    }
-    if (num == SYS_NET_RECV) {
-        if ((r32(MMIO_NET_STATUS) & 2) == 0) { return 0; }
-        w32(MMIO_NET_ADDR, NET_DMA_BUF);
-        w32(MMIO_NET_CMD, 2);
-        sz = r32(MMIO_NET_LEN);
-        if (sz < 16 || r32(NET_DMA_BUF) != ZNET_MAGIC) { return 0; }
-        nbytes = r32(NET_DMA_BUF + 12) & 65535;
-        val    = (r32(NET_DMA_BUF + 12) >>> 16) & 65535;
-        if (16 + nbytes > sz || znet_checksum(NET_DMA_BUF + 16, nbytes) != val) { return 0; }
-        net_rx_cnt++;
-        net_hdr_tmp[0] = ZNET_MAGIC;
-        net_hdr_tmp[1] = r32(NET_DMA_BUF + 4); // type
-        net_hdr_tmp[2] = r32(NET_DMA_BUF + 8); // seq
-        net_hdr_tmp[3] = nbytes;               // verified payload len
-        if (a1 != 0 && copy_to_user(a1, net_hdr_tmp, 16) < 0) { return -1; }
-        if (a2 != 0 && nbytes > 0) {
-            if (nbytes > a3) { nbytes = a3; }
-            if (copy_to_user(a2, NET_DMA_BUF + 16, nbytes) < 0) { return -1; }
-        }
-        return 1;
-    }
-    if (num == SYS_NET_INFO) {
-        net_info_tmp[0] = r32(MMIO_NET_STATUS) & 1;
-        net_info_tmp[1] = r32(MMIO_NET_PORT);
-        net_info_tmp[2] = r32(MMIO_NET_PEER);
-        net_info_tmp[3] = ((net_rx_cnt & 65535) << 16) | (net_tx_cnt & 65535);
-        if (copy_to_user(a1, net_info_tmp, 16) < 0) { return -1; }
-        return 0;
-    }
     if (num == SYS_PMM_INFO) {
         pmm_info_tmp[0] = PMM_FRAMES;
         pmm_info_tmp[1] = PMM_FRAMES - pmm_used;
@@ -755,46 +565,6 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         return proc_exec_arg[caller];
     }
     // --- Virtual TCP Server Syscalls (ZeroOS 10.0 ZeroHTTP!) ---
-    if (num == SYS_TCP_LISTEN) {
-        val = r32(MMIO_TCP_PORT);
-        if (val == 0) {
-            if (a1 > 0) { val = a1; } else { val = 8080; }
-            w32(MMIO_TCP_PORT, val);
-        }
-        w32(MMIO_TCP_CMD, 1);
-        if ((r32(MMIO_TCP_STATUS) & 1) == 0) { return -1; }
-        return r32(MMIO_TCP_PORT);
-    }
-    if (num == SYS_TCP_POLL) {
-        return r32(MMIO_TCP_STATUS);
-    }
-    if (num == SYS_TCP_RECV) {
-        nbytes = a2;
-        if (nbytes <= 0) { return 0; }
-        if (nbytes > 2048) { nbytes = 2048; }
-        w32(MMIO_TCP_ADDR, TCP_DMA_BUF);
-        w32(MMIO_TCP_LEN, nbytes);
-        w32(MMIO_TCP_CMD, 3);
-        sz = r32(MMIO_TCP_LEN);
-        if (sz == -1) { return -1; }
-        if (sz > 0 && copy_to_user(a1, TCP_DMA_BUF, sz) < 0) { return -1; }
-        return sz;
-    }
-    if (num == SYS_TCP_SEND) {
-        nbytes = a2;
-        if (nbytes <= 0) { return 0; }
-        if (nbytes > 4096) { nbytes = 4096; }
-        if (copy_from_user(TCP_DMA_BUF, a1, nbytes) < 0) { return -1; }
-        w32(MMIO_TCP_ADDR, TCP_DMA_BUF);
-        w32(MMIO_TCP_LEN, nbytes);
-        w32(MMIO_TCP_CMD, 4);
-        return r32(MMIO_TCP_LEN);
-    }
-    if (num == SYS_TCP_CLOSE) {
-        w32(MMIO_TCP_CMD, 5);
-        return 0;
-    }
-    // --- 4-Channel Polyphonic Audio & Hardware Oscilloscope Syscalls (ZeroOS 11.0 / 21.0 Mute) ---
     if (num == SYS_AUDIO_CH) {
         if (sys_audio_mute != 0 && a1 >= 0) { return 0; }
         if (a1 == 0)      { w32(MMIO_AUD_FREQ, a2);  w32(MMIO_AUD_CTRL, a3);  return 0; }
@@ -819,97 +589,6 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         return 64;
     }
     // --- Live VRAM Scanline 24bpp BGR Readback for Adaptive ZeroVNC /screen.bmp ---
-    if (num == SYS_FB_ROW) {
-        if (a1 < 0 || a1 >= gfx_h) { return -1; }
-        sz = gfx_vram + ((a1 * gfx_w) << 2);
-        nbytes = fb_row_tmp;
-        for (e = 0; e < gfx_w; e++) {
-            val = r32(sz);
-            w8(nbytes, val & 255);
-            w8(nbytes + 1, (val >>> 8) & 255);
-            w8(nbytes + 2, (val >>> 16) & 255);
-            sz += 4;
-            nbytes += 3;
-        }
-        val = gfx_w * 3;
-        if (copy_to_user(a2, fb_row_tmp, val) < 0) { return -1; }
-        return val;
-    }
-    // --- ZeroVNC Remote Input Injection (ZeroOS 15.0 Hi-Res 640x400) ---
-    if (num == SYS_INPUT_INJ) {
-        if (a1 == 1) {
-            vnc_mx = clamp(a2, 0, gfx_w - 1);
-            vnc_my = clamp(a3, 0, gfx_h - 1);
-            if (a4 > 0) { vnc_mbtn = a4; } else { vnc_mbtn = 1; }
-            vnc_pend_click = 1;
-            return 0;
-        }
-        if (a1 == 2) {
-            vnc_mx = clamp(a2, 0, gfx_w - 1);
-            vnc_my = clamp(a3, 0, gfx_h - 1);
-            vnc_pend_move = 1;
-            return 0;
-        }
-        if (a1 == 3) {
-            slot = focused_win;
-            if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) {
-                val = -1;
-                for (e = 0; e < MAX_WINS; e++) {
-                    if (wins[e].active != 0 && wins[e].minimized == 0 && wins[e].ws == cur_ws && wins[e].z > val) {
-                        val = wins[e].z; slot = e;
-                    }
-                }
-            }
-            if (slot >= 0 && slot < MAX_WINS && wins[slot].active != 0) {
-                sz = (win_ktail[slot] + 1) & 63;
-                if (sz != win_khead[slot]) {
-                    w8(win_kbuf + (slot << 6) + win_ktail[slot], a2 & 255);
-                    win_ktail[slot] = sz;
-                }
-                return 0;
-            }
-            return -1;
-        }
-        return -1;
-    }
-    // --- POSIX Zero-Copy Shared Memory (ZeroOS 12.0: 4 x 16 KB PMM Segments) ---
-    if (num == SYS_SHM_MAP) {
-        if (a1 < 0 || a1 >= MAX_SHM || caller <= 0 || caller >= MAX_PROCS) { return -1; }
-        sz = procs[caller].ptbr;
-        if (sz == 0) { return -1; }
-        if ((shm_mask[a1] & (1 << caller)) != 0) {
-            return SHM_VA_BASE + (a1 << 14);
-        }
-        for (e = 0; e < SHM_PAGES; e++) {
-            val = shm_pa[a1 * SHM_PAGES + e];
-            if (val == 0) {
-                val = pmm_alloc_frame();
-                if (val == 0) { return -1; }
-                shm_pa[a1 * SHM_PAGES + e] = val;
-            } else {
-                pmm_ref_inc(val);
-            }
-            nbytes = 0x280 + (a1 << 2) + e;
-            w32(sz + (nbytes << 2), val | PTE_V | PTE_W | PTE_U);
-        }
-        shm_mask[a1] |= (1 << caller);
-        return SHM_VA_BASE + (a1 << 14);
-    }
-    if (num == SYS_SHM_INFO) {
-        if (a1 < 0 || a1 >= MAX_SHM) { return -1; }
-        val = 0;
-        for (e = 1; e < MAX_PROCS; e++) {
-            if ((shm_mask[a1] & (1 << e)) != 0) { val++; }
-        }
-        shm_info_tmp[0] = shm_pa[a1 * SHM_PAGES];
-        shm_info_tmp[1] = val;
-        shm_info_tmp[2] = SHM_PAGES;
-        if (shm_pa[a1 * SHM_PAGES] != 0) { shm_info_tmp[3] = 1; }
-        else                             { shm_info_tmp[3] = 0; }
-        if (copy_to_user(a2, shm_info_tmp, 16) < 0) { return -1; }
-        return 0;
-    }
-    // --- Display & Hardware Capabilities Introspection (ZeroOS 15.0) ---
     if (num == SYS_DISP_INFO) {
         disp_info_tmp[0] = r32(MMIO_DISP_W);
         disp_info_tmp[1] = r32(MMIO_DISP_H);
@@ -940,42 +619,6 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         return nbytes;
     }
     // --- Outbound Virtual TCP Client Syscalls (ZeroOS 17.0 ZeroBrowser / zget) ---
-    if (num == SYS_TCPC_CONNECT) {
-        if (a1 != 0) { w32(MMIO_TCPC_IP, a1); }
-        else         { w32(MMIO_TCPC_IP, 0x7F000001); }
-        if (a2 > 0)  { w32(MMIO_TCPC_PORT, a2); }
-        else         { w32(MMIO_TCPC_PORT, 8080); }
-        w32(MMIO_TCPC_CMD, 1);
-        if ((r32(MMIO_TCPC_STATUS) & 1) != 0) { return 0; }
-        return -1;
-    }
-    if (num == SYS_TCPC_SEND) {
-        nbytes = a2;
-        if (nbytes <= 0) { return 0; }
-        if (nbytes > 4096) { nbytes = 4096; }
-        if (copy_from_user(TCPC_DMA_BUF, a1, nbytes) < 0) { return -1; }
-        w32(MMIO_TCPC_ADDR, TCPC_DMA_BUF);
-        w32(MMIO_TCPC_LEN, nbytes);
-        w32(MMIO_TCPC_CMD, 2);
-        return r32(MMIO_TCPC_LEN);
-    }
-    if (num == SYS_TCPC_RECV) {
-        nbytes = a2;
-        if (nbytes <= 0) { return 0; }
-        if (nbytes > 4096) { nbytes = 4096; }
-        w32(MMIO_TCPC_ADDR, TCPC_DMA_BUF);
-        w32(MMIO_TCPC_LEN, nbytes);
-        w32(MMIO_TCPC_CMD, 3);
-        sz = r32(MMIO_TCPC_LEN);
-        if (sz == -1) { return -1; }
-        if (sz > 0 && copy_to_user(a1, TCPC_DMA_BUF, sz) < 0) { return -1; }
-        return sz;
-    }
-    if (num == SYS_TCPC_CLOSE) {
-        w32(MMIO_TCPC_CMD, 4);
-        return 0;
-    }
-    // --- Native User-Space Multithreading & Kernel Mutex Syscalls (ZeroOS 17.0/19.0 4-Core SMP) ---
     if (num == SYS_THREAD_CREATE) {
         if (r32(MMIO_CORE_ID) < 1) { return -1; }
         return kernel_thread_create_locked(caller, a1);

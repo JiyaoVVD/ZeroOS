@@ -1,44 +1,8 @@
 // =============================================================================
 // Fullscreen App Launcher (pauses Core 1 cleanly on Core 0, then resumes!)
 // =============================================================================
-func launch_fullscreen_app(name) {
-    var sz = 0;
-    var rc = 0;
-    smp_pause_cpu1();
-    gfx_set_mode(0); // Switch hardware display to 320x200 for legacy fullscreen apps!
-    strcpy(tmp_app_name, name);
-    while (r8(tmp_app_name) != 0) {
-        w8(pending_exec, 0);
-        sz = load_zexe_or_raw(tmp_app_name, USER_LOAD_ADDR, 0);
-        if (sz <= 0) {
-            set_err_toast("APP NOT FOUND ON ZEROFS");
-            gfx_set_mode(desk_disp_mode);
-            smp_resume_cpu1();
-            return -1;
-        }
-        w32(MMIO_AUD_FREQ, 0);  w32(MMIO_AUD_CTRL, 0);
-        w32(MMIO_AUD1_FREQ, 0); w32(MMIO_AUD1_CTRL, 0);
-        w32(MMIO_AUD2_FREQ, 0); w32(MMIO_AUD2_CTRL, 0);
-        w32(MMIO_AUD3_FREQ, 0); w32(MMIO_AUD3_CTRL, 0);
-        rc = kernel_exec_app();
-        w32(MMIO_AUD_FREQ, 0);  w32(MMIO_AUD_CTRL, 0);
-        w32(MMIO_AUD1_FREQ, 0); w32(MMIO_AUD1_CTRL, 0);
-        w32(MMIO_AUD2_FREQ, 0); w32(MMIO_AUD2_CTRL, 0);
-        w32(MMIO_AUD3_FREQ, 0); w32(MMIO_AUD3_CTRL, 0);
-        while (sys_char_in() != 0) {}
-        ui_prev_mbtn = sys_mouse_btn();
-        if (r8(pending_exec) != 0) { strcpy(tmp_app_name, pending_exec); }
-        else { w8(tmp_app_name, 0); }
-    }
-    gfx_set_mode(desk_disp_mode); // Restore active desktop resolution (1280x720 HD or 640x400)!
-    smp_resume_cpu1();
-    return rc;
-}
+func launch_fullscreen_app(name) { return -1; }
 
-// =============================================================================
-// Desktop Window Compositor (Runs exclusively on Core 0 at 60 FPS!)
-// =============================================================================
-// AURA 3.0 Hardware Frosted-Glass Blur + AA Rounded Border (HCR-005 GFX2 DMA)
 func aura_frosted_glass(x, y, w, h, rad, tint_argb, border_argb) {
     if (r32(MMIO_GFX2_CAPS) == GFX2_CAPS_MAGIC) {
         w32(MMIO_GFX2_FB,     gfx_back);
@@ -500,78 +464,7 @@ func update_tray_cpu() {
     w32(MMIO_SMP_SEL, 1);
 }
 
-func draw_alttab_overlay(menu_bg, bar_line) {
-    var i = 0;
-    var k = 0;
-    var wi = 0;
-    var card_w = 88;
-    var card_h = 46;
-    var gap = 6;
-    var n = alttab_cnt;
-    var pw = 0;
-    var ph = 72;
-    var px = 0;
-    var py = 0;
-    var cx = 0;
-    var cy = 0;
-    var is_sel = 0;
-    byte short_t[12];
-
-    if (alttab_open == 0 || n <= 0) { return; }
-    if (n > 6) { n = 6; }
-    pw = n * card_w + (n - 1) * gap + 20;
-    if (pw < 210) { pw = 210; }
-    px = (gfx_w - pw) >> 1;
-    py = (gfx_h - ph) >> 1;
-
-    // Multi-layer soft shadow + translucent frosted glass switcher box
-    gfx_alpha_rect(px + 5, py + 5, pw, ph, 0x000000, 76);
-    gfx_alpha_rect(px + 2, py + 2, pw, ph, 0x000000, 128);
-    gfx_alpha_rect(px, py, pw, ph, menu_bg, 224);
-    gfx_alpha_rect(px + 1, py + 1, pw - 2, 14, 0xFFFFFF, 22);
-    gfx_rect(px, py, pw, ph, bar_line);
-    gfx_text(px + 10, py + 4, "ALT+TAB SWITCHER", COL_CYAN, 1);
-
-    cx = px + ((pw - (n * card_w + (n - 1) * gap)) >> 1);
-    cy = py + 19;
-    for (i = 0; i < n; i++) {
-        wi = alttab_list[i];
-        is_sel = (i == alttab_sel);
-        if (is_sel) {
-            gfx_alpha_rect(cx, cy, card_w, card_h, 0x184878, 220);
-            gfx_rect(cx, cy, card_w, card_h, COL_YELLOW);
-            gfx_rect(cx + 1, cy + 1, card_w - 2, card_h - 2, COL_CYAN);
-        } else {
-            gfx_alpha_rect(cx, cy, card_w, card_h, 0x0C1428, 200);
-            gfx_rect(cx, cy, card_w, card_h, 0x385480);
-        }
-        gfx_fill_rect(cx + 3, cy + 3, card_w - 6, 4, wins[wi].accent);
-        for (k = 0; k < 9 && r8(wins[wi].title + k) != 0; k++) {
-            w8(short_t + k, r8(wins[wi].title + k));
-        }
-        w8(short_t + k, 0);
-        gfx_text(cx + 6, cy + 12, short_t, COL_WHITE, 1);
-        gfx_text(cx + 6, cy + 24, "PID:", COL_GRAY, 1);
-        gfx_num(cx + 38, cy + 24, wins[wi].pid, COL_CYAN, 1);
-        if (wins[wi].minimized != 0) { gfx_text(cx + 6, cy + 35, "[MIN]", COL_YELLOW, 1); }
-        else if (is_sel)             { gfx_text(cx + 6, cy + 35, "ACTIVE", COL_GREEN, 1); }
-        else                         { gfx_text(cx + 6, cy + 35, "READY",  0x6888B0, 1); }
-
-        if (ui_mclick && ui_in_rect(cx, cy, card_w, card_h)) {
-            alttab_sel = i;
-            alttab_commit();
-            return;
-        }
-        cx += card_w + gap;
-    }
-
-    if (alttab_timer > 0) {
-        alttab_timer--;
-        if (alttab_timer == 0) {
-            alttab_commit();
-        }
-    }
-}
+func draw_alttab_overlay(menu_bg, bar_line) { alttab_open = 0; }
 
 func lock_attempt_unlock() {
     var ok = 0;
@@ -594,56 +487,13 @@ func lock_attempt_unlock() {
 }
 
 func draw_lock_screen(menu_bg, bar_line) {
-    var pw = 276;
-    var ph = 152;
-    var px = (gfx_w - pw) >> 1;
-    var py = (gfx_h - ph) >> 1;
-    var i = 0;
-    byte mask_s[24];
-
-    gfx_alpha_rect(0, 0, gfx_w, gfx_h, 0x040816, 212);
-    gfx_alpha_rect(px + 6, py + 6, pw, ph, 0x000000, 96);
-    gfx_alpha_rect(px + 2, py + 2, pw, ph, 0x000000, 148);
-    gfx_alpha_rect(px, py, pw, ph, menu_bg, 236);
-    gfx_alpha_rect(px + 1, py + 1, pw - 2, 16, 0xFFFFFF, 26);
-    gfx_rect(px, py, pw, ph, bar_line);
-    gfx_rect(px + 1, py + 1, pw - 2, ph - 2, COL_CYAN);
-
-    gfx_text(px + 12, py + 5, "ZEROAUTH 22.0 LOCK SCREEN", COL_CYAN, 1);
-    gfx_text(px + 14, py + 24, "SELECT USER:", COL_GRAY, 1);
-
-    if (lock_sel_uid == 0) {
-        if (ui_button(px + 14,  py + 36, 118, 16, "ROOT (0)",    0x184868, COL_YELLOW)) { lock_sel_uid = 0; w8(lock_err, 0); }
-        if (ui_button(px + 144, py + 36, 118, 16, "ZERO (1000)", 0x101C34, COL_GRAY))   { lock_sel_uid = 1000; w8(lock_err, 0); }
-    } else {
-        if (ui_button(px + 14,  py + 36, 118, 16, "ROOT (0)",    0x101C34, COL_GRAY))   { lock_sel_uid = 0; w8(lock_err, 0); }
-        if (ui_button(px + 144, py + 36, 118, 16, "ZERO (1000)", 0x104838, COL_GREEN))  { lock_sel_uid = 1000; w8(lock_err, 0); }
-    }
-
-    gfx_text(px + 14, py + 60, "PASSWORD (SHA-256):", COL_GRAY, 1);
-    gfx_fill_rect(px + 14, py + 73, 248, 18, 0x060C1C);
-    gfx_rect(px + 14, py + 73, 248, 18, COL_CYAN);
-    for (i = 0; i < lock_pw_len && i < 22; i++) { w8(mask_s + i, '*'); }
-    w8(mask_s + i, '_');
-    w8(mask_s + i + 1, 0);
-    gfx_text(px + 20, py + 78, mask_s, COL_YELLOW, 1);
-
-    if (ui_button(px + 14, py + 99, 120, 18, "UNLOCK", 0x124830, COL_GREEN)) {
-        lock_attempt_unlock();
-    }
-    gfx_text(px + 144, py + 104, "FIPS 180-4", 0x60A0D0, 1);
-
-    if (r8(lock_err) != 0) {
-        gfx_text(px + 14, py + 128, lock_err, COL_RED, 1);
-    } else {
-        gfx_text(px + 14, py + 128, "ENTER PW & PRESS ENTER", 0x6888B0, 1);
-    }
+    var px = 480; var py = 270;
+    gfx_alpha_rect(0, 0, gfx_w, gfx_h, 0x040816, 200);
+    aura_frosted_glass(px, py, 320, 140, 14, 0x9C0A1428, 0xE838BDF8);
+    aura_glyph_draw(px + 20, py + 16, 18 | 0x10000, 0xFF38BDF8, "ZeroOS 26.0 Locked");
+    aura_glyph_draw(px + 20, py + 48, 13, 0xFFE2E8F0, "Enter password + ENTER");
+    if (ui_button(px + 20, py + 92, 120, 22, "UNLOCK", 0x124830, COL_GREEN)) { lock_attempt_unlock(); }
 }
-
-// =============================================================================
-// AURA 1280x720 HD Glassmorphic Desktop, Categorized Launcher & Tooltips
-// (ZeroOS 25.0 | ZS-32 v13.0 闂?8-Core SMP, 64 MB RAM, 16 MB ZeroFS 2.0)
-// =============================================================================
 byte hor_q[32];
 var  hor_qlen = 0;
 
@@ -1125,23 +975,6 @@ func main() {
     while (1) {
         procs[0].ticks++;
         ui_poll_mouse();
-        if (vnc_pend_click != 0 || vnc_pend_move != 0) {
-            spin_lock();
-            if (vnc_pend_click != 0) {
-                ui_mx = vnc_mx;
-                ui_my = vnc_my;
-                ui_mbtn = vnc_mbtn;
-                ui_mclick = 1;
-                vnc_pend_click = 0;
-                vnc_pend_move = 0;
-            } else if (vnc_pend_move != 0) {
-                ui_mx = vnc_mx;
-                ui_my = vnc_my;
-                vnc_pend_move = 0;
-            }
-            spin_unlock();
-        }
-
         // Check if User-Space Shell queued a fullscreen app launch via SYS_EXEC_NEXT!
         if (r8(pending_fs_app) != 0) {
             spin_lock();
