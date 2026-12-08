@@ -564,6 +564,30 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (str_eq(arg, "shell") || str_eq(arg, "wshell")) {
         return spawn_user_app_locked("/bin/wshell.app", 52, 174, 240, 140, COL_GREEN, "SHELL [USR]", "wshell");
     }
+    if (str_eq(arg, "prism")) {
+        return spawn_user_app_locked("/bin/prism.app", 626, 40, 320, 180, COL_CYAN, "PRISM Ray3D", "prism");
+    }
+    if (str_eq(arg, "symphony")) {
+        return spawn_user_app_locked("/bin/symphony.app", 150, 312, 340, 152, COL_MAGENTA, "SYMPHONY DAW", "symph");
+    }
+    if (str_eq(arg, "forge")) {
+        return spawn_user_app_locked("/bin/forge.app", 626, 250, 390, 166, COL_GREEN, "FORGE CI/CD", "forge");
+    }
+    if (str_eq(arg, "nebula")) {
+        return spawn_user_app_locked("/bin/nebula.app", 626, 444, 320, 206, COL_MAGENTA, "NEBULA Galaxy", "nebula");
+    }
+    if (str_eq(arg, "epoch")) {
+        return spawn_user_app_locked("/bin/epoch.app", 640, 60, 380, 220, COL_CYAN, "EPOCH VCS", "epoch");
+    }
+    if (str_eq(arg, "atlas")) {
+        return spawn_user_app_locked("/bin/atlas.app", 640, 100, 360, 200, COL_YELLOW, "ATLAS Pkg", "atlas");
+    }
+    if (str_eq(arg, "meridian")) {
+        return spawn_user_app_locked("/bin/meridian.app", 640, 140, 380, 200, COL_CYAN, "MERIDIAN Net", "mrd");
+    }
+    if (str_eq(arg, "canvas")) {
+        return spawn_user_app_locked("/bin/canvas.app", 640, 180, 360, 200, COL_MAGENTA, "CANVAS Studio", "canvas");
+    }
     if (str_eq(arg, "net") || str_eq(arg, "wnet")) {
         return spawn_user_app_locked("/bin/wnet.app", 150, 22, 162, 100, COL_CYAN, "ZERONET [USR]", "wnet");
     }
