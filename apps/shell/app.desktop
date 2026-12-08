@@ -1,0 +1,8 @@
+exec=/bin/wshell.app
+x=150
+y=312
+w=480
+h=280
+accent=green
+title=Terminal
+name=Terminal

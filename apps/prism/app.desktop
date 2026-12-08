@@ -1,0 +1,8 @@
+exec=/bin/prism.app
+x=626
+y=40
+w=320
+h=180
+accent=cyan
+title=PRISM Ray3D
+name=prism

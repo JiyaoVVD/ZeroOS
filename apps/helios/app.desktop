@@ -1,0 +1,8 @@
+exec=/bin/helios.app
+x=626
+y=236
+w=620
+h=326
+accent=yellow
+title=HELIOS Kernel Map
+name=helios
