@@ -1,0 +1,60 @@
+// =============================================================================
+// test_zso2.z - ZSO 2.0 Multi-Shared-Library ABI Verification Suite
+// =============================================================================
+
+func t_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func t_put_int(n) {
+    byte nb[16];
+    core_so_int_to_str(n, nb);
+    t_puts(nb);
+}
+
+func main() {
+    byte clk[16];
+    byte dat[16];
+    byte cat[48];
+    var p = 0;
+    var v_core = 0; var v_math = 0;
+    var s64 = 0; var s192 = 0; var c0 = 0; var sq = 0; var dp = 0; var h = 0;
+
+    t_puts("=== ZSO 2.0 Shared Runtime ABI Verification ===\n");
+    v_core = core_so_version();
+    v_math = math_so_version();
+    t_puts("[ABI] libcore.zso = "); t_put_int(v_core);
+    t_puts(" | libmath.zso = "); t_put_int(v_math); t_puts("\n");
+
+    core_so_fmt_clock((17 << 16) | (55 << 8) | 42, clk);
+    core_so_fmt_date((2026 << 16) | (12 << 8) | 8, dat);
+    p = core_so_str_cat(cat, 0, 48, dat);
+    p = core_so_str_cat(cat, p, 48, " ");
+    p = core_so_str_cat(cat, p, 48, clk);
+    h = core_so_fnv1a("ZeroOS-ZSO2", 11);
+    t_puts("[CORE] fmt="); t_puts(cat); t_puts(" | fnv1a="); t_put_int(h); t_puts("\n");
+
+    s64  = math_so_sin256(64);
+    s192 = math_so_sin256(192);
+    c0   = math_so_cos256(0);
+    sq   = math_so_isqrt(144);
+    dp   = math_so_dot3(1024, 0, 0, 512, 512, 0);
+    t_puts("[MATH] sin(64)="); t_put_int(s64);
+    t_puts(" sin(192)="); t_put_int(s192);
+    t_puts(" cos(0)="); t_put_int(c0);
+    t_puts(" isqrt(144)="); t_put_int(sq);
+    t_puts(" dot3="); t_put_int(dp); t_puts("\n");
+
+    if (v_core == 0x0200 && v_math == 0x0200 && s64 == 1024 && s192 == -1024 && c0 == 1024 && sq == 12 && dp == 512 && core_so_str_eq_ci("ZeroOS", "zeroos") == 1) {
+        t_puts("ZSO 2.0 SHARED RUNTIME ABI PASS!\n");
+        w32(0x003F0050, 0);
+    }
+    t_puts("ZSO 2.0 TEST FAIL!\n");
+    w32(0x003F0050, 1);
+}

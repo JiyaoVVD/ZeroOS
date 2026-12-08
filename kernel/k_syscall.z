@@ -546,7 +546,7 @@ func kernel_zso_map_locked(caller, out_info_va, lib_id) {
     var vpn_base = 0;
 
     if (caller <= 0 || caller >= MAX_PROCS || procs[caller].state != 1) { return -1; }
-    if (lib_id < 0 || lib_id >= 3) { return -1; }
+    if (lib_id < 0 || lib_id >= 5) { return -1; }
     pt = procs[caller].ptbr;
     if (pt == 0) { return -1; }
 
@@ -557,7 +557,7 @@ func kernel_zso_map_locked(caller, out_info_va, lib_id) {
     // Lazy-load /lib/*.zso ONCE into PMM physical frames (shared RO across all processes!)
     if (zso_npages[lib_id] == 0) {
         if (lib_id == 0) { sz = fs_read("/lib/libzero.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); }
-        else if (lib_id == 1) { sz = fs_read("/lib/libgl.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); } else { sz = fs_read("/lib/libui.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); }
+        else if (lib_id == 1) { sz = fs_read("/lib/libgl.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); } else if (lib_id == 2) { sz = fs_read("/lib/libui.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); } else if (lib_id == 3) { sz = fs_read("/lib/libcore.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); } else { sz = fs_read("/lib/libmath.zso", PIPE_A_ADDR, ZSO_MAX_PAGES << 12); }
         if (sz < 16 || r32(PIPE_A_ADDR) != ZSO_MAGIC) { return -1; }
         np = (sz + 4095) >>> 12;
         if (np > ZSO_MAX_PAGES) { np = ZSO_MAX_PAGES; }

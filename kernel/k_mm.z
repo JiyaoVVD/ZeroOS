@@ -208,7 +208,7 @@ const SIGUSR1           = 10;
 const SIGTERM           = 15;
 const ZSO_VA_BASE       = 0x002A0000;
 const ZSO_VPN_BASE      = 0x2A0;
-const ZSO_MAX_LIBS      = 4;
+const ZSO_MAX_LIBS      = 5;
 const ZSO_MAX_PAGES     = 16;
 const ZSO_MAGIC         = 0x4F535A01;
 const SHM_VA_BASE       = 0x00280000; // 4 x 16 KB POSIX Zero-Copy SHM Segments (VPN 0x280..0x28F)
@@ -289,8 +289,8 @@ var smp_info_tmp[20];
 var proc_sig_pend[20];
 var proc_sig_mask[20];
 var proc_sig_ign[20];
-var zso_pa[64];         // 4 shared libraries x 16 pages (64 KB each)
-var zso_npages[4];
+var zso_pa[80];         // 4 shared libraries x 16 pages (64 KB each)
+var zso_npages[5];
 var zso_info_tmp[4];
 var sys_audio_mute  = 0;
 var alttab_open     = 0;

@@ -1,0 +1,67 @@
+// =============================================================================
+// libmath_so.z - ZSO 2.0 Standard Math Runtime (/lib/libmath.zso @ 0x002E0000)
+// 100% Pure Stateless Read-Only W^X Shared Library (Zero writable globals!)
+// =============================================================================
+
+func math_so_version() {
+    return 0x0200; // ZSO ABI v2.0
+}
+
+// Pure stateless fixed-point sin(a * 2pi / 256) * 1024 (no RAM LUT needed!)
+func math_so_sin256(a) {
+    var x = a & 255;
+    var neg = 0;
+    var t = 0;
+    var v = 0;
+    if (x >= 128) { neg = 1; x -= 128; }
+    if (x == 64) { v = 1024; }
+    else {
+        if (x > 64) { x = 128 - x; }
+        t = x;
+        v = (t * (128 - t) * 1024) / 4096;
+        v = (v * 3 + ((t * 1024) / 64)) / 4;
+    }
+    if (neg != 0) { return -v; }
+    return v;
+}
+
+func math_so_cos256(a) {
+    return math_so_sin256(a + 64);
+}
+
+func math_so_clamp(v, lo, hi) {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+func math_so_lerp(a, b, t256) {
+    return a + (((b - a) * t256) / 256);
+}
+
+func math_so_dot3(x1, y1, z1, x2, y2, z2) {
+    return (x1 * x2 + y1 * y2 + z1 * z2) / 1024;
+}
+
+func math_so_isqrt(n) {
+    var r = 0; var bit = 1 << 30;
+    if (n <= 0) { return 0; }
+    while (bit > n) { bit = bit >>> 2; }
+    while (bit != 0) {
+        if (n >= r + bit) {
+            n -= r + bit;
+            r = (r >>> 1) + bit;
+        } else {
+            r = r >>> 1;
+        }
+        bit = bit >>> 2;
+    }
+    return r;
+}
+
+func math_so_pack_rgb(r, g, b) {
+    r = math_so_clamp(r, 0, 255);
+    g = math_so_clamp(g, 0, 255);
+    b = math_so_clamp(b, 0, 255);
+    return (r << 16) | (g << 8) | b;
+}
