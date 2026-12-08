@@ -1,0 +1,83 @@
+// =============================================================================
+// nexus_bus.z - NEXUS Service Bus & Unified MIME File Association Client SDK
+// (/src/sdk/nexus_bus.z) - Reads /etc/mime.cfg & routes via SYS_NEXUS + os_spawn
+// =============================================================================
+
+func nex_str_cat(dst, pos, cap, src) {
+    var i = 0; var c = 0;
+    while (pos + 1 < cap) {
+        c = r8(src + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c); pos++; i++;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+// Resolve file extension in `path` against `/etc/mime.cfg` -> `out_alias`
+func nexus_mime_resolve(path, out_alias) {
+    byte cfg[256];
+    byte ext[16];
+    var plen = strlen(path);
+    var dot = -1;
+    var i = 0; var k = 0; var sz = 0; var elen = 0; var ok = 0; var c = 0;
+
+    w8(out_alias, 0);
+    for (i = plen - 1; i >= 0; i--) {
+        if (r8(path + i) == '.') { dot = i; break; }
+        if (r8(path + i) == '/') { break; }
+    }
+    if (dot < 0) { return 0; }
+    k = 0;
+    for (i = dot; i < plen && k < 14; i++) {
+        c = r8(path + i);
+        if (c >= 'A' && c <= 'Z') { c += 32; }
+        w8(ext + k, c); k++;
+    }
+    w8(ext + k, 0);
+    elen = k;
+
+    sz = os_fs_read("/etc/mime.cfg", cfg, 250);
+    if (sz <= 0) { return 0; }
+    w8(cfg + sz, 0);
+
+    i = 0;
+    while (i < sz) {
+        if (i + elen + 1 < sz && r8(cfg + i + elen) == '=') {
+            ok = 1;
+            for (k = 0; k < elen; k++) {
+                if (r8(cfg + i + k) != r8(ext + k)) { ok = 0; break; }
+            }
+            if (ok != 0) {
+                i += elen + 1;
+                k = 0;
+                while (i < sz && k < 20) {
+                    c = r8(cfg + i);
+                    if (c == 10 || c == 13 || c == 0) { break; }
+                    w8(out_alias + k, c); k++; i++;
+                }
+                w8(out_alias + k, 0);
+                return 1;
+            }
+        }
+        while (i < sz && r8(cfg + i) != 10) { i++; }
+        if (i < sz && r8(cfg + i) == 10) { i++; }
+    }
+    return 0;
+}
+
+// Unified system opener: resolve MIME -> publish NEXUS event -> spawn associated app!
+func nexus_open(path) {
+    byte alias[24];
+    byte msg[48];
+    var p = 0;
+    if (nexus_mime_resolve(path, alias) == 0) {
+        os_nexus_pub("file.err", path);
+        return -1;
+    }
+    p = nex_str_cat(msg, 0, 46, path);
+    p = nex_str_cat(msg, p, 46, " -> ");
+    p = nex_str_cat(msg, p, 46, alias);
+    os_nexus_pub("file.open", msg);
+    return os_spawn(alias, "");
+}

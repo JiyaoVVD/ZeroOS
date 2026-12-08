@@ -1061,6 +1061,68 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         w32(MMIO_G3D_CMD,  e);
         return r32(MMIO_G3D_PIX);
     }
+    // --- NEXUS System-Level IPC Service Bus & Pub/Sub Syscall (Release 20) ---
+    if (num == SYS_NEXUS) {
+        if (a1 == 0) { // register(name)
+            if (copy_str_from_user(nex_tmp_a, a2, 22) < 0) { return -1; }
+            slot = -1;
+            for (e = 0; e < 8; e++) {
+                if (nex_svc_pid[e] != 0 && str_eq(nex_svc_name + e * 24, nex_tmp_a)) { slot = e; break; }
+                if (nex_svc_pid[e] == 0 && slot < 0) { slot = e; }
+            }
+            if (slot < 0) { return -1; }
+            strcpy(nex_svc_name + slot * 24, nex_tmp_a);
+            nex_svc_pid[slot] = caller;
+            return slot;
+        }
+        if (a1 == 1) { // lookup(name)
+            if (copy_str_from_user(nex_tmp_a, a2, 22) < 0) { return -1; }
+            for (e = 0; e < 8; e++) {
+                if (nex_svc_pid[e] != 0 && str_eq(nex_svc_name + e * 24, nex_tmp_a)) { return nex_svc_pid[e]; }
+            }
+            return -1;
+        }
+        if (a1 == 2) { // publish(topic, payload)
+            if (copy_str_from_user(nex_tmp_a, a2, 16) < 0) { return -1; }
+            if (copy_str_from_user(nex_tmp_b, a3, 36) < 0) { w8(nex_tmp_b, 0); }
+            slot = (nex_evt_cnt & 7) << 6;
+            val = r32(MMIO_RTC_TIME);
+            w8(nex_evt_buf + slot + 0, '[');
+            w8(nex_evt_buf + slot + 1, 48 + (((val >>> 16) & 255) / 10));
+            w8(nex_evt_buf + slot + 2, 48 + (((val >>> 16) & 255) % 10));
+            w8(nex_evt_buf + slot + 3, ':');
+            w8(nex_evt_buf + slot + 4, 48 + (((val >>> 8) & 255) / 10));
+            w8(nex_evt_buf + slot + 5, 48 + (((val >>> 8) & 255) % 10));
+            w8(nex_evt_buf + slot + 6, ':');
+            w8(nex_evt_buf + slot + 7, 48 + ((val & 255) / 10));
+            w8(nex_evt_buf + slot + 8, 48 + ((val & 255) % 10));
+            w8(nex_evt_buf + slot + 9, ']');
+            w8(nex_evt_buf + slot + 10, ' ');
+            strcpy(nex_evt_buf + slot + 11, nex_tmp_a);
+            nbytes = 11 + strlen(nex_tmp_a);
+            w8(nex_evt_buf + slot + nbytes, ':'); nbytes++;
+            w8(nex_evt_buf + slot + nbytes, ' '); nbytes++;
+            for (e = 0; e < 36 && nbytes < 62 && r8(nex_tmp_b + e) != 0; e++) {
+                w8(nex_evt_buf + slot + nbytes, r8(nex_tmp_b + e));
+                nbytes++;
+            }
+            w8(nex_evt_buf + slot + nbytes, 0);
+            nex_evt_cnt++;
+            return nex_evt_cnt;
+        }
+        if (a1 == 3) { // read_event(idx, out_64b)
+            if (a2 >= 0 && a3 != 0) {
+                copy_to_user(a3, nex_evt_buf + ((a2 & 7) << 6), 64);
+            }
+            return nex_evt_cnt;
+        }
+        if (a1 == 4) { // list_svc(idx, out_24b)
+            if (a2 < 0 || a2 >= 8) { return -1; }
+            if (a3 != 0) { copy_to_user(a3, nex_svc_name + a2 * 24, 24); }
+            return nex_svc_pid[a2];
+        }
+        return -1;
+    }
     return -1;
 }
 

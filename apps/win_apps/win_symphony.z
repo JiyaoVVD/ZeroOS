@@ -41,6 +41,7 @@ func main() {
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
     os_zso_map_lib(ZSO_LIB_CORE, ui_info); os_zso_map_lib(ZSO_LIB_MATH, ui_info);
+    os_nexus_reg("svc.audio"); os_nexus_pub("audio.ready", "8-Ch FM DSP online");
     os_clip_get(clip_s, 44);
     if (r8(clip_s) == 0) { strcpy(clip_s, "SYMPHONY:Am7-Fmaj7-Cmaj7-G6"); }
 

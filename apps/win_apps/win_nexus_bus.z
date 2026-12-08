@@ -1,0 +1,134 @@
+// =============================================================================
+// win_nexus_bus.z - NEXUS System IPC Service Bus & MIME Router Console
+// (/bin/nexus_bus.app) - Powered by SYS_NEXUS (72), ZSO 2.0 & SYS_GLYPH Retina!
+// =============================================================================
+
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+var ev[4];
+byte clk_s[16];
+byte svc_n[28];
+byte evt_s[68];
+byte row_s[64];
+byte tmp_s[16];
+
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+func zso_core_cat(dst, pos, cap, src)              { var fn = CORE_VA_BASE + 20; return fn(dst, pos, cap, src); }
+func zso_core_itoa(v, dst)                         { var fn = CORE_VA_BASE + 24; return fn(v, dst); }
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var i = 0; var pid = 0; var sy = 0; var cnt = 0; var start = 0; var p = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+
+    // Register core system services & demonstrate live MIME routing via nexus_open()!
+    os_nexus_reg("svc.opener");
+    os_nexus_reg("svc.bus");
+    os_nexus_pub("sys.bus", "NEXUS IPC Service Bus Active");
+    os_nexus_pub("mime.cfg", "/etc/mime.cfg 6 rules loaded");
+    nexus_open("/home/prism.bmp");
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (ui_ok != 0) {
+            h0 = zso_ui_hit(mx, my, 12,  26, 86, 16);
+            h1 = zso_ui_hit(mx, my, 104, 26, 82, 16);
+            h2 = zso_ui_hit(mx, my, 192, 26, 84, 16);
+            h3 = zso_ui_hit(mx, my, 282, 26, 78, 16);
+        }
+        if (clk != 0) {
+            if (h0 != 0) { nexus_open("/home/prism.bmp"); dirty = 1; }
+            if (h1 != 0) { nexus_open("/docs/VM_MMIO_MAP.md"); dirty = 1; }
+            if (h2 != 0) { nexus_open("/home/ledger_bench.csv"); dirty = 1; }
+            if (h3 != 0) { os_nexus_pub("bus.ping", "Heartbeat OK (16C SMP)"); dirty = 1; }
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x070D1A);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x00E5CC);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 86, 16, 0x163858, 0x38BDF8, h0);
+                zso_ui_btn(wg_canvas, wg_w, 104, 26, 82, 16, 0x143828, 0x4ADE80, h1);
+                zso_ui_btn(wg_canvas, wg_w, 192, 26, 84, 16, 0x302414, 0xFACC15, h2);
+                zso_ui_btn(wg_canvas, wg_w, 282, 26, 78, 16, 0x261B48, 0xA855F7, h3);
+                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x38BDF8);
+            }
+
+            // Top-Left: Registered Services Card (x=12..304, y=58..178)
+            wg_fill_rect(12, 58, 292, 120, 0x0D1628);
+            wg_rect(12, 58, 292, 120, 0x2A4870);
+
+            // Top-Right: /etc/mime.cfg Association Table (x=312..608, y=58..178)
+            wg_fill_rect(312, 58, wg_w - 324, 120, 0x0D1628);
+            wg_rect(312, 58, wg_w - 324, 120, 0xA855F7);
+
+            // Bottom: Live Cross-Process Pub/Sub Event Stream (x=12..608, y=186..314)
+            wg_fill_rect(12, 186, wg_w - 24, 128, 0x091224);
+            wg_rect(12, 186, wg_w - 24, 128, 0x4ADE80);
+
+            wg_present();
+
+            // AURA 4.5 SYS_GLYPH Retina Overlay
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12, 6, 16 | 0x10000, 0xFF38BDF8, "NEXUS System IPC Bus & MIME Router");
+            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFFFFD166, clk_s);
+
+            wg_glyph(20,  27, 12 | 0x10000, 0xFF38BDF8, "OPEN .BMP");
+            wg_glyph(114, 27, 12 | 0x10000, 0xFF4ADE80, "OPEN .MD");
+            wg_glyph(200, 27, 12 | 0x10000, 0xFFFACC15, "OPEN .CSV");
+            wg_glyph(292, 27, 12 | 0x10000, 0xFFC084FC, "PING BUS");
+            wg_glyph(372, 27, 12 | 0x20000, 0xFF4ADE80, "SYS_NEXUS=72 | /etc/mime.cfg");
+
+            // Registered Services List
+            wg_glyph(20, 64, 13 | 0x10000, 0xFF38BDF8, "Registered Daemons (SYS_NEXUS)");
+            sy = 84;
+            for (i = 0; i < 8 && sy < 168; i++) {
+                pid = os_nexus_svc(i, svc_n);
+                if (pid > 0 && core_ok != 0) {
+                    p = zso_core_cat(row_s, 0, 56, "* ");
+                    p = zso_core_cat(row_s, p, 56, svc_n);
+                    p = zso_core_cat(row_s, p, 56, "  ->  PID ");
+                    zso_core_itoa(pid, tmp_s);
+                    p = zso_core_cat(row_s, p, 56, tmp_s);
+                    wg_glyph(22, sy, 12 | 0x20000, 0xFF4ADE80, row_s);
+                    sy += 18;
+                }
+            }
+
+            // MIME Table
+            wg_glyph(320, 64,  13 | 0x10000, 0xFFC084FC, "MIME Rules (/etc/mime.cfg)");
+            wg_glyph(322, 84,  12 | 0x20000, 0xFFF1F5F9, ".md        -> chronicle");
+            wg_glyph(322, 100, 12 | 0x20000, 0xFFF1F5F9, ".csv       -> ledger");
+            wg_glyph(322, 116, 12 | 0x20000, 0xFFF1F5F9, ".png/.jpg  -> spectrum");
+            wg_glyph(322, 132, 12 | 0x20000, 0xFFFFD166, ".bmp       -> prism  [ROUTED!]");
+            wg_glyph(322, 148, 12 | 0x20000, 0xFFF1F5F9, ".z         -> ide");
+
+            // Live Pub/Sub Event Ring Buffer
+            wg_glyph(20, 192, 13 | 0x10000, 0xFF4ADE80, "Live Cross-Process Pub/Sub Event Stream:");
+            cnt = os_nexus_evt(-1, 0);
+            start = cnt - 5;
+            if (start < 0) { start = 0; }
+            sy = 212;
+            for (i = start; i < cnt && sy < 304; i++) {
+                os_nexus_evt(i, evt_s);
+                wg_glyph(22, sy, 12 | 0x20000, 0xFFE2E8F0, evt_s);
+                sy += 18;
+            }
+        }
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}

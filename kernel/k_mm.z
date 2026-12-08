@@ -79,6 +79,13 @@ const MMIO_G3D_CAPS   = 0x003F0330;
 const G3D_MAGIC       = 0x54495433;
 const G3D_KZBUF       = 0x03700000;
 const G3D_KVBUF       = 0x03800000;
+const SYS_NEXUS       = 72;
+byte nex_svc_name[192]; // 8 services x 24 B
+var  nex_svc_pid[8];
+byte nex_evt_buf[512];  // 8 ring events x 64 B
+var  nex_evt_cnt = 0;
+byte nex_tmp_a[32];
+byte nex_tmp_b[48];
 const USER_MAX_SZ     = 262144;
 const TOOL_LOAD_ADDR  = 0x000C0000;
 const TOOL_MAX_SZ     = 262144;

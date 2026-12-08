@@ -312,3 +312,10 @@ const ZSO_LIB_CORE = 3;
 const CORE_VA_BASE = 0x002D0000;
 const ZSO_LIB_MATH = 4;
 const MATH_VA_BASE = 0x002E0000;
+
+const SYS_NEXUS = 72;
+func os_nexus_reg(name) { return os_syscall(SYS_NEXUS, 0, name, 0, 0); }
+func os_nexus_lookup(name) { return os_syscall(SYS_NEXUS, 1, name, 0, 0); }
+func os_nexus_pub(topic, payload) { return os_syscall(SYS_NEXUS, 2, topic, payload, 0); }
+func os_nexus_evt(idx, out_64b) { return os_syscall(SYS_NEXUS, 3, idx, out_64b, 0); }
+func os_nexus_svc(idx, out_24b) { return os_syscall(SYS_NEXUS, 4, idx, out_24b, 0); }
