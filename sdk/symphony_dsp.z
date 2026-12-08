@@ -1,0 +1,91 @@
+// =============================================================================
+// symphony_dsp.z - SYMPHONY 8-Channel FM/DSP Audio & Host Clipboard SDK
+// (/src/sdk/symphony_dsp.z) - Powered by HCR-004 (0x003F0250..0x003F028C)
+// =============================================================================
+
+const SYM_DSP_CH_SEL   = 0x003F0250;
+const SYM_DSP_FREQ     = 0x003F0254;
+const SYM_DSP_CTRL     = 0x003F0258;
+const SYM_DSP_FM_MOD   = 0x003F025C;
+const SYM_DSP_FX       = 0x003F0260;
+const SYM_DSP_SPEC_IDX = 0x003F0264;
+const SYM_DSP_SPEC_VAL = 0x003F0268;
+const SYM_DSP_CAPS     = 0x003F026C;
+const SYM_CAPS_MAGIC   = 0x53594D08; // "SYM\x08"
+
+const SYM_HCLIP_ADDR   = 0x003F0280;
+const SYM_HCLIP_CAP    = 0x003F0284;
+const SYM_HCLIP_CMD    = 0x003F0288;
+const SYM_HCLIP_LEN    = 0x003F028C;
+
+const SYM_WAVE_SINE    = 0;
+const SYM_WAVE_SQUARE  = 1;
+const SYM_WAVE_SAW     = 2;
+const SYM_WAVE_TRI     = 3;
+const SYM_WAVE_NOISE   = 4;
+const SYM_WAVE_FM      = 5;
+
+func sym_is_ready() {
+    return (r32(SYM_DSP_CAPS) == SYM_CAPS_MAGIC);
+}
+
+func sym_set_fx(lpf_cutoff, reverb_mix) {
+    w32(SYM_DSP_FX, ((reverb_mix & 255) << 8) | (lpf_cutoff & 255));
+}
+
+func sym_note_on(ch, freq_hz, wave, vol, fm_ratio, fm_depth) {
+    w32(SYM_DSP_CH_SEL, ch & 7);
+    w32(SYM_DSP_FREQ, freq_hz);
+    w32(SYM_DSP_FM_MOD, ((fm_depth & 255) << 8) | (fm_ratio & 255));
+    w32(SYM_DSP_CTRL, ((vol & 255) << 8) | ((wave & 7) << 1) | 1);
+}
+
+func sym_note_off(ch) {
+    w32(SYM_DSP_CH_SEL, ch & 7);
+    w32(SYM_DSP_CTRL, 0);
+}
+
+func sym_panic() {
+    var i = 0;
+    for (i = 0; i < 8; i++) { sym_note_off(i); }
+}
+
+// Drive all 8 polyphonic FM/DSP channels simultaneously for rich chord synthesis
+func sym_play_chord8(f0, f1, f2, f3, f4, f5, f6, f7) {
+    sym_note_on(0, f0, SYM_WAVE_SAW,    210, 16, 24);  // Sub Bass
+    sym_note_on(1, f1, SYM_WAVE_TRI,    180, 16, 16);  // Warm Low
+    sym_note_on(2, f2, SYM_WAVE_FM,     220, 32, 96);  // FM Root
+    sym_note_on(3, f3, SYM_WAVE_FM,     195, 24, 72);  // FM Third
+    sym_note_on(4, f4, SYM_WAVE_SINE,   185, 16, 48);  // Fifth Pad
+    sym_note_on(5, f5, SYM_WAVE_SQUARE, 160, 48, 64);  // Seventh Arp
+    sym_note_on(6, f6, SYM_WAVE_FM,     175, 32, 110); // Lead Bell
+    sym_note_on(7, f7, SYM_WAVE_SINE,   140, 16, 32);  // High Shimmer
+}
+
+func sym_read_spectrum(out_16_words) {
+    var i = 0;
+    var sum = 0;
+    var v = 0;
+    for (i = 0; i < 16; i++) {
+        w32(SYM_DSP_SPEC_IDX, i);
+        v = r32(SYM_DSP_SPEC_VAL);
+        w32(out_16_words + (i << 2), v);
+        sum += v;
+    }
+    return sum;
+}
+
+// --- Bidirectional Host OS Clipboard Bridge ---
+func sym_hclip_write(src, len) {
+    w32(SYM_HCLIP_ADDR, src);
+    w32(SYM_HCLIP_CAP, len);
+    w32(SYM_HCLIP_CMD, 2);
+    return r32(SYM_HCLIP_LEN);
+}
+
+func sym_hclip_read(dst, cap) {
+    w32(SYM_HCLIP_ADDR, dst);
+    w32(SYM_HCLIP_CAP, cap);
+    w32(SYM_HCLIP_CMD, 1);
+    return r32(SYM_HCLIP_LEN);
+}

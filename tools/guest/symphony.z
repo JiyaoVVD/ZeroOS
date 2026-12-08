@@ -1,0 +1,84 @@
+// =============================================================================
+// symphony.z - SYMPHONY 8-Channel FM/DSP Sequencer & Spectrum CLI
+// (/src/tools/symphony.z) -> /home/symphony.rom
+// Links /src/crt/crt0.s + /src/sdk/sys.z + /src/sdk/fs.z + /src/sdk/symphony_dsp.z
+// =============================================================================
+
+var spec16[16];
+byte clip_buf[96];
+byte s_num[24];
+
+func s_putc(c) { w32(MMIO_SER_OUT, c); }
+func s_puts(s) { var i = 0; var c = r8(s); while (c != 0) { s_putc(c); i++; c = r8(s + i); } }
+func s_put_int(v) { int_to_str(v, s_num); s_puts(s_num); }
+
+func s_print_spec(label) {
+    var i = 0;
+    var v = 0;
+    var lvl = 0;
+    var energy = sym_read_spectrum(spec16);
+    s_puts("  "); s_puts(label); s_puts(" [");
+    for (i = 0; i < 16; i++) {
+        v = spec16[i];
+        lvl = v >>> 5; // 0..7
+        if (lvl == 0)      { s_putc('.'); }
+        else if (lvl <= 2) { s_putc(':'); }
+        else if (lvl <= 4) { s_putc('='); }
+        else if (lvl <= 6) { s_putc('#'); }
+        else               { s_putc('@'); }
+    }
+    s_puts("] energy="); s_put_int(energy); s_putc(10);
+    return energy;
+}
+
+func main() {
+    var e0 = 0; var e1 = 0; var e2 = 0; var e3 = 0;
+    var trk = "SYMPHONY-TRK1\nBPM=120\nFX=LPF:224,REV:80\nSTEP0: Am7   110,220,262,330,392,440,880,1760\nSTEP1: Fmaj7  87,175,220,262,330,349,698,1397\nSTEP2: Cmaj7  65,131,196,247,262,330,659,1319\nSTEP3: G6     98,196,247,294,330,392,784,1568\n";
+    var clip_msg = "SYMPHONY:Am7-Fmaj7-Cmaj7-G6@120BPM";
+    var clen = strlen(clip_msg);
+    var rlen = 0;
+    var i = 0;
+
+    s_puts("=== SYMPHONY 8-Channel FM/DSP Audio Workstation ===\n");
+    if (!sym_is_ready()) {
+        s_puts("[FAIL] HCR-004 DSP hardware not found!\n");
+        return 1;
+    }
+
+    sym_set_fx(224, 80); // Warm LPF + lush reverb
+
+    // 4-Step 8-Channel Polyphonic FM Progression
+    sym_play_chord8(110, 220, 262, 330, 392, 440, 880, 1760);
+    e0 = s_print_spec("Step 0 (Am7  )");
+
+    sym_play_chord8(87,  175, 220, 262, 330, 349, 698, 1397);
+    e1 = s_print_spec("Step 1 (Fmaj7)");
+
+    sym_play_chord8(65,  131, 196, 247, 262, 330, 659, 1319);
+    e2 = s_print_spec("Step 2 (Cmaj7)");
+
+    sym_play_chord8(98,  196, 247, 294, 330, 392, 784, 1568);
+    e3 = s_print_spec("Step 3 (G6   )");
+
+    sym_panic();
+    if (e0 < 500 || e1 < 500 || e2 < 500 || e3 < 500) {
+        s_puts("[FAIL] Spectrum energy too low\n");
+        return 2;
+    }
+
+    // Bidirectional Host Clipboard round-trip
+    sym_hclip_write(clip_msg, clen);
+    rlen = sym_hclip_read(clip_buf, 96);
+    s_puts("[CLIP] Host clipboard sync ("); s_put_int(rlen); s_puts("B): "); s_puts(clip_buf); s_putc(10);
+    if (rlen != clen || !str_eq(clip_buf, clip_msg)) {
+        s_puts("[FAIL] Host clipboard mismatch\n");
+        return 3;
+    }
+
+    if (fs_mount() != 0) {
+        fs_write("/home/symphony.trk", trk, strlen(trk), FS_FLAG_FILE);
+    }
+
+    s_puts("SYMPHONY 8CH-FM + 16-BAND SPECTRUM + CLIPBOARD TEST PASS!\n");
+    return 0;
+}

@@ -196,6 +196,18 @@
 #define MMIO_HTTP_STATUS    0x003F023Cu /* R:   HCR-002 0=Idle,1=Busy,2=Done,3=Err */
 #define MMIO_HTTP_CODE      0x003F0240u /* R:   HCR-002 HTTP status code */
 #define MMIO_HTTP_RESP_LEN  0x003F0244u /* R:   HCR-002 Response bytes written */
+#define MMIO_DSP_CH_SEL     0x003F0250u /* R/W: HCR-004 8-Ch FM/DSP channel selector 0..7 */
+#define MMIO_DSP_FREQ       0x003F0254u /* R/W: HCR-004 selected ch frequency (Hz) */
+#define MMIO_DSP_CTRL       0x003F0258u /* R/W: HCR-004 [0]=gate,[3:1]=wave,[15:8]=vol */
+#define MMIO_DSP_FM_MOD     0x003F025Cu /* R/W: HCR-004 [7:0]=ratio*16,[15:8]=depth */
+#define MMIO_DSP_FX         0x003F0260u /* R/W: HCR-004 [7:0]=lpf,[15:8]=reverb */
+#define MMIO_DSP_SPEC_IDX   0x003F0264u /* R/W: HCR-004 spectrum band index 0..15 */
+#define MMIO_DSP_SPEC_VAL   0x003F0268u /* R:   HCR-004 spectrum band energy 0..255 */
+#define MMIO_DSP_CAPS       0x003F026Cu /* R:   HCR-004 capability sig 0x53594D08 */
+#define MMIO_HCLIP_ADDR     0x003F0280u /* R/W: HCR-004 host clipboard guest PA */
+#define MMIO_HCLIP_CAP      0x003F0284u /* R/W: HCR-004 clipboard cap / write len */
+#define MMIO_HCLIP_CMD      0x003F0288u /* W:   HCR-004 1=Host->Guest, 2=Guest->Host */
+#define MMIO_HCLIP_LEN      0x003F028Cu /* R:   HCR-004 actual bytes transferred */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -1373,6 +1385,46 @@ static DWORD WINAPI hcr2_http_worker(LPVOID arg) {
     return 0;
 }
 
+/* --- HCR-004: 8-Ch FM/DSP Synthesizer + 16-Band Spectrum + Host Clipboard --- */
+typedef struct { uint32_t freq, ctrl, fm_mod; } Hcr4DspCh;
+static Hcr4DspCh hcr4_dsp_ch[8];
+static uint32_t  hcr4_dsp_sel = 0, hcr4_dsp_fx = 0x000000FFu, hcr4_dsp_spec_idx = 0;
+static uint32_t  hcr4_clip_addr = 0, hcr4_clip_cap = 0, hcr4_clip_len = 0;
+static char      hcr4_clip_shadow[4096];
+static uint32_t  hcr4_clip_shadow_len = 0;
+
+static uint32_t hcr4_dsp_calc_band(int b) {
+    static const uint32_t centers[16] = {
+        60, 90, 130, 190, 270, 380, 520, 720,
+        1000, 1400, 1900, 2600, 3500, 4700, 6200, 8000
+    };
+    uint32_t sum = 0;
+    for (int ch = 0; ch < 8; ch++) {
+        uint32_t ctrl = hcr4_dsp_ch[ch].ctrl;
+        uint32_t freq = hcr4_dsp_ch[ch].freq;
+        if ((ctrl & 1u) == 0 || freq == 0) continue;
+        uint32_t vol = (ctrl >> 8) & 0xFFu;
+        if (vol == 0) continue;
+        uint32_t wave = (ctrl >> 1) & 7u;
+        uint32_t fm_depth = (hcr4_dsp_ch[ch].fm_mod >> 8) & 0xFFu;
+        int fb = 0;
+        uint32_t best_d = 0xFFFFFFFFu;
+        for (int k = 0; k < 16; k++) {
+            uint32_t d = (freq > centers[k]) ? (freq - centers[k]) : (centers[k] - freq);
+            if (d < best_d) { best_d = d; fb = k; }
+        }
+        int dist = b - fb;
+        if (dist == 0) sum += vol;
+        else if (dist == 1 || dist == -1) sum += (vol >> 1);
+        else if (dist == 2 && (wave == 1 || wave == 2 || wave == 5)) sum += (vol >> 2) + (fm_depth >> 3);
+        else if (dist == 3 && (wave == 2 || wave == 5 || fm_depth > 32)) sum += (vol >> 3) + (fm_depth >> 4);
+        if (wave == 4) sum += (vol >> 3); /* Noise broadband energy */
+    }
+    uint32_t lpf = hcr4_dsp_fx & 0xFFu;
+    if (b >= 10 && lpf < 200u) sum = (sum * (lpf + 56u)) / 256u;
+    return (sum > 255u) ? 255u : sum;
+}
+
 /* --- MMIO Handlers (Per-Core + Hardware Atomic SMP Spinlocks) --- */
 static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
@@ -1562,6 +1614,17 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         }
         case MMIO_HTTP_CODE:      return hcr2_http_code;
         case MMIO_HTTP_RESP_LEN:  return hcr2_http_resp_len;
+        case MMIO_DSP_CH_SEL:     return hcr4_dsp_sel;
+        case MMIO_DSP_FREQ:       return hcr4_dsp_ch[hcr4_dsp_sel & 7u].freq;
+        case MMIO_DSP_CTRL:       return hcr4_dsp_ch[hcr4_dsp_sel & 7u].ctrl;
+        case MMIO_DSP_FM_MOD:     return hcr4_dsp_ch[hcr4_dsp_sel & 7u].fm_mod;
+        case MMIO_DSP_FX:         return hcr4_dsp_fx;
+        case MMIO_DSP_SPEC_IDX:   return hcr4_dsp_spec_idx;
+        case MMIO_DSP_SPEC_VAL:   return hcr4_dsp_calc_band((int)(hcr4_dsp_spec_idx & 15u));
+        case MMIO_DSP_CAPS:       return 0x53594D08u;
+        case MMIO_HCLIP_ADDR:     return hcr4_clip_addr;
+        case MMIO_HCLIP_CAP:      return hcr4_clip_cap;
+        case MMIO_HCLIP_LEN:      return hcr4_clip_len;
         default: return 0;
     }
 }
@@ -1707,6 +1770,75 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
                 HANDLE th = CreateThread(NULL, 0, hcr2_http_worker, vm, 0, NULL);
                 if (th) CloseHandle(th);
                 else __atomic_store_n(&hcr2_http_status, 3, __ATOMIC_RELEASE);
+            }
+            break;
+        case MMIO_DSP_CH_SEL:   hcr4_dsp_sel = val & 7u; break;
+        case MMIO_DSP_FREQ:
+            hcr4_dsp_ch[hcr4_dsp_sel & 7u].freq = val;
+            if ((hcr4_dsp_sel & 7u) < 4u) vm->audio.freq[hcr4_dsp_sel & 3u] = val;
+            break;
+        case MMIO_DSP_CTRL:
+            hcr4_dsp_ch[hcr4_dsp_sel & 7u].ctrl = val;
+            if ((hcr4_dsp_sel & 7u) < 4u) {
+                uint32_t gate = val & 1u;
+                uint32_t wave = (val >> 1) & 3u;
+                uint32_t vol  = (val >> 8) & 0xFFu;
+                vm->audio.ctrl[hcr4_dsp_sel & 3u] = gate ? ((wave << 8) | vol) : 0u;
+            }
+            break;
+        case MMIO_DSP_FM_MOD:   hcr4_dsp_ch[hcr4_dsp_sel & 7u].fm_mod = val; break;
+        case MMIO_DSP_FX:       hcr4_dsp_fx = val; break;
+        case MMIO_DSP_SPEC_IDX: hcr4_dsp_spec_idx = val & 15u; break;
+        case MMIO_HCLIP_ADDR:   hcr4_clip_addr = val; break;
+        case MMIO_HCLIP_CAP:    hcr4_clip_cap  = val; break;
+        case MMIO_HCLIP_CMD:
+            if (val == 2u) {
+                /* Guest -> Host clipboard write */
+                uint32_t n = hcr4_clip_cap;
+                if (n > 4095u) n = 4095u;
+                if (hcr4_clip_addr < RAM_SIZE && (uint64_t)hcr4_clip_addr + n <= RAM_SIZE) {
+                    memcpy(hcr4_clip_shadow, vm->ram + hcr4_clip_addr, n);
+                    hcr4_clip_shadow[n] = 0;
+                    hcr4_clip_shadow_len = n;
+                    hcr4_clip_len = n;
+                    if (!vm->headless && OpenClipboard(NULL)) {
+                        EmptyClipboard();
+                        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, n + 1);
+                        if (hg) {
+                            char *p = (char *)GlobalLock(hg);
+                            if (p) { memcpy(p, hcr4_clip_shadow, n + 1); GlobalUnlock(hg); }
+                            SetClipboardData(CF_TEXT, hg);
+                        }
+                        CloseClipboard();
+                    }
+                } else { hcr4_clip_len = 0; }
+            } else if (val == 1u) {
+                /* Host -> Guest clipboard read */
+                const char *src = hcr4_clip_shadow;
+                uint32_t slen = hcr4_clip_shadow_len;
+                char win_tmp[4096];
+                if (!vm->headless && OpenClipboard(NULL)) {
+                    HANDLE hData = GetClipboardData(CF_TEXT);
+                    if (hData) {
+                        const char *p = (const char *)GlobalLock(hData);
+                        if (p) {
+                            size_t l = strlen(p); if (l > 4095) l = 4095;
+                            memcpy(win_tmp, p, l); win_tmp[l] = 0;
+                            src = win_tmp; slen = (uint32_t)l;
+                            GlobalUnlock(hData);
+                        }
+                    }
+                    CloseClipboard();
+                }
+                uint32_t cap = hcr4_clip_cap;
+                if (cap > 4096u) cap = 4096u;
+                if (hcr4_clip_addr < RAM_SIZE && cap > 0) {
+                    if ((uint64_t)hcr4_clip_addr + cap > RAM_SIZE) cap = (uint32_t)(RAM_SIZE - hcr4_clip_addr);
+                    uint32_t cp = (slen < cap - 1u) ? slen : (cap - 1u);
+                    memcpy(vm->ram + hcr4_clip_addr, src, cp);
+                    vm->ram[hcr4_clip_addr + cp] = 0;
+                    hcr4_clip_len = cp;
+                } else { hcr4_clip_len = 0; }
             }
             break;
         case MMIO_CORE_IDLE:

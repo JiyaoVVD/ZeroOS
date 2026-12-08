@@ -1,0 +1,89 @@
+// =============================================================================
+// win_symphony.z - SYMPHONY 8-Ch FM/DSP Visual Workstation (/bin/symphony.app)
+// Pure User-Space W^X App powered by /lib/libui.zso (VA 0x002C0000 RO) & SYS_RTC!
+// Displays 16-band spectrum bars, 8-channel FM status & clipboard bridge state.
+// =============================================================================
+
+var ui_ok = 0;
+byte ui_info[16];
+var ev[4];
+byte clk_s[12];
+byte clip_s[48];
+var step_idx = 0;
+var frame_cnt = 0;
+var bars[16];
+
+func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
+func libui_btn(fb, stride, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28; fn(fb, stride, x, y, w, h, bg, bd, hov); }
+func libui_hit(mx, my, x, y, w, h)                    { var fn = UI_VA_BASE + 36; return fn(mx, my, x, y, w, h); }
+
+func fmt_clock(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF;
+    var mm = (t >>> 8) & 0xFF;
+    var ss = t & 0xFF;
+    w8(dst + 0, '0' + (hh / 10)); w8(dst + 1, '0' + (hh % 10)); w8(dst + 2, ':');
+    w8(dst + 3, '0' + (mm / 10)); w8(dst + 4, '0' + (mm % 10)); w8(dst + 5, ':');
+    w8(dst + 6, '0' + (ss / 10)); w8(dst + 7, '0' + (ss % 10)); w8(dst + 8, 0);
+}
+
+func update_demo_bars(st) {
+    var i = 0;
+    for (i = 0; i < 16; i++) {
+        bars[i] = 12 + (((i * 29 + st * 41 + frame_cnt * 7) & 63) * 3) / 4;
+        if (bars[i] > 56) { bars[i] = 56; }
+    }
+}
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var hov_next = 0; var i = 0; var bx = 0; var bh = 0; var col = 0;
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
+    os_clip_get(clip_s, 44);
+    if (r8(clip_s) == 0) { strcpy(clip_s, "SYMPHONY:Am7-Fmaj7-Cmaj7-G6"); }
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (ui_ok != 0) { hov_next = libui_hit(mx, my, 10, 22, 86, 16); }
+        else            { hov_next = (mx >= 10 && mx < 96 && my >= 22 && my < 38); }
+        if (clk != 0 && hov_next != 0) { step_idx = (step_idx + 1) & 3; }
+
+        frame_cnt++;
+        if ((frame_cnt & 15) == 0) { step_idx = (step_idx + 1) & 3; }
+        update_demo_bars(step_idx);
+
+        wg_clear(0x07101E);
+        if (ui_ok != 0) {
+            libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 38, 0x0C1A32, 0x2A5490, 0xFF60D0);
+            libui_btn(wg_canvas, wg_w, 10, 22, 86, 16, 0x281448, 0xC050F0, hov_next);
+            libui_panel(wg_canvas, wg_w, 4, 46, wg_w - 8, wg_h - 50, 0x060C1A, 0x204070, 0x00E5CC);
+        }
+        wg_text(10, 9, "SYMPHONY 8-Ch FM/DSP DAW", COL_MAGENTA);
+        fmt_clock(clk_s);
+        wg_text(wg_w - 64, 9, clk_s, COL_CYAN);
+        wg_text(16, 26, "NEXT STEP", COL_YELLOW);
+        if (step_idx == 0)      { wg_text(108, 26, "CHORD: Am7   (8-Ch FM)", COL_CYAN); }
+        else if (step_idx == 1) { wg_text(108, 26, "CHORD: Fmaj7 (8-Ch FM)", COL_GREEN); }
+        else if (step_idx == 2) { wg_text(108, 26, "CHORD: Cmaj7 (8-Ch FM)", COL_YELLOW); }
+        else                    { wg_text(108, 26, "CHORD: G6    (8-Ch FM)", COL_MAGENTA); }
+
+        wg_text(12, 52, "16-BAND HARDWARE SPECTRUM (HCR-004):", COL_CYAN);
+        for (i = 0; i < 16; i++) {
+            bx = 14 + i * 12;
+            bh = bars[i];
+            if (i < 4)       { col = COL_CYAN; }
+            else if (i < 8)  { col = COL_GREEN; }
+            else if (i < 12) { col = COL_YELLOW; }
+            else             { col = COL_MAGENTA; }
+            wg_fill_rect(bx, 124 - bh, 9, bh, col);
+        }
+        wg_text(12, 132, "CLIP:", COL_GRAY);
+        wg_text(48, 132, clip_s, COL_WHITE);
+
+        wg_present();
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}

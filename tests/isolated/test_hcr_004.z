@@ -1,0 +1,94 @@
+// =============================================================================
+// test_hcr_004.z - Guest Verification Test for HCR-004
+// Probes:
+//   1. 8-Channel FM/DSP Audio & 16-Band Real-Time Spectrum (0x003F0250..0x26C)
+//   2. Host OS Bidirectional Clipboard Bridge (0x003F0280..0x28C)
+// =============================================================================
+
+const SER_OUT           = 0x003F0024;
+const MMIO_DSP_CH_SEL   = 0x003F0250;
+const MMIO_DSP_FREQ     = 0x003F0254;
+const MMIO_DSP_CTRL     = 0x003F0258;
+const MMIO_DSP_FM_MOD   = 0x003F025C;
+const MMIO_DSP_FX       = 0x003F0260;
+const MMIO_DSP_SPEC_IDX = 0x003F0264;
+const MMIO_DSP_SPEC_VAL = 0x003F0268;
+const MMIO_DSP_CAPS     = 0x003F026C;
+const DSP_CAPS_MAGIC    = 0x53594D08; // "SYM\x08"
+
+const MMIO_HCLIP_ADDR   = 0x003F0280;
+const MMIO_HCLIP_CAP    = 0x003F0284;
+const MMIO_HCLIP_CMD    = 0x003F0288;
+const MMIO_HCLIP_LEN    = 0x003F028C;
+
+byte clip_rx[64];
+byte nbuf[20];
+
+func putc(c) { w32(SER_OUT, c); }
+func puts(s) { var i = 0; var c = r8(s); while (c != 0) { putc(c); i++; c = r8(s + i); } }
+func put_int(v) {
+    var i = 0; var j = 0; var q = 0;
+    if (v == 0) { putc('0'); return; }
+    while (v > 0) { q = v / 10; w8(nbuf + i, '0' + (v - q * 10)); v = q; i++; }
+    for (j = i - 1; j >= 0; j--) { putc(r8(nbuf + j)); }
+}
+
+func main() {
+    var caps = 0;
+    var i = 0;
+    var v = 0;
+    var active_bands = 0;
+    var msg = "ZeroOS-SYMPHONY-HCR004";
+    var mlen = 22;
+    var rlen = 0;
+
+    puts("=== HCR-004 8-Ch FM/DSP + 16-Band Spectrum + Clipboard Probe ===\n");
+    caps = r32(MMIO_DSP_CAPS);
+    if (caps != DSP_CAPS_MAGIC) {
+        puts("HCR-004 DSP+CLIPBOARD HARDWARE NOT PRESENT (CAPS=0)\n");
+        return 1;
+    }
+
+    // 1. Configure 3 polyphonic DSP channels (Bass 110Hz, FM Lead 440Hz, High Synth 1760Hz)
+    w32(MMIO_DSP_FX, 0x40E0); // reverb=64, lpf=224
+    w32(MMIO_DSP_CH_SEL, 0); w32(MMIO_DSP_FREQ, 110);  w32(MMIO_DSP_FM_MOD, 0x2010); w32(MMIO_DSP_CTRL, (200 << 8) | (2 << 1) | 1);
+    w32(MMIO_DSP_CH_SEL, 1); w32(MMIO_DSP_FREQ, 440);  w32(MMIO_DSP_FM_MOD, 0x8020); w32(MMIO_DSP_CTRL, (220 << 8) | (5 << 1) | 1);
+    w32(MMIO_DSP_CH_SEL, 2); w32(MMIO_DSP_FREQ, 1760); w32(MMIO_DSP_FM_MOD, 0x4018); w32(MMIO_DSP_CTRL, (180 << 8) | (0 << 1) | 1);
+
+    // 2. Read all 16 real-time spectrum bands
+    puts("Spectrum[16]: ");
+    for (i = 0; i < 16; i++) {
+        w32(MMIO_DSP_SPEC_IDX, i);
+        v = r32(MMIO_DSP_SPEC_VAL);
+        put_int(v);
+        if (i < 15) { putc(','); }
+        if (v > 20) { active_bands++; }
+    }
+    putc(10);
+    if (active_bands < 3) {
+        puts("[FAIL] Spectrum bands inactive\n");
+        return 2;
+    }
+
+    // Mute channels cleanly
+    for (i = 0; i < 3; i++) { w32(MMIO_DSP_CH_SEL, i); w32(MMIO_DSP_CTRL, 0); }
+
+    // 3. Host Clipboard Write (Guest -> Host) & Readback (Host -> Guest)
+    w32(MMIO_HCLIP_ADDR, msg);
+    w32(MMIO_HCLIP_CAP, mlen);
+    w32(MMIO_HCLIP_CMD, 2);
+
+    w32(MMIO_HCLIP_ADDR, clip_rx);
+    w32(MMIO_HCLIP_CAP, 64);
+    w32(MMIO_HCLIP_CMD, 1);
+    rlen = r32(MMIO_HCLIP_LEN);
+
+    puts("Clipboard readback ("); put_int(rlen); puts("B): "); puts(clip_rx); putc(10);
+    if (rlen != mlen) { puts("[FAIL] Clipboard length mismatch\n"); return 3; }
+    for (i = 0; i < mlen; i++) {
+        if (r8(clip_rx + i) != r8(msg + i)) { puts("[FAIL] Clipboard byte mismatch\n"); return 4; }
+    }
+
+    puts("HCR-004 8CH-DSP + 16-BAND SPECTRUM + CLIPBOARD PASS!\n");
+    return 0;
+}

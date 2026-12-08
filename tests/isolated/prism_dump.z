@@ -1,0 +1,17 @@
+const PR_FB  = 0x00640000;
+const PR_BMP = 0x00700000;
+func hx(v) { v = v & 15; if (v < 10) { return '0' + v; } return 'A' + (v - 10); }
+func main() {
+    var sz = 0; var i = 0; var b = 0;
+    prism_scene_init();
+    prism_render_frame(PR_FB, 128, 96, 1);
+    sz = prism_encode_bmp24(PR_FB, 128, 96, PR_BMP);
+    w32(MMIO_SER_OUT, '@');
+    for (i = 0; i < sz; i++) {
+        b = r8(PR_BMP + i);
+        w32(MMIO_SER_OUT, hx(b >>> 4));
+        w32(MMIO_SER_OUT, hx(b));
+    }
+    w32(MMIO_SER_OUT, 10);
+    return 0;
+}

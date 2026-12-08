@@ -29,9 +29,10 @@
 - `0x003F01E0..0x003F01FC`: `MOUSE_WHEEL`, `CORE_IDLE`, `CPU_CYC_VAL`, 2D GPU Stride (`GPU_W/H/DST_STRIDE/SRC_STRIDE`)
 - `0x003F0200..0x003F0208`: **HCR-001 Hardware RTC** (`MMIO_RTC_DATE`, `MMIO_RTC_TIME`, `MMIO_RTC_EPOCH`) — **ACTIVE**
 - `0x003F0210..0x003F0244`: **HCR-002 NetBridge** (`MMIO_DNS_*` + Async `MMIO_HTTP_*` WinHTTP TLS) — **ACTIVE**
+- `0x003F0250..0x003F028C`: **HCR-004 Symphony DSP + Clipboard** (`MMIO_DSP_*` 8-Ch FM/16-Band Spectrum + `MMIO_HCLIP_*`) — **ACTIVE**
 
 ## 3. FREE MMIO Address Space for Future HCRs
-- **`0x003F0248 .. 0x003FFFFC`** is completely UNASSIGNED!
+- **`0x003F0290 .. 0x003FFFFC`** is completely UNASSIGNED!
 - **Notable Missing Hardware** (requires VM HCR if needed):
   - 8-Channel FM/DSP Audio + 16-Band Spectrum
   - Hardware DNS Resolver (`getaddrinfo`)
