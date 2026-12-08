@@ -1,0 +1,103 @@
+// =============================================================================
+// test_hcr_006.z - Hardware Verification Test for HCR-006 GLYPH AA Vector Font
+// Target MMIO: 0x003F02B8 .. 0x003F02DC
+// =============================================================================
+
+const GLYPH_FB_ADDR  = 0x003F02B8;
+const GLYPH_STRIDE   = 0x003F02BC;
+const GLYPH_X        = 0x003F02C0;
+const GLYPH_Y        = 0x003F02C4;
+const GLYPH_SIZE     = 0x003F02C8;
+const GLYPH_COLOR    = 0x003F02CC;
+const GLYPH_STR_ADDR = 0x003F02D0;
+const GLYPH_CMD      = 0x003F02D4;
+const GLYPH_OUT_W    = 0x003F02D8;
+const GLYPH_CAPS     = 0x003F02DC;
+const GLYPH_MAGIC    = 0x474C5950; // "GLYP"
+
+const TEST_FB        = 0x00280000;
+const TEST_STRIDE    = 320;
+
+func t_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i++;
+    }
+}
+
+func t_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    t_puts(nb);
+}
+
+func main() {
+    var caps = 0;
+    var w_meas = 0;
+    var w_draw = 0;
+    var i = 0;
+    var px = 0;
+    var nz = 0;
+    var aa = 0;
+    var pre_nz = 0;
+    byte sample[32];
+
+    t_puts("=== HCR-006 GLYPH AA Vector Font Hardware Test ===\n");
+    caps = r32(GLYPH_CAPS);
+    if (caps != GLYPH_MAGIC) {
+        t_puts("[FAIL] GLYPH_CAPS mismatch (got "); t_put_int(caps); t_puts(") - HCR-006 not installed!\n");
+        w32(0x003F0050, 1);
+    }
+    t_puts("[OK] GLYPH_CAPS == 0x474C5950 (GLYP)\n");
+
+    // Clear 320x64 test framebuffer to black (0x00000000)
+    for (i = 0; i < 320 * 64; i++) {
+        w32(TEST_FB + (i << 2), 0);
+    }
+
+    strcpy(sample, "ZeroOS 26.0");
+    w32(GLYPH_FB_ADDR, TEST_FB);
+    w32(GLYPH_STRIDE, TEST_STRIDE);
+    w32(GLYPH_X, 8);
+    w32(GLYPH_Y, 8);
+    w32(GLYPH_SIZE, 28 | 0x10000); // 28px Bold Sans
+    w32(GLYPH_COLOR, 0xFF00E5FF);
+    w32(GLYPH_STR_ADDR, sample);
+
+    // 1. Measure only (CMD 2) - must not touch FB
+    w32(GLYPH_CMD, 2);
+    w_meas = r32(GLYPH_OUT_W);
+    for (i = 0; i < 320 * 64; i++) {
+        if (r32(TEST_FB + (i << 2)) != 0) { pre_nz++; }
+    }
+    t_puts("[INFO] Cmd 2 Measure width = "); t_put_int(w_meas); t_puts(" px, pre_nz = "); t_put_int(pre_nz); t_puts("\n");
+    if (w_meas < 80 || pre_nz != 0) {
+        t_puts("[FAIL] Cmd 2 Measure failed!\n");
+        w32(0x003F0050, 1);
+    }
+    t_puts("[OK] Cmd 2 Measure PASS\n");
+
+    // 2. Anti-aliased Rasterize & Blend (CMD 1)
+    w32(GLYPH_CMD, 1);
+    w_draw = r32(GLYPH_OUT_W);
+    for (i = 0; i < 320 * 64; i++) {
+        px = r32(TEST_FB + (i << 2)) & 0x00FFFFFF;
+        if (px != 0) {
+            nz++;
+            if (px != 0x0000E5FF) { aa++; }
+        }
+    }
+    t_puts("[INFO] Cmd 1 Draw width = "); t_put_int(w_draw);
+    t_puts(" px, lit_px = "); t_put_int(nz);
+    t_puts(", aa_shades = "); t_put_int(aa); t_puts("\n");
+    if (w_draw != w_meas || nz < 100 || aa < 20) {
+        t_puts("[FAIL] Cmd 1 AA Draw failed!\n");
+        w32(0x003F0050, 1);
+    }
+    t_puts("[OK] Cmd 1 AA Vector Rasterize PASS\n");
+    t_puts("HCR-006 GLYPH AA VECTOR FONT PASS!\n");
+    w32(0x003F0050, 0);
+}

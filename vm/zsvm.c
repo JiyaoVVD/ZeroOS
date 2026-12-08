@@ -218,6 +218,16 @@
 #define MMIO_GFX2_COLOR     0x003F02ACu /* R/W: HCR-005 0xAARRGGBB color/tint */
 #define MMIO_GFX2_CMD       0x003F02B0u /* W:   HCR-005 1=AAFill, 2=FrostedBlur, 3=AABorder */
 #define MMIO_GFX2_CAPS      0x003F02B4u /* R:   HCR-005 capability sig 0x47465832 ("GFX2") */
+#define MMIO_GLYPH_FB_ADDR  0x003F02B8u /* R/W: HCR-006 target 32-bit FB guest PA */
+#define MMIO_GLYPH_STRIDE   0x003F02BCu /* R/W: HCR-006 framebuffer row stride */
+#define MMIO_GLYPH_X        0x003F02C0u /* R/W: HCR-006 text X */
+#define MMIO_GLYPH_Y        0x003F02C4u /* R/W: HCR-006 text Y */
+#define MMIO_GLYPH_SIZE     0x003F02C8u /* R/W: HCR-006 [7:0]=px(10..64), b16=bold, b17=mono */
+#define MMIO_GLYPH_COLOR    0x003F02CCu /* R/W: HCR-006 0xAARRGGBB (AA=0 => 255) */
+#define MMIO_GLYPH_STR_ADDR 0x003F02D0u /* R/W: HCR-006 NUL-terminated string guest PA */
+#define MMIO_GLYPH_CMD      0x003F02D4u /* W:   HCR-006 1=Draw AA text, 2=Measure width */
+#define MMIO_GLYPH_OUT_W    0x003F02D8u /* R:   HCR-006 pixel width of last text */
+#define MMIO_GLYPH_CAPS     0x003F02DCu /* R:   HCR-006 capability sig 0x474C5950 ("GLYP") */
 
 /* Key bitmasks */
 #define KEY_UP     (1u << 0)
@@ -1550,6 +1560,100 @@ static void hcr5_exec_gfx2(VM *vm, uint32_t cmd) {
     }
 }
 
+/* --- HCR-006: Hardware 2D Anti-Aliased Multi-Size Vector Font Rasterizer (GLYPH) --- */
+static uint32_t hcr6_fb = 0, hcr6_stride = 1280, hcr6_x = 0, hcr6_y = 0;
+static uint32_t hcr6_size = 16, hcr6_color = 0xFFFFFFFFu, hcr6_str_addr = 0, hcr6_out_w = 0;
+static HDC      hcr6_dc = NULL;
+static HBITMAP  hcr6_bmp = NULL;
+static uint32_t *hcr6_bits = NULL;
+#define HCR6_DIB_W 1280
+#define HCR6_DIB_H 96
+
+static void hcr6_ensure_dc(void) {
+    if (hcr6_dc) return;
+    hcr6_dc = CreateCompatibleDC(NULL);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = HCR6_DIB_W;
+    bi.bmiHeader.biHeight      = -HCR6_DIB_H; /* top-down */
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    hcr6_bmp = CreateDIBSection(hcr6_dc, &bi, DIB_RGB_COLORS, (void **)&hcr6_bits, NULL, 0);
+    SelectObject(hcr6_dc, hcr6_bmp);
+    SetBkMode(hcr6_dc, TRANSPARENT);
+    SetTextColor(hcr6_dc, RGB(255, 255, 255));
+}
+
+static void hcr6_exec_glyph(VM *vm, uint32_t cmd) {
+    if (cmd != 1u && cmd != 2u) return;
+    if (hcr6_str_addr >= RAM_SIZE) { hcr6_out_w = 0; return; }
+    char sbuf[512];
+    memset(sbuf, 0, sizeof(sbuf));
+    size_t maxn = RAM_SIZE - hcr6_str_addr;
+    if (maxn > 511) maxn = 511;
+    for (size_t i = 0; i < maxn; i++) {
+        char c = (char)vm->ram[hcr6_str_addr + i];
+        sbuf[i] = c;
+        if (!c) break;
+    }
+    if (!sbuf[0]) { hcr6_out_w = 0; return; }
+    wchar_t wbuf[512];
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, sbuf, -1, wbuf, 512);
+    if (wlen <= 1) { hcr6_out_w = 0; return; }
+    wlen--; /* exclude NUL */
+
+    int px_h = (int)(hcr6_size & 0xFFu);
+    if (px_h < 10) px_h = 10;
+    if (px_h > 64) px_h = 64;
+    int bold = (hcr6_size & (1u << 16)) ? FW_BOLD : FW_NORMAL;
+    const wchar_t *face = (hcr6_size & (1u << 17)) ? L"Consolas" : L"Segoe UI";
+
+    hcr6_ensure_dc();
+    HFONT hf = CreateFontW(-px_h, 0, 0, 0, bold, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+    HFONT oldf = (HFONT)SelectObject(hcr6_dc, hf);
+    SIZE sz;
+    memset(&sz, 0, sizeof(sz));
+    GetTextExtentPoint32W(hcr6_dc, wbuf, wlen, &sz);
+    hcr6_out_w = (uint32_t)(sz.cx > 0 ? sz.cx : 0);
+
+    if (cmd == 1u && hcr6_stride > 0 && hcr6_out_w > 0 && hcr6_bits) {
+        int draw_w = sz.cx + 4; if (draw_w > HCR6_DIB_W) draw_w = HCR6_DIB_W;
+        int draw_h = sz.cy + 4; if (draw_h > HCR6_DIB_H) draw_h = HCR6_DIB_H;
+        for (int dy = 0; dy < draw_h; dy++) {
+            memset(hcr6_bits + (size_t)dy * HCR6_DIB_W, 0, (size_t)draw_w * 4u);
+        }
+        TextOutW(hcr6_dc, 0, 0, wbuf, wlen);
+        GdiFlush();
+
+        uint32_t alpha = (hcr6_color >> 24) & 0xFFu;
+        if (alpha == 0u) alpha = 255u;
+        uint32_t rgb = hcr6_color & 0x00FFFFFFu;
+
+        uint32_t *fb = (uint32_t *)(vm->ram + hcr6_fb);
+        for (int dy = 0; dy < draw_h; dy++) {
+            uint32_t ty = hcr6_y + (uint32_t)dy;
+            uint64_t row_end = (uint64_t)hcr6_fb + ((uint64_t)(ty + 1u) * hcr6_stride) * 4u;
+            if (row_end > RAM_SIZE) break;
+            uint32_t *dst_row = fb + (size_t)ty * hcr6_stride;
+            uint32_t *src_row = hcr6_bits + (size_t)dy * HCR6_DIB_W;
+            for (int dx = 0; dx < draw_w; dx++) {
+                uint32_t tx = hcr6_x + (uint32_t)dx;
+                if (tx >= hcr6_stride) break;
+                uint32_t cov = src_row[dx] & 0xFFu; /* white text on black => B/G/R = AA coverage */
+                if (cov == 0u) continue;
+                uint32_t ea = (cov * alpha + 127u) / 255u;
+                dst_row[tx] = hcr5_blend(dst_row[tx], rgb, ea);
+            }
+        }
+    }
+    SelectObject(hcr6_dc, oldf);
+    DeleteObject(hf);
+}
+
 /* --- MMIO Handlers (Per-Core + Hardware Atomic SMP Spinlocks) --- */
 static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
     if (addr >= MMIO_LOCK_BASE && addr < MMIO_LOCK_END) {
@@ -1759,6 +1863,15 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_GFX2_RADIUS:    return hcr5_radius;
         case MMIO_GFX2_COLOR:     return hcr5_color;
         case MMIO_GFX2_CAPS:      return 0x47465832u;
+        case MMIO_GLYPH_FB_ADDR:  return hcr6_fb;
+        case MMIO_GLYPH_STRIDE:   return hcr6_stride;
+        case MMIO_GLYPH_X:        return hcr6_x;
+        case MMIO_GLYPH_Y:        return hcr6_y;
+        case MMIO_GLYPH_SIZE:     return hcr6_size;
+        case MMIO_GLYPH_COLOR:    return hcr6_color;
+        case MMIO_GLYPH_STR_ADDR: return hcr6_str_addr;
+        case MMIO_GLYPH_OUT_W:    return hcr6_out_w;
+        case MMIO_GLYPH_CAPS:     return 0x474C5950u;
         default: return 0;
     }
 }
@@ -1984,6 +2097,14 @@ static void mmio_write(VM *vm, Core *cpu, uint32_t addr, uint32_t val) {
         case MMIO_GFX2_RADIUS:  hcr5_radius = val; break;
         case MMIO_GFX2_COLOR:   hcr5_color = val; break;
         case MMIO_GFX2_CMD:     hcr5_exec_gfx2(vm, val); break;
+        case MMIO_GLYPH_FB_ADDR:  hcr6_fb = val; break;
+        case MMIO_GLYPH_STRIDE:   hcr6_stride = val; break;
+        case MMIO_GLYPH_X:        hcr6_x = val; break;
+        case MMIO_GLYPH_Y:        hcr6_y = val; break;
+        case MMIO_GLYPH_SIZE:     hcr6_size = val; break;
+        case MMIO_GLYPH_COLOR:    hcr6_color = val; break;
+        case MMIO_GLYPH_STR_ADDR: hcr6_str_addr = val; break;
+        case MMIO_GLYPH_CMD:      hcr6_exec_glyph(vm, val); break;
         case MMIO_CORE_IDLE:
             cpu->idle_hint = 1;
             break;
