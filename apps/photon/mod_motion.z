@@ -1,0 +1,222 @@
+// =============================================================================
+// /src/apps/photon/mod_motion.z - PHOTON Anti-Aliased Vector & Spring Engine
+// ZLang 8.0 Namespaced Module (`module photon` -> __mod_photon__*)
+// Primitives: Wu AA Line, Cubic Bezier, SDF AA Arc Gauge, Damped Spring, Easing
+// =============================================================================
+
+module photon {
+    // Damped Harmonic Spring state (fixed-point x1000)
+    var sp_x    = 0;
+    var sp_v    = 0;
+    var sp_tgt  = 0;
+    var sp_k    = 180;
+    var sp_c    = 18;
+    var sp_peak = 0;
+
+    // Integer sqrt for SDF antialiasing
+    func isqrt(n) {
+        var x = n; var y = 0;
+        if (n <= 0) { return 0; }
+        y = (x + 1) / 2;
+        while (y < x) {
+            x = y;
+            y = (x + n / x) / 2;
+        }
+        return x;
+    }
+
+    // Approximate atan2 in degrees [0..359], starting from top (12 o'clock clockwise)
+    func ang_cw(dx, dy) {
+        var ax = dx; var ay = dy; var t = 0; var a = 0;
+        if (ax < 0) { ax = 0 - ax; }
+        if (ay < 0) { ay = 0 - ay; }
+        if (ax == 0 && ay == 0) { return 0; }
+        // Octant approximation: atan(u) ~= 45*u for u in [0..1] (max err ~4 deg, smooth)
+        if (ay >= ax) {
+            t = (ax * 45) / ay;
+            if (dy < 0) {
+                if (dx >= 0) { a = t; }
+                else         { a = 360 - t; }
+            } else {
+                if (dx >= 0) { a = 180 - t; }
+                else         { a = 180 + t; }
+            }
+        } else {
+            t = (ay * 45) / ax;
+            if (dx >= 0) {
+                if (dy < 0)  { a = 90 - t; }
+                else         { a = 90 + t; }
+            } else {
+                if (dy < 0)  { a = 270 + t; }
+                else         { a = 270 - t; }
+            }
+        }
+        if (a < 0) { a = a + 360; }
+        if (a >= 360) { a = a - 360; }
+        return a;
+    }
+
+    // Sub-pixel alpha-blended pixel write onto 32-bit RGB canvas
+    func blend_px(fb, st, w, h, x, y, rgb, a) {
+        var ptr = 0; var bg = 0; var ia = 0;
+        var br = 0; var bgc = 0; var bb = 0;
+        var fr = 0; var fgc = 0; var fb_c = 0;
+        var rr = 0; var rg = 0; var rb = 0;
+        if (x < 0 || x >= w || y < 0 || y >= h || a <= 0) { return 0; }
+        ptr = fb + ((y * st + x) << 2);
+        if (a >= 255) { w32(ptr, rgb & 0xFFFFFF); return 0; }
+        bg  = r32(ptr);
+        ia  = 255 - a;
+        br  = (bg >>> 16) & 255; bgc = (bg >>> 8) & 255; bb = bg & 255;
+        fr  = (rgb >>> 16) & 255; fgc = (rgb >>> 8) & 255; fb_c = rgb & 255;
+        rr  = (fr * a + br * ia) / 255;
+        rg  = (fgc * a + bgc * ia) / 255;
+        rb  = (fb_c * a + bb * ia) / 255;
+        w32(ptr, (rr << 16) | (rg << 8) | rb);
+        return 0;
+    }
+
+    // Xiaolin Wu Anti-Aliased Line Renderer (fixed-point x256 sub-pixel coverage)
+    func aa_line(fb, st, w, h, x0, y0, x1, y1, rgb) {
+        var dx = x1 - x0; var dy = y1 - y0;
+        var adx = dx; var ady = dy;
+        var steps = 0; var i = 0;
+        var cur = 0; var step_fp = 0; var ip = 0; var frac = 0;
+        var tmp = 0;
+        if (adx < 0) { adx = 0 - adx; }
+        if (ady < 0) { ady = 0 - ady; }
+        if (adx == 0 && ady == 0) { blend_px(fb, st, w, h, x0, y0, rgb, 255); return 0; }
+
+        if (adx >= ady) {
+            if (x0 > x1) { tmp = x0; x0 = x1; x1 = tmp; tmp = y0; y0 = y1; y1 = tmp; }
+            steps = x1 - x0;
+            step_fp = ((y1 - y0) << 8) / steps;
+            cur = y0 << 8;
+            i = 0;
+            while (i <= steps) {
+                ip   = cur / 256;
+                frac = cur - (ip << 8);
+                if (frac < 0) { ip = ip - 1; frac = frac + 256; }
+                blend_px(fb, st, w, h, x0 + i, ip,     rgb, 255 - frac);
+                blend_px(fb, st, w, h, x0 + i, ip + 1, rgb, frac);
+                cur = cur + step_fp;
+                i = i + 1;
+            }
+        } else {
+            if (y0 > y1) { tmp = x0; x0 = x1; x1 = tmp; tmp = y0; y0 = y1; y1 = tmp; }
+            steps = y1 - y0;
+            step_fp = ((x1 - x0) << 8) / steps;
+            cur = x0 << 8;
+            i = 0;
+            while (i <= steps) {
+                ip   = cur / 256;
+                frac = cur - (ip << 8);
+                if (frac < 0) { ip = ip - 1; frac = frac + 256; }
+                blend_px(fb, st, w, h, ip,     y0 + i, rgb, 255 - frac);
+                blend_px(fb, st, w, h, ip + 1, y0 + i, rgb, frac);
+                cur = cur + step_fp;
+                i = i + 1;
+            }
+        }
+        return 0;
+    }
+
+    // Cubic Bezier evaluation at t in [0..1000] (returns integer coordinate)
+    func bez_eval(p0, p1, p2, p3, t) {
+        var u = 1000 - t;
+        var w0 = (((u * u) / 1000) * u) / 1000;
+        var w1 = (3 * ((u * u) / 1000) * t) / 1000;
+        var w2 = (3 * u * ((t * t) / 1000)) / 1000;
+        var w3 = (((t * t) / 1000) * t) / 1000;
+        return (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3 + 500) / 1000;
+    }
+
+    // Draw smooth AA Cubic Bezier curve (24 segments, 2px neon thickness)
+    func bez_draw(fb, st, w, h, x0, y0, x1, y1, x2, y2, x3, y3, rgb) {
+        var i = 1; var t = 0;
+        var px = x0; var py = y0; var nx = 0; var ny = 0;
+        while (i <= 24) {
+            t = (i * 1000) / 24;
+            nx = bez_eval(x0, x1, x2, x3, t);
+            ny = bez_eval(y0, y1, y2, y3, t);
+            aa_line(fb, st, w, h, px, py, nx, ny, rgb);
+            aa_line(fb, st, w, h, px, py + 1, nx, ny + 1, rgb);
+            px = nx; py = ny;
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    // SDF Anti-Aliased Arc Gauge (r_in..r_out ring, pct in 0..100)
+    func arc_gauge(fb, st, w, h, cx, cy, r_out, r_in, pct, bg_rgb, fg_rgb) {
+        var dy = 0 - r_out - 2; var dx = 0;
+        var r2 = 0; var d10 = 0; var ro10 = r_out * 10; var ri10 = r_in * 10;
+        var a_out = 0; var a_in = 0; var cov = 0; var ang = 0; var lim_ang = 0;
+        lim_ang = (pct * 360) / 100;
+        while (dy <= r_out + 2) {
+            dx = 0 - r_out - 2;
+            while (dx <= r_out + 2) {
+                r2 = dx * dx + dy * dy;
+                if (r2 <= (r_out + 2) * (r_out + 2) && r2 >= (r_in - 2) * (r_in - 2)) {
+                    d10 = isqrt(r2 * 100);
+                    a_out = ro10 + 5 - d10;
+                    if (a_out < 0) { a_out = 0; }
+                    if (a_out > 10) { a_out = 10; }
+                    a_in = d10 - (ri10 - 5);
+                    if (a_in < 0) { a_in = 0; }
+                    if (a_in > 10) { a_in = 10; }
+                    cov = a_out;
+                    if (a_in < cov) { cov = a_in; }
+                    if (cov > 0) {
+                        cov = (cov * 255) / 10;
+                        ang = ang_cw(dx, dy);
+                        if (ang <= lim_ang) { blend_px(fb, st, w, h, cx + dx, cy + dy, fg_rgb, cov); }
+                        else                { blend_px(fb, st, w, h, cx + dx, cy + dy, bg_rgb, cov); }
+                    }
+                }
+                dx = dx + 1;
+            }
+            dy = dy + 1;
+        }
+        return 0;
+    }
+
+    // Damped Harmonic Spring Physics: F = -k*(x - target) - c*v (dt = 1/60s)
+    func spr_init(x0, tgt, k, c) {
+        sp_x    = x0 * 1000;
+        sp_v    = 0;
+        sp_tgt  = tgt * 1000;
+        sp_k    = k;
+        sp_c    = c;
+        sp_peak = x0;
+        return 0;
+    }
+
+    func spr_step() {
+        var disp = sp_x - sp_tgt;
+        var f = 0 - ((sp_k * disp) / 1000) - ((sp_c * sp_v) / 1000);
+        var cur_i = 0;
+        // Euler step at dt = 1/30s (33 ms per physics sub-tick for brisk visible overshoot)
+        sp_v = sp_v + (f * 33);
+        sp_x = sp_x + ((sp_v * 33) / 1000);
+        cur_i = (sp_x + 500) / 1000;
+        if (cur_i > sp_peak) { sp_peak = cur_i; }
+        return cur_i;
+    }
+
+    func spr_pos()  { return (sp_x + 500) / 1000; }
+    func spr_peak() { return sp_peak; }
+    func spr_vel()  { return sp_v / 1000; }
+
+    // EaseInOutCubic easing curve: t in [0..1000] -> [0..1000]
+    func ease_io(t) {
+        var u = 0;
+        if (t <= 0) { return 0; }
+        if (t >= 1000) { return 1000; }
+        if (t < 500) {
+            return (4 * ((t * t) / 1000) * t) / 1000;
+        }
+        u = 1000 - t;
+        return 1000 - (4 * ((u * u) / 1000) * u) / 1000;
+    }
+}

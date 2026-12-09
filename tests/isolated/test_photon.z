@@ -1,0 +1,98 @@
+// =============================================================================
+// /src/tests/test_photon.z - PHOTON Vector Graphics & Spring Motion CLI E2E
+// =============================================================================
+
+import photon;
+
+func tp_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func tp_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tp_puts(nb);
+    return 0;
+}
+
+func main() {
+    var i = 0; var pos = 0; var pk = 0; var err = 0;
+    var e0 = 0; var e25 = 0; var e50 = 0; var e75 = 0; var e100 = 0;
+    var b0 = 0; var b50 = 0; var b100 = 0; var by50 = 0;
+    var fail = 0;
+
+    tp_puts("=== PHOTON Vector Graphics & Spring Motion Engine E2E ===\n");
+
+    // Stage 1: Damped Harmonic Spring Physics (k=180, c=18, 0 -> 200)
+    tp_puts("[1/4] Damped Spring Physics (x0=0, tgt=200, k=180, c=18, 60 steps)...\n");
+    photon::spr_init(0, 200, 180, 18);
+    i = 0;
+    while (i < 60) {
+        pos = photon::spr_step();
+        i = i + 1;
+    }
+    pk = photon::spr_peak();
+    err = pos - 200;
+    if (err < 0) { err = 0 - err; }
+    tp_puts("  peak="); tp_put_int(pk);
+    tp_puts(" final="); tp_put_int(pos);
+    tp_puts(" err="); tp_put_int(err); tp_puts("\n");
+    if (pk <= 200 || err > 1) {
+        tp_puts("  FAIL: spring overshoot/convergence out of spec!\n");
+        fail = fail + 1;
+    } else {
+        tp_puts("  SPRING PHYSICS PASS (Overshoot + Converged)\n");
+    }
+
+    // Stage 2: EaseInOutCubic Easing Curve Monotonicity & Symmetry
+    tp_puts("[2/4] EaseInOutCubic Easing Curve (t = 0.00 / 0.25 / 0.50 / 0.75 / 1.00)...\n");
+    e0   = photon::ease_io(0);
+    e25  = photon::ease_io(250);
+    e50  = photon::ease_io(500);
+    e75  = photon::ease_io(750);
+    e100 = photon::ease_io(1000);
+    tp_puts("  e(0)="); tp_put_int(e0);
+    tp_puts(" e(250)="); tp_put_int(e25);
+    tp_puts(" e(500)="); tp_put_int(e50);
+    tp_puts(" e(750)="); tp_put_int(e75);
+    tp_puts(" e(1000)="); tp_put_int(e100); tp_puts("\n");
+    if (e0 != 0 || e50 != 500 || e100 != 1000 || !(e0 < e25 && e25 < e50 && e50 < e75 && e75 < e100) || (e25 + e75 != 1000)) {
+        tp_puts("  FAIL: ease_io monotonicity/symmetry error!\n");
+        fail = fail + 1;
+    } else {
+        tp_puts("  EASE_IN_OUT_CUBIC PASS (Monotonic + Symmetric)\n");
+    }
+
+    // Stage 3: Cubic Bezier Endpoints & Midpoint Analytic Check
+    tp_puts("[3/4] Cubic Bezier Geometry (B(0)==P0, B(1)==P3, B(0.5) analytic)...\n");
+    b0   = photon::bez_eval(0, 100, 200, 300, 0);
+    b50  = photon::bez_eval(0, 100, 200, 300, 500);
+    b100 = photon::bez_eval(0, 100, 200, 300, 1000);
+    by50 = photon::bez_eval(0, 200, 200, 0, 500);
+    tp_puts("  B(0)="); tp_put_int(b0);
+    tp_puts(" B(0.5)="); tp_put_int(b50);
+    tp_puts(" B(1)="); tp_put_int(b100);
+    tp_puts(" Arch B(0.5)="); tp_put_int(by50); tp_puts("\n");
+    if (b0 != 0 || b50 != 150 || b100 != 300 || by50 != 150) {
+        tp_puts("  FAIL: Cubic Bezier analytic check failed!\n");
+        fail = fail + 1;
+    } else {
+        tp_puts("  CUBIC BEZIER GEOMETRY PASS\n");
+    }
+
+    // Stage 4: Final Verdict
+    tp_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tp_puts("PHOTON VECTOR GRAPHICS & SPRING MOTION ENGINE E2E PASS!\n");
+    } else {
+        tp_puts("PHOTON E2E FAILED! errs="); tp_put_int(fail); tp_puts("\n");
+    }
+    return 0;
+}
