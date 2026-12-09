@@ -1,0 +1,97 @@
+// =============================================================================
+// /src/tests/test_orion.z - ORION Async Fibers, Channel & Work-Stealing E2E
+// =============================================================================
+
+import orion;
+
+func to_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func to_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    to_puts(nb);
+    return 0;
+}
+
+func main() {
+    var fail = 0;
+    var tot = 0; var dn = 0;
+    var w0 = 0; var w1 = 0; var w2 = 0; var w3 = 0;
+    var st = 0; var yd = 0; var bp = 0;
+    var sm = 0; var ms = 0;
+    var td = 0; var t0 = 0; var t1 = 0; var t2 = 0;
+
+    to_puts("=== ORION Async Fibers, MPSC Channel & Work-Stealing E2E ===\n");
+
+    orion::bench_all();
+    tot = orion::get_total();
+    dn  = orion::get_done();
+    w0  = orion::get_wdone(0);
+    w1  = orion::get_wdone(1);
+    w2  = orion::get_wdone(2);
+    w3  = orion::get_wdone(3);
+    st  = orion::get_steals();
+    yd  = orion::get_yields();
+    bp  = orion::get_bp();
+    sm  = orion::get_sum();
+    ms  = orion::get_msgs();
+    td  = orion::get_tdone();
+    t0  = orion::get_tlog(0);
+    t1  = orion::get_tlog(1);
+    t2  = orion::get_tlog(2);
+
+    // Stage 1: 100 Skewed Fibers -> Work-Stealing Load Balance
+    to_puts("[1/4] 100 Skewed Fibers (All->W0) + Work-Stealing Balance...\n");
+    to_puts("  done="); to_put_int(dn); to_puts("/"); to_put_int(tot);
+    to_puts(" W0="); to_put_int(w0); to_puts(" W1="); to_put_int(w1);
+    to_puts(" W2="); to_put_int(w2); to_puts(" W3="); to_put_int(w3);
+    to_puts(" steals="); to_put_int(st); to_puts("\n");
+    if (dn != tot || st < 50 || w0 < 10 || w1 < 10 || w2 < 10 || w3 < 10) {
+        to_puts("  FAIL: work-stealing balance out of spec!\n");
+        fail = fail + 1;
+    } else {
+        to_puts("  WORK-STEALING BALANCE PASS (4 Workers Balanced)\n");
+    }
+
+    // Stage 2: Bounded MPSC Channel Fan-Out/Fan-In (cap=8)
+    to_puts("[2/4] Bounded MPSC Channel (cap=8) Fan-Out/Fan-In Sum(1^2..100^2)...\n");
+    to_puts("  msgs="); to_put_int(ms); to_puts("/100 sum="); to_put_int(sm);
+    to_puts(" backpressure_yields="); to_put_int(bp);
+    to_puts(" total_yields="); to_put_int(yd); to_puts("\n");
+    if (ms != 100 || sm != 338350) {
+        to_puts("  FAIL: channel fan-in sum mismatch!\n");
+        fail = fail + 1;
+    } else {
+        to_puts("  BOUNDED CHANNEL FAN-IN PASS (sum=338350, 0 Deadlocks)\n");
+    }
+
+    // Stage 3: Cooperative Timer Sleep Wakeup Order (2 -> 4 -> 6)
+    to_puts("[3/4] Cooperative Timer Sleep Wakeup Order (6, 2, 4 -> 2, 4, 6)...\n");
+    to_puts("  woke="); to_put_int(td); to_puts("/3 seq=");
+    to_put_int(t0); to_puts("->"); to_put_int(t1); to_puts("->"); to_put_int(t2);
+    to_puts(" ticks="); to_put_int(orion::get_ticks()); to_puts("\n");
+    if (td != 3 || t0 != 2 || t1 != 4 || t2 != 6) {
+        to_puts("  FAIL: timer wakeup order error!\n");
+        fail = fail + 1;
+    } else {
+        to_puts("  COOPERATIVE TIMER SLEEP PASS (2 -> 4 -> 6)\n");
+    }
+
+    // Stage 4: Final Verdict
+    to_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        to_puts("ORION ASYNC FIBERS, CHANNELS & WORK-STEALING E2E PASS!\n");
+    } else {
+        to_puts("ORION E2E FAILED! errs="); to_put_int(fail); to_puts("\n");
+    }
+    return 0;
+}
