@@ -1,0 +1,253 @@
+// =============================================================================
+// /src/apps/aether/mod_broker.z - AETHER Partitioned Commit Log & Stream Broker
+// ZLang 10.0 Namespaced Module (`module aether` -> __mod_aether__*)
+// 3 Partitions (P0..P2) + 2 Consumer Groups + Offset Checkpoints + Replay + DLQ
+// =============================================================================
+
+module aether {
+    const N_PARTS   = 3;
+    const N_GRPS    = 2;
+    const MAX_PMSG  = 16;   // 16 msgs per partition (48 total)
+    const MSG_STRD  = 32;
+
+    static_assert(N_PARTS == 3);
+    static_assert(N_GRPS == 2);
+
+    // 3-Partition Commit Log Storage (3 * 16 = 48 slots)
+    byte msg_key[768];      // 48 * 16 B
+    byte msg_pay[1536];     // 48 * 32 B
+    var  msg_chk[48];
+    var  hwm[3];            // High-watermark (message count) per partition
+    var  tot_prod = 0;
+
+    // 2 Consumer Groups (0=grp_analytics, 1=grp_audit) x 3 Partitions
+    var  grp_off[6];        // grp * 3 + part
+    var  grp_ok[2];
+    var  grp_tot[2];
+
+    // Dead-Letter Queue (DLQ) & Replay Telemetry
+    var  dlq_cnt  = 0;
+    byte dlq_last[32];
+    var  rep_ok   = 0;
+    var  key_ord  = 1;
+    var  log_sz   = 0;
+    var  chk_sz   = 0;
+
+    // Serialization Buffers
+    byte ser_buf[2048];
+    byte num_t[16];
+
+    func fnv1a(s) {
+        var h = 2166136261; var i = 0; var c = 0;
+        while (i < 31) {
+            c = r8(s + i); if (c == 0) { break; }
+            h = (h ^ c) * 16777619;
+            i = i + 1;
+        }
+        return h;
+    }
+
+    func copy_n(dst, src, maxl) {
+        var i = 0; var c = 0;
+        while (i < maxl - 1) {
+            c = r8(src + i); w8(dst + i, c);
+            if (c == 0) { break; }
+            i = i + 1;
+        }
+        w8(dst + maxl - 1, 0);
+        return i;
+    }
+
+    func starts_poison(s) {
+        if (r8(s+0)=='P' && r8(s+1)=='O' && r8(s+2)=='I' && r8(s+3)=='S' &&
+            r8(s+4)=='O' && r8(s+5)=='N' && r8(s+6)==':') { return 1; }
+        return 0;
+    }
+
+    func ap_s(pos, s) {
+        var i = 0; var c = 0;
+        while (pos < 2000) {
+            c = r8(s + i); if (c == 0) { break; }
+            w8(ser_buf + pos, c); pos = pos + 1; i = i + 1;
+        }
+        w8(ser_buf + pos, 0);
+        return pos;
+    }
+
+    func ap_i(pos, n) {
+        int_to_str(n, num_t);
+        return ap_s(pos, num_t);
+    }
+
+    func init() {
+        var i = 0;
+        while (i < 3) { hwm[i] = 0; i = i + 1; }
+        i = 0;
+        while (i < 6) { grp_off[i] = 0; i = i + 1; }
+        grp_ok[0] = 0; grp_ok[1] = 0; grp_tot[0] = 0; grp_tot[1] = 0;
+        tot_prod = 0; dlq_cnt = 0; rep_ok = 0; key_ord = 1; log_sz = 0; chk_sz = 0;
+        w8(dlq_last, 0);
+        return 0;
+    }
+
+    func part_for(key) {
+        return (fnv1a(key) & 0x7FFFFFFF) % N_PARTS;
+    }
+
+    func produce(key, payload) {
+        var p = part_for(key);
+        var off = hwm[p];
+        var slot = 0;
+        if (off >= MAX_PMSG) { return -1; }
+        slot = p * MAX_PMSG + off;
+        copy_n(msg_key + (slot << 4), key, 16);
+        copy_n(msg_pay + (slot << 5), payload, 32);
+        msg_chk[slot] = fnv1a(payload);
+        hwm[p] = off + 1;
+        tot_prod = tot_prod + 1;
+        return p;
+    }
+
+    func save_log() {
+        var p = 0; var pt = 0; var o = 0; var sl = 0;
+        p = ap_s(0, "AETHER_COMMIT_LOG_V1|total="); p = ap_i(p, tot_prod); p = ap_s(p, "\n");
+        pt = 0;
+        while (pt < N_PARTS) {
+            o = 0;
+            while (o < hwm[pt]) {
+                sl = pt * MAX_PMSG + o;
+                p = ap_s(p, "P"); p = ap_i(p, pt);
+                p = ap_s(p, "@"); p = ap_i(p, o);
+                p = ap_s(p, "|"); p = ap_s(p, msg_key + (sl << 4));
+                p = ap_s(p, "|"); p = ap_s(p, msg_pay + (sl << 5));
+                p = ap_s(p, "\n");
+                o = o + 1;
+            }
+            pt = pt + 1;
+        }
+        log_sz = p;
+        aet_fs_write("/var/aether/topic.log", ser_buf, p);
+        return p;
+    }
+
+    func save_chk() {
+        var p = 0; var g = 0; var pt = 0;
+        p = ap_s(0, "AETHER_OFFSETS_V1\n");
+        g = 0;
+        while (g < N_GRPS) {
+            p = ap_s(p, "G"); p = ap_i(p, g); p = ap_s(p, ":");
+            pt = 0;
+            while (pt < N_PARTS) {
+                p = ap_i(p, grp_off[g * 3 + pt]);
+                if (pt < 2) { p = ap_s(p, ","); }
+                pt = pt + 1;
+            }
+            p = ap_s(p, "\n");
+            g = g + 1;
+        }
+        chk_sz = p;
+        aet_fs_write("/var/aether/offsets.chk", ser_buf, p);
+        return p;
+    }
+
+    // Poll 1 message from (grp, part); routes POISON: to DLQ without blocking!
+    func poll_one(grp, pt, rec_dlq) {
+        var off = grp_off[grp * 3 + pt];
+        var sl = 0; var pay = 0;
+        if (off >= hwm[pt]) { return 0; }
+        sl  = pt * MAX_PMSG + off;
+        pay = msg_pay + (sl << 5);
+        grp_off[grp * 3 + pt] = off + 1;
+        grp_tot[grp] = grp_tot[grp] + 1;
+        if (starts_poison(pay) != 0) {
+            if (rec_dlq != 0) {
+                dlq_cnt = dlq_cnt + 1;
+                copy_n(dlq_last, pay, 32);
+            }
+            return -40;
+        }
+        grp_ok[grp] = grp_ok[grp] + 1;
+        return 1;
+    }
+
+    func seek_zero(grp) {
+        grp_off[grp * 3 + 0] = 0;
+        grp_off[grp * 3 + 1] = 0;
+        grp_off[grp * 3 + 2] = 0;
+        return 0;
+    }
+
+    func grp_lag(grp) {
+        return (hwm[0] - grp_off[grp * 3 + 0])
+             + (hwm[1] - grp_off[grp * 3 + 1])
+             + (hwm[2] - grp_off[grp * 3 + 2]);
+    }
+
+    func grp_comm(grp) {
+        return grp_off[grp * 3 + 0] + grp_off[grp * 3 + 1] + grp_off[grp * 3 + 2];
+    }
+
+    // Full 12-Message Suite: 3-Part Produce + 2 Consumer Groups + DLQ + Replay
+    func run_suite() {
+        var p0 = 0; var p1 = 0; var pt = 0; var rc = 0; var cnt = 0;
+        init();
+
+        // 1. Produce 12 keyed events (same keys deterministically map to same partition!)
+        p0 = produce("svc.auth", "login_ok_u101");
+        p1 = produce("svc.auth", "token_refresh");
+        if (p0 != p1) { key_ord = 0; }
+        produce("svc.db",   "wal_commit_tx1");
+        produce("svc.db",   "btree_split_p4");
+        produce("svc.net",  "lpm_route_eth3");
+        produce("svc.net",  "acl_drop_port23");
+        produce("svc.tsdb", "delta_comp_71pct");
+        produce("svc.tsdb", "POISON:bad_frame");  // Poison pill -> DLQ!
+        produce("svc.auth", "pcr2_verified");
+        produce("svc.db",   "snap_relic_v2");
+        produce("svc.net",  "qos_burst_10ok");
+        produce("svc.tsdb", "spike_z59_alert");
+        save_log();
+
+        // 2. Group 0 (grp_analytics): drain all 12 (11 OK + 1 DLQ, Lag=0)
+        pt = 0;
+        while (pt < N_PARTS) {
+            while (poll_one(0, pt, 1) != 0) {}
+            pt = pt + 1;
+        }
+
+        // 3. Group 1 (grp_audit): consume only 7 messages (independent Lag=5!)
+        cnt = 0; pt = 0;
+        while (cnt < 7) {
+            rc = poll_one(1, pt, 0);
+            if (rc != 0) { cnt = cnt + 1; }
+            pt = (pt + 1) % N_PARTS;
+        }
+        save_chk();
+
+        // 4. Replay Group 0 from Offset 0 (verify all 11 valid msgs replayed!)
+        seek_zero(0);
+        rep_ok = 0;
+        pt = 0;
+        while (pt < N_PARTS) {
+            while (1) {
+                rc = poll_one(0, pt, 0);
+                if (rc == 0) { break; }
+                if (rc == 1) { rep_ok = rep_ok + 1; }
+            }
+            pt = pt + 1;
+        }
+        save_chk();
+        return tot_prod;
+    }
+
+    func get_hwm(p)   { return hwm[p]; }
+    func get_tot()    { return tot_prod; }
+    func get_gcomm(g) { return grp_comm(g); }
+    func get_glag(g)  { return grp_lag(g); }
+    func get_dlq()    { return dlq_cnt; }
+    func get_dlqs()   { return dlq_last; }
+    func get_rep()    { return rep_ok; }
+    func get_kord()   { return key_ord; }
+    func get_logsz()  { return log_sz; }
+    func get_chksz()  { return chk_sz; }
+}

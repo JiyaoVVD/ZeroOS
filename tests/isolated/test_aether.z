@@ -1,0 +1,85 @@
+// =============================================================================
+// /src/tests/test_aether.z - AETHER Partitioned Commit Log, Groups & DLQ E2E
+// =============================================================================
+
+import aether;
+
+var g_fs_ok = 0;
+
+func ta_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { break; }
+        w32(0x003F0024, c); i = i + 1;
+    }
+    return 0;
+}
+
+func ta_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    ta_puts(nb);
+    return 0;
+}
+
+func aet_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func main() {
+    var fail = 0;
+
+    g_fs_ok = fs_mount();
+    ta_puts("=== AETHER Partitioned Commit Log, Consumer Groups & DLQ E2E ===\n");
+
+    aether::run_suite();
+
+    // Stage 1: 12 Keyed Events & 3-Partition Commit Log Persistence
+    ta_puts("[1/4] 12 Keyed Events -> 3 Partitions (P0/P1/P2) -> /var/aether/topic.log...\n");
+    ta_puts("  total="); ta_put_int(aether::get_tot());
+    ta_puts(" P0="); ta_put_int(aether::get_hwm(0));
+    ta_puts(" P1="); ta_put_int(aether::get_hwm(1));
+    ta_puts(" P2="); ta_put_int(aether::get_hwm(2));
+    ta_puts(" key_ord="); ta_put_int(aether::get_kord());
+    ta_puts(" topic.log="); ta_put_int(aether::get_logsz()); ta_puts(" B\n");
+    if (aether::get_tot() != 12 || aether::get_kord() != 1 || aether::get_logsz() < 200) { fail = fail + 1; }
+    else { ta_puts("  3-PARTITION COMMIT LOG PASS\n"); }
+
+    // Stage 2: Independent Consumer Groups (grp_analytics Lag=0, grp_audit Lag=5) & DLQ
+    ta_puts("[2/4] Dual Consumer Groups & Poison-Pill DLQ Isolation...\n");
+    ta_puts("  grp_analytics: comm="); ta_put_int(aether::get_gcomm(0));
+    ta_puts(" lag="); ta_put_int(aether::get_glag(0));
+    ta_puts(" | grp_audit: comm="); ta_put_int(aether::get_gcomm(1));
+    ta_puts(" lag="); ta_put_int(aether::get_glag(1)); ta_puts("\n");
+    ta_puts("  DLQ isolated="); ta_put_int(aether::get_dlq());
+    ta_puts(" ("); ta_puts(aether::get_dlqs()); ta_puts(")");
+    ta_puts(" offsets.chk="); ta_put_int(aether::get_chksz()); ta_puts(" B\n");
+    if (aether::get_gcomm(0) != 12 || aether::get_glag(0) != 0 ||
+        aether::get_gcomm(1) != 7  || aether::get_glag(1) != 5 ||
+        aether::get_dlq() != 1) {
+        ta_puts("  FAIL: consumer group offset/lag or DLQ mismatch!\n");
+        fail = fail + 1;
+    } else {
+        ta_puts("  CONSUMER GROUPS & DLQ ISOLATION PASS\n");
+    }
+
+    // Stage 3: Full Replay from Offset 0
+    ta_puts("[3/4] Historical Replay from Offset 0 (grp_analytics)...\n");
+    ta_puts("  replayed_valid="); ta_put_int(aether::get_rep()); ta_puts("/11\n");
+    if (aether::get_rep() != 11) {
+        ta_puts("  FAIL: replay count mismatch!\n");
+        fail = fail + 1;
+    } else {
+        ta_puts("  OFFSET-0 REPLAY PASS (11/11 Valid Replayed)\n");
+    }
+
+    // Stage 4: Final Verdict
+    ta_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        ta_puts("AETHER PARTITIONED COMMIT LOG, CONSUMER GROUPS & DLQ E2E PASS!\n");
+    } else {
+        ta_puts("AETHER E2E FAILED! errs="); ta_put_int(fail); ta_puts("\n");
+    }
+    return 0;
+}
