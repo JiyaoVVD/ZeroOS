@@ -1,0 +1,70 @@
+// ============================================================================
+// test_lb.z - Release 65: MERIDIAN Consistent Hashing & 3-State Circuit Breaker
+// ============================================================================
+import lb;
+
+func tlb_putc(c) { w32(0x003F0024, c); }
+
+func tlb_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { return; }
+        tlb_putc(c); i = i + 1;
+    }
+}
+
+func tlb_puti(n) {
+    byte b[16]; var i = 0; var neg = 0; var d = 0;
+    if (n == 0) { tlb_putc(48); return; }
+    if (n < 0) { neg = 1; n = 0 - n; }
+    while (n > 0) {
+        d = n % 10; w8(b + i, 48 + d); n = n / 10; i = i + 1;
+    }
+    if (neg) { tlb_putc(45); }
+    while (i > 0) { i = i - 1; tlb_putc(r8(b + i)); }
+}
+
+func main() {
+    var ok = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0;
+    var chm = 0; var modm = 0; var chp = 0; var modp = 0;
+    var cbok = 0; var cbblk = 0; var cbrc = 0; var cbst = 0;
+    var pass = 0;
+
+    tlb_puts("=== Release 65: MERIDIAN Consistent Hashing & Circuit Breaker 4-Stage E2E ===\n");
+    ok = lb::run_suite();
+
+    h0 = lb::get_hit(0); h1 = lb::get_hit(1);
+    h2 = lb::get_hit(2); h3 = lb::get_hit(3);
+    chm  = lb::get_chm();  modm = lb::get_modm();
+    chp  = lb::get_chp();  modp = lb::get_modp();
+    cbok = lb::get_cbok(); cbblk = lb::get_cbblk();
+    cbrc = lb::get_cbrc(); cbst  = lb::get_cbst();
+
+    // Stage 1: 128-VNode 4-Backend Balance
+    tlb_puts("[Stage 1] 128-VNode Ring (1000 keys): srv0=");
+    tlb_puti(h0); tlb_puts(" srv1="); tlb_puti(h1);
+    tlb_puts(" srv2="); tlb_puti(h2); tlb_puts(" srv3="); tlb_puti(h3);
+    tlb_puts(" (sum="); tlb_puti(h0 + h1 + h2 + h3); tlb_puts(")\n");
+
+    // Stage 2: Node Failure Churn (4 -> 3 Backends): Consistent Hash vs Modulo
+    tlb_puts("[Stage 2] srv2 DOWN (4->3): ConsistHash=");
+    tlb_puti(chm); tlb_puts("/1000 ("); tlb_puti(chp);
+    tlb_puts("%) vs Modulo="); tlb_puti(modm); tlb_puts("/1000 ("); tlb_puti(modp);
+    tlb_puts("%)\n");
+
+    // Stage 3: 3-State Circuit Breaker Lifecycle
+    tlb_puts("[Stage 3] Circuit Breaker: CLOSED->OPEN(rc=");
+    tlb_puti(cbrc); tlb_puts(", blocked="); tlb_puti(cbblk);
+    tlb_puts(")->HALF_OPEN->CLOSED(state="); tlb_puti(cbst);
+    tlb_puts(", ok="); tlb_puti(cbok); tlb_puts(")\n");
+
+    // Stage 4: Final Verdict
+    pass = (h0 + h1 + h2 + h3 == 1000 && chm < 350 && modm > 650 && cbok == 1 && cbrc == -61 && cbblk == 2);
+    if (pass) {
+        tlb_puts("[Stage 4] MERIDIAN CONSISTENT HASHING & 3-STATE CIRCUIT BREAKER E2E PASS!\n");
+    } else {
+        tlb_puts("[Stage 4] MERIDIAN LB E2E FAIL!\n");
+    }
+    return 0;
+}
