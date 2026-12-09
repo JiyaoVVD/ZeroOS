@@ -112,7 +112,7 @@ func main() {
     run_boot_demo();
 
     while (1) {
-        if (os_win_poll(ev) != 0) {
+        if (os_win_poll(ev) == 0) {
             key = ev[3];
             if (key != 0) {
                 if (key == 10 || key == 13) {

@@ -47,7 +47,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
         if (ui_ok != 0) { hov_next = libui_hit(mx, my, 10, 22, 86, 16); }
         else            { hov_next = (mx >= 10 && mx < 96 && my >= 22 && my < 38); }
         if (clk != 0 && hov_next != 0) { step_idx = (step_idx + 1) & 3; }

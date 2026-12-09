@@ -92,7 +92,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
         if (ui_ok != 0) {
             h0 = zso_ui_hit(mx, my, 12,  26, 94, 16);
             h1 = zso_ui_hit(mx, my, 112, 26, 84, 16);

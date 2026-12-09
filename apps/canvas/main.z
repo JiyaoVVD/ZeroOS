@@ -231,7 +231,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
         if (clk != 0) {
             if (c_hit_node(id_btn_theme, mx, my) != 0) {
                 if (cur_main_theme == 0) { cur_main_theme = 1; } else { cur_main_theme = 0; }

@@ -104,7 +104,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; ch = ev[3]; }
         if (ui_ok != 0) {
             h0 = libui_hit(mx, my, 12, 26, 92, 16);
             h1 = libui_hit(mx, my, 110, 26, 74, 16);
@@ -115,7 +115,7 @@ func main() {
         }
 
         // Interactive WASD controls
-        ch = os_win_poll(ev);
+        if (auto_mode == 0) { if (ch == 'a' || ch == 'A') { pl_yaw = (pl_yaw - 6) & 255; } if (ch == 'd' || ch == 'D') { pl_yaw = (pl_yaw + 6) & 255; } }
         if (auto_mode != 0) {
             // Smooth gentle patrol sweep down the neon corridor
             pl_yaw = (244 + ((kin_s(tick) * 20) / 1024)) & 255;

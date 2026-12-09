@@ -118,7 +118,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
 
         if (ui_ok != 0) {
             h0 = libui_hit(mx, my, 10, 22, 74, 16);
