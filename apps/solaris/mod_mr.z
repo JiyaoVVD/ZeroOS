@@ -1,0 +1,325 @@
+// =============================================================================
+// /src/apps/solaris/mod_mr.z - SOLARIS Fault-Tolerant MapReduce Engine
+// ZLang 9.0 Namespaced Module (`module solaris` -> __mod_solaris__*)
+// Pipeline: Split(4) -> Map(M0..M3 + Failover) -> Hash Shuffle(R0,R1) -> Reduce
+// =============================================================================
+
+module solaris {
+    const MAX_SP   = 4;
+    const SP_STRD  = 4096;
+    const MAX_KV   = 2048;
+    const MAX_RD   = 512;
+
+    // 4 Input Splits (16 KB)
+    byte sp_buf[16384];
+    var  sp_len[4];
+    var  sp_owner[4];
+    var  sp_stat[4];     // 0=PEND, 1=OK, 2=FAIL, 3=RECOVERED
+
+    // 4 Mapper Workers (M0..M3)
+    var  m_stat[4];      // 0=IDLE, 1=OK, 2=CRASHED
+    var  m_splits[4];
+    var  m_emit[4];
+    var  m_crash[4];
+
+    // Intermediate Map Output KV Pairs (2048 * 12 B = 24 KB)
+    byte kv_key[24576];
+    var  kv_part[2048];
+    var  kv_n = 0;
+
+    // Reduced Output Table (512 * 12 B = 6 KB)
+    byte rd_key[6144];
+    var  rd_cnt[512];
+    var  rd_part[512];
+    var  rd_n = 0;
+    var  r0_keys = 0;
+    var  r1_keys = 0;
+
+    // Job & Fault-Tolerance Telemetry
+    var  retries   = 0;
+    var  recovered = 0;
+    var  diff_cnt  = 0;
+    var  out_sz    = 0;
+    var  base_kv   = 0;
+    var  base_uniq = 0;
+    var  base_chk  = 0;
+
+    // Persistence Buffer (/var/solaris/mr_out.txt)
+    byte out_buf[8192];
+    byte num_tmp[16];
+
+    func is_alnum(c) {
+        if (c >= 'a' && c <= 'z') { return 1; }
+        if (c >= 'A' && c <= 'Z') { return 1; }
+        return 0;
+    }
+
+    func to_low(c) {
+        if (c >= 'A' && c <= 'Z') { return c + 32; }
+        return c;
+    }
+
+    func streq12(a, b) {
+        var i = 0; var ca = 0; var cb = 0;
+        while (i < 12) {
+            ca = r8(a + i); cb = r8(b + i);
+            if (ca != cb) { return 0; }
+            if (ca == 0)  { return 1; }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    func is_stop(w) {
+        if (streq12(w, "with") != 0) { return 1; }
+        if (streq12(w, "from") != 0) { return 1; }
+        if (streq12(w, "that") != 0) { return 1; }
+        if (streq12(w, "this") != 0) { return 1; }
+        if (streq12(w, "into") != 0) { return 1; }
+        if (streq12(w, "your") != 0) { return 1; }
+        if (streq12(w, "each") != 0) { return 1; }
+        if (streq12(w, "when") != 0) { return 1; }
+        return 0;
+    }
+
+    func fnv1a(w) {
+        var h = 2166136261;
+        var i = 0; var c = 0;
+        while (i < 11) {
+            c = r8(w + i);
+            if (c == 0) { break; }
+            h = (h ^ c) * 16777619;
+            i = i + 1;
+        }
+        return h;
+    }
+
+    func load_one(idx, path) {
+        var dst = sp_buf + idx * SP_STRD;
+        var sz = try slr_fs_read(path, dst, SP_STRD - 1);
+        w8(dst + sz, 0);
+        sp_len[idx] = sz;
+        return sz;
+    }
+
+    func load_sp() {
+        load_one(0, "/docs/README.md");
+        load_one(1, "/docs/SYSTEM_GUIDE.md");
+        load_one(2, "/docs/ZLANG_GUIDE.md");
+        load_one(3, "/docs/APPS_MANUAL.md");
+        return 4;
+    }
+
+    // Map Stage for Split `sid` on Mapper `mid` (returns emitted count or -9 on crash)
+    func map_split(mid, sid, fail_mid) {
+        var src = sp_buf + sid * SP_STRD;
+        var sz  = sp_len[sid];
+        var i = 0; var c = 0; var wl = 0; var j = 0;
+        var kp = 0; var h = 0; var em = 0;
+        byte wbuf[12];
+
+        // Fault Injection: simulate mid-execution crash on fail_mid!
+        if (mid == fail_mid && m_crash[mid] == 0) {
+            m_crash[mid] = 1;
+            m_stat[mid]  = 2;
+            sp_stat[sid] = 2;
+            return -9;
+        }
+
+        i = 0; wl = 0;
+        while (i <= sz && kv_n < MAX_KV) {
+            c = r8(src + i);
+            if (is_alnum(c) != 0 && i < sz) {
+                if (wl < 10) { w8(wbuf + wl, to_low(c)); wl = wl + 1; }
+            } else {
+                if (wl >= 4) {
+                    w8(wbuf + wl, 0);
+                    if (is_stop(wbuf) == 0 && kv_n < MAX_KV) {
+                        kp = kv_key + kv_n * 12;
+                        j = 0;
+                        while (j <= wl) { w8(kp + j, r8(wbuf + j)); j = j + 1; }
+                        h = fnv1a(wbuf);
+                        kv_part[kv_n] = h & 1; // Hash Partitioner -> R0 or R1
+                        kv_n = kv_n + 1;
+                        em = em + 1;
+                    }
+                }
+                wl = 0;
+            }
+            i = i + 1;
+        }
+
+        m_stat[mid]   = 1;
+        m_splits[mid] = m_splits[mid] + 1;
+        m_emit[mid]   = m_emit[mid] + em;
+        sp_owner[sid] = mid;
+        if (sp_stat[sid] == 2) { sp_stat[sid] = 3; }
+        else                   { sp_stat[sid] = 1; }
+        return em;
+    }
+
+    // Shuffle + Reduce for Partition `part_id` (0=R0, 1=R1)
+    func reduce_p(part_id) {
+        var i = 0; var j = 0; var k = 0; var kp = 0; var rp = 0; var found = 0;
+        while (i < kv_n) {
+            if (kv_part[i] == part_id) {
+                kp = kv_key + i * 12;
+                found = 0;
+                j = 0;
+                while (j < rd_n) {
+                    if (rd_part[j] == part_id && streq12(rd_key + j * 12, kp) != 0) {
+                        rd_cnt[j] = rd_cnt[j] + 1;
+                        found = 1;
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if (found == 0 && rd_n < MAX_RD) {
+                    rp = rd_key + rd_n * 12;
+                    k = 0;
+                    while (k < 12) { w8(rp + k, r8(kp + k)); k = k + 1; }
+                    rd_cnt[rd_n]  = 1;
+                    rd_part[rd_n] = part_id;
+                    rd_n = rd_n + 1;
+                    if (part_id == 0) { r0_keys = r0_keys + 1; }
+                    else              { r1_keys = r1_keys + 1; }
+                }
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func shuffle_rd() {
+        var a = 0; var b = 0; var k = 0; var tmp = 0; var pa = 0; var pb = 0; var tb = 0;
+        rd_n = 0; r0_keys = 0; r1_keys = 0;
+        reduce_p(0);
+        reduce_p(1);
+        // Sort descending by reduced count (tie-break by key for deterministic order)
+        a = 0;
+        while (a < rd_n) {
+            b = a + 1;
+            while (b < rd_n) {
+                if (rd_cnt[b] > rd_cnt[a]) {
+                    tmp = rd_cnt[a];  rd_cnt[a]  = rd_cnt[b];  rd_cnt[b]  = tmp;
+                    tmp = rd_part[a]; rd_part[a] = rd_part[b]; rd_part[b] = tmp;
+                    pa = rd_key + a * 12; pb = rd_key + b * 12;
+                    k = 0;
+                    while (k < 12) {
+                        tb = r8(pa + k); w8(pa + k, r8(pb + k)); w8(pb + k, tb);
+                        k = k + 1;
+                    }
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        return rd_n;
+    }
+
+    func out_str(pos, s) {
+        var i = 0; var c = 0;
+        while (pos < 8100) {
+            c = r8(s + i);
+            if (c == 0) { break; }
+            w8(out_buf + pos, c);
+            pos = pos + 1; i = i + 1;
+        }
+        return pos;
+    }
+
+    func out_int(pos, n) {
+        int_to_str(n, num_tmp);
+        return out_str(pos, num_tmp);
+    }
+
+    func save_out() {
+        var p = 0; var i = 0;
+        p = out_str(p, "SOLARIS_MR_V1|splits=4|kv="); p = out_int(p, kv_n);
+        p = out_str(p, "|uniq="); p = out_int(p, rd_n);
+        p = out_str(p, "|retries="); p = out_int(p, retries);
+        p = out_str(p, "|recovered="); p = out_int(p, recovered);
+        p = out_str(p, "\n");
+        i = 0;
+        while (i < rd_n && p < 7950) {
+            p = out_str(p, rd_key + i * 12);
+            p = out_str(p, "=");
+            p = out_int(p, rd_cnt[i]);
+            p = out_str(p, " (R");
+            p = out_int(p, rd_part[i]);
+            p = out_str(p, ")\n");
+            i = i + 1;
+        }
+        w8(out_buf + p, 0);
+        out_sz = p;
+        slr_fs_write("/var/solaris/mr_out.txt", out_buf, p);
+        return p;
+    }
+
+    func calc_chk() {
+        var i = 0; var h = 0;
+        while (i < rd_n) {
+            h = h + fnv1a(rd_key + i * 12) * rd_cnt[i];
+            i = i + 1;
+        }
+        return h;
+    }
+
+    // Execute full 4-stage MapReduce job; if fail_mid >= 0, inject crash & auto-retry on M0!
+    func run_job(fail_mid) {
+        var i = 0; var rc = 0;
+        kv_n = 0; rd_n = 0; retries = 0; recovered = 0;
+        while (i < 4) {
+            m_stat[i] = 0; m_splits[i] = 0; m_emit[i] = 0; m_crash[i] = 0;
+            sp_stat[i] = 0; sp_owner[i] = i;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 4) {
+            rc = map_split(i, i, fail_mid);
+            if (rc < 0) {
+                // Coordinator detects Mapper crash -> reassign Split i to healthy M0!
+                retries = retries + 1;
+                rc = map_split(0, i, -1);
+                if (rc >= 0) { recovered = recovered + 1; }
+            }
+            i = i + 1;
+        }
+        shuffle_rd();
+        save_out();
+        return rd_n;
+    }
+
+    // Run Baseline (no fault) then Fault-Injected (Kill M2 -> Retry on M0) & diff-verify!
+    func verify_ft() {
+        var chk2 = 0;
+        load_sp();
+        run_job(-1);
+        base_kv   = kv_n;
+        base_uniq = rd_n;
+        base_chk  = calc_chk();
+
+        run_job(2);
+        chk2 = calc_chk();
+        diff_cnt = 0;
+        if (kv_n != base_kv)     { diff_cnt = diff_cnt + 1; }
+        if (rd_n != base_uniq)   { diff_cnt = diff_cnt + 1; }
+        if (chk2 != base_chk)    { diff_cnt = diff_cnt + 1; }
+        return diff_cnt;
+    }
+
+    func get_kv()      { return kv_n; }
+    func get_uniq()    { return rd_n; }
+    func get_ret()     { return retries; }
+    func get_rec()     { return recovered; }
+    func get_diff()    { return diff_cnt; }
+    func get_outsz()   { return out_sz; }
+    func get_mstat(i)  { return m_stat[i]; }
+    func get_mspl(i)   { return m_splits[i]; }
+    func get_memit(i)  { return m_emit[i]; }
+    func get_r0k()     { return r0_keys; }
+    func get_r1k()     { return r1_keys; }
+    func get_tkey(i)   { return rd_key + i * 12; }
+    func get_tcnt(i)   { return rd_cnt[i]; }
+    func get_tpart(i)  { return rd_part[i]; }
+}
