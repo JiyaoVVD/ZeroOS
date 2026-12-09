@@ -1,0 +1,109 @@
+// =============================================================================
+// /src/tests/test_borealis.z - BOREALIS Delta-Compressed TSDB & Z-Score E2E
+// =============================================================================
+
+import borealis;
+
+var g_fs_ok = 0;
+
+func tb_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func tb_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tb_puts(nb);
+    return 0;
+}
+
+func br_fs_read(path, dst, maxl) {
+    if (g_fs_ok != 0) { return fs_read(path, dst, maxl); }
+    return -1;
+}
+
+func br_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func main() {
+    var fail = 0;
+    var raw = 0; var cmp = 0; var sav = 0; var ex = 0;
+    var mn = 0; var sd = 0; var ac = 0; var mz = 0;
+    var i = 0;
+
+    g_fs_ok = fs_mount();
+    tb_puts("=== BOREALIS Delta-Compressed TSDB & Z-Score Anomaly E2E ===\n");
+
+    // Stage 1: Ingest 64 Points & Delta-of-Delta + ZigZag Varint Encode
+    tb_puts("[1/4] Ingest 64 samples & Gorilla-lite Delta-of-Delta Encode -> /var/borealis/metrics.tsdb...\n");
+    borealis::ingest();
+    borealis::encode();
+    raw = borealis::get_raw();
+    cmp = borealis::get_comp();
+    sav = borealis::get_save();
+    tb_puts("  raw_bytes="); tb_put_int(raw);
+    tb_puts(" comp_bytes="); tb_put_int(cmp);
+    tb_puts(" saved="); tb_put_int(sav); tb_puts("%\n");
+    if (cmp <= 0 || sav < 60) {
+        tb_puts("  FAIL: compression ratio below 60%!\n");
+        fail = fail + 1;
+    } else {
+        tb_puts("  DELTA-OF-DELTA COMPRESSION PASS\n");
+    }
+
+    // Stage 2: 100% Lossless Decode Verification
+    tb_puts("[2/4] Lossless Decode Audit (/var/borealis/metrics.tsdb -> 64/64)...\n");
+    ex = borealis::decode();
+    tb_puts("  exact_match="); tb_put_int(ex); tb_puts("/64\n");
+    if (ex != 64) {
+        tb_puts("  FAIL: lossless decode mismatch!\n");
+        fail = fail + 1;
+    } else {
+        tb_puts("  LOSSLESS DECODE 64/64 EXACT PASS\n");
+    }
+
+    // Stage 3: Moving Average & Z-Score Anomaly Spike Detection
+    tb_puts("[3/4] Moving Average (w=7) & Z-Score Anomaly Detection (Z >= 2.5)...\n");
+    ac = borealis::analyze();
+    mn = borealis::get_mean();
+    sd = borealis::get_std();
+    mz = borealis::get_maxz();
+    tb_puts("  mean="); tb_put_int(mn);
+    tb_puts(" stddev="); tb_put_int(sd);
+    tb_puts(" thr(2.5s)="); tb_put_int(borealis::get_thr());
+    tb_puts(" anomalies="); tb_put_int(ac);
+    tb_puts(" max_Z="); tb_put_int(mz / 10); tb_puts("."); tb_put_int(mz % 10); tb_puts("\n");
+    tb_puts("  spike_indices: ");
+    i = 0;
+    while (i < 64) {
+        if (borealis::get_anom(i) != 0) {
+            tb_puts("#"); tb_put_int(i); tb_puts("("); tb_put_int(borealis::get_val(i)); tb_puts(") ");
+        }
+        i = i + 1;
+    }
+    tb_puts("\n");
+    if (ac != 2 || borealis::get_anom(22) != 1 || borealis::get_anom(49) != 1) {
+        tb_puts("  FAIL: expected exactly 2 anomalies at #22 and #49!\n");
+        fail = fail + 1;
+    } else {
+        tb_puts("  Z-SCORE ANOMALY DETECTION PASS (2/2 Spikes Caught)\n");
+    }
+
+    // Stage 4: Final Verdict
+    tb_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tb_puts("BOREALIS DELTA-COMPRESSED TSDB & ANOMALY ENGINE E2E PASS!\n");
+    } else {
+        tb_puts("BOREALIS E2E FAILED! errs="); tb_put_int(fail); tb_puts("\n");
+    }
+    return 0;
+}

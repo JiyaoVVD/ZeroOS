@@ -44,6 +44,7 @@
 | **`ORION`** | `apps/orion/` | `module orion` 128 槽状态机协程池、4-Worker Chase-Lev Work-Stealing 双端队列、有界 MPSC Channel（`cap=8` 背压）与协作式 Timer | `tests/isolated/test_orion.z` |
 | **`HELIX`** | `apps/helix/` | `module helix` 小写归一化分词、1024 槽持久化倒排索引 `/var/helix/index.hlx`、整型定点 BM25 相关性排序与 `153x`+ 加速检索 | `tests/isolated/test_helix.z` |
 | **`SOLARIS`** | `apps/solaris/` | `module solaris` 4 阶段 MapReduce（`Split(4)→Map(M0..M3)→Hash Shuffle(R0/R1)→Reduce`）、故障节点 `M2` 容错迁移重算（0 diff）与 `/var/solaris/mr_out.txt` 持久化 | `tests/isolated/test_solaris.z` |
+| **`BOREALIS`** | `apps/borealis/` | `module borealis` Gorilla-lite Delta-of-Delta + ZigZag Varint 无损压缩（`71%` 节省，`/var/borealis/metrics.tsdb`）、Z-Score 异常峰值告警与跨模块复用 `photon::aa_line` 折线图 | `tests/isolated/test_borealis.z` |
 
 ### C. UI、图形与多媒体生态
 | 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |

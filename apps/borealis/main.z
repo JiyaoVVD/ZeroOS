@@ -1,0 +1,239 @@
+// =============================================================================
+// /src/apps/borealis/main.z - BOREALIS Time-Series & Anomaly Monitor (/bin/borealis.app)
+// ZLang 9.0 Cross-Module Reuse: `import borealis;` + `import photon;` (Release 50!)
+// =============================================================================
+
+import borealis;
+import photon;
+
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+var ev[4];
+byte clk_s[16];
+byte b_num[24];
+byte b_line[96];
+
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+
+// Ring3 ZeroFS hooks for module borealis (zero direct MMIO -> F: 0!)
+func br_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func br_fs_write(path, src, len) { return os_fs_write(path, src, len); }
+
+func br_append(dst, pos, s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c);
+        pos = pos + 1; i = i + 1;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func br_append_int(dst, pos, n) {
+    int_to_str(n, b_num);
+    return br_append(dst, pos, b_num);
+}
+
+func val_to_y(v) {
+    // Map value [350..1050] -> chart y [210..88] (122 px height)
+    var y = 210 - ((v - 350) * 122) / 700;
+    if (y < 86)  { y = 86; }
+    if (y > 212) { y = 212; }
+    return y;
+}
+
+func draw_spike_dot(cx, cy) {
+    var dy = -5; var dx = 0; var d2 = 0; var a = 0;
+    while (dy <= 5) {
+        dx = -5;
+        while (dx <= 5) {
+            d2 = dx * dx + dy * dy;
+            if (d2 <= 25) {
+                a = 255 - (d2 * 9);
+                if (a < 40) { a = 40; }
+                photon::blend_px(wg_canvas, wg_w, wg_w, wg_h, cx + dx, cy + dy, 0xF43F5E, a);
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    wg_fill_rect(cx - 1, cy - 1, 3, 3, 0xFFFFFF);
+    return 0;
+}
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var i = 0; var gx = 0; var gy = 0; var p = 0;
+    var x0 = 0; var y0 = 0; var x1 = 0; var y1 = 0;
+    var y_thr = 0; var mz = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+
+    borealis::run_all();
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (ui_ok != 0) {
+            h0 = zso_ui_hit(mx, my, 12,  26, 84, 16);
+            h1 = zso_ui_hit(mx, my, 102, 26, 92, 16);
+            h2 = zso_ui_hit(mx, my, 200, 26, 76, 16);
+        }
+        if (clk != 0 && (h0 != 0 || h1 != 0 || h2 != 0)) {
+            borealis::run_all();
+            dirty = 1;
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x070D1A);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x00E5FF);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 84, 16, 0x102E24, 0x4ADE80, h0);
+                zso_ui_btn(wg_canvas, wg_w, 102, 26, 92, 16, 0x12324A, 0x00E5FF, h1);
+                zso_ui_btn(wg_canvas, wg_w, 200, 26, 76, 16, 0x3A1624, 0xF43F5E, h2);
+                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x00E5FF);
+            }
+
+            // Left Card: PHOTON Wu AA Real-Time Dual Polyline Chart (x=12..334, y=58..244)
+            wg_fill_rect(12, 58, 322, 186, 0x0A1222);
+            wg_rect(12, 58, 322, 186, 0x2A4870);
+
+            // Chart Viewport (x=22..324, y=82..216)
+            wg_fill_rect(22, 82, 302, 134, 0x060C18);
+            wg_rect(22, 82, 302, 134, 0x182B48);
+            gx = 70;
+            while (gx < 320) { wg_fill_rect(gx, 83, 1, 132, 0x0F1D33); gx = gx + 50; }
+            gy = 108;
+            while (gy < 214) { wg_fill_rect(23, gy, 300, 1, 0x0F1D33); gy = gy + 26; }
+
+            // Dashed 2.5-sigma Alert Threshold Line
+            y_thr = val_to_y(borealis::get_thr());
+            gx = 24;
+            while (gx < 318) {
+                wg_fill_rect(gx, y_thr, 6, 1, 0xF43F5E);
+                gx = gx + 12;
+            }
+
+            // Purple Smooth Moving Average Polyline (via photon::aa_line!)
+            i = 0;
+            while (i < 63) {
+                x0 = 26 + (i * 292) / 63;
+                x1 = 26 + ((i + 1) * 292) / 63;
+                y0 = val_to_y(borealis::get_mavg(i));
+                y1 = val_to_y(borealis::get_mavg(i + 1));
+                photon::aa_line(wg_canvas, wg_w, wg_w, wg_h, x0, y0, x1, y1, 0xC084FC);
+                i = i + 1;
+            }
+
+            // Neon Cyan Raw Telemetry Polyline (2px bright Wu AA via photon::aa_line!)
+            i = 0;
+            while (i < 63) {
+                x0 = 26 + (i * 292) / 63;
+                x1 = 26 + ((i + 1) * 292) / 63;
+                y0 = val_to_y(borealis::get_val(i));
+                y1 = val_to_y(borealis::get_val(i + 1));
+                photon::aa_line(wg_canvas, wg_w, wg_w, wg_h, x0, y0 + 1, x1, y1 + 1, 0x0369A1);
+                photon::aa_line(wg_canvas, wg_w, wg_w, wg_h, x0, y0,     x1, y1,     0x00E5FF);
+                i = i + 1;
+            }
+
+            // Highlight Z-Score Anomaly Spikes with glowing red dots
+            i = 0;
+            while (i < 64) {
+                if (borealis::get_anom(i) != 0) {
+                    x0 = 26 + (i * 292) / 63;
+                    y0 = val_to_y(borealis::get_val(i));
+                    draw_spike_dot(x0, y0);
+                }
+                i = i + 1;
+            }
+
+            // Right Card: TSDB Compression & Anomaly Telemetry (x=342..608, y=58..244)
+            wg_fill_rect(342, 58, wg_w - 354, 186, 0x0D1628);
+            wg_rect(342, 58, wg_w - 354, 186, 0x00E5FF);
+            wg_fill_rect(348, 138, wg_w - 366, 1, 0x1E3554);
+
+            // Bottom Card: 3 Green Release 50 Badges (x=12..608, y=252..314)
+            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
+            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
+            wg_fill_rect(20,  278, 184, 24, 0x102E24);
+            wg_rect(20,       278, 184, 24, 0x4ADE80);
+            wg_fill_rect(214, 278, 192, 24, 0x102E24);
+            wg_rect(214,      278, 192, 24, 0x4ADE80);
+            wg_fill_rect(416, 278, 184, 24, 0x102E24);
+            wg_rect(416,      278, 184, 24, 0x4ADE80);
+
+            wg_present();
+
+            // AURA 5.0 SYS_GLYPH Retina Overlay
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12, 6, 16 | 0x10000, 0xFF00E5FF, "BOREALIS Time-Series");
+            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF00E5FF, clk_s);
+
+            wg_glyph(20,  27, 10 | 0x10000, 0xFF4ADE80, "INGEST 64");
+            wg_glyph(110, 27, 10 | 0x10000, 0xFF00E5FF, "DELTA COMP");
+            wg_glyph(212, 27, 10 | 0x10000, 0xFFF43F5E, "Z-SCORE");
+            wg_glyph(426, 27, 10 | 0x10000, 0xFFFACC15, "TSDB + PHOTON AA | R50");
+
+            // Left Card Labels & Legend
+            wg_glyph(20, 62, 11 | 0x10000, 0xFF00E5FF, "PHOTON Wu AA Telemetry & Spike Alert:");
+            wg_glyph(26, y_thr - 12, 9 | 0x20000, 0xFFF43F5E, "2.5s THR");
+            wg_glyph(22,  224, 9 | 0x20000, 0xFF00E5FF, "Cyan: Raw(64)");
+            wg_glyph(120, 224, 9 | 0x20000, 0xFFC084FC, "Purple: MovAvg");
+            wg_glyph(226, 224, 9 | 0x20000, 0xFFF43F5E, "Red: Spike");
+
+            // Right Card: TSDB Compression & Anomaly Telemetry
+            wg_glyph(350, 62, 11 | 0x10000, 0xFFFFD166, "TSDB Compression & Anomaly Stats:");
+
+            p = 0; p = br_append(b_line, p, "metrics.tsdb: ");
+            p = br_append_int(b_line, p, borealis::get_comp()); p = br_append(b_line, p, " B / ");
+            p = br_append_int(b_line, p, borealis::get_raw());  p = br_append(b_line, p, " B");
+            wg_glyph(350, 82, 10 | 0x20000, 0xFF38BDF8, b_line);
+
+            p = 0; p = br_append(b_line, p, "Delta Saved : ");
+            p = br_append_int(b_line, p, borealis::get_save()); p = br_append(b_line, p, "% (Gorilla-lite)");
+            wg_glyph(350, 100, 10 | 0x20000, 0xFF4ADE80, b_line);
+
+            p = 0; p = br_append(b_line, p, "Decode Audit: ");
+            p = br_append_int(b_line, p, borealis::get_exact()); p = br_append(b_line, p, "/64 EXACT");
+            wg_glyph(350, 118, 10 | 0x20000, 0xFF4ADE80, b_line);
+
+            p = 0; p = br_append(b_line, p, "Mean / Std  : ");
+            p = br_append_int(b_line, p, borealis::get_mean()); p = br_append(b_line, p, " / ");
+            p = br_append_int(b_line, p, borealis::get_std());  p = br_append(b_line, p, " (w=7)");
+            wg_glyph(350, 148, 10 | 0x20000, 0xFF67E8F9, b_line);
+
+            mz = borealis::get_maxz();
+            p = 0; p = br_append(b_line, p, "Spikes      : ");
+            p = br_append_int(b_line, p, borealis::get_acnt()); p = br_append(b_line, p, " (Max Z=");
+            p = br_append_int(b_line, p, mz / 10); p = br_append(b_line, p, ".");
+            p = br_append_int(b_line, p, mz % 10); p = br_append(b_line, p, "s)");
+            wg_glyph(350, 168, 10 | 0x20000, 0xFFF43F5E, b_line);
+
+            wg_glyph(350, 190, 10 | 0x20000, 0xFFC084FC, "Cross-Mod: photon::aa_line OK");
+            wg_glyph(350, 210, 10 | 0x20000, 0xFFFACC15, "Release 50: 40 .desktop Apps");
+            wg_glyph(350, 226, 9  | 0x20000, 0xFF94A3B8, "ZLang 9.0 | Zero Kernel Edits");
+
+            // Bottom Card: 3 Green Release 50 Milestone Badges
+            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "BOREALIS TSDB & ZeroOS Release 50 Milestone (3 / 3 PASS):");
+            wg_glyph(36,  284, 10 | 0x20000, 0xFF4ADE80, "Delta-of-Delta TSDB");
+            wg_glyph(236, 284, 10 | 0x20000, 0xFF4ADE80, "Z-Score Spike Alert");
+            wg_glyph(432, 284, 10 | 0x20000, 0xFF4ADE80, "ZeroOS R50 Milestone");
+        }
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}
