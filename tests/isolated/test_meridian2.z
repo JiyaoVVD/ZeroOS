@@ -1,0 +1,111 @@
+// =============================================================================
+// test_meridian2.z - MERIDIAN 2.0 HTTP/1.1 + JSON API Gateway 5-Stage E2E
+// =============================================================================
+
+import meridian;
+
+byte val_out[48];
+
+func tm_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func tm_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tm_puts(nb);
+}
+
+func tm_streq(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (i < 48) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func tm_copy(dst, src, maxl) {
+    var i = 0; var c = 0;
+    while (i < maxl - 1) {
+        c = r8(src + i);
+        w8(dst + i, c);
+        if (c == 0) { break; }
+        i = i + 1;
+    }
+    w8(dst + i, 0);
+    return i;
+}
+
+// Virtual /proc + /var I/O hook for standalone ROM CLI verification
+func mrd_io_read(path, dst, maxl) {
+    if (tm_streq(path, "/proc/meminfo")) {
+        return tm_copy(dst, "MemTotal: 512 MB\nPagesUsed: 451\nPagesFree: 114237\n", maxl);
+    }
+    if (tm_streq(path, "/proc/trace")) {
+        return tm_copy(dst, "S 20342 19363 353 390 236 7 14426\n", maxl);
+    }
+    if (tm_streq(path, "/var/relic/vault.rlc")) {
+        return 331;
+    }
+    return -1;
+}
+
+func main() {
+    var c1 = 0; var c2 = 0; var c3 = 0; var c4 = 0; var c5 = 0; var c6 = 0;
+    var pass = 1;
+
+    tm_puts("=== MERIDIAN 2.0 HTTP/1.1 + JSON REST API Gateway E2E Suite ===\n");
+    meridian::init();
+
+    // Stage 1: Public GET /health -> 200 OK
+    c1 = meridian::handle("GET /health HTTP/1.1\r\nHost: zeroos\r\n\r\n");
+    meridian::json_get(meridian::body_ptr(), "gw", val_out, 48);
+    tm_puts("[1/5] GET /health -> "); tm_put_int(c1);
+    tm_puts(" | body="); tm_puts(meridian::body_ptr()); tm_puts("\n");
+    if (c1 != 200 || !tm_streq(val_out, "MERIDIAN-2.0")) { pass = 0; }
+
+    // Stage 2: Unauthorized GET /api/v1/sys -> 401 Unauthorized
+    c2 = meridian::handle("GET /api/v1/sys HTTP/1.1\r\nHost: zeroos\r\n\r\n");
+    tm_puts("[2/5] GET /api/v1/sys (no token) -> "); tm_put_int(c2);
+    tm_puts(" | auth_blocked="); tm_put_int(meridian::deny_cnt()); tm_puts("\n");
+    if (c2 != 401 || meridian::deny_cnt() != 1) { pass = 0; }
+
+    // Stage 3: Authorized GET /api/v1/sys & GET /api/v1/trace -> 200 OK + JSON parse
+    c3 = meridian::handle("GET /api/v1/sys HTTP/1.1\r\nAuthorization: Bearer zero-r43-token\r\n\r\n");
+    meridian::json_get(meridian::body_ptr(), "mem_mb", val_out, 48);
+    tm_puts("[3/5] GET /api/v1/sys   -> "); tm_put_int(c3);
+    tm_puts(" | mem_mb="); tm_puts(val_out);
+    if (c3 != 200 || !tm_streq(val_out, "512")) { pass = 0; }
+
+    c4 = meridian::handle("GET /api/v1/trace HTTP/1.1\r\nAuthorization: Bearer zero-r43-token\r\n\r\n");
+    meridian::json_get(meridian::body_ptr(), "trace_total", val_out, 48);
+    tm_puts(" | /api/v1/trace -> "); tm_put_int(c4);
+    tm_puts(" trace_total="); tm_puts(val_out); tm_puts("\n");
+    if (c4 != 200 || !tm_streq(val_out, "20342")) { pass = 0; }
+
+    // Stage 4: POST /api/v1/sql (200) & GET /api/v1/nope (404)
+    c5 = meridian::handle("POST /api/v1/sql HTTP/1.1\r\nAuthorization: Bearer zero-r43-token\r\n\r\n{\"min\":50}");
+    c6 = meridian::handle("GET /api/v1/nope HTTP/1.1\r\nAuthorization: Bearer zero-r43-token\r\n\r\n");
+    tm_puts("[4/5] POST /api/v1/sql -> "); tm_put_int(c5);
+    tm_puts(" | GET /api/v1/nope -> "); tm_put_int(c6);
+    tm_puts(" (expect 404) | reqs="); tm_put_int(meridian::req_cnt()); tm_puts("\n");
+    if (c5 != 200 || c6 != 404 || meridian::nf_cnt() != 1) { pass = 0; }
+
+    // Stage 5: Final Verdict
+    tm_puts("[5/5] Final Verdict:\n");
+    if (pass == 1) {
+        tm_puts("MERIDIAN 2.0 HTTP/1.1 + JSON API GATEWAY E2E PASS!\n");
+    } else {
+        tm_puts("MERIDIAN 2.0 E2E FAILED!\n");
+    }
+    return 0;
+}
