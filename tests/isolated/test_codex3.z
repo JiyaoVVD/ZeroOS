@@ -1,0 +1,109 @@
+// ============================================================================
+// test_codex3.z - Release 70: CODEX IDE 3.0 Edit, Save & Build Diagnostics E2E
+// ============================================================================
+import codex;
+
+byte fake_disk[512];
+var  fake_len = 0;
+var  save_calls = 0;
+
+func tc_putc(c) { w32(0x003F0024, c); }
+
+func tc_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { return; }
+        tc_putc(c); i += 1;
+    }
+}
+
+func tc_puti(n) {
+    byte b[16]; var i = 0; var neg = 0; var d = 0;
+    if (n == 0) { tc_putc(48); return; }
+    if (n < 0) { neg = 1; n = 0 - n; }
+    while (n > 0) { d = n % 10; w8(b + i, 48 + d); n /= 10; i += 1; }
+    if (neg) { tc_putc(45); }
+    while (i > 0) { i -= 1; tc_putc(r8(b + i)); }
+}
+
+func cdx_fs_read(path, dst, maxl) {
+    var i = 0;
+    while (i < fake_len && i < maxl) {
+        w8(dst + i, r8(fake_disk + i));
+        i += 1;
+    }
+    return i;
+}
+
+func cdx_fs_write(path, src, len) {
+    var i = 0;
+    while (i < len && i < 510) {
+        w8(fake_disk + i, r8(src + i));
+        i += 1;
+    }
+    w8(fake_disk + i, 0);
+    fake_len = i;
+    save_calls += 1;
+    return i;
+}
+
+func seed_src(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { break; }
+        w8(fake_disk + i, c); i += 1;
+    }
+    w8(fake_disk + i, 0);
+    fake_len = i;
+}
+
+func main() {
+    var nl0 = 0; var nl1 = 0; var ok1 = 0; var ok2 = 0; var ok3 = 0;
+    var e1 = 0; var e2 = 0; var eln = 0;
+
+    tc_puts("=== Release 70: CODEX IDE 3.0 Edit, Save & Diagnostics E2E ===\n");
+    seed_src("struct V { var x; };\nfunc f(struct V* p) { return p->x; }\n");
+
+    // Stage 1: Open Tab 0, insert chars, newline, backspace
+    codex::open_tab(0);
+    nl0 = codex::get_nl();
+    codex::set_cursor(0, 20);
+    codex::ins_char(10);      // split line -> nl0 + 1
+    codex::ins_char('/');
+    codex::ins_char('/');
+    codex::ins_char(' ');
+    codex::ins_char('Z');
+    codex::ins_char('X');
+    codex::bksp();            // remove 'X'
+    nl1 = codex::get_nl();
+    ok1 = (nl1 == nl0 + 1 && codex::get_cln() == 1 && codex::get_ccol() == 4 && codex::get_mod() == 1);
+    tc_puts("[Stage 1] Edit (ins/newline/bksp): lines=");
+    tc_puti(nl0); tc_puts("->"); tc_puti(nl1);
+    tc_puts(" cur="); tc_puti(codex::get_cln()); tc_puts(":"); tc_puti(codex::get_ccol());
+    tc_puts(" mod="); tc_puti(codex::get_mod()); tc_puts(" ok="); tc_puti(ok1); tc_puts("\n");
+
+    // Stage 2: Save & Build valid ZLang 12.0 code
+    e1 = codex::build_file();
+    ok2 = (e1 == 0 && save_calls == 1 && codex::get_mod() == 0 && codex::get_saved() == 1);
+    tc_puts("[Stage 2] Save & Build Valid Code: errs=");
+    tc_puti(e1); tc_puts(" msg='"); tc_puts(codex::get_emsg());
+    tc_puts("' saved="); tc_puti(save_calls); tc_puts(" ok="); tc_puti(ok2); tc_puts("\n");
+
+    // Stage 3: Inject syntax error (unclosed '{') and verify Build catches it with exact line!
+    codex::set_cursor(2, 0);
+    codex::ins_char('{');
+    e2 = codex::build_file();
+    eln = codex::get_eline();
+    ok3 = (e2 == 1 && eln == 3);
+    tc_puts("[Stage 3] Injected Syntax Error: errs=");
+    tc_puti(e2); tc_puts(" line=L"); tc_puti(eln);
+    tc_puts(" msg='"); tc_puts(codex::get_emsg());
+    tc_puts("' ok="); tc_puti(ok3); tc_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) {
+        tc_puts("[Stage 4] CODEX IDE 3.0 EDIT, SAVE & DIAGNOSTICS E2E PASS!\n");
+    } else {
+        tc_puts("[Stage 4] CODEX IDE 3.0 E2E FAIL!\n");
+    }
+    return 0;
+}

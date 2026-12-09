@@ -1,6 +1,6 @@
 // =============================================================================
-// /src/apps/ide/main.z - CODEX IDE 2.0 Modern Code Workbench (/bin/zide.app)
-// ZLang 10.0 `import codex` + Multi-Tab + Syntax Highlight + Static Diagnostics!
+// /src/apps/ide/main.z - CODEX IDE 3.0 Interactive Workbench (/bin/zide.app)
+// ZLang 12.0 `import codex` + Live Editing + ZeroFS Save + One-Click Build!
 // =============================================================================
 
 import codex;
@@ -10,26 +10,25 @@ var ui_inf[4]; var core_inf[4];
 var ev[4];
 byte clk_s[16];
 byte c_num[24];
-byte c_line[112];
+byte c_line[96];
 byte tok_s[72];
 
-var scroll_y = 74;
+var scroll_y = 0;
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
 func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
 func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
 func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-// Ring3 ZeroFS hook for module codex (zero direct MMIO -> F: 0!)
+// Real ZeroFS Ring3 I/O hooks for module codex (zero direct MMIO -> F: 0!)
 func cdx_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func cdx_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
 
 func cx_append(dst, pos, s) {
     var i = 0; var c = 0;
     while (1) {
-        c = r8(s + i);
-        if (c == 0) { break; }
-        w8(dst + pos, c);
-        pos = pos + 1; i = i + 1;
+        c = r8(s + i); if (c == 0) { break; }
+        w8(dst + pos, c); pos += 1; i += 1;
     }
     w8(dst + pos, 0);
     return pos;
@@ -41,53 +40,76 @@ func cx_append_int(dst, pos, n) {
 }
 
 func tok_color(cls) {
-    if (cls == 1) { return 0xFF64748B; } // Comment (Slate)
-    if (cls == 2) { return 0xFF4ADE80; } // String (Emerald)
-    if (cls == 3) { return 0xFFC084FC; } // Keyword (Violet)
-    if (cls == 4) { return 0xFFF472B6; } // Module:: (Magenta)
-    if (cls == 5) { return 0xFFFACC15; } // Number (Amber)
-    if (cls == 6) { return 0xFF38BDF8; } // Symbol (Cyan)
-    return 0xFFE2E8F0;                   // Identifier (Crisp White)
+    if (cls == 1) { return 0xFF64748B; } // Comment (slate)
+    if (cls == 2) { return 0xFF4ADE80; } // String (emerald)
+    if (cls == 3) { return 0xFF38BDF8; } // Keyword (neon cyan)
+    if (cls == 4) { return 0xFFC084FC; } // Module:: / -> (violet)
+    if (cls == 5) { return 0xFFFACC15; } // Number (amber)
+    if (cls == 6) { return 0xFF94A3B8; } // Symbol (silver)
+    return 0xFFE2E8F0;                   // Identifier (crisp white)
 }
 
 func main() {
     var spin = 0; var mx = 0; var my = 0; var clk = 0; var key = 0;
     var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0;
-    var hu = 0; var hd = 0;
+    var hs = 0; var hb = 0; var hu = 0; var hd = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
     var row = 0; var lidx = 0; var y = 0; var t = 0; var tn = 0;
-    var toff = 0; var tlen = 0; var tcls = 0; var j = 0; var base = 0;
-    var src = 0; var tab = 0; var p = 0; var tx = 0; var maxc = 0;
+    var toff = 0; var tlen = 0; var tcls = 0; var tx = 0;
+    var base = 0; var src = 0; var j = 0; var p = 0; var tab = 0;
+    var maxc = 0; var cln = 0; var ccol = 0; var crow = 0; var cx = 0;
+    var errs = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
 
+    // Default Tab 0: Editable ZLang 12.0 scratchpad /home/hello.z
     codex::open_tab(0);
-    scroll_y = 74; // Show ingest() + /proc/meminfo string + while + spikes in full color!
-    if (scroll_y + 14 > codex::get_nl()) { scroll_y = 0; }
+    codex::set_cursor(5, 0);
+    scroll_y = 0;
 
     while (1) {
         clk = 0; key = 0;
         if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; key = ev[3]; }
         if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  26, 94,  17);
-            h1 = zso_ui_hit(mx, my, 110, 26, 102, 17);
-            h2 = zso_ui_hit(mx, my, 216, 26, 94,  17);
-            h3 = zso_ui_hit(mx, my, 314, 26, 114, 17);
+            h0 = zso_ui_hit(mx, my, 12,  26, 78,  17);
+            h1 = zso_ui_hit(mx, my, 94,  26, 94,  17);
+            h2 = zso_ui_hit(mx, my, 192, 26, 102, 17);
+            h3 = zso_ui_hit(mx, my, 298, 26, 112, 17);
+            hs = zso_ui_hit(mx, my, 18,  236, 54, 18);
+            hb = zso_ui_hit(mx, my, 80,  236, 54, 18);
             hu = zso_ui_hit(mx, my, 18,  262, 54, 16);
             hd = zso_ui_hit(mx, my, 80,  262, 54, 16);
         }
         if (clk != 0) {
-            if (h0 != 0) { codex::open_tab(0); scroll_y = 74; dirty = 1; }
-            if (h1 != 0) { codex::open_tab(1); scroll_y = 58; dirty = 1; }
-            if (h2 != 0) { codex::open_tab(2); scroll_y = 148; dirty = 1; }
-            if (h3 != 0) { codex::open_tab(3); scroll_y = 0;  dirty = 1; }
-            if (hu != 0 && scroll_y > 0) { scroll_y = scroll_y - 6; if (scroll_y < 0) { scroll_y = 0; } dirty = 1; }
-            if (hd != 0 && scroll_y + 14 < codex::get_nl()) { scroll_y = scroll_y + 6; dirty = 1; }
+            if (h0 != 0) { codex::open_tab(0); codex::set_cursor(5, 0); scroll_y = 0; dirty = 1; }
+            else if (h1 != 0) { codex::open_tab(1); scroll_y = 0; dirty = 1; }
+            else if (h2 != 0) { codex::open_tab(2); scroll_y = 0; dirty = 1; }
+            else if (h3 != 0) { codex::open_tab(3); scroll_y = 0; dirty = 1; }
+            else if (hs != 0) { codex::save_file(); dirty = 1; }
+            else if (hb != 0) { codex::build_file(); dirty = 1; }
+            else if (hu != 0 && scroll_y > 0) { scroll_y -= 6; if (scroll_y < 0) { scroll_y = 0; } dirty = 1; }
+            else if (hd != 0 && scroll_y + 14 < codex::get_nl()) { scroll_y += 6; dirty = 1; }
+            else if (mx >= 186 && mx < 608 && my >= 58 && my < 284) {
+                cln = scroll_y + ((my - 58) / 16);
+                ccol = (mx - 192) / 6;
+                if (ccol < 0) { ccol = 0; }
+                codex::set_cursor(cln, ccol);
+                dirty = 1;
+            }
         }
-        if (key == 'w' || key == 'W') { if (scroll_y > 0) { scroll_y = scroll_y - 4; if (scroll_y < 0) { scroll_y = 0; } dirty = 1; } }
-        if (key == 's' || key == 'S') { if (scroll_y + 14 < codex::get_nl()) { scroll_y = scroll_y + 4; dirty = 1; } }
+        if (key != 0) {
+            if (key == 19) { codex::save_file(); dirty = 1; } // Ctrl+S
+            else if (key == 10 || key == 13) { codex::ins_char(10); dirty = 1; }
+            else if (key == 8 || key == 127) { codex::bksp(); dirty = 1; }
+            else if (key == 9) { codex::ins_tab(); dirty = 1; }
+            else if (key >= 32 && key <= 126) { codex::ins_char(key); dirty = 1; }
+            // Auto-scroll to keep cursor in viewport
+            cln = codex::get_cln();
+            if (cln < scroll_y) { scroll_y = cln; }
+            if (cln >= scroll_y + 14) { scroll_y = cln - 13; }
+        }
 
         cur_t = os_rtc_time();
         if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
@@ -95,27 +117,28 @@ func main() {
         if (dirty != 0) {
             dirty = 0;
             tab = codex::get_tab();
+            cln = codex::get_cln();
+            ccol = codex::get_ccol();
+            errs = codex::get_errs();
+
             wg_clear(0x070D1A);
             if (ui_ok != 0) {
                 zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8);
-                zso_ui_btn(wg_canvas, wg_w, 12,  26, 94,  17, (tab == 0) * 0x0C2840 + (tab != 0) * 0x0B1528, (tab == 0) * 0x38BDF8 + (tab != 0) * 0x243B5E, h0);
-                zso_ui_btn(wg_canvas, wg_w, 110, 26, 102, 17, (tab == 1) * 0x0C2840 + (tab != 0 && tab != 1) * 0x0B1528 + (tab == 0) * 0x0B1528, (tab == 1) * 0x38BDF8 + (tab != 1) * 0x243B5E, h1);
-                zso_ui_btn(wg_canvas, wg_w, 216, 26, 94,  17, (tab == 2) * 0x0C2840 + (tab != 2) * 0x0B1528, (tab == 2) * 0x38BDF8 + (tab != 2) * 0x243B5E, h2);
-                zso_ui_btn(wg_canvas, wg_w, 314, 26, 114, 17, (tab == 3) * 0x0C2840 + (tab != 3) * 0x0B1528, (tab == 3) * 0x38BDF8 + (tab != 3) * 0x243B5E, h3);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 78,  17, (tab == 0) ? 0x0E3A2F : 0x0B1528, (tab == 0) ? 0x4ADE80 : 0x243B5E, h0);
+                zso_ui_btn(wg_canvas, wg_w, 94,  26, 94,  17, (tab == 1) ? 0x0C2840 : 0x0B1528, (tab == 1) ? 0x38BDF8 : 0x243B5E, h1);
+                zso_ui_btn(wg_canvas, wg_w, 192, 26, 102, 17, (tab == 2) ? 0x0C2840 : 0x0B1528, (tab == 2) ? 0x38BDF8 : 0x243B5E, h2);
+                zso_ui_btn(wg_canvas, wg_w, 298, 26, 112, 17, (tab == 3) ? 0x0C2840 : 0x0B1528, (tab == 3) ? 0x38BDF8 : 0x243B5E, h3);
             }
 
-            // Left Explorer Sidebar (x=10..146, y=54..286)
-            wg_fill_rect(10, 54, 136, 232, 0x0A1222);
-            wg_rect(10, 54, 136, 232, 0x1E3554);
-            wg_fill_rect(14, 72, 128, 1, 0x1E3554);
+            // Left Explorer & Action Sidebar (x=10..146, y=54..286)
+            wg_fill_rect(10, 54, 136, 232, 0x0B1324);
+            wg_rect(10, 54, 136, 232, 0x2A4870);
+            wg_fill_rect(14, 72,  128, 1, 0x1E3554);
+            wg_fill_rect(14, 226, 128, 1, 0x1E3554);
 
-            // Highlight active item in Explorer
-            if (tab == 0)      { wg_fill_rect(14, 110, 128, 16, 0x122D48); }
-            else if (tab == 1) { wg_fill_rect(14, 144, 128, 16, 0x122D48); }
-            else if (tab == 2) { wg_fill_rect(14, 178, 128, 16, 0x122D48); }
-            else               { wg_fill_rect(14, 214, 128, 16, 0x122D48); }
-
-            // Scroll buttons in Explorer
+            // SAVE (green) & BUILD (cyan) buttons + PG UP / PG DN
+            wg_fill_rect(18, 236, 54, 18, (hs != 0) ? 0x16533A : 0x0E3A2F); wg_rect(18, 236, 54, 18, 0x4ADE80);
+            wg_fill_rect(80, 236, 54, 18, (hb != 0) ? 0x1A4B70 : 0x12324A); wg_rect(80, 236, 54, 18, 0x38BDF8);
             wg_fill_rect(18, 262, 54, 16, 0x12243A); wg_rect(18, 262, 54, 16, 0x38BDF8);
             wg_fill_rect(80, 262, 54, 16, 0x12243A); wg_rect(80, 262, 54, 16, 0x38BDF8);
 
@@ -125,39 +148,51 @@ func main() {
             wg_fill_rect(153, 55, 32, 230, 0x0A1324);
             wg_fill_rect(185, 55, 1,  230, 0x1E3554);
 
-            // Subtle active line highlight on row 3
-            wg_fill_rect(186, 58 + 3 * 16, 422, 15, 0x0E1B30);
+            // Active Cursor Line Highlight & 2px Bright Cyan Caret
+            if (cln >= scroll_y && cln < scroll_y + 14) {
+                crow = cln - scroll_y;
+                wg_fill_rect(186, 58 + crow * 16, 422, 15, 0x102038);
+                cx = 192 + ccol * 6;
+                if (cx > 602) { cx = 602; }
+                wg_fill_rect(cx, 59 + crow * 16, 2, 13, 0x00E5FF);
+            }
 
-            // Bottom Diagnostics Status Bar (x=10..610, y=292..318)
-            wg_fill_rect(10, 292, 600, 26, 0x091A16);
-            wg_rect(10, 292, 600, 26, 0x4ADE80);
+            // Bottom Diagnostics Status Bar (Green on BUILD OK, Red on Error)
+            if (errs == 0) {
+                wg_fill_rect(10, 292, 600, 26, 0x091A16);
+                wg_rect(10, 292, 600, 26, 0x4ADE80);
+            } else {
+                wg_fill_rect(10, 292, 600, 26, 0x2A0F18);
+                wg_rect(10, 292, 600, 26, 0xF43F5E);
+            }
 
             wg_present();
 
             // AURA 5.0 SYS_GLYPH Retina Overlay
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 16 | 0x10000, 0xFF38BDF8, "CODEX IDE 2.0");
-            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
+            wg_glyph(12, 6, 15 | 0x10000, 0xFF38BDF8, "CODEX IDE 3.0");
+            wg_glyph(wg_w - 74, 7, 13 | 0x10000, 0xFF38BDF8, clk_s);
 
-            wg_glyph(20,  28, 10 | 0x10000, 0xFFE2E8F0, "mod_tsdb.z");
-            wg_glyph(118, 28, 10 | 0x10000, 0xFF94A3B8, "mod_motion.z");
-            wg_glyph(224, 28, 10 | 0x10000, 0xFF94A3B8, "mod_trust.z");
-            wg_glyph(320, 28, 10 | 0x10000, 0xFF94A3B8, "ZLANG_GUIDE.md");
-            wg_glyph(476, 28, 10 | 0x10000, 0xFF4ADE80, "ZLang 10.0 SYNTAX");
+            wg_glyph(20,  28, 10 | 0x10000, (tab == 0) ? 0xFF4ADE80 : 0xFF94A3B8, "hello.z");
+            wg_glyph(102, 28, 10 | 0x10000, (tab == 1) ? 0xFFE2E8F0 : 0xFF94A3B8, "mod_tsdb.z");
+            wg_glyph(200, 28, 10 | 0x10000, (tab == 2) ? 0xFFE2E8F0 : 0xFF94A3B8, "mod_motion.z");
+            wg_glyph(304, 28, 10 | 0x10000, (tab == 3) ? 0xFFE2E8F0 : 0xFF94A3B8, "ZLANG_GUIDE.md");
+            wg_glyph(476, 28, 10 | 0x10000, 0xFF4ADE80, "ZLang 12.0 LIVE");
 
             // Left Explorer Tree
-            wg_glyph(18, 58, 10 | 0x10000, 0xFF94A3B8, "EXPLORER");
-            wg_glyph(16, 78, 10 | 0x20000, 0xFFFACC15, "v src/apps/");
-            wg_glyph(22, 95, 9  | 0x20000, 0xFF94A3B8, "v borealis/");
-            wg_glyph(30, 112, 10 | 0x20000, 0xFF38BDF8, "mod_tsdb.z");
-            wg_glyph(22, 129, 9  | 0x20000, 0xFF94A3B8, "v photon/");
-            wg_glyph(30, 146, 10 | 0x20000, 0xFFE2E8F0, "mod_motion.z");
-            wg_glyph(22, 163, 9  | 0x20000, 0xFF94A3B8, "v aegis/");
-            wg_glyph(30, 180, 10 | 0x20000, 0xFFE2E8F0, "mod_trust.z");
-            wg_glyph(16, 198, 10 | 0x20000, 0xFFFACC15, "v docs/");
-            wg_glyph(26, 216, 10 | 0x20000, 0xFF4ADE80, "ZLANG_GUIDE.md");
-            wg_glyph(28, 264, 9  | 0x10000, 0xFF38BDF8, "PG UP");
-            wg_glyph(90, 264, 9  | 0x10000, 0xFF38BDF8, "PG DN");
+            wg_glyph(18, 58,  10 | 0x10000, 0xFF94A3B8, "EXPLORER");
+            wg_glyph(16, 78,  10 | 0x20000, 0xFFFACC15, "v home/");
+            wg_glyph(26, 96,  10 | 0x20000, 0xFF4ADE80, "hello.z *");
+            wg_glyph(16, 118, 10 | 0x20000, 0xFFFACC15, "v src/apps/");
+            wg_glyph(26, 136, 10 | 0x20000, 0xFF38BDF8, "mod_tsdb.z");
+            wg_glyph(26, 154, 10 | 0x20000, 0xFFE2E8F0, "mod_motion.z");
+            wg_glyph(16, 176, 10 | 0x20000, 0xFFFACC15, "v docs/");
+            wg_glyph(26, 194, 10 | 0x20000, 0xFF67E8F9, "ZLANG_GUIDE.md");
+
+            wg_glyph(30, 239, 9 | 0x10000, 0xFF4ADE80, "SAVE");
+            wg_glyph(90, 239, 9 | 0x10000, 0xFF38BDF8, "BUILD");
+            wg_glyph(28, 264, 9 | 0x10000, 0xFF94A3B8, "PG UP");
+            wg_glyph(90, 264, 9 | 0x10000, 0xFF94A3B8, "PG DN");
 
             // Syntax-Highlighted Code Lines (14 visible rows)
             src = codex::get_src();
@@ -167,11 +202,9 @@ func main() {
                 if (lidx >= codex::get_nl()) { break; }
                 y = 60 + row * 16;
 
-                // Line number in gutter
                 int_to_str(lidx + 1, c_num);
-                wg_glyph(158, y, 9 | 0x20000, 0xFF475569, c_num);
+                wg_glyph(158, y, 9 | 0x20000, (lidx == cln) ? 0xFF38BDF8 : 0xFF475569, c_num);
 
-                // Tokenize & draw each syntax-colored span
                 tn   = codex::tok_line(lidx);
                 base = codex::get_loff(lidx);
                 t = 0;
@@ -183,28 +216,34 @@ func main() {
                         maxc = 64 - toff;
                         if (tlen > maxc) { tlen = maxc; }
                         j = 0;
-                        while (j < tlen) {
-                            w8(tok_s + j, r8(src + base + toff + j));
-                            j = j + 1;
-                        }
+                        while (j < tlen) { w8(tok_s + j, r8(src + base + toff + j)); j += 1; }
                         w8(tok_s + tlen, 0);
                         tx = 192 + toff * 6;
                         wg_glyph(tx, y, 10 | 0x20000, tok_color(tcls), tok_s);
                     }
-                    t = t + 1;
+                    t += 1;
                 }
-                row = row + 1;
+                row += 1;
             }
 
             // Bottom Diagnostics Status Bar
             p = 0;
-            p = cx_append(c_line, p, "Diagnostics: ");
-            p = cx_append(c_line, p, codex::get_emsg());
-            p = cx_append(c_line, p, " | Funcs: "); p = cx_append_int(c_line, p, codex::get_funcs());
-            p = cx_append(c_line, p, " | Kw: ");    p = cx_append_int(c_line, p, codex::get_kw());
-            p = cx_append(c_line, p, " | Tokens: ");p = cx_append_int(c_line, p, codex::get_toks());
-            p = cx_append(c_line, p, " | Lines: "); p = cx_append_int(c_line, p, codex::get_nl());
-            wg_glyph(18, 299, 10 | 0x10000, 0xFF4ADE80, c_line);
+            if (errs == 0) {
+                p = cx_append(c_line, p, codex::get_emsg());
+                p = cx_append(c_line, p, " | Ln "); p = cx_append_int(c_line, p, cln + 1);
+                p = cx_append(c_line, p, ":");       p = cx_append_int(c_line, p, ccol + 1);
+                p = cx_append(c_line, p, " | Funcs: "); p = cx_append_int(c_line, p, codex::get_funcs());
+                p = cx_append(c_line, p, " | Toks: ");  p = cx_append_int(c_line, p, codex::get_toks());
+                if (codex::get_mod() != 0)        { p = cx_append(c_line, p, " | [MOD]"); }
+                else if (codex::get_saved() != 0) { p = cx_append(c_line, p, " | [SAVED]"); }
+                wg_glyph(18, 299, 10 | 0x10000, 0xFF4ADE80, c_line);
+            } else {
+                p = cx_append(c_line, p, "ERR L"); p = cx_append_int(c_line, p, codex::get_eline());
+                p = cx_append(c_line, p, ": ");    p = cx_append(c_line, p, codex::get_emsg());
+                p = cx_append(c_line, p, " | Ln "); p = cx_append_int(c_line, p, cln + 1);
+                p = cx_append(c_line, p, ":");       p = cx_append_int(c_line, p, ccol + 1);
+                wg_glyph(18, 299, 10 | 0x10000, 0xFFF43F5E, c_line);
+            }
         }
         for (spin = 0; spin < 2400; spin++) {}
     }

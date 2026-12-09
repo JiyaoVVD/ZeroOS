@@ -65,3 +65,13 @@
 | **`ECHO`** | `apps/echo/` | `module echo` 64 点 Radix-2 Cooley-Tukey FFT（Q10 定点 6 级蝶形）、7-Tap 线性相位 FIR 低通滤波（`-96%` 噪声衰减 / `+27 dB` SNR 提升）与跨模块 `PHOTON` 双示波器 | `tests/isolated/test_echo.z` |
 | **`PRISM` / `NEBULA` / `TITAN` / `KINETIC`** | `apps/{prism,nebula,titan,kinetic}/` | 分别基于 `HCR-003` 128-bit SIMD（光追 `1.53x`、N-Body `1.78x`）与 `HCR-008` GPU3D 硬件 Z-Buffer（576 三角形环面与 3D 迷宫） | 实机 720p 渲染验真 |
 | **`SYMPHONY` / `SPECTRUM` / `ORACLE` / `LEDGER` / `CHRONICLE`** | `apps/{symphony,spectrum,oracle,ledger,chronicle}/` | 分别覆盖 `HCR-004` 8 通道 FM/DSP 音频与剪贴板、`HCR-007` PNG/JPEG 图库、云端 AI 助手、电子表格与 `SYS_GLYPH` 视网膜 Markdown 阅读器 | 实机 720p 渲染验真 |
+
+
+---
+
+## 五、CODEX IDE 3.0 实时编辑与一键构建诊断（Release 70）
+
+- **源码路径**：`apps/ide/mod_codex.z` + `apps/ide/main.z` → `/bin/zide.app`（`49,810 B`）。
+- **编辑内核**：内存源码缓冲区 + 行偏移索引重建，支持鼠标点击定位 `(cur_line, cur_col)`、实时字符插入 / `Backspace` 删字与行合并 / `Enter` 拆行 / `Tab` 缩进及 `ZLang 12.0` 关键字与 `->` 运算符语法高亮。
+- **保存与构建闭环**：通过纯 Ring3 `os_fs_write()` 实现 `SAVE`（`Ctrl+S`）落盘至 ZeroFS（默认可编辑页 `/home/hello.z` 可由 `ZLang 12.0` 实编为 `/home/hello.rom`），`BUILD` 按钮执行词法/括号/引号/符号闭环诊断并实时在底部状态栏输出绿显 `BUILD OK` 或红显精确行号错误。
+- **E2E 验证**：`tests/isolated/test_codex3.z`（插入/拆行/退格、保存、合法代码与注入语法错误检出全部 PASS）。

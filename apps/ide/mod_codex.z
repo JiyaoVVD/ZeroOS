@@ -1,6 +1,6 @@
 // =============================================================================
-// /src/apps/ide/mod_codex.z - CODEX IDE 2.0 Syntax Highlighter & Diagnostics
-// ZLang 10.0 Namespaced Module (`module codex` -> __mod_codex__*)
+// /src/apps/ide/mod_codex.z - CODEX IDE 3.0 Editor, Highlighter & Diagnostics
+// ZLang 12.0 Namespaced Module (`module codex` -> __mod_codex__*)
 // =============================================================================
 
 module codex {
@@ -8,8 +8,8 @@ module codex {
     const MAX_LINES = 256;
     const SRC_CAP   = 14336;
 
-    static_assert(MAX_TABS == 4);
-    static_assert(MAX_LINES == 256);
+    static_assert((MAX_TABS == 4) && (MAX_LINES == 256));
+    static_assert(sizeof(byte) == 1);
 
     const C_CMT = 1;
     const C_STR = 2;
@@ -19,13 +19,17 @@ module codex {
     const C_SYM = 6;
     const C_ID  = 7;
 
-    // Active Document Buffer & Line Index
+    // Active Document Buffer, Line Index & Interactive Cursor
     byte src_buf[14336];
     var  src_len  = 0;
     var  cur_tab  = 0;
     var  line_off[256];
     var  line_len[256];
     var  n_lines  = 0;
+    var  cur_line = 0;
+    var  cur_col  = 0;
+    var  modified = 0;
+    var  saved_ok = 0;
 
     // Per-Line Token List (up to 32 styled spans per line)
     var  tk_off[32];
@@ -69,7 +73,7 @@ module codex {
             ca = r8(a + i); cb = r8(b + i);
             if (ca != cb) { return 0; }
             if (ca == 0)  { return 1; }
-            i = i + 1;
+            i += 1;
         }
         return 1;
     }
@@ -79,6 +83,11 @@ module codex {
         if (streq_w(w, "var") != 0)           { return 1; }
         if (streq_w(w, "const") != 0)         { return 1; }
         if (streq_w(w, "byte") != 0)          { return 1; }
+        if (streq_w(w, "char") != 0)          { return 1; }
+        if (streq_w(w, "short") != 0)         { return 1; }
+        if (streq_w(w, "int") != 0)           { return 1; }
+        if (streq_w(w, "struct") != 0)        { return 1; }
+        if (streq_w(w, "sizeof") != 0)        { return 1; }
         if (streq_w(w, "module") != 0)        { return 1; }
         if (streq_w(w, "import") != 0)        { return 1; }
         if (streq_w(w, "defer") != 0)         { return 1; }
@@ -98,16 +107,16 @@ module codex {
     }
 
     func tab_path(idx) {
-        if (idx == 0) { return "/src/apps/borealis/mod_tsdb.z"; }
-        if (idx == 1) { return "/src/apps/photon/mod_motion.z"; }
-        if (idx == 2) { return "/src/apps/aegis/mod_trust.z"; }
+        if (idx == 0) { return "/home/hello.z"; }
+        if (idx == 1) { return "/src/apps/borealis/mod_tsdb.z"; }
+        if (idx == 2) { return "/src/apps/photon/mod_motion.z"; }
         return "/docs/ZLANG_GUIDE.md";
     }
 
     func tab_name(idx) {
-        if (idx == 0) { return "mod_tsdb.z"; }
-        if (idx == 1) { return "mod_motion.z"; }
-        if (idx == 2) { return "mod_trust.z"; }
+        if (idx == 0) { return "hello.z"; }
+        if (idx == 1) { return "mod_tsdb.z"; }
+        if (idx == 2) { return "mod_motion.z"; }
         return "ZLANG_GUIDE.md";
     }
 
@@ -117,7 +126,7 @@ module codex {
             c = r8(s + i);
             w8(d_emsg + i, c);
             if (c == 0) { break; }
-            i = i + 1;
+            i += 1;
         }
         w8(d_emsg + 46, 0);
         return 0;
@@ -134,48 +143,64 @@ module codex {
                 line_off[n_lines] = st;
                 line_len[n_lines] = i - st;
                 if (line_len[n_lines] > 0 && r8(src_buf + st + line_len[n_lines] - 1) == 13) {
-                    line_len[n_lines] = line_len[n_lines] - 1;
+                    line_len[n_lines] -= 1;
                 }
-                n_lines = n_lines + 1;
+                n_lines += 1;
                 st = i + 1;
             }
-            i = i + 1;
+            i += 1;
         }
+        if (n_lines == 0) { line_off[0] = 0; line_len[0] = 0; n_lines = 1; }
         return n_lines;
     }
 
-    // Static Syntax & Brace-Balance Diagnostics over arbitrary buffer
+    func clamp_cur() {
+        if (cur_line < 0) { cur_line = 0; }
+        if (cur_line >= n_lines) { cur_line = n_lines - 1; }
+        if (cur_col < 0) { cur_col = 0; }
+        if (cur_col > line_len[cur_line]) { cur_col = line_len[cur_line]; }
+    }
+
+    func set_cursor(ln, col) {
+        cur_line = ln; cur_col = col;
+        clamp_cur();
+    }
+
+    // ZLang 12.0 Static Syntax, Delimiter & String Diagnostics
     func diag_buf(buf, len) {
-        var i = 0; var c = 0; var nxt = 0; var ln = 1;
+        var i = 0; var c = 0; var ln = 1;
         var br = 0; var pr = 0; var bk = 0;
-        var br_ln = 0; var wl = 0; var j = 0; var q = 0;
+        var br_ln = 0; var wl = 0; var q = 0; var closed = 0;
 
         d_funcs = 0; d_kw = 0; d_mods = 0; d_cmts = 0;
         d_strs  = 0; d_nums = 0; d_toks = 0; d_errs = 0; d_eline = 0;
-        set_emsg("0 Errors (CLEAN)");
+        set_emsg("BUILD OK (ZLang 12.0)");
 
         while (i < len) {
             c = r8(buf + i);
-            if (c == 10) { ln = ln + 1; i = i + 1; continue; }
-            if (c == 32 || c == 9 || c == 13) { i = i + 1; continue; }
+            if (c == 10) { ln += 1; i += 1; continue; }
+            if (c == 32 || c == 9 || c == 13) { i += 1; continue; }
 
             // Line comment //
             if (c == '/' && i + 1 < len && r8(buf + i + 1) == '/') {
-                d_cmts = d_cmts + 1;
-                d_toks = d_toks + 1;
-                while (i < len && r8(buf + i) != 10) { i = i + 1; }
+                d_cmts += 1; d_toks += 1;
+                while (i < len && r8(buf + i) != 10) { i += 1; }
                 continue;
             }
 
             // String / Char literal
             if (c == '"' || c == 39) {
-                q = c; i = i + 1;
+                q = c; i += 1; closed = 0;
                 while (i < len) {
-                    if (r8(buf + i) == 92 && i + 1 < len) { i = i + 2; continue; }
-                    if (r8(buf + i) == q || r8(buf + i) == 10) { if (r8(buf + i) == q) { i = i + 1; } break; }
-                    i = i + 1;
+                    if (r8(buf + i) == 92 && i + 1 < len) { i += 2; continue; }
+                    if (r8(buf + i) == q) { closed = 1; i += 1; break; }
+                    if (r8(buf + i) == 10) { break; }
+                    i += 1;
                 }
-                d_strs = d_strs + 1; d_toks = d_toks + 1;
+                if (closed == 0 && d_errs == 0) {
+                    d_errs = 1; d_eline = ln; set_emsg("Unclosed string literal");
+                }
+                d_strs += 1; d_toks += 1;
                 continue;
             }
 
@@ -183,50 +208,55 @@ module codex {
             if (is_alpha(c) != 0) {
                 wl = 0;
                 while (i < len && (is_alpha(r8(buf + i)) != 0 || is_dig(r8(buf + i)) != 0)) {
-                    if (wl < 20) { w8(w_tmp + wl, r8(buf + i)); wl = wl + 1; }
-                    i = i + 1;
+                    if (wl < 20) { w8(w_tmp + wl, r8(buf + i)); wl += 1; }
+                    i += 1;
                 }
                 w8(w_tmp + wl, 0);
-                d_toks = d_toks + 1;
+                d_toks += 1;
                 if (i + 1 < len && r8(buf + i) == ':' && r8(buf + i + 1) == ':') {
-                    d_mods = d_mods + 1;
-                    i = i + 2;
+                    d_mods += 1; i += 2;
                 } else if (is_kw(w_tmp) != 0) {
-                    d_kw = d_kw + 1;
-                    if (streq_w(w_tmp, "func") != 0)   { d_funcs = d_funcs + 1; }
-                    if (streq_w(w_tmp, "module") != 0) { d_mods  = d_mods  + 1; }
+                    d_kw += 1;
+                    if (streq_w(w_tmp, "func") != 0)   { d_funcs += 1; }
+                    if (streq_w(w_tmp, "module") != 0) { d_mods  += 1; }
                 }
                 continue;
             }
 
             // Number
             if (is_dig(c) != 0) {
-                while (i < len && is_hex(r8(buf + i)) != 0) { i = i + 1; }
-                d_nums = d_nums + 1; d_toks = d_toks + 1;
+                while (i < len && is_hex(r8(buf + i)) != 0) { i += 1; }
+                d_nums += 1; d_toks += 1;
                 continue;
             }
 
             // Delimiters
-            if (c == '{') { if (br == 0) { br_ln = ln; } br = br + 1; }
+            if (c == '{') { if (br == 0) { br_ln = ln; } br += 1; }
             else if (c == '}') {
-                br = br - 1;
-                if (br < 0 && d_errs == 0) { d_errs = 1; d_eline = ln; set_emsg("ERR: Extra '}'"); }
+                br -= 1;
+                if (br < 0 && d_errs == 0) { d_errs = 1; d_eline = ln; set_emsg("Unexpected '}'"); }
             }
-            else if (c == '(') { pr = pr + 1; }
-            else if (c == ')') { pr = pr - 1; }
-            else if (c == '[') { bk = bk + 1; }
-            else if (c == ']') { bk = bk - 1; }
+            else if (c == '(') { pr += 1; }
+            else if (c == ')') {
+                pr -= 1;
+                if (pr < 0 && d_errs == 0) { d_errs = 1; d_eline = ln; set_emsg("Unexpected ')'"); }
+            }
+            else if (c == '[') { bk += 1; }
+            else if (c == ']') {
+                bk -= 1;
+                if (bk < 0 && d_errs == 0) { d_errs = 1; d_eline = ln; set_emsg("Unexpected ']'"); }
+            }
 
-            d_toks = d_toks + 1;
-            i = i + 1;
+            d_toks += 1;
+            i += 1;
         }
 
         if (br > 0 && d_errs == 0) {
-            d_errs = 1; d_eline = br_ln;
-            set_emsg("ERR: Unclosed '{'");
+            d_errs = 1; d_eline = br_ln; set_emsg("Unclosed '{'");
         } else if (pr != 0 && d_errs == 0) {
-            d_errs = 1; d_eline = ln;
-            set_emsg("ERR: Unbalanced '()'");
+            d_errs = 1; d_eline = ln; set_emsg("Unbalanced '()'");
+        } else if (bk != 0 && d_errs == 0) {
+            d_errs = 1; d_eline = ln; set_emsg("Unbalanced '[]'");
         }
         return d_errs;
     }
@@ -235,16 +265,90 @@ module codex {
         var sz = 0;
         if (idx < 0 || idx >= MAX_TABS) { return -1; }
         cur_tab = idx;
-        sz = try cdx_fs_read(tab_path(idx), src_buf, SRC_CAP - 1);
+        sz = cdx_fs_read(tab_path(idx), src_buf, SRC_CAP - 1);
+        if (sz < 0) { sz = 0; }
         src_len = sz;
         w8(src_buf + sz, 0);
         index_ln();
+        cur_line = 0; cur_col = 0; modified = 0; saved_ok = 0;
         if (idx < 3) { diag_buf(src_buf, src_len); }
         else         { d_errs = 0; d_funcs = 0; d_toks = n_lines * 6; set_emsg("Markdown Doc (OK)"); }
         return sz;
     }
 
-    // Tokenize a single source line into styled spans for Retina Syntax Highlighting
+    // Live Editing: Insert character at (cur_line, cur_col)
+    func ins_char(ch) {
+        var pos = 0; var i = 0;
+        if (src_len + 2 >= SRC_CAP) { return -1; }
+        clamp_cur();
+        pos = line_off[cur_line] + cur_col;
+        i = src_len;
+        while (i > pos) {
+            w8(src_buf + i, r8(src_buf + i - 1));
+            i -= 1;
+        }
+        w8(src_buf + pos, ch);
+        src_len += 1;
+        w8(src_buf + src_len, 0);
+        index_ln();
+        if (ch == 10) {
+            cur_line += 1; cur_col = 0;
+        } else {
+            cur_col += 1;
+        }
+        clamp_cur();
+        modified = 1; saved_ok = 0;
+        if (cur_tab < 3) { diag_buf(src_buf, src_len); }
+        return 0;
+    }
+
+    func ins_tab() {
+        ins_char(32);
+        ins_char(32);
+        return 0;
+    }
+
+    // Live Editing: Backspace before cursor (merges lines when cur_col == 0)
+    func bksp() {
+        var pos = 0; var i = 0; var prev_len = 0;
+        clamp_cur();
+        pos = line_off[cur_line] + cur_col;
+        if (pos <= 0) { return 0; }
+        if (cur_col == 0 && cur_line > 0) {
+            prev_len = line_len[cur_line - 1];
+            cur_line -= 1;
+            cur_col = prev_len;
+        } else {
+            cur_col -= 1;
+        }
+        i = pos - 1;
+        while (i + 1 < src_len) {
+            w8(src_buf + i, r8(src_buf + i + 1));
+            i += 1;
+        }
+        src_len -= 1;
+        w8(src_buf + src_len, 0);
+        index_ln();
+        clamp_cur();
+        modified = 1; saved_ok = 0;
+        if (cur_tab < 3) { diag_buf(src_buf, src_len); }
+        return 0;
+    }
+
+    func save_file() {
+        var n = cdx_fs_write(tab_path(cur_tab), src_buf, src_len);
+        if (n >= 0) { modified = 0; saved_ok = 1; }
+        return n;
+    }
+
+    func build_file() {
+        save_file();
+        if (cur_tab < 3) { return diag_buf(src_buf, src_len); }
+        d_errs = 0; set_emsg("Markdown Doc (OK)");
+        return 0;
+    }
+
+    // Tokenize a single source line into styled spans (ZLang 12.0 keywords + ->)
     func tok_line(lidx) {
         var base = 0; var ll = 0; var i = 0; var st = 0;
         var c = 0; var wl = 0; var q = 0; var cls = 0;
@@ -255,48 +359,53 @@ module codex {
 
         while (i < ll && tk_n < 30) {
             c = r8(src_buf + base + i);
-            if (c == 32 || c == 9) { i = i + 1; continue; }
+            if (c == 32 || c == 9) { i += 1; continue; }
 
             if (c == '/' && i + 1 < ll && r8(src_buf + base + i + 1) == '/') {
                 tk_off[tk_n] = i; tk_len[tk_n] = ll - i; tk_cls[tk_n] = C_CMT;
-                tk_n = tk_n + 1;
+                tk_n += 1;
                 break;
             }
+            if (c == '-' && i + 1 < ll && r8(src_buf + base + i + 1) == '>') {
+                tk_off[tk_n] = i; tk_len[tk_n] = 2; tk_cls[tk_n] = C_MOD;
+                tk_n += 1; i += 2;
+                continue;
+            }
             if (c == '"' || c == 39) {
-                st = i; q = c; i = i + 1;
-                while (i < ll && r8(src_buf + base + i) != q) { i = i + 1; }
-                if (i < ll) { i = i + 1; }
+                st = i; q = c; i += 1;
+                while (i < ll && r8(src_buf + base + i) != q) { i += 1; }
+                if (i < ll) { i += 1; }
                 tk_off[tk_n] = st; tk_len[tk_n] = i - st; tk_cls[tk_n] = C_STR;
-                tk_n = tk_n + 1;
+                tk_n += 1;
                 continue;
             }
             if (is_alpha(c) != 0) {
                 st = i; wl = 0;
                 while (i < ll && (is_alpha(r8(src_buf + base + i)) != 0 || is_dig(r8(src_buf + base + i)) != 0)) {
-                    if (wl < 20) { w8(w_tmp + wl, r8(src_buf + base + i)); wl = wl + 1; }
-                    i = i + 1;
+                    if (wl < 20) { w8(w_tmp + wl, r8(src_buf + base + i)); wl += 1; }
+                    i += 1;
                 }
                 w8(w_tmp + wl, 0);
                 cls = C_ID;
                 if (i + 1 < ll && r8(src_buf + base + i) == ':' && r8(src_buf + base + i + 1) == ':') {
-                    i = i + 2; cls = C_MOD;
+                    i += 2; cls = C_MOD;
                 } else if (is_kw(w_tmp) != 0) {
                     cls = C_KW;
                 }
                 tk_off[tk_n] = st; tk_len[tk_n] = i - st; tk_cls[tk_n] = cls;
-                tk_n = tk_n + 1;
+                tk_n += 1;
                 continue;
             }
             if (is_dig(c) != 0) {
                 st = i;
-                while (i < ll && is_hex(r8(src_buf + base + i)) != 0) { i = i + 1; }
+                while (i < ll && is_hex(r8(src_buf + base + i)) != 0) { i += 1; }
                 tk_off[tk_n] = st; tk_len[tk_n] = i - st; tk_cls[tk_n] = C_NUM;
-                tk_n = tk_n + 1;
+                tk_n += 1;
                 continue;
             }
-            st = i; i = i + 1;
+            st = i; i += 1;
             tk_off[tk_n] = st; tk_len[tk_n] = 1; tk_cls[tk_n] = C_SYM;
-            tk_n = tk_n + 1;
+            tk_n += 1;
         }
         return tk_n;
     }
@@ -305,6 +414,10 @@ module codex {
     func get_slen()   { return src_len; }
     func get_tab()    { return cur_tab; }
     func get_nl()     { return n_lines; }
+    func get_cln()    { return cur_line; }
+    func get_ccol()   { return cur_col; }
+    func get_mod()    { return modified; }
+    func get_saved()  { return saved_ok; }
     func get_loff(i)  { return line_off[i]; }
     func get_llen(i)  { return line_len[i]; }
     func get_tkn()    { return tk_n; }
@@ -314,9 +427,6 @@ module codex {
     func get_funcs()  { return d_funcs; }
     func get_kw()     { return d_kw; }
     func get_mods()   { return d_mods; }
-    func get_cmts()   { return d_cmts; }
-    func get_strs()   { return d_strs; }
-    func get_nums()   { return d_nums; }
     func get_toks()   { return d_toks; }
     func get_errs()   { return d_errs; }
     func get_eline()  { return d_eline; }
