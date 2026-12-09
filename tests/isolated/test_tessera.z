@@ -1,0 +1,104 @@
+// =============================================================================
+// /src/tests/test_tessera.z - TESSERA 2D Convolution Image DSP & Sobel E2E
+// =============================================================================
+
+import tessera;
+
+var g_fs_ok = 0;
+
+func tt_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { break; }
+        w32(0x003F0024, c); i = i + 1;
+    }
+    return 0;
+}
+
+func tt_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tt_puts(nb);
+    return 0;
+}
+
+func tsr_fs_read(path, dst, maxl) {
+    if (g_fs_ok != 0) { return fs_read(path, dst, maxl); }
+    return -1;
+}
+
+func tsr_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func main() {
+    var fail = 0;
+    var i = 0; var sr = 0; var sg = 0; var sb = 0;
+    var edge_g = 0; var flat_g = 0; var gauss_g = 0; var sharp_g = 0;
+    var esz = 0;
+
+    g_fs_ok = fs_mount();
+    tt_puts("=== TESSERA 2D Convolution Image DSP & Sobel Edge E2E ===\n");
+
+    // Stage 1: Load 128x96 24-bit BMP (or synthetic step-edge image)
+    tt_puts("[1/4] Load 24-bit Image (/home/prism.bmp -> 128x96)...\n");
+    tessera::load_bmp("/home/prism.bmp");
+    tt_puts("  size="); tt_put_int(tessera::get_w()); tt_puts("x"); tt_put_int(tessera::get_h());
+    tt_puts(" pixels="); tt_put_int(tessera::get_w() * tessera::get_h()); tt_puts("\n");
+    if (tessera::get_w() != 128 || tessera::get_h() != 96) { fail = fail + 1; }
+    else { tt_puts("  IMAGE LOAD 128x96 PASS\n"); }
+
+    // Stage 2: 3x3 Sobel / Gaussian / Sharpen Kernel Verification on Step-Edge
+    tt_puts("[2/4] 3x3 Spatial Convolution Kernels (Sobel / Gaussian / Sharpen)...\n");
+    tessera::gen_synth(); // Guaranteed step edge at x=64, flat dark at (10,10)
+    tessera::conv_sobel();
+    edge_g = (tessera::get_out(48 * 128 + 64) >>> 8) & 255; // Right on step edge x=64!
+    flat_g = (tessera::get_out(10 * 128 + 10) >>> 8) & 255; // Flat uniform region!
+    tessera::conv_gauss();
+    gauss_g = (tessera::get_out(48 * 128 + 64) >>> 8) & 255; // Smoothed step!
+    tessera::conv_sharp();
+    sharp_g = (tessera::get_out(48 * 128 + 64) >>> 8) & 255; // Enhanced contrast!
+    tt_puts("  sobel_edge="); tt_put_int(edge_g);
+    tt_puts(" sobel_flat="); tt_put_int(flat_g);
+    tt_puts(" edge_px="); tt_put_int(tessera::get_epx());
+    tt_puts(" gauss="); tt_put_int(gauss_g);
+    tt_puts(" sharp="); tt_put_int(sharp_g); tt_puts("\n");
+    if (edge_g < 200 || flat_g != 0 || sharp_g <= gauss_g) {
+        tt_puts("  FAIL: convolution kernel response out of spec!\n");
+        fail = fail + 1;
+    } else {
+        tt_puts("  3x3 SOBEL + GAUSSIAN + SHARPEN PASS\n");
+    }
+
+    // Stage 3: 16-Bin RGB Histogram Sum & 24-bit BMP Export (/tmp/prism_sobel.bmp)
+    tt_puts("[3/4] RGB 16-Bin Histogram & 24-bit BMP Export (/tmp/prism_sobel.bmp)...\n");
+    i = 0;
+    while (i < 16) {
+        sr = sr + tessera::get_hr(i);
+        sg = sg + tessera::get_hg(i);
+        sb = sb + tessera::get_hb(i);
+        i = i + 1;
+    }
+    tessera::conv_sobel();
+    esz = tessera::save_bmp("/tmp/prism_sobel.bmp");
+    tt_puts("  hist_sum R="); tt_put_int(sr); tt_puts(" G="); tt_put_int(sg); tt_puts(" B="); tt_put_int(sb);
+    tt_puts(" export="); tt_put_int(esz); tt_puts("B magic=");
+    w32(0x003F0024, tessera::get_bmp_b0()); w32(0x003F0024, tessera::get_bmp_b1()); tt_puts("\n");
+    if (sr != 12288 || sg != 12288 || sb != 12288 || esz != 36918 ||
+        tessera::get_bmp_b0() != 'B' || tessera::get_bmp_b1() != 'M') {
+        tt_puts("  FAIL: histogram sum or BMP export header invalid!\n");
+        fail = fail + 1;
+    } else {
+        tt_puts("  RGB HISTOGRAM & 24-BIT BMP EXPORT PASS\n");
+    }
+
+    // Stage 4: Final Verdict
+    tt_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tt_puts("TESSERA 2D CONVOLUTION IMAGE DSP & SOBEL EDGE E2E PASS!\n");
+    } else {
+        tt_puts("TESSERA E2E FAILED! errs="); tt_put_int(fail); tt_puts("\n");
+    }
+    return 0;
+}

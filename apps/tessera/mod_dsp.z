@@ -1,0 +1,295 @@
+// =============================================================================
+// /src/apps/tessera/mod_dsp.z - TESSERA 2D Convolution Image DSP & Vision Engine
+// ZLang 10.0 Namespaced Module (`module tessera` -> __mod_tessera__*)
+// 24-bit BMP Codec + 3x3 Sobel / Gaussian / Sharpen + 16-Bin RGB Histogram
+// =============================================================================
+
+module tessera {
+    const IMG_W  = 128;
+    const IMG_H  = 96;
+    const N_PIX  = 12288;   // 128 * 96
+    const BMP_SZ = 36918;   // 54 + 128 * 96 * 3
+
+    static_assert(IMG_W == 128);
+    static_assert(IMG_H == 96);
+    static_assert(N_PIX == 128 * 96);
+
+    // Image & BMP Buffers
+    byte bmp_io[37120];
+    var  img_orig[12288];
+    var  img_out[12288];
+    byte img_luma[12288];
+
+    // 16-Bin RGB Histograms
+    var  hist_r[16];
+    var  hist_g[16];
+    var  hist_b[16];
+
+    // Telemetry
+    var  cur_w    = 128;
+    var  cur_h    = 96;
+    var  bmp_ok   = 0;
+    var  edge_px  = 0;
+    var  edge_pct = 0;
+    var  exp_sz   = 0;
+    var  cur_mode = 0; // 0=Sobel, 1=Gaussian, 2=Sharpen
+
+    func rd_u32(buf, off) {
+        return  (r8(buf + off + 0) & 255)
+             | ((r8(buf + off + 1) & 255) << 8)
+             | ((r8(buf + off + 2) & 255) << 16)
+             | ((r8(buf + off + 3) & 255) << 24);
+    }
+
+    func wr_u32(buf, off, v) {
+        w8(buf + off + 0,  v         & 255);
+        w8(buf + off + 1, (v >>> 8)  & 255);
+        w8(buf + off + 2, (v >>> 16) & 255);
+        w8(buf + off + 3, (v >>> 24) & 255);
+        return 0;
+    }
+
+    func clamp255(v) {
+        if (v < 0)   { return 0; }
+        if (v > 255) { return 255; }
+        return v;
+    }
+
+    func build_hist() {
+        var i = 0; var c = 0; var r = 0; var g = 0; var b = 0;
+        while (i < 16) { hist_r[i] = 0; hist_g[i] = 0; hist_b[i] = 0; i = i + 1; }
+        i = 0;
+        while (i < N_PIX) {
+            c = img_orig[i];
+            r = (c >>> 16) & 255;
+            g = (c >>> 8)  & 255;
+            b =  c         & 255;
+            w8(img_luma + i, (r * 77 + g * 150 + b * 29) >>> 8);
+            hist_r[r >>> 4] = hist_r[r >>> 4] + 1;
+            hist_g[g >>> 4] = hist_g[g >>> 4] + 1;
+            hist_b[b >>> 4] = hist_b[b >>> 4] + 1;
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    // Synthetic step-edge + sphere test image (for CLI unit test & fallback)
+    func gen_synth() {
+        var y = 0; var x = 0; var dx = 0; var dy = 0; var r2 = 0; var col = 0;
+        cur_w = IMG_W; cur_h = IMG_H; bmp_ok = 0;
+        while (y < IMG_H) {
+            x = 0;
+            while (x < IMG_W) {
+                col = 0x101828;
+                if (x >= 64) { col = 0xE0F0FF; } // Sharp vertical step edge at x=64!
+                dx = x - 40; dy = y - 48; r2 = dx * dx + dy * dy;
+                if (r2 < 400) { col = 0x00E5FF; }
+                img_orig[y * IMG_W + x] = col;
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        build_hist();
+        return N_PIX;
+    }
+
+    // Load real 24-bit uncompressed BMP (/home/prism.bmp -> 128x96)
+    func load_bmp(path) {
+        var sz = 0; var bw = 0; var bh = 0; var top_dn = 0;
+        var row_sz = 0; var y = 0; var x = 0; var sy = 0; var off = 0;
+        var r = 0; var g = 0; var b = 0;
+        sz = tsr_fs_read(path, bmp_io, 37100);
+        if (sz < 54 || r8(bmp_io + 0) != 'B' || r8(bmp_io + 1) != 'M') {
+            gen_synth();
+            return 0;
+        }
+        bw = rd_u32(bmp_io, 18);
+        bh = rd_u32(bmp_io, 22);
+        if (bh < 0) { top_dn = 1; bh = 0 - bh; }
+        cur_w = bw; cur_h = bh; bmp_ok = 1;
+        row_sz = ((bw * 3) + 3) & -4;
+
+        y = 0;
+        while (y < IMG_H) {
+            sy = y;
+            if (sy >= bh) { sy = bh - 1; }
+            if (top_dn == 0) { sy = (bh - 1) - sy; }
+            x = 0;
+            while (x < IMG_W) {
+                off = 54 + sy * row_sz + (x * 3);
+                if (x < bw && off + 2 < sz) {
+                    b = r8(bmp_io + off + 0) & 255;
+                    g = r8(bmp_io + off + 1) & 255;
+                    r = r8(bmp_io + off + 2) & 255;
+                    img_orig[y * IMG_W + x] = (r << 16) | (g << 8) | b;
+                } else {
+                    img_orig[y * IMG_W + x] = 0;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        build_hist();
+        return sz;
+    }
+
+    // Kernel 1: 3x3 Sobel Edge Detector (|Gx| + |Gy|, neon cyan-white highlight)
+    func conv_sobel() {
+        var y = 0; var x = 0; var row = 0;
+        var p00 = 0; var p01 = 0; var p02 = 0;
+        var p10 = 0;              var p12 = 0;
+        var p20 = 0; var p21 = 0; var p22 = 0;
+        var gx = 0; var gy = 0; var mag = 0;
+        var r = 0; var g = 0; var b = 0;
+        cur_mode = 0; edge_px = 0;
+
+        y = 0;
+        while (y < IMG_H) {
+            x = 0;
+            while (x < IMG_W) {
+                if (x == 0 || x == IMG_W - 1 || y == 0 || y == IMG_H - 1) {
+                    img_out[y * IMG_W + x] = 0x050A14;
+                } else {
+                    row = y * IMG_W + x;
+                    p00 = r8(img_luma + row - IMG_W - 1) & 255;
+                    p01 = r8(img_luma + row - IMG_W)     & 255;
+                    p02 = r8(img_luma + row - IMG_W + 1) & 255;
+                    p10 = r8(img_luma + row - 1)         & 255;
+                    p12 = r8(img_luma + row + 1)         & 255;
+                    p20 = r8(img_luma + row + IMG_W - 1) & 255;
+                    p21 = r8(img_luma + row + IMG_W)     & 255;
+                    p22 = r8(img_luma + row + IMG_W + 1) & 255;
+
+                    gx = (0 - p00) + p02 - (p10 << 1) + (p12 << 1) - p20 + p22;
+                    gy = (0 - p00) - (p01 << 1) - p02 + p20 + (p21 << 1) + p22;
+                    if (gx < 0) { gx = 0 - gx; }
+                    if (gy < 0) { gy = 0 - gy; }
+                    mag = gx + gy;
+                    if (mag > 255) { mag = 255; }
+                    if (mag >= 64) { edge_px = edge_px + 1; }
+                    // Neon Cyan-White Edge Map
+                    r = (mag * 90)  >>> 8;
+                    g = mag;
+                    b = clamp255((mag * 320) >>> 8);
+                    img_out[row] = (r << 16) | (g << 8) | b;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        edge_pct = (edge_px * 100) / N_PIX;
+        return edge_px;
+    }
+
+    // Kernel 2: 3x3 Gaussian Blur [1,2,1; 2,4,2; 1,2,1] / 16
+    func conv_gauss() {
+        var y = 0; var x = 0; var row = 0;
+        var c00 = 0; var c01 = 0; var c02 = 0;
+        var c10 = 0; var c11 = 0; var c12 = 0;
+        var c20 = 0; var c21 = 0; var c22 = 0;
+        var r = 0; var g = 0; var b = 0;
+        cur_mode = 1;
+        while (y < IMG_H) {
+            x = 0;
+            while (x < IMG_W) {
+                row = y * IMG_W + x;
+                if (x == 0 || x == IMG_W - 1 || y == 0 || y == IMG_H - 1) {
+                    img_out[row] = img_orig[row];
+                } else {
+                    c00 = img_orig[row - IMG_W - 1]; c01 = img_orig[row - IMG_W]; c02 = img_orig[row - IMG_W + 1];
+                    c10 = img_orig[row - 1];         c11 = img_orig[row];         c12 = img_orig[row + 1];
+                    c20 = img_orig[row + IMG_W - 1]; c21 = img_orig[row + IMG_W]; c22 = img_orig[row + IMG_W + 1];
+
+                    r = (((c00>>>16)&255) + (((c01>>>16)&255)<<1) + ((c02>>>16)&255)
+                      + (((c10>>>16)&255)<<1) + (((c11>>>16)&255)<<2) + (((c12>>>16)&255)<<1)
+                      + ((c20>>>16)&255) + (((c21>>>16)&255)<<1) + ((c22>>>16)&255)) >>> 4;
+                    g = (((c00>>>8)&255) + (((c01>>>8)&255)<<1) + ((c02>>>8)&255)
+                      + (((c10>>>8)&255)<<1) + (((c11>>>8)&255)<<2) + (((c12>>>8)&255)<<1)
+                      + ((c20>>>8)&255) + (((c21>>>8)&255)<<1) + ((c22>>>8)&255)) >>> 4;
+                    b = ((c00&255) + ((c01&255)<<1) + (c02&255)
+                      + ((c10&255)<<1) + ((c11&255)<<2) + ((c12&255)<<1)
+                      + (c20&255) + ((c21&255)<<1) + (c22&255)) >>> 4;
+                    img_out[row] = (r << 16) | (g << 8) | b;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return 0;
+    }
+
+    // Kernel 3: 3x3 Sharpen [0,-1,0; -1,5,-1; 0,-1,0]
+    func conv_sharp() {
+        var y = 0; var x = 0; var row = 0;
+        var ct = 0; var cb = 0; var cl = 0; var cr = 0; var cc = 0;
+        var r = 0; var g = 0; var b = 0;
+        cur_mode = 2;
+        while (y < IMG_H) {
+            x = 0;
+            while (x < IMG_W) {
+                row = y * IMG_W + x;
+                if (x == 0 || x == IMG_W - 1 || y == 0 || y == IMG_H - 1) {
+                    img_out[row] = img_orig[row];
+                } else {
+                    ct = img_orig[row - IMG_W]; cb = img_orig[row + IMG_W];
+                    cl = img_orig[row - 1];     cr = img_orig[row + 1];
+                    cc = img_orig[row];
+                    r = clamp255(5 * ((cc>>>16)&255) - ((ct>>>16)&255) - ((cb>>>16)&255) - ((cl>>>16)&255) - ((cr>>>16)&255));
+                    g = clamp255(5 * ((cc>>>8)&255)  - ((ct>>>8)&255)  - ((cb>>>8)&255)  - ((cl>>>8)&255)  - ((cr>>>8)&255));
+                    b = clamp255(5 * (cc&255)        - (ct&255)        - (cb&255)        - (cl&255)        - (cr&255));
+                    img_out[row] = (r << 16) | (g << 8) | b;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return 0;
+    }
+
+    // Export 24-bit BMP to /tmp/prism_sobel.bmp (RamFS zero-disk I/O!)
+    func save_bmp(path) {
+        var i = 0; var y = 0; var x = 0; var sy = 0; var off = 0; var c = 0;
+        while (i < 54) { w8(bmp_io + i, 0); i = i + 1; }
+        w8(bmp_io + 0, 'B'); w8(bmp_io + 1, 'M');
+        wr_u32(bmp_io, 2,  BMP_SZ);
+        wr_u32(bmp_io, 10, 54);
+        wr_u32(bmp_io, 14, 40);
+        wr_u32(bmp_io, 18, IMG_W);
+        wr_u32(bmp_io, 22, IMG_H);
+        w8(bmp_io + 26, 1);
+        w8(bmp_io + 28, 24);
+        wr_u32(bmp_io, 34, N_PIX * 3);
+
+        y = 0;
+        while (y < IMG_H) {
+            sy = (IMG_H - 1) - y;
+            x = 0;
+            while (x < IMG_W) {
+                c = img_out[y * IMG_W + x];
+                off = 54 + sy * (IMG_W * 3) + (x * 3);
+                w8(bmp_io + off + 0,  c         & 255);
+                w8(bmp_io + off + 1, (c >>> 8)  & 255);
+                w8(bmp_io + off + 2, (c >>> 16) & 255);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        exp_sz = BMP_SZ;
+        tsr_fs_write(path, bmp_io, BMP_SZ);
+        return BMP_SZ;
+    }
+
+    func get_w()       { return cur_w; }
+    func get_h()       { return cur_h; }
+    func get_orig(i)   { return img_orig[i]; }
+    func get_out(i)    { return img_out[i]; }
+    func get_epx()     { return edge_px; }
+    func get_epct()    { return edge_pct; }
+    func get_expsz()   { return exp_sz; }
+    func get_mode()    { return cur_mode; }
+    func get_hr(i)     { return hist_r[i]; }
+    func get_hg(i)     { return hist_g[i]; }
+    func get_hb(i)     { return hist_b[i]; }
+    func get_bmp_b0()  { return r8(bmp_io + 0) & 255; }
+    func get_bmp_b1()  { return r8(bmp_io + 1) & 255; }
+}

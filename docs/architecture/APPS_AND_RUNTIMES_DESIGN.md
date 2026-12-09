@@ -59,5 +59,6 @@
 | :--- | :--- | :--- | :--- |
 | **`CANVAS` (`libui 2.0`)** | `apps/canvas/` + `sdk/canvas_ui.z` | 7 类声明式组件节点、递归 FlexBox 自动布局引擎、Dark Neon / Frost Light 双主题 Design Token 与 FNV-1a 脏矩形 Diffing（98% 像素节省） | `tests/isolated/test_canvas.z` |
 | **`PHOTON`** | `apps/photon/` | `module photon` Xiaolin Wu 亚像素抗锯齿线段、三次贝塞尔曲线、整型 SDF 抗锯齿环形仪表盘与阻尼谐振子弹簧物理求解器 | `tests/isolated/test_photon.z` |
+| **`TESSERA`** | `apps/tessera/` | `module tessera` 24-bit BMP 编解码（直读 `/home/prism.bmp`、导出 `/tmp/prism_sobel.bmp`）、3×3 空间卷积（Sobel / Gaussian / Sharpen）与 16-Bin RGB 直方图 | `tests/isolated/test_tessera.z` |
 | **`PRISM` / `NEBULA` / `TITAN` / `KINETIC`** | `apps/{prism,nebula,titan,kinetic}/` | 分别基于 `HCR-003` 128-bit SIMD（光追 `1.53x`、N-Body `1.78x`）与 `HCR-008` GPU3D 硬件 Z-Buffer（576 三角形环面与 3D 迷宫） | 实机 720p 渲染验真 |
 | **`SYMPHONY` / `SPECTRUM` / `ORACLE` / `LEDGER` / `CHRONICLE`** | `apps/{symphony,spectrum,oracle,ledger,chronicle}/` | 分别覆盖 `HCR-004` 8 通道 FM/DSP 音频与剪贴板、`HCR-007` PNG/JPEG 图库、云端 AI 助手、电子表格与 `SYS_GLYPH` 视网膜 Markdown 阅读器 | 实机 720p 渲染验真 |

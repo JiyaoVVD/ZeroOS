@@ -180,7 +180,7 @@ flowchart LR
 
 ---
 
-## 六、孤立自举分支演进（`exp/isolated-bootstrap`，Release 1 → Release 50）
+## 六、孤立自举分支演进（`exp/isolated-bootstrap`，Release 1 → Release 60）
 
 从 `ZeroOS 26.0.0`（`dba0dd1`）分叉出的 **`exp/isolated-bootstrap`** 分支验证了“**完全在 ZeroOS 镜像内自主自举开发**”的极限工程范式：所有内核、编译器、SDK 与应用均由隔离在 `build/zeroos_iso.img` 内的自举工具链独立编译与 A/B 晋升，宿主机仅审核 8 项硬件变更单（`HCR-001 ~ HCR-008`）并归档源码。
 
@@ -191,7 +191,8 @@ flowchart LR
 | **四大系统基础设施** | R23 ~ R26 | `AEGIS` (`SYS_AEGIS=73`) 能力沙箱、`BRIDGE` 统一内核 VFS（`/proc /tmp /dev`）、`CRONOS` 服务看门狗、`ZLang 6.0` + `LUMEN` 符号化火焰图 |
 | **内核瘦身与分布式底座** | R27 ~ R31 | `HELIOS` 内核瘦身回收 `28.8 KB`、`VALENCE` Gas 沙箱字节码 VM、`STRATA 2.0` WAL+B-Tree SQL、`QUORUM` 加密 RPC + Raft-lite、`CANVAS` 声明式 FlexBox UI 2.0 |
 | **模块化与彻底解耦治理** | R32 ~ R36 | `ZLang 7.0`（`module/import/ns::sym` 固定点自举）、移除 `k_sched.z` 全部 35 行硬编码应用表改用 `/etc/apps/*.desktop`、全量目录重构为 `apps/<name>/` + `apps/legacy/`、合并 `ATLAS AppHub` & `HELIOS System Map`、修复等比例窗口缩放 |
-| **现代 OS 纵深能力爆发** | R37 ~ R50 | `AURA 5.0` 动态 `.desktop` 启动器与 8 向缩放、`SENTINEL` 内核 `/proc/trace`、`RELIC` 加密压缩 CoW 快照卷、`CORTEX` `4.34x` SIMD 本地 AI、`ZLang 8.0 / 9.0`（`defer` + `try` + `module std` Canary 堆与函数式管道）、`POLARIS` Shell 2.0、`MERIDIAN 2.0` API 网关、`PHOTON` 矢量物理动效、`ORION` 异步协程与 Work-Stealing、`HELIX` `153x` BM25 全文检索、`SOLARIS` 容错 MapReduce、`AEGIS 2.0` 可信启动 PCR 链与代码签名、`BOREALIS` 差分压缩 TSDB（**Release 50 大里程碑！**） |
+| **现代 OS 纵深能力爆发** | R37 ~ R50 | `AURA 5.0` 动态 `.desktop` 启动器与 8 向缩放、`SENTINEL` 内核 `/proc/trace`、`RELIC` 加密压缩 CoW 快照卷、`CORTEX` `4.34x` SIMD 本地 AI、`ZLang 8.0 / 9.0`（`defer` + `try` + `module std` Canary 堆与函数式管道）、`POLARIS` Shell 2.0、`MERIDIAN 2.0` API 网关、`PHOTON` 矢量物理动效、`ORION` 异步协程与 Work-Stealing、`HELIX` `153x` BM25 全文检索、`SOLARIS` 容错 MapReduce、`AEGIS 2.0` 可信启动 PCR 链与代码签名、`BOREALIS` 差分压缩 TSDB（**Release 50 里程碑**） |
+| **云原生与全栈引擎闭环** | R51 ~ R60 | `ZLang 10.0` 优化器 2.0（`1.82x` / `-732B` 3 阶段固定点自举 + `static_assert`）、`CODEX IDE 2.0`（7 色语法高亮 + 静态诊断）、`VERITAS` 2000+ 模糊测试与 Delta Shrinking、`CONDUCTOR` 持久化菱形 DAG 断点续跑、`RUNE` 线性 Thompson NFA 正则与 UTF-8、`MIRAGE` 虚拟 L3 LPM 路由与状态防火墙、`AETHER` 3 分区流式消息中间件、`VULCAN` Cgroups v2 容器配额与 OOM 熔断、`LATTICE` 属性图数据库（Dijkstra + PageRank）、`TESSERA` 2D 卷积 Sobel 视觉管线（**Release 60 大里程碑！**） |
 
 详细实现设计请参见 [docs/architecture/KERNEL_AND_SUBSYSTEMS.md](architecture/KERNEL_AND_SUBSYSTEMS.md)、[docs/architecture/ZLANG_DESIGN.md](architecture/ZLANG_DESIGN.md) 与 [docs/architecture/APPS_AND_RUNTIMES_DESIGN.md](architecture/APPS_AND_RUNTIMES_DESIGN.md)；面向 OS 用户的操作与接口手册位于虚拟机镜像内 `/docs/`。
 
