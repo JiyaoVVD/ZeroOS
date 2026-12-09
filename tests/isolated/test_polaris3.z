@@ -1,0 +1,121 @@
+// ============================================================================
+// test_polaris3.z - Release 72: POLARIS Shell 3.0 History, Tab, cd/pwd & Clip E2E
+// ============================================================================
+import polaris;
+
+byte m_clip[256];
+var  m_clen = 0;
+
+func tp_putc(c) { w32(0x003F0024, c); }
+func tp_puts(s) {
+    var i = 0; var c = 0;
+    while (1) { c = r8(s + i); if (c == 0) { return; } tp_putc(c); i += 1; }
+}
+func tp_puti(n) {
+    byte b[16]; var i = 0; var neg = 0; var d = 0;
+    if (n == 0) { tp_putc(48); return; }
+    if (n < 0) { neg = 1; n = 0 - n; }
+    while (n > 0) { d = n % 10; w8(b + i, 48 + d); n /= 10; i += 1; }
+    if (neg) { tp_putc(45); }
+    while (i > 0) { i -= 1; tp_putc(r8(b + i)); }
+}
+func tp_eq(a, b) {
+    var i = 0;
+    while (1) {
+        if (r8(a + i) != r8(b + i)) { return 0; }
+        if (r8(a + i) == 0) { return 1; }
+        i += 1;
+    }
+    return 1;
+}
+
+func pol_io_read(path, dst, maxl) {
+    var i = 0; var s = "HELLO-ZLANG12\n";
+    if (tp_eq(path, "/dev/clip")) {
+        while (i < m_clen && i < maxl - 1) { w8(dst + i, r8(m_clip + i)); i += 1; }
+        w8(dst + i, 0); return i;
+    }
+    if (tp_eq(path, "/home/hello.z")) {
+        while (r8(s + i) != 0) { w8(dst + i, r8(s + i)); i += 1; }
+        w8(dst + i, 0); return i;
+    }
+    return -1;
+}
+
+func pol_io_write(path, src, len) {
+    var i = 0;
+    if (tp_eq(path, "/dev/clip")) {
+        while (i < len && i < 250) { w8(m_clip + i, r8(src + i)); i += 1; }
+        w8(m_clip + i, 0); m_clen = i; return i;
+    }
+    return len;
+}
+
+func pol_io_spawn(app) { return 7; }
+
+func main() {
+    byte buf[80];
+    var ok1 = 0; var ok2 = 0; var ok3 = 0; var ok4 = 0;
+    var n = 0; var l1 = 0; var l2 = 0;
+
+    tp_puts("=== Release 72: POLARIS Shell 3.0 E2E Verification ===\n");
+    polaris::init();
+
+    // Stage 1: cd /home -> pwd == /home -> relative cat hello.z -> cd .. -> pwd == /
+    polaris::exec_line("cd /home");
+    polaris::exec_line("pwd");
+    ok1 = tp_eq(polaris::out_ptr(), "/home\n");
+    polaris::exec_line("cat hello.z");
+    if (!tp_eq(polaris::out_ptr(), "HELLO-ZLANG12\n")) { ok1 = 0; }
+    polaris::exec_line("cd ..");
+    polaris::exec_line("pwd");
+    if (!tp_eq(polaris::out_ptr(), "/\n")) { ok1 = 0; }
+    tp_puts("[Stage 1] Stateful cd/pwd & Relative Path: cwd=");
+    tp_puts(polaris::cwd_ptr()); tp_puts(" ok="); tp_puti(ok1); tp_puts("\n");
+
+    // Stage 2: Command History push + prev/next + history builtin
+    polaris::hist_push("cd /home");
+    polaris::hist_push("pwd");
+    polaris::hist_push("cat /dev/clip");
+    polaris::hist_prev(buf); // "cat /dev/clip"
+    ok2 = tp_eq(buf, "cat /dev/clip");
+    polaris::hist_prev(buf); // "pwd"
+    if (!tp_eq(buf, "pwd")) { ok2 = 0; }
+    polaris::hist_next(buf); // "cat /dev/clip"
+    if (!tp_eq(buf, "cat /dev/clip")) { ok2 = 0; }
+    polaris::exec_line("history");
+    if (polaris::out_len() < 15) { ok2 = 0; }
+    tp_puts("[Stage 2] Command History (prev/next/builtin): len=");
+    tp_puti(polaris::out_len()); tp_puts(" ok="); tp_puti(ok2); tp_puts("\n");
+
+    // Stage 3: Tab Completion (command prefix & path prefix)
+    w8(buf, 'h'); w8(buf + 1, 'i'); w8(buf + 2, 0);
+    l1 = polaris::tab_comp(buf, 2);
+    ok3 = tp_eq(buf, "history");
+    w8(buf, 'c'); w8(buf+1, 'a'); w8(buf+2, 't'); w8(buf+3, ' ');
+    w8(buf+4, '/'); w8(buf+5, 'd'); w8(buf+6, 'e'); w8(buf+7, 'v'); w8(buf+8, '/'); w8(buf+9, 'c'); w8(buf+10, 0);
+    l2 = polaris::tab_comp(buf, 10);
+    if (!tp_eq(buf, "cat /dev/clip")) { ok3 = 0; }
+    tp_puts("[Stage 3] Tab Completion ('hi'->'history', '/dev/c'->'/dev/clip'): ok=");
+    tp_puti(ok3); tp_puts("\n");
+
+    // Stage 4: /dev/clip redirection + clear + help + run
+    polaris::exec_line("echo AURA5.1-CLIP > /dev/clip");
+    polaris::exec_line("cat /dev/clip");
+    ok4 = tp_eq(polaris::out_ptr(), "AURA5.1-CLIP\n");
+    polaris::exec_line("help");
+    if (polaris::out_len() < 20) { ok4 = 0; }
+    polaris::exec_line("clear");
+    if (polaris::clr_flag() != 1) { ok4 = 0; }
+    polaris::exec_line("run zide");
+    if (polaris::out_len() < 10) { ok4 = 0; }
+    tp_puts("[Stage 4] /dev/clip + clear + help + run: ok=");
+    tp_puti(ok4); tp_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0 && ok4 != 0) {
+        tp_puts("POLARIS SHELL 3.0 E2E PASS!\n");
+    } else {
+        tp_puts("POLARIS SHELL 3.0 E2E FAIL!\n");
+    }
+    return 0;
+}

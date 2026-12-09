@@ -32,6 +32,13 @@ module polaris {
     var  last_out_len = 0;
     var  pipes_run = 0;
     var  cmds_run = 0;
+    // POLARIS 3.0: Stateful CWD, 16-entry Command History & Clear Flag
+    byte cwd_buf[64];
+    byte path_res[96];
+    byte hist_buf[1280]; // 16 * 80B
+    var  hist_cnt = 0;
+    var  hist_nav = 0;
+    var  want_clr = 0;
 
     func slen(s) {
         var i = 0;
@@ -103,7 +110,10 @@ module polaris {
         w8(script_out, 0);
         polaris::set_env("USER", "zero");
         polaris::set_env("OS", "ZeroOS26");
-        polaris::set_env("SHELL", "POLARIS-2.0");
+        polaris::set_env("SHELL", "POLARIS-3.0");
+        scopy(cwd_buf, "/", 64);
+        polaris::set_env("PWD", "/");
+        hist_cnt = 0; hist_nav = 0; want_clr = 0;
         return 0;
     }
 
@@ -174,6 +184,143 @@ module polaris {
         return pos;
     }
 
+    func pfx_eq(s, pfx) {
+        var i = 0; var c = 0;
+        while (1) {
+            c = r8(pfx + i);
+            if (c == 0) { return 1; }
+            if (r8(s + i) != c) { return 0; }
+            i += 1;
+        }
+        return 1;
+    }
+
+    func res_p(in_p, out_p) {
+        var o = 0;
+        if (r8(in_p) == 47) { return scopy(out_p, in_p, 96); } // '/'
+        o = scopy(out_p, cwd_buf, 96);
+        if (o > 1 || r8(out_p) != 47) { o = sapp(out_p, o, "/", 96); }
+        return sapp(out_p, o, in_p, 96);
+    }
+
+    func cd_dir(arg) {
+        var l = 0;
+        if (r8(arg) == 0 || steq(arg, "/")) {
+            scopy(cwd_buf, "/", 64);
+        } else if (steq(arg, "..")) {
+            l = slen(cwd_buf);
+            while (l > 1 && r8(cwd_buf + l - 1) != 47) { l -= 1; }
+            if (l > 1) { l -= 1; }
+            w8(cwd_buf + l, 0);
+        } else if (r8(arg) == 47) {
+            l = scopy(cwd_buf, arg, 64);
+            if (l > 1 && r8(cwd_buf + l - 1) == 47) { w8(cwd_buf + l - 1, 0); }
+        } else {
+            l = slen(cwd_buf);
+            if (l > 1) { l = sapp(cwd_buf, l, "/", 64); }
+            l = sapp(cwd_buf, l, arg, 64);
+            if (l > 1 && r8(cwd_buf + l - 1) == 47) { w8(cwd_buf + l - 1, 0); }
+        }
+        set_env("PWD", cwd_buf);
+        return 0;
+    }
+
+    func hist_push(cmd) {
+        var r = 0; var i = 0;
+        if (r8(cmd) == 0) { return 0; }
+        if (hist_cnt >= 16) {
+            r = 0;
+            while (r < 15) {
+                i = 0;
+                while (i < 80) { w8(hist_buf + r * 80 + i, r8(hist_buf + (r + 1) * 80 + i)); i += 1; }
+                r += 1;
+            }
+            hist_cnt = 15;
+        }
+        scopy(hist_buf + hist_cnt * 80, cmd, 80);
+        hist_cnt += 1;
+        hist_nav = hist_cnt;
+        return hist_cnt;
+    }
+
+    func hist_prev(dst) {
+        if (hist_cnt == 0) { return 0; }
+        if (hist_nav > 0) { hist_nav -= 1; }
+        return scopy(dst, hist_buf + hist_nav * 80, 78);
+    }
+
+    func hist_next(dst) {
+        if (hist_cnt == 0) { return 0; }
+        if (hist_nav + 1 < hist_cnt) {
+            hist_nav += 1;
+            return scopy(dst, hist_buf + hist_nav * 80, 78);
+        }
+        hist_nav = hist_cnt;
+        w8(dst, 0);
+        return 0;
+    }
+
+    func try_comp(buf, pos, pfx, cand) {
+        var o = 0;
+        if (pfx_eq(cand, pfx) != 0) {
+            o = pos;
+            o = sapp(buf, o, cand, 78);
+            return o;
+        }
+        return -1;
+    }
+
+    // Tab completion for builtin commands & common ZeroOS paths
+    func tab_comp(buf, cur_len) {
+        var sp = -1; var i = 0; var r = -1; var pfx = 0; var st = 0;
+        w8(buf + cur_len, 0);
+        while (i < cur_len) { if (r8(buf + i) == 32) { sp = i; } i += 1; }
+        if (sp < 0) {
+            // Complete command builtin
+            pfx = buf; st = 0;
+            r = try_comp(buf, st, pfx, "cat");     if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "cd");      if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "clear");   if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "clip");    if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "echo");    if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "env");     if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "export");  if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "grep");    if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "head");    if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "help");    if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "history"); if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "ls");      if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "ps");      if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "pwd");     if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "run");     if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "sh");      if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "trace");   if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "uname");   if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "wc");      if (r >= 0) { return r; }
+            return cur_len;
+        }
+        // Complete path argument after last space
+        st = sp + 1;
+        scopy(tok_c, buf + st, 64);
+        pfx = tok_c;
+        r = try_comp(buf, st, pfx, "/dev/clip");           if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/dev/rtc");            if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/dev/null");           if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/home/hello.z");       if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/home/");              if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/docs/ZLANG_GUIDE.md");if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/docs/README.md");     if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/proc/modules");       if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/proc/meminfo");       if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/proc/procs");         if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/proc/trace");         if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/tmp/");               if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/bin/");               if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/etc/apps/");          if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "hello.z");             if (r >= 0) { return r; }
+        return cur_len;
+    }
+
     // Execute a single pipeline stage: in_buf -> out_buf
     func exec_stage(cmd_str, in_buf, out_buf) {
         var p = 0; var o = 0; var n = 0; var i = 0; var c = 0;
@@ -190,7 +337,7 @@ module polaris {
             return o;
         }
         if (steq(tok_a, "uname")) {
-            return sapp(out_buf, 0, "ZeroOS 26.0 AURA 5.0 (ZS-32 16C SMP + POLARIS 2.0)\n", 1024);
+            return sapp(out_buf, 0, "ZeroOS 26.0 AURA 5.1 (ZS-32 16C SMP + POLARIS 3.0)\n", 1024);
         }
         if (steq(tok_a, "ls")) {
             return sapp(out_buf, 0, "/bin /etc/apps /proc /tmp /dev /var /home\n", 1024);
@@ -221,7 +368,8 @@ module polaris {
             if (r8(tok_b) == 0) {
                 return scopy(out_buf, in_buf, 1024);
             }
-            n = pol_io_read(tok_b, out_buf, 1020);
+            res_p(tok_b, path_res);
+            n = pol_io_read(path_res, out_buf, 1020);
             if (n < 0) { return sapp(out_buf, 0, "cat: not found\n", 1024); }
             w8(out_buf + n, 0);
             return n;
@@ -301,11 +449,64 @@ module polaris {
         }
         if (steq(tok_a, "sh")) {
             p = next_word(cmd_str, p, tok_b, 64);
-            n = pol_io_read(tok_b, tmp_rd, 1020);
+            res_p(tok_b, path_res);
+            n = pol_io_read(path_res, tmp_rd, 1020);
             if (n <= 0) { return sapp(out_buf, 0, "sh: script not found\n", 1024); }
             w8(tmp_rd + n, 0);
             polaris::run_sh(tmp_rd);
             return scopy(out_buf, script_out, 1024);
+        }
+        if (steq(tok_a, "pwd")) {
+            o = sapp(out_buf, 0, cwd_buf, 1020);
+            return sapp(out_buf, o, "\n", 1024);
+        }
+        if (steq(tok_a, "cd")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            cd_dir(tok_b);
+            return 0;
+        }
+        if (steq(tok_a, "history")) {
+            o = 0; i = 0;
+            while (i < hist_cnt) {
+                o = sapp_i(out_buf, o, i + 1, 1024);
+                o = sapp(out_buf, o, ": ", 1024);
+                o = sapp(out_buf, o, hist_buf + i * 80, 1024);
+                o = sapp(out_buf, o, "\n", 1024);
+                i += 1;
+            }
+            return o;
+        }
+        if (steq(tok_a, "clip")) {
+            while (r8(cmd_str + p) == 32 || r8(cmd_str + p) == 9) { p += 1; }
+            if (r8(cmd_str + p) != 0) {
+                n = slen(cmd_str + p);
+                pol_io_write("/dev/clip", cmd_str + p, n);
+                o = sapp(out_buf, 0, "clip: wrote ", 1024);
+                o = sapp_i(out_buf, o, n, 1024);
+                return sapp(out_buf, o, " B -> /dev/clip\n", 1024);
+            }
+            n = pol_io_read("/dev/clip", out_buf, 1020);
+            if (n <= 0) { return sapp(out_buf, 0, "(clipboard empty)\n", 1024); }
+            w8(out_buf + n, 0);
+            if (r8(out_buf + n - 1) != 10) { n = sapp(out_buf, n, "\n", 1024); }
+            return n;
+        }
+        if (steq(tok_a, "run")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            if (r8(tok_b) == 0) { return sapp(out_buf, 0, "usage: run <app|path>\n", 1024); }
+            n = pol_io_spawn(tok_b);
+            o = sapp(out_buf, 0, "run: ", 1024);
+            o = sapp(out_buf, o, tok_b, 1024);
+            o = sapp(out_buf, o, " -> PID ", 1024);
+            o = sapp_i(out_buf, o, n, 1024);
+            return sapp(out_buf, o, "\n", 1024);
+        }
+        if (steq(tok_a, "clear")) {
+            want_clr = 1;
+            return 0;
+        }
+        if (steq(tok_a, "help")) {
+            return sapp(out_buf, 0, "Builtins: cd pwd ls cat echo grep wc head ps trace env export\n          history clip run sh clear help | Pipes: | > >>\n", 1024);
         }
         o = sapp(out_buf, 0, "polaris: unknown cmd '", 1024);
         o = sapp(out_buf, o, tok_a, 1024);
@@ -362,14 +563,16 @@ module polaris {
 
         // Handle > (overwrite) or >> (append) redirection
         if (rmode == 1 && r8(redir_path) != 0) {
-            pol_io_write(redir_path, pipe_out, olen);
+            res_p(redir_path, path_res);
+            pol_io_write(path_res, pipe_out, olen);
             w8(pipe_out, 0); olen = 0;
         } else if (rmode == 2 && r8(redir_path) != 0) {
-            oldn = pol_io_read(redir_path, tmp_rd, 900);
+            res_p(redir_path, path_res);
+            oldn = pol_io_read(path_res, tmp_rd, 900);
             if (oldn < 0) { oldn = 0; }
             w8(tmp_rd + oldn, 0);
             oldn = sapp(tmp_rd, oldn, pipe_out, 1020);
-            pol_io_write(redir_path, tmp_rd, oldn);
+            pol_io_write(path_res, tmp_rd, oldn);
             w8(pipe_out, 0); olen = 0;
         }
         last_out_len = olen;
@@ -468,5 +671,8 @@ module polaris {
     func out_len()    { return last_out_len; }
     func script_ptr() { return script_out; }
     func get_pipes()  { return pipes_run; }
+    func cwd_ptr()    { return cwd_buf; }
+    func clr_flag()   { return want_clr; }
+    func clr_reset()  { want_clr = 0; }
     func get_cmds()   { return cmds_run; }
 }

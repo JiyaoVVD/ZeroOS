@@ -1,57 +1,101 @@
 // =============================================================================
-// /src/apps/shell/main.z - POLARIS Shell 2.0 Retina Interactive Terminal
-// (/bin/wshell.app) | ZLang 8.0 `import polaris` + ZSO 2.0 + SYS_GLYPH Retina!
+// /src/apps/shell/main.z - POLARIS Shell 3.0 Interactive Retina Terminal
+// (/bin/wshell.app) | ZLang 12.0 + AURA 5.1 UiEvent + /dev/clip + History + Tab!
 // =============================================================================
 
 import polaris;
 
+const WIN_CANVAS    = 0x001C0000;
+const WIN_HD_CANVAS = 0x00100000;
+var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
+func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
+func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
+func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
+func wg_present() {
+    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
+    if (sz > 0) {
+        nw = (sz >>> 16) & 65535; nh = sz & 65535;
+        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
+    }
+}
+func wg_fill_rect(x, y, w, h, col) {
+    var r = 0;
+    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
+    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
+    if (w <= 0 || h <= 0) { return; }
+    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
+}
+func wg_rect(x, y, w, h, col) {
+    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
+    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
+}
+func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
-var ev[4];
+struct UiEvent uev;
 byte clk_s[16];
+byte clip_tmp[96];
 
-// Terminal scrollback buffer: 14 lines x 80 bytes + color role per line
-byte term_lines[1120]; // 14 * 80
-var  term_cols[14];    // ARGB color per line
+// 32-line x 80B Scrollback Buffer
+byte term_lines[2560];
+var  term_cols[32];
 var  term_cnt = 0;
+var  term_scr = 0; // scroll offset from bottom (0 = latest)
 
-// Interactive command input & history
+// Interactive command input & dynamic prompt
 byte inp_buf[80];
 var  inp_len = 0;
-byte prompt_line[96];
+byte prompt_line[112];
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
 func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-// Real ZeroOS BRIDGE VFS I/O hooks for module polaris
-func pol_io_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
-func pol_io_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
+// Real ZeroOS BRIDGE VFS & Spawn hooks for module polaris
+func pol_io_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func pol_io_write(path, src, len) { return os_fs_write(path, src, len, 0); }
+func pol_io_spawn(app)            { return os_spawn(app, app); }
+
+func sh_app(dst, pos, s, maxl) {
+    var i = 0; var c = 0;
+    while (pos < maxl - 1) {
+        c = r8(s + i); if (c == 0) { break; }
+        w8(dst + pos, c); pos += 1; i += 1;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func term_clear() { term_cnt = 0; term_scr = 0; }
 
 func term_push_line(s, col) {
     var i = 0; var r = 0; var c = 0;
-    if (term_cnt >= 12) {
+    if (term_cnt >= 32) {
         r = 0;
-        while (r < 11) {
+        while (r < 31) {
             i = 0;
             while (i < 80) {
                 w8(term_lines + r * 80 + i, r8(term_lines + (r + 1) * 80 + i));
-                i = i + 1;
+                i += 1;
             }
             term_cols[r] = term_cols[r + 1];
-            r = r + 1;
+            r += 1;
         }
-        term_cnt = 11;
+        term_cnt = 31;
     }
     i = 0;
     while (i < 78) {
         c = r8(s + i);
         if (c == 0 || c == 10 || c == 13) { break; }
         w8(term_lines + term_cnt * 80 + i, c);
-        i = i + 1;
+        i += 1;
     }
     w8(term_lines + term_cnt * 80 + i, 0);
     term_cols[term_cnt] = col;
-    term_cnt = term_cnt + 1;
+    term_cnt += 1;
+    term_scr = 0;
 }
 
 func term_push_multi(text, col) {
@@ -61,49 +105,65 @@ func term_push_multi(text, col) {
         k = 0;
         while (r8(text + p) != 0 && r8(text + p) != 10 && k < 76) {
             c = r8(text + p);
-            if (c != 13) { w8(ln + k, c); k = k + 1; }
-            p = p + 1;
+            if (c != 13) { w8(ln + k, c); k += 1; }
+            p += 1;
         }
-        if (r8(text + p) == 10) { p = p + 1; }
+        if (r8(text + p) == 10) { p += 1; }
         w8(ln + k, 0);
         if (k > 0) { term_push_line(ln, col); }
     }
 }
 
 func run_cmd_interactive(cmd) {
-    var i = 0; var c = 0;
-    byte pfx[96];
-    strcpy(pfx, "zero@zeroos:/$ ");
-    i = 0;
-    while (i < 74) {
-        c = r8(cmd + i);
-        w8(pfx + 15 + i, c);
-        if (c == 0) { break; }
-        i = i + 1;
-    }
-    w8(pfx + 15 + i, 0);
+    var p = 0;
+    byte pfx[112];
+    p = sh_app(pfx, 0, "zero@zeroos:", 110);
+    p = sh_app(pfx, p, polaris::cwd_ptr(), 110);
+    p = sh_app(pfx, p, "$ ", 110);
+    p = sh_app(pfx, p, cmd, 110);
     term_push_line(pfx, 0xFF4ADE80);
 
+    polaris::hist_push(cmd);
     polaris::exec_line(cmd);
+    if (polaris::clr_flag() != 0) {
+        polaris::clr_reset();
+        term_clear();
+        return;
+    }
     if (polaris::out_len() > 0) {
         term_push_multi(polaris::out_ptr(), 0xFFE2E8F0);
     }
 }
 
+func paste_clip() {
+    var n = clip_get(clip_tmp, 64);
+    var i = 0; var c = 0;
+    while (i < n && inp_len < 62) {
+        c = r8(clip_tmp + i);
+        if (c >= 32 && c < 127) {
+            w8(inp_buf + inp_len, c);
+            inp_len += 1;
+        }
+        i += 1;
+    }
+    w8(inp_buf + inp_len, 0);
+}
+
 func run_boot_demo() {
     polaris::init();
+    run_cmd_interactive("cd /home");
+    run_cmd_interactive("pwd");
     run_cmd_interactive("cat /proc/modules | grep Ring3 | wc -l");
-    polaris::exec_line("cat /proc/meminfo > /tmp/mem.txt");
-    run_cmd_interactive("cat /tmp/mem.txt | head -n 2");
-    polaris::exec_line("export MODE=AURA5");
-    run_cmd_interactive("echo Mode=$MODE OS=$OS Shell=$SHELL");
-    run_cmd_interactive("sh /etc/polaris_demo.sh");
+    run_cmd_interactive("echo AURA5.1-CLIP > /dev/clip");
+    run_cmd_interactive("cat /dev/clip");
+    run_cmd_interactive("history");
 }
 
 func main() {
-    var spin = 0; var key = 0;
+    var spin = 0; var key = 0; var mx = 0; var my = 0; var clk = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0; var h4 = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var y = 0;
+    var i = 0; var y = 0; var p = 0; var start_row = 0; var vis = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
@@ -112,28 +172,54 @@ func main() {
     run_boot_demo();
 
     while (1) {
-        if (os_win_poll(ev) == 0) {
-            key = ev[3];
-            if (key != 0) {
-                if (key == 10 || key == 13) {
-                    if (inp_len > 0) {
-                        w8(inp_buf + inp_len, 0);
-                        run_cmd_interactive(inp_buf);
-                        inp_len = 0; w8(inp_buf, 0);
-                        dirty = 1;
-                    }
-                } else if (key == 8 || key == 127) {
-                    if (inp_len > 0) {
-                        inp_len = inp_len - 1;
-                        w8(inp_buf + inp_len, 0);
-                        dirty = 1;
-                    }
-                } else if (key >= 32 && key < 127 && inp_len < 62) {
-                    w8(inp_buf + inp_len, key);
-                    inp_len = inp_len + 1;
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+            if (uev.wheel != 0) {
+                term_scr += uev.wheel * 2;
+                if (term_scr < 0) { term_scr = 0; }
+                if (term_cnt > 12 && term_scr > term_cnt - 12) { term_scr = term_cnt - 12; }
+                if (term_cnt <= 12) { term_scr = 0; }
+                dirty = 1;
+            }
+        }
+        if (ui_ok != 0) {
+            h0 = zso_ui_hit(mx, my, 210, 10, 48, 16); // HIST^
+            h1 = zso_ui_hit(mx, my, 262, 10, 48, 16); // HISTv
+            h2 = zso_ui_hit(mx, my, 314, 10, 40, 16); // TAB
+            h3 = zso_ui_hit(mx, my, 358, 10, 50, 16); // PASTE
+            h4 = zso_ui_hit(mx, my, 412, 10, 38, 16); // CLR
+        }
+        if (clk != 0) {
+            if (h0 != 0)      { inp_len = polaris::hist_prev(inp_buf); dirty = 1; }
+            else if (h1 != 0) { inp_len = polaris::hist_next(inp_buf); dirty = 1; }
+            else if (h2 != 0) { inp_len = polaris::tab_comp(inp_buf, inp_len); dirty = 1; }
+            else if (h3 != 0) { paste_clip(); dirty = 1; }
+            else if (h4 != 0) { term_clear(); dirty = 1; }
+        }
+        if (key != 0) {
+            if (key == 10 || key == 13) {
+                if (inp_len > 0) {
                     w8(inp_buf + inp_len, 0);
+                    run_cmd_interactive(inp_buf);
+                    inp_len = 0; w8(inp_buf, 0);
                     dirty = 1;
                 }
+            } else if (key == 8 || key == 127) {
+                if (inp_len > 0) { inp_len -= 1; w8(inp_buf + inp_len, 0); dirty = 1; }
+            } else if (key == 9) {
+                inp_len = polaris::tab_comp(inp_buf, inp_len); dirty = 1;
+            } else if (key == 16 || key == 128) {
+                inp_len = polaris::hist_prev(inp_buf); dirty = 1;
+            } else if (key == 14 || key == 129) {
+                inp_len = polaris::hist_next(inp_buf); dirty = 1;
+            } else if (key == 22) {
+                paste_clip(); dirty = 1;
+            } else if (key == 12) {
+                term_clear(); dirty = 1;
+            } else if (key >= 32 && key < 127 && inp_len < 62) {
+                w8(inp_buf + inp_len, key); inp_len += 1; w8(inp_buf + inp_len, 0);
+                dirty = 1;
             }
         }
 
@@ -144,38 +230,54 @@ func main() {
             dirty = 0;
             wg_clear(0x060B16);
             if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x4ADE80);
+                zso_ui_panel(wg_canvas, wg_w, 4, 4,  wg_w - 8, 28,      0x0C1A32, 0x2A5490, 0x4ADE80);
+                zso_ui_btn(wg_canvas,   wg_w, 210, 10, 48, 16, 0x12324A, 0x38BDF8, h0);
+                zso_ui_btn(wg_canvas,   wg_w, 262, 10, 48, 16, 0x12324A, 0x38BDF8, h1);
+                zso_ui_btn(wg_canvas,   wg_w, 314, 10, 40, 16, 0x102E24, 0x4ADE80, h2);
+                zso_ui_btn(wg_canvas,   wg_w, 358, 10, 50, 16, 0x2A1A48, 0xC084FC, h3);
+                zso_ui_btn(wg_canvas,   wg_w, 412, 10, 38, 16, 0x3A1624, 0xF43F5E, h4);
                 zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 68, 0x070E1C, 0x1E3A5F, 0x4ADE80);
             }
 
             // Bottom status bar
             wg_fill_rect(4, wg_h - 28, wg_w - 8, 24, 0x0C1A32);
-            wg_rect(4, wg_h - 28, wg_w - 8, 24, 0x2A5490);
+            wg_rect(4, wg_h - 28, wg_w - 8, 24, 0x2A4870);
 
             wg_present();
 
-            // AURA 5.0 SYS_GLYPH Retina Overlay
+            // Header & Interactive Toolbar
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 9, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 2.0  |  Pipes | Redir | $ENV | .sh");
-            wg_glyph(wg_w - 150, 9, 12 | 0x10000, 0xFF38BDF8, "ZLang 8.0");
-            wg_glyph(wg_w - 72,  9, 13 | 0x10000, 0xFFFFD166, clk_s);
+            wg_glyph(12,  10, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 3.0");
+            wg_glyph(216, 12, 9  | 0x10000, 0xFF38BDF8, "HIST^");
+            wg_glyph(268, 12, 9  | 0x10000, 0xFF38BDF8, "HISTv");
+            wg_glyph(322, 12, 9  | 0x10000, 0xFF4ADE80, "TAB");
+            wg_glyph(364, 12, 9  | 0x10000, 0xFFC084FC, "PASTE");
+            wg_glyph(419, 12, 9  | 0x10000, 0xFFF43F5E, "CLR");
+            wg_glyph(462, 12, 9  | 0x10000, 0xFF4ADE80, "ZLang 12.0");
+            wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFF38BDF8, clk_s);
 
-            // Terminal scrollback lines
+            // Render visible window of 32-line scrollback (12 rows max)
+            vis = term_cnt;
+            if (vis > 12) { vis = 12; }
+            start_row = term_cnt - vis - term_scr;
+            if (start_row < 0) { start_row = 0; }
             i = 0;
-            while (i < term_cnt && i < 12) {
+            while (i < vis && start_row + i < term_cnt) {
                 y = 44 + i * 18;
-                wg_glyph(14, y, 11 | 0x20000, term_cols[i], term_lines + i * 80);
-                i = i + 1;
+                wg_glyph(14, y, 10 | 0x20000, term_cols[start_row + i], term_lines + (start_row + i) * 80);
+                i += 1;
             }
 
-            // Live interactive prompt line
-            strcpy(prompt_line, "zero@zeroos:/$ ");
-            strcpy(prompt_line + 15, inp_buf);
-            strcpy(prompt_line + 15 + inp_len, "_");
-            wg_glyph(14, 44 + term_cnt * 18, 11 | 0x20000, 0xFF38BDF8, prompt_line);
+            // Live Dynamic Prompt Line: zero@zeroos:<cwd>$ <input>_
+            p = sh_app(prompt_line, 0, "zero@zeroos:", 108);
+            p = sh_app(prompt_line, p, polaris::cwd_ptr(), 108);
+            p = sh_app(prompt_line, p, "$ ", 108);
+            p = sh_app(prompt_line, p, inp_buf, 108);
+            p = sh_app(prompt_line, p, "_", 108);
+            wg_glyph(14, 44 + vis * 18, 10 | 0x10000, 0xFF38BDF8, prompt_line);
 
-            // Bottom status bar text
-            wg_glyph(12, wg_h - 22, 10 | 0x20000, 0xFF94A3B8, "Builtins: cat grep wc head ls ps trace export sh  |  Interactive Ready");
+            // Bottom Status Bar
+            wg_glyph(14, wg_h - 21, 9 | 0x10000, 0xFF4ADE80, "AURA 5.1 UiEvent | Tab Complete | Ctrl+P/N Hist | Ctrl+V /dev/clip | Wheel Scroll");
         }
         for (spin = 0; spin < 2400; spin++) {}
     }

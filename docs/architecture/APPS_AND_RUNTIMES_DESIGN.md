@@ -75,3 +75,13 @@
 - **编辑内核**：内存源码缓冲区 + 行偏移索引重建，支持鼠标点击定位 `(cur_line, cur_col)`、实时字符插入 / `Backspace` 删字与行合并 / `Enter` 拆行 / `Tab` 缩进及 `ZLang 12.0` 关键字与 `->` 运算符语法高亮。
 - **保存与构建闭环**：通过纯 Ring3 `os_fs_write()` 实现 `SAVE`（`Ctrl+S`）落盘至 ZeroFS（默认可编辑页 `/home/hello.z` 可由 `ZLang 12.0` 实编为 `/home/hello.rom`），`BUILD` 按钮执行词法/括号/引号/符号闭环诊断并实时在底部状态栏输出绿显 `BUILD OK` 或红显精确行号错误。
 - **E2E 验证**：`tests/isolated/test_codex3.z`（插入/拆行/退格、保存、合法代码与注入语法错误检出全部 PASS）。
+
+
+---
+
+## 六、POLARIS Shell 3.0 真交互终端控制台（Release 72）
+
+- **源码路径**：`apps/shell/mod_polaris.z` + `apps/shell/main.z` → `/bin/wshell.app`（`52,519 B`）。
+- **交互与桌面融合**：全面接入 `AURA 5.1` `ui_poll_event(&uev)`（零手写位掩码）与 `/dev/clip`，提供 32 行回滚缓冲与 `uev.wheel` 滚轮翻阅，顶部集成 `HIST^`/`HISTv`/`TAB`/`PASTE`/`CLR` 交互按钮及 `Ctrl+P/N`、`Tab`、`Ctrl+V`、`Ctrl+L` 快捷键。
+- **Shell 核心能力**：有状态 `cd`/`pwd`（同步 `$PWD` 并解析相对路径，动态提示符 `zero@zeroos:<cwd>$`）、16 条命令历史环与 `history`、19 项命令与路径前缀 `Tab` 自动补全、`run <app>` 进程启动、`clip`/`help`/`clear` 内建命令。
+- **E2E 验证**：`tests/isolated/test_polaris3.z`（4/4 PASS）及 720p 实机跨进程 `/dev/clip` 联动 `SYMPHONY DAW` 验证。
