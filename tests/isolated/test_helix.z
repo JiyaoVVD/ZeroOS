@@ -1,0 +1,162 @@
+// =============================================================================
+// /src/tests/test_helix.z - HELIX Inverted Index & BM25 Full-Text Search E2E
+// =============================================================================
+
+import helix;
+
+var g_fs_ok = 0;
+
+func th_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func th_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    th_puts(nb);
+    return 0;
+}
+
+func th_streq(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (i < 64) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func th_copy_str(dst, src, maxl) {
+    var i = 0; var c = 0;
+    while (i < maxl - 1) {
+        c = r8(src + i);
+        if (c == 0) { break; }
+        w8(dst + i, c);
+        i = i + 1;
+    }
+    w8(dst + i, 0);
+    return i;
+}
+
+// Standalone ROM hooks for module helix (uses real ZeroFS if mounted, else embedded /docs corpus)
+func hlx_fs_read(path, dst, maxl) {
+    var r = 0;
+    if (g_fs_ok != 0) {
+        r = fs_read(path, dst, maxl);
+        if (r > 0) { return r; }
+    }
+    if (th_streq(path, "/docs/README.md") != 0) {
+        return th_copy_str(dst, "# ZeroOS 26.0 HYPERION User Quick Start. AURA 5.0 Desktop Basics. Dynamic Apps Launcher HORIZON Ctrl+K Left Dock 8-Way Resize Edge Snap Workspaces Shortcuts.", maxl);
+    }
+    if (th_streq(path, "/docs/SYSTEM_GUIDE.md") != 0) {
+        return th_copy_str(dst, "# ZeroOS System Capabilities Guide. BRIDGE Virtual File System proc mounts cpuinfo meminfo uptime procs modules trace tmp dev. AEGIS Capability Security Process Sandbox aegis pol sandbox jail EACCES. NEXUS IPC Service Bus MIME. SENTINEL Syscall Tracing proc trace. CRONOS Watchdog. ATLAS AppHub. HELIOS.", maxl);
+    }
+    if (th_streq(path, "/docs/ZLANG_GUIDE.md") != 0) {
+        return th_copy_str(dst, "# ZLang 9.0 Developer Quick Reference. Modules Namespaces module import. Automatic Scope Cleanup defer LIFO prevent memory leaks. Structured Error Propagation try defer cleanup negative error code. Enums Switch Shifts. Standard Library module std alloc free Vec HashMap StrBuf vec_map vec_filter vec_reduce zlang.", maxl);
+    }
+    if (th_streq(path, "/docs/APPS_MANUAL.md") != 0) {
+        return th_copy_str(dst, "# ZeroOS Applications Manual. POLARIS Shell 2.0 POSIX command line pipe pipelines redirect variables scripts polaris shell. STRATA 2.0 WAL BTree SQL. RELIC Snapshot Vault. QUORUM Raft. VALENCE Script Studio. CORTEX AI SIMD. MERIDIAN API Gateway. CANVAS UI. PHOTON Motion Lab. ORION Async Fibers. LUMEN Profiler. FOUNDRY CI.", maxl);
+    }
+    if (th_streq(path, "/etc/atlas.lock") != 0) {
+        return th_copy_str(dst, "ATLAS_LOCK_V2 pkg=libui ver=2.0 sha256=verified pkg=libcore ver=2.0 pkg=libmath ver=2.0 pkg=atlas ver=2.0 pkg=foundry ver=2.0 pkg=nexus ver=2.0", maxl);
+    }
+    if (th_streq(path, "/etc/foundry.cfg") != 0) {
+        return th_copy_str(dst, "FOUNDRY_DAG target=libui target=libcore target=libmath target=atlas target=helios target=canvas target=quorum target=strata2 cache=fnv1a", maxl);
+    }
+    return -1;
+}
+
+func hlx_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func hlx_cycles() { return r32(0x003F0090); }
+
+func main() {
+    var fail = 0;
+    var nd = 0; var nt = 0; var nk = 0; var isz = 0;
+    var spd = 0; var lc = 0; var ic = 0;
+
+    g_fs_ok = fs_mount();
+    th_puts("=== HELIX Inverted Index & BM25 Full-Text Search E2E ===\n");
+
+    // Stage 1: Corpus Indexing & Persistent /var/helix/index.hlx
+    th_puts("[1/4] Indexing /docs/*.md & /etc/* corpus -> /var/helix/index.hlx...\n");
+    nd  = helix::index_sys();
+    nt  = helix::get_nterms();
+    nk  = helix::get_ntoks();
+    isz = helix::get_idxsz();
+    th_puts("  docs_indexed="); th_put_int(nd);
+    th_puts(" unique_terms="); th_put_int(nt);
+    th_puts(" total_tokens="); th_put_int(nk);
+    th_puts(" index_hlx="); th_put_int(isz); th_puts(" B\n");
+    if (nd < 6 || nt < 100 || isz < 500) {
+        th_puts("  FAIL: corpus indexing incomplete!\n");
+        fail = fail + 1;
+    } else {
+        th_puts("  CORPUS INDEX & PERSIST PASS\n");
+    }
+
+    // Stage 2: BM25 Multi-Term Relevance Ranking (3 real queries)
+    th_puts("[2/4] BM25 Multi-Term Relevance Ranking...\n");
+
+    helix::query("defer try zlang");
+    th_puts("  Q1 'defer try zlang'    -> #1 "); th_puts(helix::get_rpath(0));
+    th_puts(" (score="); th_put_int(helix::get_rscore(0)); th_puts(")\n");
+    if (th_streq(helix::get_rpath(0), "/docs/ZLANG_GUIDE.md") == 0) {
+        th_puts("  FAIL: Q1 expected /docs/ZLANG_GUIDE.md!\n");
+        fail = fail + 1;
+    }
+
+    helix::query("pipe polaris shell");
+    th_puts("  Q2 'pipe polaris shell' -> #1 "); th_puts(helix::get_rpath(0));
+    th_puts(" (score="); th_put_int(helix::get_rscore(0)); th_puts(")\n");
+    if (th_streq(helix::get_rpath(0), "/docs/APPS_MANUAL.md") == 0) {
+        th_puts("  FAIL: Q2 expected /docs/APPS_MANUAL.md!\n");
+        fail = fail + 1;
+    }
+
+    helix::query("aegis sandbox proc");
+    th_puts("  Q3 'aegis sandbox proc' -> #1 "); th_puts(helix::get_rpath(0));
+    th_puts(" (score="); th_put_int(helix::get_rscore(0)); th_puts(")\n");
+    if (th_streq(helix::get_rpath(0), "/docs/SYSTEM_GUIDE.md") == 0) {
+        th_puts("  FAIL: Q3 expected /docs/SYSTEM_GUIDE.md!\n");
+        fail = fail + 1;
+    } else {
+        th_puts("  BM25 RANKING 3/3 PASS (snippet: "); th_puts(helix::get_rsnip(0)); th_puts(")\n");
+    }
+
+    // Stage 3: Linear Scan vs Inverted Index Hardware Cycle Speedup
+    th_puts("[3/4] Benchmark: Linear Full-Text Scan vs Inverted Index...\n");
+    spd = helix::bench("sandbox");
+    lc  = helix::get_lin_c();
+    ic  = helix::get_idx_c();
+    th_puts("  linear_cyc="); th_put_int(lc);
+    th_puts(" index_cyc="); th_put_int(ic);
+    th_puts(" speedup="); th_put_int(spd / 10); th_puts("."); th_put_int(spd % 10); th_puts("x\n");
+    if (spd < 50) {
+        th_puts("  FAIL: expected >= 5.0x speedup!\n");
+        fail = fail + 1;
+    } else {
+        th_puts("  INVERTED INDEX SPEEDUP PASS\n");
+    }
+
+    // Stage 4: Final Verdict
+    th_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        th_puts("HELIX INVERTED INDEX & BM25 FULL-TEXT SEARCH E2E PASS!\n");
+    } else {
+        th_puts("HELIX E2E FAILED! errs="); th_put_int(fail); th_puts("\n");
+    }
+    return 0;
+}

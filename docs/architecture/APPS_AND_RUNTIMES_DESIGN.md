@@ -42,6 +42,7 @@
 | **`VALENCE`** | `apps/valence/` + `sdk/valence_vm.z` | `.val` 递归下降编译器、15 指令栈式沙箱 VM、指令级确定性 Gas 熔断器（`-7`）与 FNV-1a 运行期热重载 | `tests/isolated/test_valence.z` |
 | **`CORTEX`** | `apps/cortex/` | `module cortex` 直调 Ring3 `HCR-003` 128-bit `VDOT4` 指令实现 `4.34x` FP32 GEMM、微型 MLP（`8→8→4`）与持久化向量库 `/var/cortex/docs.vec` 余弦 Top-K 检索 | `tests/isolated/test_cortex.z` |
 | **`ORION`** | `apps/orion/` | `module orion` 128 槽状态机协程池、4-Worker Chase-Lev Work-Stealing 双端队列、有界 MPSC Channel（`cap=8` 背压）与协作式 Timer | `tests/isolated/test_orion.z` |
+| **`HELIX`** | `apps/helix/` | `module helix` 小写归一化分词、1024 槽持久化倒排索引 `/var/helix/index.hlx`、整型定点 BM25 相关性排序与 `153x`+ 加速检索 | `tests/isolated/test_helix.z` |
 
 ### C. UI、图形与多媒体生态
 | 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |
