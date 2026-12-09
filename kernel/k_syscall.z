@@ -96,6 +96,7 @@ func kernel_fork_locked(parent_pid) {
     win_ev_my[slot]    = -1;
     win_ev_btn[slot]   = 0;
     win_ev_click[slot] = 0;
+    win_ev_wheel[slot] = 0;
     win_khead[slot]    = 0;
     win_ktail[slot]    = 0;
     ipc_head[child_pid] = 0;

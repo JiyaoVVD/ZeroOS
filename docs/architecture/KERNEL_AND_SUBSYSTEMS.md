@@ -81,3 +81,12 @@ flowchart LR
 - **全 8 向等比例缩放**：`rmask` 4 位掩码（`1=R, 2=L, 4=B, 8=T`），左/顶边拖拽保持右/底边缘锚定；`win_apply_resize_locked()` 采用 720p `max_px = 212,000` 与**等比例面积钳制**（`nw = nw*31>>5; nh = nh*31>>5;`），根除宽高无法同时增大的问题。
 - **边缘贴靠（Edge Snap）**：标题栏拖拽至左/右/顶边缘时渲染半透明青色预览框，释放即自动左半屏、右半屏或最大化贴靠。
 - **硬件外设映射**：全部 8 项 HCR（`HCR-001` RTC ~ `HCR-008` GPU3D）MMIO 寄存器定义详见 [VM_MMIO_MAP.md](file:///D:/ZeroStack/docs/isolation/VM_MMIO_MAP.md)。
+
+
+---
+
+## 九、AURA 5.1 桌面基础设施（Release 71 · `242,594 B`，余量 `19.1 KB`）
+
+- **统一 1024 B 系统剪贴板 `/dev/clip`**：`k_mm.z` `k_clip_buf` 扩容至 `1024 B`，并在 `k_auth_ecall.z` `vfs_read_hook` / `vfs_write_hook` 映射为 `/dev/clip`，与 `SYS_CLIP_SET`/`SYS_CLIP_GET` 共享同一内核缓冲区，实现 GUI 应用与 Shell 管道互通。
+- **硬件滚轮事件转发与 `Ctrl+C` 路由**：`k_desktop.z` `sys_mouse_wheel()` 写入 `win_ev_wheel[12]`，`SYS_WIN_POLL` 打包至 `ev[2]` bit 8..15（读后自动清零，向后兼容 bit 0..5）；`Ctrl+C` 在 `wshell` 触发 `SIGINT`，在其余 GUI 应用中透传至键盘队列。
+- **强类型 `ZLang 12.0` 输入 SDK（`sdk/os_api.z`）**：提供 `struct UiEvent`（`32 B`）、`ui_poll_event(struct UiEvent* ev)`（成功返回 `1`）与 `clip_set`/`clip_get`，已率先接入 `CODEX IDE 3.0`（`Ctrl+C` / `Ctrl+V` / 滚轮滚动）。

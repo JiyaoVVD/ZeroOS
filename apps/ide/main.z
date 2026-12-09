@@ -5,9 +5,22 @@
 
 import codex;
 
+const WIN_CANVAS    = 0x001C0000;
+const WIN_HD_CANVAS = 0x00100000;
+var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
+func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
+func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
+func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
+func wg_present() { var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0; if (sz > 0) { nw = (sz >>> 16) & 65535; nh = sz & 65535; if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); } } }
+func wg_fill_rect(x, y, w, h, col) { var r = 0; if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; } if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; } if (w <= 0 || h <= 0) { return; } while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r = r + 1; } }
+func wg_rect(x, y, w, h, col) { wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col); wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col); }
+func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
-var ev[4];
+struct UiEvent uev;
+byte clip_tmp[128];
+var copied_ln = 0;
 byte clk_s[16];
 byte c_num[24];
 byte c_line[96];
@@ -58,7 +71,7 @@ func main() {
     var toff = 0; var tlen = 0; var tcls = 0; var tx = 0;
     var base = 0; var src = 0; var j = 0; var p = 0; var tab = 0;
     var maxc = 0; var cln = 0; var ccol = 0; var crow = 0; var cx = 0;
-    var errs = 0;
+    var errs = 0; var cn = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
@@ -71,7 +84,15 @@ func main() {
 
     while (1) {
         clk = 0; key = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; key = ev[3]; }
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+            if (uev.wheel != 0) {
+                scroll_y -= uev.wheel * 3;
+                if (scroll_y < 0) { scroll_y = 0; }
+                if (scroll_y + 14 > codex::get_nl()) { scroll_y = codex::get_nl() - 14; if (scroll_y < 0) { scroll_y = 0; } }
+                dirty = 1;
+            }
+        }
         if (ui_ok != 0) {
             h0 = zso_ui_hit(mx, my, 12,  26, 78,  17);
             h1 = zso_ui_hit(mx, my, 94,  26, 94,  17);
@@ -100,7 +121,9 @@ func main() {
             }
         }
         if (key != 0) {
-            if (key == 19) { codex::save_file(); dirty = 1; } // Ctrl+S
+            if (key == 19) { codex::save_file(); copied_ln = 0; dirty = 1; } // Ctrl+S
+            else if (key == 3) { cn = codex::copy_line(clip_tmp, 120); clip_set(clip_tmp, cn); copied_ln = codex::get_cln() + 1; dirty = 1; } // Ctrl+C -> /dev/clip
+            else if (key == 22) { cn = clip_get(clip_tmp, 120); if (cn > 0) { codex::paste_str(clip_tmp, cn); } copied_ln = 0; dirty = 1; } // Ctrl+V <- /dev/clip
             else if (key == 10 || key == 13) { codex::ins_char(10); dirty = 1; }
             else if (key == 8 || key == 127) { codex::bksp(); dirty = 1; }
             else if (key == 9) { codex::ins_tab(); dirty = 1; }
@@ -228,7 +251,11 @@ func main() {
 
             // Bottom Diagnostics Status Bar
             p = 0;
-            if (errs == 0) {
+            if (copied_ln > 0 && errs == 0) {
+                p = cx_append(c_line, p, "COPIED Ln "); p = cx_append_int(c_line, p, copied_ln);
+                p = cx_append(c_line, p, " to /dev/clip | Ctrl+V Paste");
+                wg_glyph(18, 299, 10 | 0x10000, 0xFF38BDF8, c_line);
+            } else if (errs == 0) {
                 p = cx_append(c_line, p, codex::get_emsg());
                 p = cx_append(c_line, p, " | Ln "); p = cx_append_int(c_line, p, cln + 1);
                 p = cx_append(c_line, p, ":");       p = cx_append_int(c_line, p, ccol + 1);

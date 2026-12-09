@@ -420,7 +420,7 @@ var resize_sy       = 0;
 var resize_sw       = 0;
 var resize_sh       = 0;
 var win_resized[12];
-byte k_clip_buf[256];     // Global Cross-Window Clipboard (ZeroOS 16.0)
+byte k_clip_buf[1024];     // Global Cross-Window Clipboard (ZeroOS 16.0)
 var k_clip_len      = 0;
 var toast_timer     = 0;
 var toast_is_err    = 0;
@@ -433,6 +433,7 @@ var  win_ev_mx[12];
 var  win_ev_my[12];
 var  win_ev_btn[12];
 var  win_ev_click[12];
+var  win_ev_wheel[12];
 byte win_kbuf[768]; // 12 slots * 64-byte FIFO
 var  win_khead[12];
 var  win_ktail[12];

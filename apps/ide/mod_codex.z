@@ -410,6 +410,28 @@ module codex {
         return tk_n;
     }
 
+    func copy_line(dst, maxl) {
+        var i = 0; var base = 0; var ll = 0;
+        clamp_cur();
+        base = line_off[cur_line];
+        ll   = line_len[cur_line];
+        if (ll >= maxl) { ll = maxl - 1; }
+        while (i < ll) { w8(dst + i, r8(src_buf + base + i)); i += 1; }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func paste_str(src, len) {
+        var i = 0; var c = 0;
+        while (i < len) {
+            c = r8(src + i);
+            if (c == 0) { break; }
+            if (c == 10 || (c >= 32 && c <= 126)) { ins_char(c); }
+            i += 1;
+        }
+        return i;
+    }
+
     func get_src()    { return src_buf; }
     func get_slen()   { return src_len; }
     func get_tab()    { return cur_tab; }

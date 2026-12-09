@@ -289,6 +289,11 @@ func vfs_read_hook(p, dst, max_len) {
     // --- 3. /dev/ DevFS ---
     if (r8(p+1)=='d' && r8(p+2)=='e' && r8(p+3)=='v' && r8(p+4)=='/') {
         if (str_eq(p, "/dev/null")) { return 0; }
+        if (str_eq(p, "/dev/clip")) {
+            n = k_clip_len; if (n > max_len) { n = max_len; }
+            if (n > 0) { memcpy8(dst, k_clip_buf, n); }
+            return n;
+        }
         if (str_eq(p, "/dev/zero")) {
             n = max_len; if (n > 256) { n = 256; }
             for (i = 0; i < n; i++) { w8(dst + i, 0); }
@@ -323,6 +328,13 @@ func vfs_write_hook(p, src, len) {
     var i = 0; var sl = -1; var n = len;
     if (r8(p) != '/') { return -99; }
     if (str_eq(p, "/dev/null")) { return len; }
+    if (str_eq(p, "/dev/clip")) {
+        if (n > 1023) { n = 1023; }
+        if (n > 0) { memcpy8(k_clip_buf, src, n); }
+        w8(k_clip_buf + n, 0);
+        k_clip_len = n;
+        return n;
+    }
     if (r8(p+1)=='t' && r8(p+2)=='m' && r8(p+3)=='p' && r8(p+4)=='/') {
         if (n > 4096) { n = 4096; }
         for (i = 0; i < 8; i++) {
@@ -384,6 +396,10 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         if (focused_win == slot)     { val |= 8; }
         if (win_resized[slot] != 0)  { val |= 16; win_resized[slot] = 0; }
         if (proc_sig_pend[caller] != 0) { val |= 32; }
+        if (win_ev_wheel[slot] != 0) {
+            val |= ((win_ev_wheel[slot] & 255) << 8);
+            win_ev_wheel[slot] = 0;
+        }
         win_ev_tmp[2] = val;
         if (win_khead[slot] != win_ktail[slot]) {
             win_ev_tmp[3] = r8(win_kbuf + (slot << 6) + win_khead[slot]);
@@ -641,7 +657,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     if (num == SYS_CLIP_SET) {
         nbytes = a2;
         if (nbytes < 0) { nbytes = 0; }
-        if (nbytes > 255) { nbytes = 255; }
+        if (nbytes > 1023) { nbytes = 1023; }
         if (nbytes > 0 && copy_from_user(k_clip_buf, a1, nbytes) < 0) { return -1; }
         w8(k_clip_buf + nbytes, 0);
         k_clip_len = nbytes;

@@ -326,3 +326,49 @@ func os_aegis_set_cap(pid, mask) { return os_syscall(SYS_AEGIS, 0, pid, mask, 0)
 func os_aegis_get_cap(pid) { return os_syscall(SYS_AEGIS, 1, pid, 0, 0); }
 func os_aegis_jail(pid) { return os_syscall(SYS_AEGIS, 2, pid, 0, 0); }
 func os_aegis_stats(out_16b) { return os_syscall(SYS_AEGIS, 3, out_16b, 0, 0); }
+
+// =============================================================================
+// AURA 5.1 Unified ZLang 12.0 Input Event & Global /dev/clip SDK
+// =============================================================================
+struct UiEvent {
+    var mx;
+    var my;
+    var clicked;
+    var held;
+    var focused;
+    var resized;
+    var key;
+    var wheel;
+};
+
+var _ui_raw_ev[4];
+
+func ui_poll_event(struct UiEvent* ev) {
+    var fl = 0; var wh = 0;
+    if (os_win_poll(_ui_raw_ev) != 0) { return 0; }
+    fl = _ui_raw_ev[2];
+    ev->mx      = _ui_raw_ev[0];
+    ev->my      = _ui_raw_ev[1];
+    ev->held    = (fl & 1) != 0;
+    ev->clicked = (fl & 2) != 0;
+    ev->focused = (fl & 8) != 0;
+    ev->resized = (fl & 16) != 0;
+    ev->key     = _ui_raw_ev[3];
+    wh = (fl >>> 8) & 255;
+    if (wh >= 128) { wh -= 256; }
+    ev->wheel   = wh;
+    return 1;
+}
+
+func clip_set(src, len) {
+    return os_fs_write("/dev/clip", src, len, 0);
+}
+
+func clip_get(dst, maxl) {
+    var n = 0;
+    if (maxl <= 1) { return 0; }
+    n = os_fs_read("/dev/clip", dst, maxl - 1);
+    if (n < 0) { n = 0; }
+    w8(dst + n, 0);
+    return n;
+}
