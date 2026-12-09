@@ -101,6 +101,7 @@ const TK_MODULE    = 172;
 const TK_IMPORT    = 173;
 const TK_DEFER     = 174;
 const TK_TRY       = 175;
+const TK_SASSERT   = 176;
 
 const GK_CONST     = 1;
 const GK_VAR       = 2;
@@ -492,6 +493,34 @@ func peep_try_pair(a, b) {
         z_strcat(peep_tmp, a + 10);
         z_strcpy(a, peep_tmp);
         return 1;
+    }
+    // ZLang 10.0 Optimizer 2.0: Direct Zero/Reg Push, Stack Bypass & Shift Fold
+    if (z_streq(a, "  MOV R1, R0") && z_streq(b, "  PUSH R1")) {
+        z_strcpy(a, "  PUSH R0");
+        return 1;
+    }
+    if (z_startswith(a, "  MOV R1, ") && peep_is_calleesaved_reg(a + 10) && z_streq(b, "  PUSH R1")) {
+        z_strcpy(peep_tmp, "  PUSH ");
+        z_strcat(peep_tmp, a + 10);
+        z_strcpy(a, peep_tmp);
+        return 1;
+    }
+    if (z_streq(a, "  PUSH R1") && z_streq(b, "  POP R2")) {
+        z_strcpy(a, "  MOV R2, R1");
+        return 1;
+    }
+    if (z_startswith(a, "  ADDI R1, R0, ") && (z_startswith(b, "  SARI R1, R1, ") || z_startswith(b, "  SHRI R1, R1, "))) {
+        v1 = peep_parse_int(a + 15);
+        v2 = peep_parse_int(b + 15);
+        if (v2 >= 0 && v2 <= 31) {
+            if (r8(b + 3) == 'A') { res = v1 >> v2; }
+            else                  { res = v1 >>> v2; }
+            if (res >= -8192 && res <= 8191) {
+                if (res == 0) { z_strcpy(a, "  MOV R1, R0"); }
+                else { z_strcpy(a, "  ADDI R1, R0, "); peep_fmt_int(res, peep_tmp); z_strcat(a, peep_tmp); }
+                return 1;
+            }
+        }
     }
     if (peep_try_brz_pair(a, b)) { return 1; }
     if (peep_try_reg_dest_pair(a, b)) { return 1; }
@@ -997,6 +1026,7 @@ func next_tok() {
         if (z_streq(tok_str, "import"))   { cur_tok = TK_IMPORT; return; }
         if (z_streq(tok_str, "defer"))    { cur_tok = TK_DEFER; return; }
         if (z_streq(tok_str, "try"))      { cur_tok = TK_TRY; return; }
+        if (z_streq(tok_str, "static_assert")) { cur_tok = TK_SASSERT; return; }
         // ZLang 7.0 Qualified Namespace Identifier: mod::sym -> __mod_<mod>__<sym>
         if (r8(src_p) == ':' && r8(src_p + 1) == ':') {
             src_p += 2;
@@ -1415,6 +1445,32 @@ func parse_const_val() {
 // --- Optimizer Helper: Try to consume a standalone immediate RHS constant ---
 // Checks if current token is a constant (TK_NUM or GK_CONST) and NOT followed
 // by a higher-precedence operator (stop_prec: 1=add, 2=shift, 3=rel/bit).
+func parse_const_cond() {
+    var v = parse_const_val();
+    var op = 0; var r = 0;
+    while (cur_tok == TK_EQ || cur_tok == TK_NE || cur_tok == '<' || cur_tok == '>' || cur_tok == TK_LE || cur_tok == TK_GE) {
+        op = cur_tok; next_tok();
+        r = parse_const_val();
+        if (op == TK_EQ)      { v = (v == r); }
+        else if (op == TK_NE) { v = (v != r); }
+        else if (op == '<')   { v = (v < r); }
+        else if (op == '>')   { v = (v > r); }
+        else if (op == TK_LE) { v = (v <= r); }
+        else                  { v = (v >= r); }
+    }
+    return v;
+}
+
+func parse_static_assert() {
+    var cond = 0;
+    next_tok();
+    expect('(');
+    cond = parse_const_cond();
+    expect(')');
+    expect(';');
+    if (cond == 0) { fatal("static_assert failed"); }
+}
+
 var imm_opt_val = 0;
 
 func try_imm_rhs(min_v, max_v, allow_mul_after) {
@@ -1805,6 +1861,9 @@ func parse_mul() {
             else if (imm_opt_val == 256)  { emit_s("  SHLI R1, R1, 8\n"); }
             else if (imm_opt_val == 512)  { emit_s("  SHLI R1, R1, 9\n"); }
             else if (imm_opt_val == 1024) { emit_s("  SHLI R1, R1, 10\n"); }
+            else if (imm_opt_val == 2048) { emit_s("  SHLI R1, R1, 11\n"); }
+            else if (imm_opt_val == 4096) { emit_s("  SHLI R1, R1, 12\n"); }
+            else if (imm_opt_val == -1)   { emit_s("  SUB R1, R0, R1\n"); }
             else {
                 emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  MUL R1, R1, R2\n");
             }
@@ -1814,7 +1873,8 @@ func parse_mul() {
                 emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  DIV R1, R1, R2\n");
             }
         } else if (op == '%' && try_imm_rhs(-8192, 8191, 2)) {
-            emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  MOD R1, R1, R2\n");
+            if (imm_opt_val == 1) { emit_s("  MOV R1, R0\n"); }
+            else { emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  MOD R1, R1, R2\n"); }
         } else {
             emit_s("  PUSH R1\n");
             parse_unary();
@@ -1849,10 +1909,12 @@ func parse_shift() {
     while (cur_tok == TK_SHL || cur_tok == TK_SAR || cur_tok == TK_SHR) {
         op = cur_tok; next_tok();
         if (try_imm_rhs(0, 31, 0)) {
+            if (imm_opt_val == 0) { } else {
             if (op == TK_SHL)      { emit_s("  SHLI R1, R1, "); }
             else if (op == TK_SAR) { emit_s("  SARI R1, R1, "); }
             else                   { emit_s("  SHRI R1, R1, "); }
             emit_num(imm_opt_val); emit_nl();
+            }
         } else {
             emit_s("  PUSH R1\n");
             parse_add();
@@ -1921,7 +1983,8 @@ func parse_band() {
     while (cur_tok == '&') {
         next_tok();
         if (try_imm_rhs(0, 16383, 0)) {
-            emit_s("  ANDI R1, R1, "); emit_num(imm_opt_val); emit_nl();
+            if (imm_opt_val == 0) { emit_s("  MOV R1, R0\n"); }
+            else { emit_s("  ANDI R1, R1, "); emit_num(imm_opt_val); emit_nl(); }
         } else {
             emit_s("  PUSH R1\n"); parse_eq(); emit_s("  POP R2\n  AND R1, R2, R1\n");
         }
@@ -1933,7 +1996,7 @@ func parse_bxor() {
     while (cur_tok == '^') {
         next_tok();
         if (try_imm_rhs(0, 16383, 0)) {
-            emit_s("  XORI R1, R1, "); emit_num(imm_opt_val); emit_nl();
+            if (imm_opt_val != 0) { emit_s("  XORI R1, R1, "); emit_num(imm_opt_val); emit_nl(); }
         } else {
             emit_s("  PUSH R1\n"); parse_band(); emit_s("  POP R2\n  XOR R1, R2, R1\n");
         }
@@ -1945,7 +2008,7 @@ func parse_bor() {
     while (cur_tok == '|') {
         next_tok();
         if (try_imm_rhs(0, 16383, 0)) {
-            emit_s("  ORI R1, R1, "); emit_num(imm_opt_val); emit_nl();
+            if (imm_opt_val != 0) { emit_s("  ORI R1, R1, "); emit_num(imm_opt_val); emit_nl(); }
         } else {
             emit_s("  PUSH R1\n"); parse_bxor(); emit_s("  POP R2\n  OR R1, R2, R1\n");
         }
@@ -2385,6 +2448,7 @@ func parse_stmt() {
         return;
     }
 
+    if (cur_tok == TK_SASSERT) { parse_static_assert(); return; }
     if (cur_tok == TK_TRY) { parse_expr(); expect(';'); return; }
     if (cur_tok == '{') { parse_block(); return; }
     if (cur_tok == ';') { next_tok(); return; }
@@ -2702,6 +2766,8 @@ func parse_program() {
                 if (cur_tok == ',') { next_tok(); }
             }
             expect('}'); out_mode = 0; expect(';');
+        } else if (cur_tok == TK_SASSERT) {
+            parse_static_assert();
         } else if (cur_tok == TK_FUNC) {
             next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
             if (r8(cur_mod) != 0) { gsym_add(name, GK_FUNC, 0, 0); }

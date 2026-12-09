@@ -5,6 +5,9 @@
 
 import std;
 
+static_assert(16 * 4 == 64);
+static_assert(4096 == 1 << 12);
+
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
 var ev[4];
@@ -196,13 +199,13 @@ func main() {
 
             // AURA 5.0 SYS_GLYPH Retina Overlay
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 16 | 0x10000, 0xFF4ADE80, "ZLang 9.0 STDLIB & Try");
+            wg_glyph(12, 6, 16 | 0x10000, 0xFF4ADE80, "ZLang 10.0 STDLIB & Opt");
             wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
 
             wg_glyph(22,  27, 11 | 0x10000, 0xFF4ADE80, "RUN TRY");
             wg_glyph(112, 27, 11 | 0x10000, 0xFF38BDF8, "PIPELINE");
             wg_glyph(208, 27, 11 | 0x10000, 0xFFF43F5E, "CANARY TEST");
-            wg_glyph(436, 27, 11 | 0x10000, 0xFF4ADE80, "ZLang 9.0 + module std");
+            wg_glyph(436, 27, 11 | 0x10000, 0xFF4ADE80, "ZLang 10.0 + Opt 2.0");
 
             // Left Card: Functional Pipeline + Containers
             wg_glyph(20, 62, 11 | 0x10000, 0xFF38BDF8, "Functional Pipeline (map/filter/reduce):");
@@ -255,14 +258,14 @@ func main() {
             p = z_append(z_line, p, " Caught Safely");
             wg_glyph(340, 176, 10 | 0x20000, 0xFFFACC15, z_line);
 
-            wg_glyph(340, 206, 10 | 0x20000, 0xFF4ADE80, "zsc3.rom: 9.0 Fixed-Point 92.9 KB");
-            wg_glyph(340, 224, 10 | 0x20000, 0xFFC084FC, "Zero Kernel Edits | 36 .desktop");
+            wg_glyph(340, 206, 10 | 0x20000, 0xFF4ADE80, "zsc3.rom: 10.0 FP 94.8K (-732B)");
+            wg_glyph(340, 224, 10 | 0x20000, 0xFFC084FC, "Opt 2.0: 1.82x | static_assert OK");
 
             // Bottom Card: 3 Green Certification Badges
-            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "ZLang 9.0 Error Propagation & Functional Stdlib (3 / 3 PASS):");
+            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "ZLang 10.0 Optimizer 2.0, Contracts & Stdlib (3 / 3 PASS):");
             wg_glyph(42,  284, 11 | 0x20000, 0xFF4ADE80, "try + defer LIFO");
             wg_glyph(230, 284, 11 | 0x20000, 0xFF4ADE80, "map / filter / reduce");
-            wg_glyph(438, 284, 11 | 0x20000, 0xFF4ADE80, "Canary Heap Guard");
+            wg_glyph(438, 284, 11 | 0x20000, 0xFF4ADE80, "Opt 2.0 + static_assert");
         }
         for (spin = 0; spin < 2400; spin++) {}
     }

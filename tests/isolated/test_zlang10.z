@@ -1,0 +1,116 @@
+// =============================================================================
+// /src/tests/test_zlang10.z - ZLang 10.0 Optimizer 2.0 & static_assert E2E
+// =============================================================================
+
+const ALIGN_SZ = 16;
+const PAGE_SZ  = 4096;
+
+static_assert(ALIGN_SZ * 4 == 64);
+static_assert(PAGE_SZ == 1 << 12);
+static_assert(1024 >> 2 == 256);
+
+func t10_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func t10_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    t10_puts(nb);
+    return 0;
+}
+
+// Baseline loop using runtime variable multipliers (forces MUL + ADD + stack)
+func bench_unopt(iters, m4, m8, m16, z0, o1) {
+    var i = 0; var acc = 0; var v = 0;
+    while (i < iters) {
+        v = (i * m4) + (i * m8) + (i * m16) + z0;
+        v = v * o1;
+        acc = acc + v;
+        i = i + 1;
+    }
+    return acc;
+}
+
+// Optimized loop using ZLang 10.0 Strength Reduction & Algebraic Simplification
+func bench_opt(iters) {
+    var i = 0; var acc = 0; var v = 0;
+    while (i < iters) {
+        v = (i * 4) + (i * 8) + (i * 16) + 0;
+        v = v * 1;
+        acc = acc + v;
+        i = i + 1;
+    }
+    return acc;
+}
+
+func main() {
+    var fail = 0;
+    var xp = 37; var xn = -29;
+    var ok_eq = 1;
+    var t0 = 0; var t1 = 0;
+    var c_un = 0; var c_op = 0; var r_un = 0; var r_op = 0;
+    var spd100 = 0;
+
+    static_assert(32 + 32 == 64);
+    t10_puts("=== ZLang 10.0 Backend Optimizer 2.0 & static_assert E2E ===\n");
+
+    // Stage 1: static_assert Compile-Time Contracts
+    t10_puts("[1/4] Compile-Time static_assert Contracts (4/4 Passed, 0B Emitted)...\n");
+    t10_puts("  STATIC_ASSERT PASS\n");
+
+    // Stage 2: Strength Reduction & Algebraic Simplification Semantic Equivalence
+    t10_puts("[2/4] Strength Reduction & Algebraic Simplification Equivalence...\n");
+    if (xp * 2 != 74 || xp * 4 != 148 || xp * 8 != 296 || xp * 16 != 592 || xp * 64 != 2368) { ok_eq = 0; }
+    if (xp * 2048 != 75776 || xp * -1 != -37 || xp * 1 != 37 || xp * 0 != 0) { ok_eq = 0; }
+    if (xp + 0 != 37 || xp - 0 != 37 || (xp | 0) != 37 || (xp ^ 0) != 37 || (xp & 0) != 0 || (xp << 0) != 37) { ok_eq = 0; }
+    if (xn * 2 != -58 || xn * 4 != -116 || xn * 8 != -232 || xn * 16 != -464 || xn * -1 != 29) { ok_eq = 0; }
+    if (xn + 0 != -29 || xn - 0 != -29 || xn * 1 != -29 || xn * 0 != 0) { ok_eq = 0; }
+    if (ok_eq == 1) {
+        t10_puts("  SEMANTIC EQUIVALENCE PASS (Pos + Neg 100% Exact)\n");
+    } else {
+        t10_puts("  FAIL: algebraic/strength reduction mismatch!\n");
+        fail = fail + 1;
+    }
+
+    // Stage 3: Compute Loop Hardware Cycle Benchmark (Variable MUL vs Strength Reduction)
+    t10_puts("[3/4] Hot Loop Cycle Benchmark (2000 iters: Unopt MUL vs Opt2.0 Shift+Alg)...\n");
+    t0 = r32(0x003F0090);
+    r_un = bench_unopt(2000, 4, 8, 16, 0, 1);
+    t1 = r32(0x003F0090);
+    c_un = t1 - t0;
+
+    t0 = r32(0x003F0090);
+    r_op = bench_opt(2000);
+    t1 = r32(0x003F0090);
+    c_op = t1 - t0;
+
+    spd100 = (c_un * 100) / c_op;
+    t10_puts("  unopt_cyc="); t10_put_int(c_un);
+    t10_puts(" opt_cyc="); t10_put_int(c_op);
+    t10_puts(" speedup="); t10_put_int(spd100 / 100); t10_puts(".");
+    if ((spd100 % 100) < 10) { t10_puts("0"); }
+    t10_put_int(spd100 % 100); t10_puts("x\n");
+    if (r_un != r_op || c_op >= c_un) {
+        t10_puts("  FAIL: benchmark mismatch or no speedup!\n");
+        fail = fail + 1;
+    } else {
+        t10_puts("  OPTIMIZER 2.0 SPEEDUP PASS (Exact Match + Faster)\n");
+    }
+
+    // Stage 4: Final Verdict
+    t10_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        t10_puts("ZLANG 10.0 OPTIMIZER 2.0 & STATIC_ASSERT E2E PASS!\n");
+    } else {
+        t10_puts("ZLANG 10.0 E2E FAILED! errs="); t10_put_int(fail); t10_puts("\n");
+    }
+    return 0;
+}
