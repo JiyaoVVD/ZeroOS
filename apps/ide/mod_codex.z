@@ -1,0 +1,324 @@
+// =============================================================================
+// /src/apps/ide/mod_codex.z - CODEX IDE 2.0 Syntax Highlighter & Diagnostics
+// ZLang 10.0 Namespaced Module (`module codex` -> __mod_codex__*)
+// =============================================================================
+
+module codex {
+    const MAX_TABS  = 4;
+    const MAX_LINES = 256;
+    const SRC_CAP   = 14336;
+
+    static_assert(MAX_TABS == 4);
+    static_assert(MAX_LINES == 256);
+
+    const C_CMT = 1;
+    const C_STR = 2;
+    const C_KW  = 3;
+    const C_MOD = 4;
+    const C_NUM = 5;
+    const C_SYM = 6;
+    const C_ID  = 7;
+
+    // Active Document Buffer & Line Index
+    byte src_buf[14336];
+    var  src_len  = 0;
+    var  cur_tab  = 0;
+    var  line_off[256];
+    var  line_len[256];
+    var  n_lines  = 0;
+
+    // Per-Line Token List (up to 32 styled spans per line)
+    var  tk_off[32];
+    var  tk_len[32];
+    var  tk_cls[32];
+    var  tk_n     = 0;
+
+    // Static Diagnostics & Token Stats
+    var  d_funcs  = 0;
+    var  d_kw     = 0;
+    var  d_mods   = 0;
+    var  d_cmts   = 0;
+    var  d_strs   = 0;
+    var  d_nums   = 0;
+    var  d_toks   = 0;
+    var  d_errs   = 0;
+    var  d_eline  = 0;
+    byte d_emsg[48];
+    byte w_tmp[24];
+
+    func is_alpha(c) {
+        if (c >= 'a' && c <= 'z') { return 1; }
+        if (c >= 'A' && c <= 'Z') { return 1; }
+        if (c == '_') { return 1; }
+        return 0;
+    }
+
+    func is_dig(c) { return (c >= '0' && c <= '9'); }
+
+    func is_hex(c) {
+        if (c >= '0' && c <= '9') { return 1; }
+        if (c >= 'a' && c <= 'f') { return 1; }
+        if (c >= 'A' && c <= 'F') { return 1; }
+        if (c == 'x' || c == 'X') { return 1; }
+        return 0;
+    }
+
+    func streq_w(a, b) {
+        var i = 0; var ca = 0; var cb = 0;
+        while (i < 20) {
+            ca = r8(a + i); cb = r8(b + i);
+            if (ca != cb) { return 0; }
+            if (ca == 0)  { return 1; }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    func is_kw(w) {
+        if (streq_w(w, "func") != 0)          { return 1; }
+        if (streq_w(w, "var") != 0)           { return 1; }
+        if (streq_w(w, "const") != 0)         { return 1; }
+        if (streq_w(w, "byte") != 0)          { return 1; }
+        if (streq_w(w, "module") != 0)        { return 1; }
+        if (streq_w(w, "import") != 0)        { return 1; }
+        if (streq_w(w, "defer") != 0)         { return 1; }
+        if (streq_w(w, "try") != 0)           { return 1; }
+        if (streq_w(w, "enum") != 0)          { return 1; }
+        if (streq_w(w, "switch") != 0)        { return 1; }
+        if (streq_w(w, "case") != 0)          { return 1; }
+        if (streq_w(w, "default") != 0)       { return 1; }
+        if (streq_w(w, "static_assert") != 0) { return 1; }
+        if (streq_w(w, "while") != 0)         { return 1; }
+        if (streq_w(w, "for") != 0)           { return 1; }
+        if (streq_w(w, "if") != 0)            { return 1; }
+        if (streq_w(w, "else") != 0)          { return 1; }
+        if (streq_w(w, "return") != 0)        { return 1; }
+        if (streq_w(w, "break") != 0)         { return 1; }
+        return 0;
+    }
+
+    func tab_path(idx) {
+        if (idx == 0) { return "/src/apps/borealis/mod_tsdb.z"; }
+        if (idx == 1) { return "/src/apps/photon/mod_motion.z"; }
+        if (idx == 2) { return "/src/apps/aegis/mod_trust.z"; }
+        return "/docs/ZLANG_GUIDE.md";
+    }
+
+    func tab_name(idx) {
+        if (idx == 0) { return "mod_tsdb.z"; }
+        if (idx == 1) { return "mod_motion.z"; }
+        if (idx == 2) { return "mod_trust.z"; }
+        return "ZLANG_GUIDE.md";
+    }
+
+    func set_emsg(s) {
+        var i = 0; var c = 0;
+        while (i < 46) {
+            c = r8(s + i);
+            w8(d_emsg + i, c);
+            if (c == 0) { break; }
+            i = i + 1;
+        }
+        w8(d_emsg + 46, 0);
+        return 0;
+    }
+
+    func index_ln() {
+        var i = 0; var st = 0; var c = 0;
+        n_lines = 0;
+        st = 0;
+        while (i <= src_len && n_lines < MAX_LINES) {
+            c = 0;
+            if (i < src_len) { c = r8(src_buf + i); }
+            if (c == 10 || i == src_len) {
+                line_off[n_lines] = st;
+                line_len[n_lines] = i - st;
+                if (line_len[n_lines] > 0 && r8(src_buf + st + line_len[n_lines] - 1) == 13) {
+                    line_len[n_lines] = line_len[n_lines] - 1;
+                }
+                n_lines = n_lines + 1;
+                st = i + 1;
+            }
+            i = i + 1;
+        }
+        return n_lines;
+    }
+
+    // Static Syntax & Brace-Balance Diagnostics over arbitrary buffer
+    func diag_buf(buf, len) {
+        var i = 0; var c = 0; var nxt = 0; var ln = 1;
+        var br = 0; var pr = 0; var bk = 0;
+        var br_ln = 0; var wl = 0; var j = 0; var q = 0;
+
+        d_funcs = 0; d_kw = 0; d_mods = 0; d_cmts = 0;
+        d_strs  = 0; d_nums = 0; d_toks = 0; d_errs = 0; d_eline = 0;
+        set_emsg("0 Errors (CLEAN)");
+
+        while (i < len) {
+            c = r8(buf + i);
+            if (c == 10) { ln = ln + 1; i = i + 1; continue; }
+            if (c == 32 || c == 9 || c == 13) { i = i + 1; continue; }
+
+            // Line comment //
+            if (c == '/' && i + 1 < len && r8(buf + i + 1) == '/') {
+                d_cmts = d_cmts + 1;
+                d_toks = d_toks + 1;
+                while (i < len && r8(buf + i) != 10) { i = i + 1; }
+                continue;
+            }
+
+            // String / Char literal
+            if (c == '"' || c == 39) {
+                q = c; i = i + 1;
+                while (i < len) {
+                    if (r8(buf + i) == 92 && i + 1 < len) { i = i + 2; continue; }
+                    if (r8(buf + i) == q || r8(buf + i) == 10) { if (r8(buf + i) == q) { i = i + 1; } break; }
+                    i = i + 1;
+                }
+                d_strs = d_strs + 1; d_toks = d_toks + 1;
+                continue;
+            }
+
+            // Identifier / Keyword / Module::Sym
+            if (is_alpha(c) != 0) {
+                wl = 0;
+                while (i < len && (is_alpha(r8(buf + i)) != 0 || is_dig(r8(buf + i)) != 0)) {
+                    if (wl < 20) { w8(w_tmp + wl, r8(buf + i)); wl = wl + 1; }
+                    i = i + 1;
+                }
+                w8(w_tmp + wl, 0);
+                d_toks = d_toks + 1;
+                if (i + 1 < len && r8(buf + i) == ':' && r8(buf + i + 1) == ':') {
+                    d_mods = d_mods + 1;
+                    i = i + 2;
+                } else if (is_kw(w_tmp) != 0) {
+                    d_kw = d_kw + 1;
+                    if (streq_w(w_tmp, "func") != 0)   { d_funcs = d_funcs + 1; }
+                    if (streq_w(w_tmp, "module") != 0) { d_mods  = d_mods  + 1; }
+                }
+                continue;
+            }
+
+            // Number
+            if (is_dig(c) != 0) {
+                while (i < len && is_hex(r8(buf + i)) != 0) { i = i + 1; }
+                d_nums = d_nums + 1; d_toks = d_toks + 1;
+                continue;
+            }
+
+            // Delimiters
+            if (c == '{') { if (br == 0) { br_ln = ln; } br = br + 1; }
+            else if (c == '}') {
+                br = br - 1;
+                if (br < 0 && d_errs == 0) { d_errs = 1; d_eline = ln; set_emsg("ERR: Extra '}'"); }
+            }
+            else if (c == '(') { pr = pr + 1; }
+            else if (c == ')') { pr = pr - 1; }
+            else if (c == '[') { bk = bk + 1; }
+            else if (c == ']') { bk = bk - 1; }
+
+            d_toks = d_toks + 1;
+            i = i + 1;
+        }
+
+        if (br > 0 && d_errs == 0) {
+            d_errs = 1; d_eline = br_ln;
+            set_emsg("ERR: Unclosed '{'");
+        } else if (pr != 0 && d_errs == 0) {
+            d_errs = 1; d_eline = ln;
+            set_emsg("ERR: Unbalanced '()'");
+        }
+        return d_errs;
+    }
+
+    func open_tab(idx) {
+        var sz = 0;
+        if (idx < 0 || idx >= MAX_TABS) { return -1; }
+        cur_tab = idx;
+        sz = try cdx_fs_read(tab_path(idx), src_buf, SRC_CAP - 1);
+        src_len = sz;
+        w8(src_buf + sz, 0);
+        index_ln();
+        if (idx < 3) { diag_buf(src_buf, src_len); }
+        else         { d_errs = 0; d_funcs = 0; d_toks = n_lines * 6; set_emsg("Markdown Doc (OK)"); }
+        return sz;
+    }
+
+    // Tokenize a single source line into styled spans for Retina Syntax Highlighting
+    func tok_line(lidx) {
+        var base = 0; var ll = 0; var i = 0; var st = 0;
+        var c = 0; var wl = 0; var q = 0; var cls = 0;
+        tk_n = 0;
+        if (lidx < 0 || lidx >= n_lines) { return 0; }
+        base = line_off[lidx];
+        ll   = line_len[lidx];
+
+        while (i < ll && tk_n < 30) {
+            c = r8(src_buf + base + i);
+            if (c == 32 || c == 9) { i = i + 1; continue; }
+
+            if (c == '/' && i + 1 < ll && r8(src_buf + base + i + 1) == '/') {
+                tk_off[tk_n] = i; tk_len[tk_n] = ll - i; tk_cls[tk_n] = C_CMT;
+                tk_n = tk_n + 1;
+                break;
+            }
+            if (c == '"' || c == 39) {
+                st = i; q = c; i = i + 1;
+                while (i < ll && r8(src_buf + base + i) != q) { i = i + 1; }
+                if (i < ll) { i = i + 1; }
+                tk_off[tk_n] = st; tk_len[tk_n] = i - st; tk_cls[tk_n] = C_STR;
+                tk_n = tk_n + 1;
+                continue;
+            }
+            if (is_alpha(c) != 0) {
+                st = i; wl = 0;
+                while (i < ll && (is_alpha(r8(src_buf + base + i)) != 0 || is_dig(r8(src_buf + base + i)) != 0)) {
+                    if (wl < 20) { w8(w_tmp + wl, r8(src_buf + base + i)); wl = wl + 1; }
+                    i = i + 1;
+                }
+                w8(w_tmp + wl, 0);
+                cls = C_ID;
+                if (i + 1 < ll && r8(src_buf + base + i) == ':' && r8(src_buf + base + i + 1) == ':') {
+                    i = i + 2; cls = C_MOD;
+                } else if (is_kw(w_tmp) != 0) {
+                    cls = C_KW;
+                }
+                tk_off[tk_n] = st; tk_len[tk_n] = i - st; tk_cls[tk_n] = cls;
+                tk_n = tk_n + 1;
+                continue;
+            }
+            if (is_dig(c) != 0) {
+                st = i;
+                while (i < ll && is_hex(r8(src_buf + base + i)) != 0) { i = i + 1; }
+                tk_off[tk_n] = st; tk_len[tk_n] = i - st; tk_cls[tk_n] = C_NUM;
+                tk_n = tk_n + 1;
+                continue;
+            }
+            st = i; i = i + 1;
+            tk_off[tk_n] = st; tk_len[tk_n] = 1; tk_cls[tk_n] = C_SYM;
+            tk_n = tk_n + 1;
+        }
+        return tk_n;
+    }
+
+    func get_src()    { return src_buf; }
+    func get_slen()   { return src_len; }
+    func get_tab()    { return cur_tab; }
+    func get_nl()     { return n_lines; }
+    func get_loff(i)  { return line_off[i]; }
+    func get_llen(i)  { return line_len[i]; }
+    func get_tkn()    { return tk_n; }
+    func get_tko(i)   { return tk_off[i]; }
+    func get_tkl(i)   { return tk_len[i]; }
+    func get_tkc(i)   { return tk_cls[i]; }
+    func get_funcs()  { return d_funcs; }
+    func get_kw()     { return d_kw; }
+    func get_mods()   { return d_mods; }
+    func get_cmts()   { return d_cmts; }
+    func get_strs()   { return d_strs; }
+    func get_nums()   { return d_nums; }
+    func get_toks()   { return d_toks; }
+    func get_errs()   { return d_errs; }
+    func get_eline()  { return d_eline; }
+    func get_emsg()   { return d_emsg; }
+}

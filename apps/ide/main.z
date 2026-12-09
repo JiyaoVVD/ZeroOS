@@ -1,522 +1,212 @@
 // =============================================================================
-// ZeroOS 16.0 Hi-Res Pure User-Space Windowed ZLang 4.0 IDE (zide.app)
-// Runs 100% in PRIV_USER W^X on Core 1 (328x192 default, dynamically resizable!)
-// Features:
-//   - Multi-line syntax-highlighted ZLang 4.0 code editor (64 lines x 64 chars)
-//   - [FILE] cycle ZeroFS /src/*.z | [SAVE] write ZeroFS 2.0
-//   - [BLD] in-OS self-hosted zsc3+zld compile | [RUN] spawn live W^X window!
-//   - [CPY] / [PST] Global Cross-Window Clipboard (SYS_CLIP_SET / SYS_CLIP_GET)
+// /src/apps/ide/main.z - CODEX IDE 2.0 Modern Code Workbench (/bin/zide.app)
+// ZLang 10.0 `import codex` + Multi-Tab + Syntax Highlight + Static Diagnostics!
 // =============================================================================
 
-#define IDE_IO_BUF   0x00200000
-#define IDE_LINES    0x00204000
-#define IDE_MAX_LN   64
-#define IDE_LN_CAP   124
+import codex;
 
-var  ev_buf[4];
-var  file_idx    = 0;
-var  ed_nlines   = 1;
-var  cur_row     = 0;
-var  cur_col     = 0;
-var  scroll_y    = 0;
-var  blink       = 0;
-var  dirty_flag  = 0;
-var  built_ok    = 0;
-var  status_col  = COL_CYAN;
-byte cur_path[32];
-byte status_msg[44];
-byte clip_tmp[80];
-byte tok_buf[32];
-byte num_s[16];
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+var ev[4];
+byte clk_s[16];
+byte c_num[24];
+byte c_line[112];
+byte tok_s[72];
 
-func s_cat(dst, src, mx) {
-    var n = strlen(dst); var i = 0; var c = r8(src);
-    while (c != 0 && n + i < mx - 1) { w8(dst + n + i, c); i++; c = r8(src + i); }
-    w8(dst + n + i, 0);
-}
+var scroll_y = 74;
 
-func line_ptr(r) {
-    return IDE_LINES + (r << 7);
-}
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-func set_status(msg, col) {
-    strcpy(status_msg, msg);
-    status_col = col;
-}
+// Ring3 ZeroFS hook for module codex (zero direct MMIO -> F: 0!)
+func cdx_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
 
-func is_ident_start(c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-func is_ident_char(c) {
-    return is_ident_start(c) || (c >= '0' && c <= '9');
-}
-
-func is_keyword(s) {
-    if (str_eq(s, "func") || str_eq(s, "var") || str_eq(s, "const"))   { return 1; }
-    if (str_eq(s, "if") || str_eq(s, "else") || str_eq(s, "while"))    { return 1; }
-    if (str_eq(s, "for") || str_eq(s, "return") || str_eq(s, "break")) { return 1; }
-    if (str_eq(s, "continue") || str_eq(s, "struct") || str_eq(s, "byte")) { return 1; }
-    if (str_eq(s, "table") || str_eq(s, "switch") || str_eq(s, "case"))    { return 1; }
-    return 0;
-}
-
-func is_sdk_call(s) {
-    if (r8(s) == 'w' && r8(s + 1) == 'g' && r8(s + 2) == '_') { return 1; }
-    if (r8(s) == 'o' && r8(s + 1) == 's' && r8(s + 2) == '_') { return 1; }
-    if (str_eq(s, "fadd") || str_eq(s, "fsub") || str_eq(s, "fmul")) { return 1; }
-    if (str_eq(s, "fdiv") || str_eq(s, "fsqrt") || str_eq(s, "itof") || str_eq(s, "ftoi")) { return 1; }
-    return 0;
-}
-
-func load_file(idx) {
-    var sz = 0; var i = 0; var r = 0; var c = 0; var ch = 0;
-    if (idx == 0)      { strcpy(cur_path, "/src/demo_inc.z"); }
-    else if (idx == 1) { strcpy(cur_path, "/src/demo_bounce.z"); }
-    else if (idx == 2) { strcpy(cur_path, "/src/demo_plasma.z"); }
-    else if (idx == 3) { strcpy(cur_path, "/src/inc_math.z"); }
-    else               { strcpy(cur_path, "/home/init.sh"); }
-
-    for (r = 0; r < IDE_MAX_LN; r++) { w8(line_ptr(r), 0); }
-    sz = os_fs_read(cur_path, IDE_IO_BUF, 3900);
-    if (sz <= 0) {
-        ed_nlines = 1; cur_row = 0; cur_col = 0; scroll_y = 0;
-        set_status("NEW FILE", COL_YELLOW);
-        return;
-    }
-
-    r = 0; c = 0;
-    for (i = 0; i < sz && r < IDE_MAX_LN; i++) {
-        ch = r8(IDE_IO_BUF + i);
-        if (ch == 13) { continue; }
-        if (ch == 10) {
-            w8(line_ptr(r) + c, 0);
-            r++; c = 0;
-        } else if (c < IDE_LN_CAP) {
-            w8(line_ptr(r) + c, ch);
-            c++;
-        }
-    }
-    if (r < IDE_MAX_LN) { w8(line_ptr(r) + c, 0); r++; }
-    if (r <= 0) { r = 1; }
-    ed_nlines = r;
-    cur_row = 0; cur_col = 0; scroll_y = 0; dirty_flag = 0;
-    set_status(cur_path, COL_CYAN);
-}
-
-func save_file() {
-    var r = 0; var i = 0; var pos = 0; var lp = 0; var ch = 0; var rc = 0;
-    for (r = 0; r < ed_nlines; r++) {
-        lp = line_ptr(r);
-        i = 0;
-        ch = r8(lp);
-        while (ch != 0 && pos < 3950) {
-            w8(IDE_IO_BUF + pos, ch);
-            pos++; i++;
-            ch = r8(lp + i);
-        }
-        if (pos < 3950) { w8(IDE_IO_BUF + pos, 10); pos++; }
-    }
-    rc = os_fs_write(cur_path, IDE_IO_BUF, pos, FS_FLAG_SRC);
-    if (rc >= 0) {
-        dirty_flag = 0;
-        strcpy(status_msg, "SAVED ");
-        int_to_str(pos, num_s); s_cat(status_msg, num_s, 42);
-        s_cat(status_msg, "B!", 42);
-        status_col = COL_GREEN;
-        return 1;
-    }
-    set_status("SAVE FAILED!", COL_RED);
-    return 0;
-}
-
-func build_current() {
-    var rc = 0;
-    save_file();
-    set_status("COMPILING ZSC3+ZLD...", COL_YELLOW);
-    rc = os_build(cur_path, "/bin/ide_out.app");
-    if (rc > 0) {
-        built_ok = 1;
-        strcpy(status_msg, "BUILT ");
-        int_to_str(rc, num_s); s_cat(status_msg, num_s, 42);
-        s_cat(status_msg, "B (.ZEXE)!", 42);
-        status_col = COL_GREEN;
-    } else {
-        strcpy(status_msg, "BUILD ERR ");
-        int_to_str(rc, num_s); s_cat(status_msg, num_s, 42);
-        status_col = COL_RED;
-    }
-}
-
-func run_built() {
-    var pid = 0;
-    if (built_ok == 0) { build_current(); }
-    if (built_ok == 0) { return; }
-    pid = os_spawn("/bin/ide_out.app", "IDE APP");
-    if (pid > 0) {
-        strcpy(status_msg, "RUNNING PID ");
-        int_to_str(pid, num_s); s_cat(status_msg, num_s, 42);
-        s_cat(status_msg, " [W^X]!", 42);
-        status_col = COL_CYAN;
-    } else {
-        set_status("SPAWN FAILED (MAX 8)", COL_RED);
-    }
-}
-
-func do_copy_line() {
-    var lp = line_ptr(cur_row);
-    var ln = strlen(lp);
-    var rc = os_clip_set(lp, ln);
-    if (rc >= 0) {
-        strcpy(status_msg, "CLIP COPIED ");
-        int_to_str(rc, num_s); s_cat(status_msg, num_s, 42);
-        s_cat(status_msg, "B", 42);
-        status_col = COL_YELLOW;
-    }
-}
-
-func insert_char(ch) {
-    var lp = line_ptr(cur_row);
-    var ln = strlen(lp);
-    var i = 0;
-    if (ln >= IDE_LN_CAP) { return; }
-    if (cur_col > ln) { cur_col = ln; }
-    for (i = ln; i >= cur_col; i--) { w8(lp + i + 1, r8(lp + i)); }
-    w8(lp + cur_col, ch);
-    cur_col++;
-    dirty_flag = 1;
-}
-
-func do_paste_clip() {
-    var n = os_clip_get(clip_tmp, 60);
+func cx_append(dst, pos, s) {
     var i = 0; var c = 0;
-    if (n <= 0) { set_status("CLIPBOARD EMPTY", COL_GRAY); return; }
-    for (i = 0; i < n; i++) {
-        c = r8(clip_tmp + i);
-        if (c >= 32 && c <= 126) { insert_char(c); }
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c);
+        pos = pos + 1; i = i + 1;
     }
-    strcpy(status_msg, "PASTED ");
-    int_to_str(n, num_s); s_cat(status_msg, num_s, 42);
-    s_cat(status_msg, "B!", 42);
-    status_col = COL_GREEN;
+    w8(dst + pos, 0);
+    return pos;
 }
 
-func do_enter() {
-    var r = 0; var lp = 0; var np = 0; var ln = 0;
-    if (ed_nlines >= IDE_MAX_LN) { return; }
-    for (r = ed_nlines; r > cur_row + 1; r--) {
-        memcpy8(line_ptr(r), line_ptr(r - 1), 128);
-    }
-    lp = line_ptr(cur_row);
-    np = line_ptr(cur_row + 1);
-    ln = strlen(lp);
-    if (cur_col > ln) { cur_col = ln; }
-    strcpy(np, lp + cur_col);
-    w8(lp + cur_col, 0);
-    ed_nlines++;
-    cur_row++;
-    cur_col = 0;
-    dirty_flag = 1;
+func cx_append_int(dst, pos, n) {
+    int_to_str(n, c_num);
+    return cx_append(dst, pos, c_num);
 }
 
-func do_backspace() {
-    var lp = line_ptr(cur_row);
-    var pp = 0; var ln = 0; var pln = 0; var i = 0; var r = 0;
-    ln = strlen(lp);
-    if (cur_col > ln) { cur_col = ln; }
-    if (cur_col > 0) {
-        for (i = cur_col - 1; i < ln; i++) { w8(lp + i, r8(lp + i + 1)); }
-        cur_col--;
-        dirty_flag = 1;
-    } else if (cur_row > 0) {
-        pp = line_ptr(cur_row - 1);
-        pln = strlen(pp);
-        s_cat(pp, lp, IDE_LN_CAP + 1);
-        for (r = cur_row; r < ed_nlines - 1; r++) {
-            memcpy8(line_ptr(r), line_ptr(r + 1), 128);
-        }
-        ed_nlines--;
-        cur_row--;
-        cur_col = pln;
-        dirty_flag = 1;
-    }
-}
-
-func draw_code_line(r, py, vis_cols) {
-    var lp = line_ptr(r);
-    var ln = strlen(lp);
-    var i = 0; var j = 0; var c = 0; var col = COL_WHITE;
-    var first_nb = 0; var x = 25;
-
-    // Gutter background + 2-digit line number
-    if (r == cur_row) {
-        wg_fill_rect(0, py - 1, wg_w, 9, 0x122240);
-        wg_fill_rect(0, py - 1, 22, 9, 0x1A345C);
-    } else {
-        wg_fill_rect(0, py - 1, 22, 9, 0x091122);
-    }
-    wg_char(3,  py, '0' + ((r + 1) / 10), 0x5878A8);
-    wg_char(11, py, '0' + ((r + 1) % 10), 0x5878A8);
-
-    // Check preprocessor line (#include / #define)
-    while (first_nb < ln && (r8(lp + first_nb) == ' ' || r8(lp + first_nb) == 9)) { first_nb++; }
-    if (first_nb < ln && r8(lp + first_nb) == '#') {
-        for (i = 0; i < ln && i < vis_cols; i++) {
-            wg_char(x + (i << 3), py, r8(lp + i), COL_MAGENTA);
-        }
-        return;
-    }
-
-    i = 0;
-    while (i < ln && i < vis_cols) {
-        c = r8(lp + i);
-        // Line comment //
-        if (c == '/' && i + 1 < ln && r8(lp + i + 1) == '/') {
-            while (i < ln && i < vis_cols) {
-                wg_char(x + (i << 3), py, r8(lp + i), 0x48B878);
-                i++;
-            }
-            return;
-        }
-        // String or char literal
-        if (c == '"' || c == 39) {
-            j = c;
-            wg_char(x + (i << 3), py, c, COL_ORANGE); i++;
-            while (i < ln && i < vis_cols) {
-                c = r8(lp + i);
-                wg_char(x + (i << 3), py, c, COL_ORANGE);
-                i++;
-                if (c == j) { break; }
-            }
-            continue;
-        }
-        // Numeric / Hex / Float literal
-        if (c >= '0' && c <= '9') {
-            while (i < ln && i < vis_cols) {
-                c = r8(lp + i);
-                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' || c == 'X' || c == '.')) { break; }
-                wg_char(x + (i << 3), py, c, COL_YELLOW);
-                i++;
-            }
-            continue;
-        }
-        // Identifier / Keyword / SDK call
-        if (is_ident_start(c)) {
-            j = 0;
-            while (i + j < ln && j < 30 && is_ident_char(r8(lp + i + j))) {
-                w8(tok_buf + j, r8(lp + i + j)); j++;
-            }
-            w8(tok_buf + j, 0);
-            if (is_keyword(tok_buf))       { col = COL_CYAN; }
-            else if (is_sdk_call(tok_buf)) { col = COL_GREEN; }
-            else                           { col = COL_WHITE; }
-            while (j > 0 && i < vis_cols) {
-                wg_char(x + (i << 3), py, r8(lp + i), col);
-                i++; j--;
-            }
-            continue;
-        }
-        // Punctuation & spaces
-        if (c != ' ') { wg_char(x + (i << 3), py, c, 0x90B4E0); }
-        i++;
-    }
+func tok_color(cls) {
+    if (cls == 1) { return 0xFF64748B; } // Comment (Slate)
+    if (cls == 2) { return 0xFF4ADE80; } // String (Emerald)
+    if (cls == 3) { return 0xFFC084FC; } // Keyword (Violet)
+    if (cls == 4) { return 0xFFF472B6; } // Module:: (Magenta)
+    if (cls == 5) { return 0xFFFACC15; } // Number (Amber)
+    if (cls == 6) { return 0xFF38BDF8; } // Symbol (Cyan)
+    return 0xFFE2E8F0;                   // Identifier (Crisp White)
 }
 
 func main() {
-    var mx = 0; var my = 0; var flg = 0; var ch = 0;
-    var vis_rows = 18; var vis_cols = 37;
-    var i = 0; var r = 0; var ln = 0; var spin = 0;
-    var is_hd = 0; var code_y0 = 14; var row_h = 9; var bot_h = 12;
+    var spin = 0; var mx = 0; var my = 0; var clk = 0; var key = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0;
+    var hu = 0; var hd = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var row = 0; var lidx = 0; var y = 0; var t = 0; var tn = 0;
+    var toff = 0; var tlen = 0; var tcls = 0; var j = 0; var base = 0;
+    var src = 0; var tab = 0; var p = 0; var tx = 0; var maxc = 0;
 
     wg_init();
-    // Fault in Demand-Paged editor heap pages cleanly (8KB IO + 8KB Lines)
-    w8(IDE_IO_BUF, 0);
-    w8(IDE_IO_BUF + 4096, 0);
-    w8(IDE_LINES, 0);
-    w8(IDE_LINES + 4096, 0);
-    load_file(0);
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+
+    codex::open_tab(0);
+    scroll_y = 74; // Show ingest() + /proc/meminfo string + while + spikes in full color!
+    if (scroll_y + 14 > codex::get_nl()) { scroll_y = 0; }
 
     while (1) {
-        blink++;
-        wg_poll(ev_buf);
-        mx  = ev_buf[0];
-        my  = ev_buf[1];
-        flg = ev_buf[2];
-        ch  = ev_buf[3];
+        clk = 0; key = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; key = ev[3]; }
+        if (ui_ok != 0) {
+            h0 = zso_ui_hit(mx, my, 12,  26, 94,  17);
+            h1 = zso_ui_hit(mx, my, 110, 26, 102, 17);
+            h2 = zso_ui_hit(mx, my, 216, 26, 94,  17);
+            h3 = zso_ui_hit(mx, my, 314, 26, 114, 17);
+            hu = zso_ui_hit(mx, my, 18,  262, 54, 16);
+            hd = zso_ui_hit(mx, my, 80,  262, 54, 16);
+        }
+        if (clk != 0) {
+            if (h0 != 0) { codex::open_tab(0); scroll_y = 74; dirty = 1; }
+            if (h1 != 0) { codex::open_tab(1); scroll_y = 58; dirty = 1; }
+            if (h2 != 0) { codex::open_tab(2); scroll_y = 148; dirty = 1; }
+            if (h3 != 0) { codex::open_tab(3); scroll_y = 0;  dirty = 1; }
+            if (hu != 0 && scroll_y > 0) { scroll_y = scroll_y - 6; if (scroll_y < 0) { scroll_y = 0; } dirty = 1; }
+            if (hd != 0 && scroll_y + 14 < codex::get_nl()) { scroll_y = scroll_y + 6; dirty = 1; }
+        }
+        if (key == 'w' || key == 'W') { if (scroll_y > 0) { scroll_y = scroll_y - 4; if (scroll_y < 0) { scroll_y = 0; } dirty = 1; } }
+        if (key == 's' || key == 'S') { if (scroll_y + 14 < codex::get_nl()) { scroll_y = scroll_y + 4; dirty = 1; } }
 
-        is_hd = 0;
-        if (wg_w >= 460) { is_hd = 1; }
-        if (is_hd != 0) { code_y0 = 38; row_h = 11; bot_h = 18; }
-        else            { code_y0 = 14; row_h = 9;  bot_h = 12; }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
 
-        vis_rows = (wg_h - code_y0 - bot_h) / row_h;
-        if (vis_rows < 4) { vis_rows = 4; }
-        vis_cols = (wg_w - 27) >> 3;
-        if (vis_cols < 10) { vis_cols = 10; }
+        if (dirty != 0) {
+            dirty = 0;
+            tab = codex::get_tab();
+            wg_clear(0x070D1A);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 94,  17, (tab == 0) * 0x0C2840 + (tab != 0) * 0x0B1528, (tab == 0) * 0x38BDF8 + (tab != 0) * 0x243B5E, h0);
+                zso_ui_btn(wg_canvas, wg_w, 110, 26, 102, 17, (tab == 1) * 0x0C2840 + (tab != 0 && tab != 1) * 0x0B1528 + (tab == 0) * 0x0B1528, (tab == 1) * 0x38BDF8 + (tab != 1) * 0x243B5E, h1);
+                zso_ui_btn(wg_canvas, wg_w, 216, 26, 94,  17, (tab == 2) * 0x0C2840 + (tab != 2) * 0x0B1528, (tab == 2) * 0x38BDF8 + (tab != 2) * 0x243B5E, h2);
+                zso_ui_btn(wg_canvas, wg_w, 314, 26, 114, 17, (tab == 3) * 0x0C2840 + (tab != 3) * 0x0B1528, (tab == 3) * 0x38BDF8 + (tab != 3) * 0x243B5E, h3);
+            }
 
-        // Toolbar & Editor Mouse Clicks
-        if ((flg & 2) != 0) {
-            if (is_hd != 0) {
-                if (my >= 0 && my < 20) {
-                    if (mx >= 4 && mx < 50)        { file_idx++; if (file_idx >= 5) { file_idx = 0; } load_file(file_idx); }
-                    else if (mx >= 54 && mx < 102) { save_file(); }
-                    else if (mx >= 106 && mx < 162){ build_current(); }
-                    else if (mx >= 166 && mx < 210){ run_built(); }
-                    else if (mx >= 214 && mx < 262){ do_copy_line(); }
-                    else if (mx >= 266 && mx < 322){ do_paste_clip(); }
-                } else if (my >= 20 && my < 36) {
-                    if (mx >= 4 && mx < 102)       { file_idx = 0; load_file(0); }
-                    else if (mx >= 106 && mx < 218){ file_idx = 1; load_file(1); }
-                    else if (mx >= 222 && mx < 334){ file_idx = 2; load_file(2); }
-                    else if (mx >= 338 && mx < 436){ file_idx = 3; load_file(3); }
-                    else if (mx >= 440 && mx < 528){ file_idx = 4; load_file(4); }
-                } else if (my >= code_y0 && my < wg_h - bot_h) {
-                    r = scroll_y + ((my - code_y0) / row_h);
-                    if (r >= ed_nlines) { r = ed_nlines - 1; }
-                    if (r < 0) { r = 0; }
-                    cur_row = r;
-                    if (mx >= 25) { cur_col = (mx - 25) >> 3; }
-                    else          { cur_col = 0; }
-                    ln = strlen(line_ptr(cur_row));
-                    if (cur_col > ln) { cur_col = ln; }
+            // Left Explorer Sidebar (x=10..146, y=54..286)
+            wg_fill_rect(10, 54, 136, 232, 0x0A1222);
+            wg_rect(10, 54, 136, 232, 0x1E3554);
+            wg_fill_rect(14, 72, 128, 1, 0x1E3554);
+
+            // Highlight active item in Explorer
+            if (tab == 0)      { wg_fill_rect(14, 110, 128, 16, 0x122D48); }
+            else if (tab == 1) { wg_fill_rect(14, 144, 128, 16, 0x122D48); }
+            else if (tab == 2) { wg_fill_rect(14, 178, 128, 16, 0x122D48); }
+            else               { wg_fill_rect(14, 214, 128, 16, 0x122D48); }
+
+            // Scroll buttons in Explorer
+            wg_fill_rect(18, 262, 54, 16, 0x12243A); wg_rect(18, 262, 54, 16, 0x38BDF8);
+            wg_fill_rect(80, 262, 54, 16, 0x12243A); wg_rect(80, 262, 54, 16, 0x38BDF8);
+
+            // Main Code Editor Surface (x=152..610, y=54..286)
+            wg_fill_rect(152, 54, 458, 232, 0x060C18);
+            wg_rect(152, 54, 458, 232, 0x2A4870);
+            wg_fill_rect(153, 55, 32, 230, 0x0A1324);
+            wg_fill_rect(185, 55, 1,  230, 0x1E3554);
+
+            // Subtle active line highlight on row 3
+            wg_fill_rect(186, 58 + 3 * 16, 422, 15, 0x0E1B30);
+
+            // Bottom Diagnostics Status Bar (x=10..610, y=292..318)
+            wg_fill_rect(10, 292, 600, 26, 0x091A16);
+            wg_rect(10, 292, 600, 26, 0x4ADE80);
+
+            wg_present();
+
+            // AURA 5.0 SYS_GLYPH Retina Overlay
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12, 6, 16 | 0x10000, 0xFF38BDF8, "CODEX IDE 2.0");
+            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
+
+            wg_glyph(20,  28, 10 | 0x10000, 0xFFE2E8F0, "mod_tsdb.z");
+            wg_glyph(118, 28, 10 | 0x10000, 0xFF94A3B8, "mod_motion.z");
+            wg_glyph(224, 28, 10 | 0x10000, 0xFF94A3B8, "mod_trust.z");
+            wg_glyph(320, 28, 10 | 0x10000, 0xFF94A3B8, "ZLANG_GUIDE.md");
+            wg_glyph(476, 28, 10 | 0x10000, 0xFF4ADE80, "ZLang 10.0 SYNTAX");
+
+            // Left Explorer Tree
+            wg_glyph(18, 58, 10 | 0x10000, 0xFF94A3B8, "EXPLORER");
+            wg_glyph(16, 78, 10 | 0x20000, 0xFFFACC15, "v src/apps/");
+            wg_glyph(22, 95, 9  | 0x20000, 0xFF94A3B8, "v borealis/");
+            wg_glyph(30, 112, 10 | 0x20000, 0xFF38BDF8, "mod_tsdb.z");
+            wg_glyph(22, 129, 9  | 0x20000, 0xFF94A3B8, "v photon/");
+            wg_glyph(30, 146, 10 | 0x20000, 0xFFE2E8F0, "mod_motion.z");
+            wg_glyph(22, 163, 9  | 0x20000, 0xFF94A3B8, "v aegis/");
+            wg_glyph(30, 180, 10 | 0x20000, 0xFFE2E8F0, "mod_trust.z");
+            wg_glyph(16, 198, 10 | 0x20000, 0xFFFACC15, "v docs/");
+            wg_glyph(26, 216, 10 | 0x20000, 0xFF4ADE80, "ZLANG_GUIDE.md");
+            wg_glyph(28, 264, 9  | 0x10000, 0xFF38BDF8, "PG UP");
+            wg_glyph(90, 264, 9  | 0x10000, 0xFF38BDF8, "PG DN");
+
+            // Syntax-Highlighted Code Lines (14 visible rows)
+            src = codex::get_src();
+            row = 0;
+            while (row < 14) {
+                lidx = scroll_y + row;
+                if (lidx >= codex::get_nl()) { break; }
+                y = 60 + row * 16;
+
+                // Line number in gutter
+                int_to_str(lidx + 1, c_num);
+                wg_glyph(158, y, 9 | 0x20000, 0xFF475569, c_num);
+
+                // Tokenize & draw each syntax-colored span
+                tn   = codex::tok_line(lidx);
+                base = codex::get_loff(lidx);
+                t = 0;
+                while (t < tn) {
+                    toff = codex::get_tko(t);
+                    tlen = codex::get_tkl(t);
+                    tcls = codex::get_tkc(t);
+                    if (toff < 64) {
+                        maxc = 64 - toff;
+                        if (tlen > maxc) { tlen = maxc; }
+                        j = 0;
+                        while (j < tlen) {
+                            w8(tok_s + j, r8(src + base + toff + j));
+                            j = j + 1;
+                        }
+                        w8(tok_s + tlen, 0);
+                        tx = 192 + toff * 6;
+                        wg_glyph(tx, y, 10 | 0x20000, tok_color(tcls), tok_s);
+                    }
+                    t = t + 1;
                 }
-            } else {
-                if (my >= 0 && my < 13) {
-                    if (mx >= 2 && mx < 40)        { file_idx++; if (file_idx >= 5) { file_idx = 0; } load_file(file_idx); }
-                    else if (mx >= 43 && mx < 81)  { save_file(); }
-                    else if (mx >= 84 && mx < 118) { build_current(); }
-                    else if (mx >= 121 && mx < 155){ run_built(); }
-                    else if (mx >= 158 && mx < 192){ do_copy_line(); }
-                    else if (mx >= 195 && mx < 229){ do_paste_clip(); }
-                } else if (my >= 14 && my < wg_h - 12) {
-                    r = scroll_y + ((my - 14) / 9);
-                    if (r >= ed_nlines) { r = ed_nlines - 1; }
-                    if (r < 0) { r = 0; }
-                    cur_row = r;
-                    if (mx >= 25) { cur_col = (mx - 25) >> 3; }
-                    else          { cur_col = 0; }
-                    ln = strlen(line_ptr(cur_row));
-                    if (cur_col > ln) { cur_col = ln; }
-                }
+                row = row + 1;
             }
+
+            // Bottom Diagnostics Status Bar
+            p = 0;
+            p = cx_append(c_line, p, "Diagnostics: ");
+            p = cx_append(c_line, p, codex::get_emsg());
+            p = cx_append(c_line, p, " | Funcs: "); p = cx_append_int(c_line, p, codex::get_funcs());
+            p = cx_append(c_line, p, " | Kw: ");    p = cx_append_int(c_line, p, codex::get_kw());
+            p = cx_append(c_line, p, " | Tokens: ");p = cx_append_int(c_line, p, codex::get_toks());
+            p = cx_append(c_line, p, " | Lines: "); p = cx_append_int(c_line, p, codex::get_nl());
+            wg_glyph(18, 299, 10 | 0x10000, 0xFF4ADE80, c_line);
         }
-
-        // Keyboard & Mouse Wheel input loop
-        while (ch != 0) {
-            if (ch == 0x80) { // Up
-                if (cur_row > 0) { cur_row--; }
-            } else if (ch == 0x81) { // Down
-                if (cur_row < ed_nlines - 1) { cur_row++; }
-            } else if (ch == CH_WHEEL_UP) {
-                if (scroll_y > 0) { scroll_y -= 3; if (scroll_y < 0) { scroll_y = 0; } }
-                if (cur_row >= scroll_y + vis_rows) { cur_row = scroll_y + vis_rows - 1; }
-            } else if (ch == CH_WHEEL_DN) {
-                if (scroll_y + vis_rows < ed_nlines) { scroll_y += 3; if (scroll_y + vis_rows > ed_nlines) { scroll_y = ed_nlines - vis_rows; } }
-                if (cur_row < scroll_y) { cur_row = scroll_y; }
-            } else if (ch == 0x82) { // Left
-                if (cur_col > 0) { cur_col--; }
-            } else if (ch == 0x83) { // Right
-                if (cur_col < strlen(line_ptr(cur_row))) { cur_col++; }
-            } else if (ch == 0x85) { // F5 Build
-                build_current();
-            } else if (ch == 3) { // Ctrl+C
-                do_copy_line();
-            } else if (ch == 22) { // Ctrl+V
-                do_paste_clip();
-            } else if (ch == 13 || ch == 10) {
-                do_enter();
-            } else if (ch == 8) {
-                do_backspace();
-            } else if (ch >= 32 && ch <= 126) {
-                insert_char(ch);
-            }
-            wg_poll(ev_buf);
-            ch = ev_buf[3];
-        }
-
-        ln = strlen(line_ptr(cur_row));
-        if (cur_col > ln) { cur_col = ln; }
-        if (cur_row < scroll_y) { scroll_y = cur_row; }
-        if (cur_row >= scroll_y + vis_rows) { scroll_y = cur_row - vis_rows + 1; }
-
-        // Render Code IDE Window
-        wg_clear(0x060B18);
-
-        if (is_hd != 0) {
-            // AURA HD Full-Word Toolbar (y=0..19)
-            wg_fill_rect(0, 0, wg_w, 20, 0x0E1B34);
-            wg_hline(0, 19, wg_w, 0x2868A8);
-            wg_fill_rect(4,   2, 46, 15, 0x163258); wg_rect(4,   2, 46, 15, COL_CYAN);    wg_text(11,  6, "File",  COL_CYAN);
-            wg_fill_rect(54,  2, 48, 15, 0x143828); wg_rect(54,  2, 48, 15, COL_GREEN);   wg_text(62,  6, "Save",  COL_GREEN);
-            wg_fill_rect(106, 2, 56, 15, 0x442810); wg_rect(106, 2, 56, 15, COL_ORANGE);  wg_text(114, 6, "Build", COL_YELLOW);
-            wg_fill_rect(166, 2, 44, 15, 0x2C184A); wg_rect(166, 2, 44, 15, COL_MAGENTA); wg_text(176, 6, "Run",   COL_MAGENTA);
-            wg_fill_rect(214, 2, 48, 15, 0x163448); wg_rect(214, 2, 48, 15, 0x4080B0);    wg_text(222, 6, "Copy",  COL_YELLOW);
-            wg_fill_rect(266, 2, 56, 15, 0x163448); wg_rect(266, 2, 56, 15, 0x4080B0);    wg_text(274, 6, "Paste", COL_WHITE);
-            wg_text(wg_w - 116, 6, "ZLang 4.5 IDE", 0x70A8E0);
-
-            // Clickable Source File Tabs Strip (y=20..36)
-            wg_fill_rect(0, 20, wg_w, 17, 0x0A1326);
-            wg_hline(0, 36, wg_w, 0x1E3A64);
-            if (file_idx == 0) { wg_fill_rect(4, 22, 98, 13, 0x183862); wg_text(10, 25, "demo_inc.z", COL_YELLOW); }
-            else               { wg_fill_rect(4, 22, 98, 13, 0x0E1B34); wg_text(10, 25, "demo_inc.z", COL_GRAY); }
-            if (file_idx == 1) { wg_fill_rect(106, 22, 112, 13, 0x183862); wg_text(110, 25, "demo_bounce.z", COL_YELLOW); }
-            else               { wg_fill_rect(106, 22, 112, 13, 0x0E1B34); wg_text(110, 25, "demo_bounce.z", COL_GRAY); }
-            if (file_idx == 2) { wg_fill_rect(222, 22, 112, 13, 0x183862); wg_text(226, 25, "demo_plasma.z", COL_YELLOW); }
-            else               { wg_fill_rect(222, 22, 112, 13, 0x0E1B34); wg_text(226, 25, "demo_plasma.z", COL_GRAY); }
-            if (file_idx == 3) { wg_fill_rect(338, 22, 98, 13, 0x183862); wg_text(344, 25, "inc_math.z", COL_YELLOW); }
-            else               { wg_fill_rect(338, 22, 98, 13, 0x0E1B34); wg_text(344, 25, "inc_math.z", COL_GRAY); }
-            if (file_idx == 4) { wg_fill_rect(440, 22, 84, 13, 0x183862); wg_text(448, 25, "init.sh", COL_YELLOW); }
-            else               { wg_fill_rect(440, 22, 84, 13, 0x0E1B34); wg_text(448, 25, "init.sh", COL_GRAY); }
-        } else {
-            // Legacy Top Toolbar (y=0..12)
-            wg_fill_rect(0, 0, wg_w, 12, 0x0E1B34);
-            wg_hline(0, 12, wg_w, 0x2868A8);
-            wg_fill_rect(2,   1, 38, 10, 0x163258); wg_text(5,   2, "FILE", COL_CYAN);
-            wg_fill_rect(43,  1, 38, 10, 0x143828); wg_text(46,  2, "SAVE", COL_GREEN);
-            wg_fill_rect(84,  1, 34, 10, 0x442810); wg_text(89,  2, "BLD",  COL_ORANGE);
-            wg_fill_rect(121, 1, 34, 10, 0x2C184A); wg_text(126, 2, "RUN",  COL_MAGENTA);
-            wg_fill_rect(158, 1, 34, 10, 0x163448); wg_text(163, 2, "CPY",  COL_YELLOW);
-            wg_fill_rect(195, 1, 34, 10, 0x163448); wg_text(200, 2, "PST",  COL_WHITE);
-            if (wg_w >= 306) { wg_text(wg_w - 74, 2, "ZLANG4.0", 0x5888C0); }
-        }
-
-        // Code Lines
-        for (i = 0; i < vis_rows; i++) {
-            r = scroll_y + i;
-            if (r < ed_nlines) {
-                draw_code_line(r, code_y0 + i * row_h, vis_cols);
-            } else {
-                wg_fill_rect(0, code_y0 - 1 + i * row_h, 22, row_h, 0x091122);
-                wg_char(7, code_y0 + i * row_h, '~', 0x2A3E60);
-            }
-        }
-
-        // Blinking Cursor
-        if ((flg & 8) != 0 && (blink & 8) == 0 && cur_row >= scroll_y && cur_row < scroll_y + vis_rows && cur_col < vis_cols) {
-            wg_fill_rect(25 + (cur_col << 3), code_y0 + (cur_row - scroll_y) * row_h, 2, 8, COL_YELLOW);
-        }
-
-        // Bottom Status Bar
-        wg_fill_rect(0, wg_h - bot_h, wg_w, bot_h, 0x0C1830);
-        wg_hline(0, wg_h - bot_h, wg_w, 0x244878);
-        if (is_hd != 0) {
-            wg_text(8, wg_h - 13, status_msg, status_col);
-            wg_text(wg_w - 220, wg_h - 13, "F5:Build | Line ", COL_GRAY);
-            wg_num(wg_w - 86, wg_h - 13, cur_row + 1, COL_YELLOW);
-            wg_text(wg_w - 60, wg_h - 13, "/", COL_GRAY);
-            wg_num(wg_w - 48, wg_h - 13, ed_nlines, COL_CYAN);
-        } else {
-            wg_text(3, wg_h - 10, status_msg, status_col);
-            if (wg_w >= 240) {
-                wg_text(wg_w - 60, wg_h - 10, "L:", COL_GRAY);
-                wg_num(wg_w - 44, wg_h - 10, cur_row + 1, COL_YELLOW);
-                wg_text(wg_w - 26, wg_h - 10, "/", COL_GRAY);
-                wg_num(wg_w - 18, wg_h - 10, ed_nlines, COL_CYAN);
-            }
-        }
-
-        wg_present();
-        for (spin = 0; spin < 1400; spin++) {}
+        for (spin = 0; spin < 2400; spin++) {}
     }
     return 0;
 }
