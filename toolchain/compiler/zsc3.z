@@ -74,6 +74,9 @@ const TK_XOREQ     = 143;
 const TK_INC       = 144;
 const TK_DEC       = 145;
 const TK_ARROW     = 146;
+const TK_MODEQ     = 147;
+const TK_SHLEQ     = 148;
+const TK_SAREQ     = 149;
 
 const TK_FUNC      = 150;
 const TK_VAR       = 151;
@@ -136,6 +139,7 @@ var line_no     = 1;
 var loop_sp     = 0;
 var had_err     = 0;
 var expr_type   = 0; // struct_id of last evaluated primary/expr (0 if plain int)
+var field_next_sid = 0; // target struct_id for chained p->next->val / s.inner.x
 
 byte tok_str[512];
 byte param_names[512]; // 16 * 32
@@ -1127,11 +1131,16 @@ func next_tok() {
     if (c == '=' && c2 == '=') { src_p += 1; cur_tok = TK_EQ; return; }
     if (c == '!' && c2 == '=') { src_p += 1; cur_tok = TK_NE; return; }
     if (c == '<' && c2 == '=') { src_p += 1; cur_tok = TK_LE; return; }
-    if (c == '<' && c2 == '<') { src_p += 1; cur_tok = TK_SHL; return; }
+    if (c == '<' && c2 == '<') {
+        src_p += 1;
+        if (r8(src_p) == '=') { src_p += 1; cur_tok = TK_SHLEQ; return; }
+        cur_tok = TK_SHL; return;
+    }
     if (c == '>' && c2 == '=') { src_p += 1; cur_tok = TK_GE; return; }
     if (c == '>' && c2 == '>') {
         src_p += 1;
         if (r8(src_p) == '>') { src_p += 1; cur_tok = TK_SHR; return; }
+        if (r8(src_p) == '=') { src_p += 1; cur_tok = TK_SAREQ; return; }
         cur_tok = TK_SAR; return;
     }
     if (c == '&' && c2 == '&') { src_p += 1; cur_tok = TK_ANDAND; return; }
@@ -1146,6 +1155,7 @@ func next_tok() {
     if (c == '-' && c2 == '>') { src_p += 1; cur_tok = TK_ARROW; return; }
     if (c == '*' && c2 == '=') { src_p += 1; cur_tok = TK_MULEQ; return; }
     if (c == '/' && c2 == '=') { src_p += 1; cur_tok = TK_DIVEQ; return; }
+    if (c == '%' && c2 == '=') { src_p += 1; cur_tok = TK_MODEQ; return; }
     cur_tok = c;
 }
 
@@ -1376,6 +1386,45 @@ func lsym_find(name) {
 }
 
 // --- Compile-Time Constant Expression Folder ---
+// ZLang 12.0 Compile-Time sizeof(...) Evaluator (built-in types, structs, vars)
+func eval_sizeof() {
+    var sid = 0; var e = 0; var ti = 0; var res = 4;
+    next_tok(); expect('(');
+    if (cur_tok == TK_STRUCT) {
+        next_tok();
+        sid = struct_find(tok_str);
+        if (sid == 0) { fatal("unknown struct in sizeof"); return 0; }
+        next_tok(); expect(')');
+        return struct_size(sid);
+    }
+    if (cur_tok == TK_BYTE) { next_tok(); expect(')'); return 1; }
+    if (cur_tok == TK_VAR || cur_tok == TK_FLOAT) { next_tok(); expect(')'); return 4; }
+    if (cur_tok == TK_IDENT) {
+        if (z_streq(tok_str, "char"))  { next_tok(); expect(')'); return 1; }
+        if (z_streq(tok_str, "short")) { next_tok(); expect(')'); return 2; }
+        if (z_streq(tok_str, "int"))   { next_tok(); expect(')'); return 4; }
+        sid = struct_find(tok_str);
+        if (sid != 0) { next_tok(); expect(')'); return struct_size(sid); }
+        e = lsym_find(tok_str);
+        if (e != 0) {
+            ti = r32(e + 40);
+            if ((ti & 65536) == 0 && (ti & 255) > 0) { res = struct_size(ti & 255); }
+            next_tok(); expect(')');
+            return res;
+        }
+        mod_resolve(tok_str);
+        e = gsym_find(tok_str);
+        if (e != 0) {
+            ti = r32(e + 40);
+            if ((ti & 65536) == 0 && (ti & 255) > 0) { res = struct_size(ti & 255); }
+            next_tok(); expect(')');
+            return res;
+        }
+    }
+    fatal("unknown type/var in sizeof");
+    return 0;
+}
+
 func parse_const_atom() {
     var v = 0;
     var e = 0;
@@ -1388,13 +1437,7 @@ func parse_const_atom() {
     if (cur_tok == '~') { next_tok(); return ~parse_const_atom(); }
     if (cur_tok == '!') { next_tok(); return (parse_const_atom() == 0); }
     if (cur_tok == '(') { next_tok(); v = parse_const_cond(); expect(')'); return v; }
-    if (cur_tok == TK_SIZEOF) {
-        next_tok(); expect('(');
-        sid = struct_find(tok_str);
-        if (sid == 0) { fatal("unknown struct in sizeof"); return 0; }
-        next_tok(); expect(')');
-        return struct_size(sid);
-    }
+    if (cur_tok == TK_SIZEOF) { return eval_sizeof(); }
     if (cur_tok == TK_NUM || cur_tok == TK_FNUM) { v = tok_val; next_tok(); return v; }
     if (cur_tok == TK_IDENT) {
         mod_resolve(tok_str);
@@ -1523,21 +1566,32 @@ func try_imm_rhs(min_v, max_v, allow_mul_after) {
 func emit_field_read(sid) {
     var fe = 0;
     var off = 0;
-    var is_b = 0;
+    var ff = 0;
+    var fk = 0;
+    field_next_sid = 0;
     if (sid <= 0) { fatal("field access on non-struct"); return 0; }
     if (cur_tok != TK_IDENT) { fatal("expected field name"); return 0; }
     fe = field_find(sid, tok_str);
     if (fe == 0) { fatal("unknown struct field"); return 0; }
     off = r32(fe + 28);
-    is_b = r32(fe + 32);
+    ff  = r32(fe + 32);
+    fk  = ff & 255;
     next_tok();
-    if (is_b == 1) {
+    if (fk == 1) {
         if (off != 0) { emit_s("  ADDI R1, R1, "); emit_num(off); emit_nl(); }
         return 1; // byte array base address!
     }
-    if (is_b == 2) {
+    if (fk == 2) {
         if (off != 0) { emit_s("  ADDI R1, R1, "); emit_num(off); emit_nl(); }
         return 4; // int array base address!
+    }
+    if (fk == 4) {
+        if (off != 0) { emit_s("  ADDI R1, R1, "); emit_num(off); emit_nl(); }
+        field_next_sid = ff >>> 8;
+        return 4; // embedded struct address!
+    }
+    if (fk == 3) {
+        field_next_sid = ff >>> 8; // struct pointer field!
     }
     emit_s("  LDW R1, R1, "); emit_num(off); emit_nl();
     return 4;
@@ -1665,11 +1719,7 @@ func parse_primary() {
         emit_li_r1(tok_val);
         next_tok();
     } else if (cur_tok == TK_SIZEOF) {
-        next_tok(); expect('(');
-        sid = struct_find(tok_str);
-        if (sid == 0) { fatal("unknown struct"); free_name(); return; }
-        next_tok(); expect(')');
-        emit_li_r1(struct_size(sid));
+        emit_li_r1(eval_sizeof());
         sid = 0;
     } else if (cur_tok == TK_STR) {
         ssz = str_id; str_id += 1;
@@ -1747,7 +1797,7 @@ func parse_primary() {
             // '.' or '->'
             next_tok();
             elem_sz = emit_field_read(sid);
-            sid = 0;
+            sid = field_next_sid;
         }
     }
     expr_type = sid;
@@ -2070,11 +2120,15 @@ func emit_compound_r3_r1(op) {
     else if (op == TK_ANDEQ)   { emit_s("  AND R1, R3, R1\n"); }
     else if (op == TK_OREQ)    { emit_s("  OR  R1, R3, R1\n"); }
     else if (op == TK_XOREQ)   { emit_s("  XOR R1, R3, R1\n"); }
+    else if (op == TK_MODEQ)   { emit_s("  MOD R1, R3, R1\n"); }
+    else if (op == TK_SHLEQ)   { emit_s("  SHL R1, R3, R1\n"); }
+    else if (op == TK_SAREQ)   { emit_s("  SAR R1, R3, R1\n"); }
 }
 
 func is_assign_op(op) {
     return op == '=' || op == TK_PLUSEQ || op == TK_MINUSEQ || op == TK_MULEQ ||
-           op == TK_DIVEQ || op == TK_ANDEQ || op == TK_OREQ || op == TK_XOREQ;
+           op == TK_DIVEQ || op == TK_MODEQ || op == TK_ANDEQ || op == TK_OREQ ||
+           op == TK_XOREQ || op == TK_SHLEQ || op == TK_SAREQ;
 }
 
 // Store to address currently on top of stack (POP R2 = elem_addr, width = 1 or 4)
@@ -2171,10 +2225,19 @@ func parse_simple_stmt() {
                 fe = field_find(sid, tok_str);
                 if (fe == 0) { fatal("unknown field"); free_name(); return; }
                 off = r32(fe + 28);
-                if (off != 0) { emit_s("  ADDI R1, R1, "); emit_num(off); emit_nl(); }
-                if (r32(fe + 32) == 1) { width = 1; } else { width = 4; }
-                sid = 0;
+                k = r32(fe + 32);
                 next_tok();
+                if ((k & 255) == 3 && (cur_tok == TK_ARROW || cur_tok == '.' || cur_tok == '[')) {
+                    emit_s("  LDW R1, R1, "); emit_num(off); emit_nl();
+                    sid = k >>> 8; width = 4;
+                } else if ((k & 255) == 4) {
+                    if (off != 0) { emit_s("  ADDI R1, R1, "); emit_num(off); emit_nl(); }
+                    sid = k >>> 8; width = 4;
+                } else {
+                    if (off != 0) { emit_s("  ADDI R1, R1, "); emit_num(off); emit_nl(); }
+                    if ((k & 255) == 1) { width = 1; } else { width = 4; }
+                    sid = 0;
+                }
             }
         }
         emit_s("  PUSH R1\n");
@@ -2230,6 +2293,9 @@ func parse_simple_stmt() {
                 else if (op == TK_ANDEQ)   { emit_s("  AND "); }
                 else if (op == TK_OREQ)    { emit_s("  OR  "); }
                 else if (op == TK_XOREQ)   { emit_s("  XOR "); }
+                else if (op == TK_MODEQ)   { emit_s("  MOD "); }
+                else if (op == TK_SHLEQ)   { emit_s("  SHL "); }
+                else if (op == TK_SAREQ)   { emit_s("  SAR "); }
                 emit_reg(off); emit_s(", "); emit_reg(off); emit_s(", R1\n");
             }
         } else {
@@ -2588,6 +2654,7 @@ func parse_top_struct() {
         se = Z3_STAB + stab_n * STAB_STRIDE;
         z_strcpy(se, sname);
         w32(se + 28, ftab_n);
+        stab_n += 1;
         off = 0;
         while (cur_tok != '}' && cur_tok != TK_EOF) {
             if (cur_tok == TK_BYTE) {
@@ -2601,7 +2668,28 @@ func parse_top_struct() {
                 next_tok();
                 expect('['); sz = parse_const_val(); expect(']');
                 off += (sz + 3) & -4;
+            } else if (cur_tok == TK_STRUCT) {
+                next_tok();
+                n = struct_find(tok_str);
+                if (n == 0) { fatal("unknown struct field type"); free_name(); free_name(); return; }
+                next_tok();
+                is_ptr = 0;
+                if (cur_tok == '*') { is_ptr = 1; next_tok(); }
+                fe = Z3_FTAB + ftab_n * FTAB_STRIDE;
+                z_strcpy(fe, tok_str);
+                w32(fe + 24, sid);
+                w32(fe + 28, off);
+                if (is_ptr != 0) {
+                    w32(fe + 32, 3 | (n << 8));
+                    off += 4;
+                } else {
+                    w32(fe + 32, 4 | (n << 8));
+                    off += struct_size(n);
+                }
+                ftab_n += 1;
+                next_tok();
             } else {
+                if (cur_tok == TK_VAR) { next_tok(); }
                 fe = Z3_FTAB + ftab_n * FTAB_STRIDE;
                 z_strcpy(fe, tok_str);
                 w32(fe + 24, sid);
@@ -2622,7 +2710,6 @@ func parse_top_struct() {
         expect('}'); expect(';');
         if (off < 4) { off = 4; }
         w32(se + 24, off);
-        stab_n += 1;
         free_name(); free_name();
         return;
     }
@@ -2841,7 +2928,21 @@ func main() {
     w8(p, 0);
     src_p = Z3_SRC_BUF;
 
-    emit_s("; Generated by ZeroStack ZLang 8.0 Optimizing Compiler (zsc3)\n;@MOD\n");
+    // ZLang 12.0: Compute deterministic 32-bit FNV-1a content hash for .zsym v2 header
+    c = 2166136261;
+    i = Z3_SRC_BUF;
+    while (i < p) {
+        c = (c ^ (r8(i) & 255)) * 16777619;
+        i += 1;
+    }
+    emit_s("; Generated by ZeroStack ZLang 12.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
+    i = 28;
+    while (i >= 0) {
+        p = (c >>> i) & 15;
+        if (p < 10) { emit_ch(48 + p); } else { emit_ch(55 + p); }
+        i -= 4;
+    }
+    emit_s("\n;@MOD\n");
     next_tok();
     parse_program();
     if (had_err != 0) { return 1; }

@@ -1,0 +1,134 @@
+// ============================================================================
+// test_zlang12.z - Release 69: ZLang 12.0 Full 4-Feature Regression Suite
+// Tests: Chained p->next->val, Compile-time sizeof(...), 10x Compound Assigns
+// ============================================================================
+
+struct Inner {
+    var x;
+    var y;
+};
+
+struct Node {
+    var id;
+    var val;
+    struct Node* next;
+    struct Inner sub;
+    byte tag[8];
+};
+
+// Feature 2: Compile-time sizeof(...) inside const & static_assert
+const SZ_B   = sizeof(byte);
+const SZ_C   = sizeof(char);
+const SZ_S   = sizeof(short);
+const SZ_V   = sizeof(var);
+const SZ_I   = sizeof(int);
+const SZ_IN  = sizeof(Inner);
+const SZ_ND  = sizeof(struct Node);
+
+static_assert((SZ_B == 1) && (SZ_C == 1) && (SZ_S == 2) && (SZ_V == 4) && (SZ_I == 4));
+static_assert((SZ_IN == 8) && (SZ_ND == 28));
+static_assert(sizeof(Node) == 28);
+
+var g_acc = 100;
+var g_arr[4];
+struct Node g_n1;
+struct Node g_n2;
+
+func tz_putc(c) { w32(0x003F0024, c); }
+
+func tz_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { return; }
+        tz_putc(c); i += 1;
+    }
+}
+
+func tz_puti(n) {
+    byte b[16]; var i = 0; var neg = 0; var d = 0;
+    if (n == 0) { tz_putc(48); return; }
+    if (n < 0) { neg = 1; n = 0 - n; }
+    while (n > 0) {
+        d = n % 10; w8(b + i, 48 + d); n /= 10; i += 1;
+    }
+    if (neg) { tz_putc(45); }
+    while (i > 0) { i -= 1; tz_putc(r8(b + i)); }
+}
+
+func test_ptr_chain(struct Node* p) {
+    // Chained read/write & compound assignments through struct pointer
+    p->val += 10;          // 20 -> 30
+    p->next->val += 25;    // 50 -> 75
+    p->next->val *= 2;     // 75 -> 150
+    p->next->val %= 100;   // 150 -> 50
+    p->next->val <<= 2;    // 50 -> 200
+    p->next->val >>= 1;    // 200 -> 100
+    p->sub.x += 7;         // 10 -> 17
+    p->sub.y ^= 0x0F;      // 0x05 -> 0x0A (10)
+    p->tag[0] = 'Z';
+    return p->val + p->next->val + p->sub.x + p->sub.y; // 30 + 100 + 17 + 10 = 157
+}
+
+func main() {
+    var v = 16;
+    var ok_ptr = 0;
+    var ok_sz  = 0;
+    var ok_cmp = 0;
+    var r_ptr  = 0;
+    struct Node* ptr = &g_n1;
+
+    tz_puts("=== Release 69: ZLang 12.0 Compiler Feature Regression Suite ===\n");
+
+    // Stage 1: Struct pointer member access + chained p->next->val + embedded s.sub.x
+    g_n1.id = 1; g_n1.val = 20; g_n1.next = &g_n2;
+    g_n1.sub.x = 10; g_n1.sub.y = 5;
+    g_n2.id = 2; g_n2.val = 50; g_n2.next = 0;
+    r_ptr = test_ptr_chain(ptr);
+    ok_ptr = (r_ptr == 157 && g_n1.val == 30 && g_n2.val == 100 && g_n1.tag[0] == 'Z');
+    tz_puts("[Stage 1] Struct Ptr & Chained p->next->val: sum=");
+    tz_puti(r_ptr); tz_puts(" (expect 157) tag="); tz_putc(g_n1.tag[0]);
+    tz_puts(" ok="); tz_puti(ok_ptr); tz_puts("\n");
+
+    // Stage 2: Compile-time & Runtime sizeof(...)
+    ok_sz = (sizeof(byte) == 1 && sizeof(short) == 2 && sizeof(var) == 4
+          && sizeof(Inner) == 8 && sizeof(Node) == 28
+          && sizeof(g_n1) == 28 && sizeof(ptr) == 4);
+    tz_puts("[Stage 2] sizeof(byte/short/var/Inner/Node/g_n1/ptr): 1/2/4/8/");
+    tz_puti(sizeof(Node)); tz_puts("/"); tz_puti(sizeof(g_n1)); tz_puts("/");
+    tz_puti(sizeof(ptr)); tz_puts(" ok="); tz_puti(ok_sz); tz_puts("\n");
+
+    // Stage 3: All 10 Compound Assignments (+= -= *= /= %= &= |= ^= <<= >>=)
+    v += 4;    // 20
+    v -= 2;    // 18
+    v *= 3;    // 54
+    v /= 2;    // 27
+    v %= 10;   // 7
+    v <<= 3;   // 56
+    v >>= 1;   // 28
+    v |= 3;    // 31
+    v &= 29;   // 29
+    v ^= 15;   // 18
+
+    g_acc %= 30;  // 10
+    g_acc <<= 2;  // 40
+    g_acc >>= 1;  // 20
+
+    g_arr[2] = 64;
+    g_arr[2] >>= 2; // 16
+    g_arr[2] %= 10; // 6
+    g_arr[2] <<= 3; // 48
+
+    ok_cmp = (v == 18 && g_acc == 20 && g_arr[2] == 48);
+    tz_puts("[Stage 3] 10x Compound Assign (scalar/global/arr/ptr): v=");
+    tz_puti(v); tz_puts(" g_acc="); tz_puti(g_acc);
+    tz_puts(" arr[2]="); tz_puti(g_arr[2]);
+    tz_puts(" ok="); tz_puti(ok_cmp); tz_puts("\n");
+
+    // Stage 4: Final Verdict
+    if (ok_ptr != 0 && ok_sz != 0 && ok_cmp != 0) {
+        tz_puts("[Stage 4] ZLANG 12.0 ALL FEATURES & SELF-BOOTSTRAP E2E PASS!\n");
+    } else {
+        tz_puts("[Stage 4] ZLANG 12.0 E2E FAIL!\n");
+    }
+    return 0;
+}

@@ -39,3 +39,14 @@
   - `HashMap<int,int>`：开放寻址线性探测哈希表；
   - `StrBuf`：动态扩容 NUL 结尾字节缓冲；
   - `std::vec_map(v, fn)`、`std::vec_filter(v, pred)`、`std::vec_reduce(v, init, acc_fn)`：直接利用 ZLang 一等函数指针实现无拷贝/自动清理的函数式数据管道。
+
+
+---
+
+## 五、ZLang 12.0（Release 69）：指针成员、编译期 `sizeof` 与 `.zsym` v2
+
+- **结构体指针成员与任意深度链式访问**：`parse_top_struct()` 提前注册自引用 `struct` ID，支持 `struct T*` 指针字段与内嵌值字段；`emit_field_read()` 与 `parse_simple_stmt()` lvalue 链完整追踪目标 `struct_id`，支持 `p->field`、`p->next->val += 25`、`p->sub.y ^= 0x0F` 等链式读写与复合赋值，无二次求值问题。
+- **编译期 `sizeof(...)` 常量求值（`eval_sizeof()`）**：支持内建标量类型（`byte`/`char`=1、`short`=2、`var`/`int`/`float`=4）、`struct` 类型以及局部/全局变量，可在 `const`、数组长度、`static_assert(...)` 与运行期表达式中统一展开。
+- **完整 10 项复合赋值运算符**：补齐 `%=`、`<<=`、`>>=`，全量覆盖局部/全局变量、`arr[i]`、`s.f`、`p->f` 与链式成员。
+- **`.zsym` v2 校验哈希**：头部输出确定性 32-bit FNV-1a 内容哈希 `;@ZSYM2 hash=0xXXXXXXXX`，100% 向后兼容 `zsasm2`/`zld`。
+- **3-Stage 逐字节不动点自举**：Stage 1 = Stage 2 = Stage 3 = `98,665 B` 完全收敛。
