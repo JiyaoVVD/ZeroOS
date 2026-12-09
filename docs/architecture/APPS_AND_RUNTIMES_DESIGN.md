@@ -33,6 +33,7 @@
 | **`POLARIS Shell 2.0`** | `apps/shell/` | `module polaris` 乒乓缓冲多级管道 `\|`、`>`/`>>` 重定向、`$VAR` 环境变量表与 `for`/`if` 批处理解释器 | `tests/isolated/test_polaris.z` |
 | **`CODEX IDE 2.0`** | `apps/ide/` | `module codex` 4 标签真实源码/文档加载、7 色 `ZLang 10.0` 实时词法语法着色、侧栏项目树与括号平衡静态诊断器 | `tests/isolated/test_codex.z` |
 | **`VERITAS`** | `apps/veritas/` | `module veritas` 多策略变异 Fuzzer、2,000+ 组 `RELIC`/`BOREALIS` 往返属性轰炸、隐藏 Bug 猎杀与二分/单字节 Delta Shrinking（`31B → 4B`） | `tests/isolated/test_veritas.z` |
+| **`CONDUCTOR`** | `apps/conductor/` | `module conductor` 声明式菱形 DAG（`/etc/conductor/nightly.dag`）、Kahn 拓扑检测、持久化检查点 `/var/conductor/state.chk` 零重跑断点续跑与跨模块 `photon::aa_line` 拓扑图 | `tests/isolated/test_conductor.z` |
 
 ### B. 存储、通信、脚本与计算引擎
 | 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |

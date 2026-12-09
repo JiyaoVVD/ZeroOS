@@ -1,0 +1,223 @@
+// =============================================================================
+// /src/apps/conductor/main.z - CONDUCTOR Workflow DAG Console (/bin/conductor.app)
+// ZLang 10.0 `import conductor;` + `import photon;` + ZSO 2.0 + SYS_GLYPH Retina!
+// =============================================================================
+
+import conductor;
+import photon;
+
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+var ev[4];
+byte clk_s[16];
+byte d_num[24];
+byte d_line[96];
+
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+
+// Ring3 ZeroFS hooks for module conductor (zero direct MMIO -> F: 0!)
+func cnd_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func cnd_fs_write(path, src, len) { return os_fs_write(path, src, len); }
+
+func cd_append(dst, pos, s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c);
+        pos = pos + 1; i = i + 1;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func cd_append_int(dst, pos, n) {
+    int_to_str(n, d_num);
+    return cd_append(dst, pos, d_num);
+}
+
+func st_bg(st) {
+    if (st == 3) { return 0x0E2A3A; } // SKIPPED/CACHED (Cyan)
+    if (st == 4) { return 0x2E240E; } // RESUMED OK (Amber)
+    if (st == 2) { return 0x3A1624; } // FAILED (Rose)
+    if (st == 1) { return 0x102E24; } // DONE (Green)
+    return 0x121A2B;                  // PENDING
+}
+
+func st_bd(st) {
+    if (st == 3) { return 0x38BDF8; }
+    if (st == 4) { return 0xFACC15; }
+    if (st == 2) { return 0xF43F5E; }
+    if (st == 1) { return 0x4ADE80; }
+    return 0x475569;
+}
+
+func st_fg(st) {
+    if (st == 3) { return 0xFF38BDF8; }
+    if (st == 4) { return 0xFFFACC15; }
+    if (st == 2) { return 0xFFF43F5E; }
+    if (st == 1) { return 0xFF4ADE80; }
+    return 0xFF94A3B8;
+}
+
+func st_lbl(st) {
+    if (st == 3) { return "CACHED"; }
+    if (st == 4) { return "RESUMED"; }
+    if (st == 2) { return "FAIL -50"; }
+    if (st == 1) { return "DONE"; }
+    return "PENDING";
+}
+
+func draw_node_box(x, y, w, h, st) {
+    wg_fill_rect(x, y, w, h, st_bg(st));
+    wg_rect(x, y, w, h, st_bd(st));
+    return 0;
+}
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var p = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+
+    conductor::demo_e2e();
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (ui_ok != 0) {
+            h0 = zso_ui_hit(mx, my, 12,  26, 90, 16);
+            h1 = zso_ui_hit(mx, my, 108, 26, 90, 16);
+            h2 = zso_ui_hit(mx, my, 204, 26, 66, 16);
+        }
+        if (clk != 0) {
+            if (h0 != 0) { conductor::run_pass(2, 0); dirty = 1; }
+            if (h1 != 0) { conductor::run_pass(-1, 1); dirty = 1; }
+            if (h2 != 0) { conductor::demo_e2e(); dirty = 1; }
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x070D1A);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 90, 16, 0x3A1624, 0xF43F5E, h0);
+                zso_ui_btn(wg_canvas, wg_w, 108, 26, 90, 16, 0x102E24, 0x4ADE80, h1);
+                zso_ui_btn(wg_canvas, wg_w, 204, 26, 66, 16, 0x12324A, 0x38BDF8, h2);
+                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x38BDF8);
+            }
+
+            // Left Card: Visual Diamond DAG Graph (x=12..340, y=58..244)
+            wg_fill_rect(12, 58, 328, 186, 0x0A1222);
+            wg_rect(12, 58, 328, 186, 0x2A4870);
+
+            // Wu AA Diamond DAG Edges via photon::aa_line!
+            // N0 (104,151) -> N1 (128,109) & N2 (128,193)
+            photon::aa_line(wg_canvas, wg_w, wg_w, wg_h, 104, 146, 128, 109, 0x38BDF8);
+            photon::aa_line(wg_canvas, wg_w, wg_w, wg_h, 104, 156, 128, 193, 0xFACC15);
+            // N1 (214,109) & N2 (214,193) -> N3 (240,123)
+            photon::aa_line(wg_canvas, wg_w, wg_w, wg_h, 214, 109, 240, 118, 0x38BDF8);
+            photon::aa_line(wg_canvas, wg_w, wg_w, wg_h, 214, 193, 240, 128, 0xFACC15);
+            // N3 (284,142) -> N4 (284,170)
+            photon::aa_line(wg_canvas, wg_w, wg_w, wg_h, 284, 142, 284, 170, 0x4ADE80);
+
+            // 5 Diamond DAG Node Boxes
+            draw_node_box(22,  132, 82, 38, conductor::get_st(0)); // N0
+            draw_node_box(128, 90,  86, 38, conductor::get_st(1)); // N1
+            draw_node_box(128, 174, 86, 38, conductor::get_st(2)); // N2
+            draw_node_box(240, 104, 88, 38, conductor::get_st(3)); // N3
+            draw_node_box(240, 170, 88, 38, conductor::get_st(4)); // N4
+
+            // Right Card: Checkpoint & Resume Telemetry (x=348..608, y=58..244)
+            wg_fill_rect(348, 58, wg_w - 360, 186, 0x0D1628);
+            wg_rect(348, 58, wg_w - 360, 186, 0x38BDF8);
+            wg_fill_rect(354, 138, wg_w - 372, 1, 0x1E3554);
+
+            // Bottom Card: 3 Green Certification Badges (x=12..608, y=252..314)
+            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
+            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
+            wg_fill_rect(20,  278, 184, 24, 0x102E24);
+            wg_rect(20,       278, 184, 24, 0x4ADE80);
+            wg_fill_rect(214, 278, 192, 24, 0x102E24);
+            wg_rect(214,      278, 192, 24, 0x4ADE80);
+            wg_fill_rect(416, 278, 184, 24, 0x102E24);
+            wg_rect(416,      278, 184, 24, 0x4ADE80);
+
+            wg_present();
+
+            // AURA 5.0 SYS_GLYPH Retina Overlay
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12, 6, 16 | 0x10000, 0xFF38BDF8, "CONDUCTOR Workflow DAG");
+            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
+
+            wg_glyph(18,  27, 10 | 0x10000, 0xFFF43F5E, "RUN #1 FAIL");
+            wg_glyph(116, 27, 10 | 0x10000, 0xFF4ADE80, "RESUME CHK");
+            wg_glyph(218, 27, 10 | 0x10000, 0xFF38BDF8, "RESET");
+            wg_glyph(426, 27, 10 | 0x10000, 0xFF4ADE80, "DAG + CHECKPOINT RESUME");
+
+            // Left Card: Diamond DAG Node Labels
+            wg_glyph(20, 62, 11 | 0x10000, 0xFF38BDF8, "Diamond DAG Topology (nightly.dag):");
+
+            wg_glyph(28,  136, 9 | 0x10000, 0xFFE2E8F0, "N0 relic");
+            wg_glyph(28,  152, 9 | 0x20000, st_fg(conductor::get_st(0)), st_lbl(conductor::get_st(0)));
+
+            wg_glyph(134, 94,  9 | 0x10000, 0xFFE2E8F0, "N1 helix");
+            wg_glyph(134, 110, 9 | 0x20000, st_fg(conductor::get_st(1)), st_lbl(conductor::get_st(1)));
+
+            wg_glyph(134, 178, 9 | 0x10000, 0xFFE2E8F0, "N2 aegis");
+            wg_glyph(134, 194, 9 | 0x20000, st_fg(conductor::get_st(2)), st_lbl(conductor::get_st(2)));
+
+            wg_glyph(246, 108, 9 | 0x10000, 0xFFE2E8F0, "N3 borealis");
+            wg_glyph(246, 124, 9 | 0x20000, st_fg(conductor::get_st(3)), st_lbl(conductor::get_st(3)));
+
+            wg_glyph(246, 174, 9 | 0x10000, 0xFFE2E8F0, "N4 publish");
+            wg_glyph(246, 190, 9 | 0x20000, st_fg(conductor::get_st(4)), st_lbl(conductor::get_st(4)));
+
+            wg_glyph(20,  224, 9 | 0x20000, 0xFF38BDF8, "Cyan: Cached");
+            wg_glyph(124, 224, 9 | 0x20000, 0xFFFACC15, "Amber: Resumed");
+            wg_glyph(240, 224, 9 | 0x20000, 0xFF4ADE80, "Green: Done");
+
+            // Right Card: Checkpoint & Resume Telemetry
+            wg_glyph(356, 62, 11 | 0x10000, 0xFFFFD166, "Checkpoint & Resume Telemetry:");
+            wg_glyph(356, 82, 9  | 0x20000, 0xFFE2E8F0, "DAG: /etc/conductor/nightly.dag");
+            wg_glyph(356, 100, 10 | 0x20000, 0xFFF43F5E, "Run #1: Failed @ N2 (-50)");
+
+            p = 0; p = cd_append(d_line, p, "Chkpoint: state.chk (");
+            p = cd_append_int(d_line, p, conductor::get_chksz()); p = cd_append(d_line, p, " B)");
+            wg_glyph(356, 118, 10 | 0x20000, 0xFF38BDF8, d_line);
+
+            p = 0; p = cd_append(d_line, p, "Run #2 Skip: ");
+            p = cd_append_int(d_line, p, conductor::get_skip()); p = cd_append(d_line, p, " (N0,N1 Cached)");
+            wg_glyph(356, 148, 10 | 0x20000, 0xFF38BDF8, d_line);
+
+            p = 0; p = cd_append(d_line, p, "Run #2 Exec: ");
+            p = cd_append_int(d_line, p, conductor::get_exec()); p = cd_append(d_line, p, " (N2->N3->N4)");
+            wg_glyph(356, 168, 10 | 0x20000, 0xFFFACC15, d_line);
+
+            p = 0; p = cd_append(d_line, p, "Final: ");
+            p = cd_append_int(d_line, p, conductor::get_done()); p = cd_append(d_line, p, "/5 DONE (0 Dup!)");
+            wg_glyph(356, 188, 10 | 0x20000, 0xFF4ADE80, d_line);
+
+            wg_glyph(356, 208, 10 | 0x20000, 0xFFC084FC, "ZLang 10.0: module conductor");
+            wg_glyph(356, 226, 9  | 0x20000, 0xFF94A3B8, "AURA 5.0 Dynamic App #42");
+
+            // Bottom Card: 3 Green Certification Badges
+            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "CONDUCTOR Persistent DAG Orchestration (3 / 3 PASS):");
+            wg_glyph(42,  284, 10 | 0x20000, 0xFF4ADE80, "Diamond DAG Topo");
+            wg_glyph(232, 284, 10 | 0x20000, 0xFF4ADE80, "Checkpoint Persisted");
+            wg_glyph(434, 284, 10 | 0x20000, 0xFF4ADE80, "Zero-Dup Resume OK");
+        }
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}

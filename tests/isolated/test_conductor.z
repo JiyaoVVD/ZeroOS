@@ -1,0 +1,134 @@
+// =============================================================================
+// /src/tests/test_conductor.z - CONDUCTOR Persistent DAG & Checkpoint Resume E2E
+// =============================================================================
+
+import conductor;
+
+var g_fs_ok = 0;
+
+func tc_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func tc_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tc_puts(nb);
+    return 0;
+}
+
+func tc_streq(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (i < 64) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func tc_copy(dst, src, maxl) {
+    var i = 0; var c = 0;
+    while (i < maxl - 1) {
+        c = r8(src + i);
+        if (c == 0) { break; }
+        w8(dst + i, c);
+        i = i + 1;
+    }
+    w8(dst + i, 0);
+    return i;
+}
+
+func cnd_fs_read(path, dst, maxl) {
+    var r = 0;
+    if (g_fs_ok != 0) {
+        r = fs_read(path, dst, maxl);
+        if (r > 0) { return r; }
+    }
+    if (tc_streq(path, "/etc/conductor/nightly.dag") != 0) {
+        return tc_copy(dst, "# Nightly Diamond DAG\nN0|relic_snap|none|/var/relic/vault.rlc\nN1|helix_idx|0|/var/helix/index.hlx\nN2|aegis_audit|0|/var/log/aegis_pcr.log\nN3|borealis_ts|1,2|/var/borealis/metrics.tsdb\nN4|publish_ok|3|/var/conductor/report.txt\n", maxl);
+    }
+    return -1;
+}
+
+func cnd_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func main() {
+    var fail = 0;
+    var i = 0; var rc1 = 0; var rc2 = 0;
+
+    g_fs_ok = fs_mount();
+    tc_puts("=== CONDUCTOR Persistent DAG & Checkpoint Resume E2E ===\n");
+
+    // Stage 1: Parse /etc/conductor/nightly.dag & Kahn Topological Sort
+    tc_puts("[1/4] Parse /etc/conductor/nightly.dag & Kahn Topo Sort...\n");
+    conductor::load_dag();
+    conductor::topo_sort();
+    tc_puts("  nodes="); tc_put_int(conductor::get_cnt());
+    tc_puts(" acyclic="); tc_put_int(conductor::get_acyc());
+    tc_puts(" topo=");
+    i = 0;
+    while (i < conductor::get_cnt()) {
+        tc_puts("N"); tc_put_int(conductor::get_topo(i));
+        if (i + 1 < conductor::get_cnt()) { tc_puts("->"); }
+        i = i + 1;
+    }
+    tc_puts("\n");
+    if (conductor::get_cnt() != 5 || conductor::get_acyc() != 1) { fail = fail + 1; }
+    else { tc_puts("  DIAMOND DAG TOPO SORT PASS\n"); }
+
+    // Stage 2: Run #1 with Fault Injection at N2 (-50) -> Checkpoint Saved
+    tc_puts("[2/4] Run #1 (Inject Fault @ N2=-50 -> Persist /var/conductor/state.chk)...\n");
+    rc1 = conductor::run_pass(2, 0);
+    tc_puts("  rc="); tc_put_int(rc1);
+    tc_puts(" states=[");
+    i = 0;
+    while (i < 5) { tc_put_int(conductor::get_st(i)); if (i < 4) { tc_puts(","); } i = i + 1; }
+    tc_puts("] chk="); tc_put_int(conductor::get_chksz()); tc_puts(" B\n");
+    if (rc1 != -50 || conductor::get_st(0) != 1 || conductor::get_st(1) != 1 ||
+        conductor::get_st(2) != 2 || conductor::get_st(3) != 0 || conductor::get_st(4) != 0) {
+        tc_puts("  FAIL: Run #1 halt state mismatch!\n");
+        fail = fail + 1;
+    } else {
+        tc_puts("  RUN #1 FAULT HALT & CHECKPOINT PASS\n");
+    }
+
+    // Stage 3: Run #2 Cold-Load Checkpoint Resume (Skip N0,N1 -> Run N2,N3,N4)
+    tc_puts("[3/4] Run #2 (Cold-Load Checkpoint Resume -> Skip N0,N1, Run N2->N3->N4)...\n");
+    rc2 = conductor::run_pass(-1, 1);
+    tc_puts("  rc="); tc_put_int(rc2);
+    tc_puts(" skipped="); tc_put_int(conductor::get_skip());
+    tc_puts(" resumed_exec="); tc_put_int(conductor::get_exec());
+    tc_puts(" done="); tc_put_int(conductor::get_done()); tc_puts("/5\n");
+    tc_puts("  exec_counts=[");
+    i = 0;
+    while (i < 5) { tc_put_int(conductor::get_ec(i)); if (i < 4) { tc_puts(","); } i = i + 1; }
+    tc_puts("] report="); tc_put_int(conductor::get_rpsz()); tc_puts(" B\n");
+    if (rc2 != 0 || conductor::get_skip() != 2 || conductor::get_exec() != 3 ||
+        conductor::get_done() != 5 || conductor::get_ec(0) != 1 || conductor::get_ec(1) != 1) {
+        tc_puts("  FAIL: checkpoint resume or zero-dup check failed!\n");
+        fail = fail + 1;
+    } else {
+        tc_puts("  CHECKPOINT RESUME PASS (N0,N1 0-Dup Cached, 5/5 DONE)\n");
+    }
+
+    // Stage 4: Final Verdict
+    tc_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tc_puts("CONDUCTOR PERSISTENT DAG & CHECKPOINT RESUME E2E PASS!\n");
+    } else {
+        tc_puts("CONDUCTOR E2E FAILED! errs="); tc_put_int(fail); tc_puts("\n");
+    }
+    return 0;
+}

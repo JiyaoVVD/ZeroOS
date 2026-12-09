@@ -1,0 +1,281 @@
+// =============================================================================
+// /src/apps/conductor/mod_dag.z - CONDUCTOR Persistent DAG & Checkpoint Resume
+// ZLang 10.0 Namespaced Module (`module conductor` -> __mod_conductor__*)
+// =============================================================================
+
+module conductor {
+    const MAX_N   = 8;
+    const ST_PEND = 0;
+    const ST_DONE = 1;
+    const ST_FAIL = 2;
+    const ST_SKIP = 3;   // Cached from checkpoint (0 duplicate runs!)
+    const ST_RSM  = 4;   // Resumed & succeeded from failure point!
+
+    static_assert(MAX_N == 8);
+
+    // DAG Node Metadata
+    var  n_cnt = 0;
+    byte n_name[128];    // 8 * 16 B
+    byte n_art[256];     // 8 * 32 B
+    var  n_dmask[8];     // bitmask of upstream dependencies
+    var  n_stat[8];
+    var  n_ec[8];        // total execution count per node
+
+    // Kahn's Topological Order
+    var  topo[8];
+    var  t_indeg[8];
+    var  t_done[8];
+    var  topo_n = 0;
+    var  acyclic = 0;
+
+    // Run Telemetry
+    var  r1_rc   = 0;
+    var  r2_skip = 0;
+    var  r2_exec = 0;
+    var  done_n  = 0;
+    var  chk_sz  = 0;
+    var  rep_sz  = 0;
+
+    // Buffers
+    byte f_buf[1024];
+    byte c_buf[256];
+    byte num_t[16];
+
+    func ap_s(buf, pos, s) {
+        var i = 0; var c = 0;
+        while (pos < 240) {
+            c = r8(s + i); if (c == 0) { break; }
+            w8(buf + pos, c); pos = pos + 1; i = i + 1;
+        }
+        w8(buf + pos, 0);
+        return pos;
+    }
+
+    func ap_i(buf, pos, n) {
+        int_to_str(n, num_t);
+        return ap_s(buf, pos, num_t);
+    }
+
+    func reset_st() {
+        var i = 0;
+        while (i < MAX_N) { n_stat[i] = ST_PEND; n_ec[i] = 0; i = i + 1; }
+        r1_rc = 0; r2_skip = 0; r2_exec = 0; done_n = 0;
+        return 0;
+    }
+
+    func load_dag() {
+        var sz = 0; var i = 0; var c = 0; var id = 0;
+        var p = 0; var np = 0; var ap = 0; var dm = 0;
+        n_cnt = 0;
+        reset_st();
+        sz = cnd_fs_read("/etc/conductor/nightly.dag", f_buf, 1000);
+        if (sz <= 0) { return -1; }
+        w8(f_buf + sz, 0);
+
+        i = 0;
+        while (i < sz && n_cnt < MAX_N) {
+            // Skip whitespace / comments
+            while (i < sz && (r8(f_buf + i) == 10 || r8(f_buf + i) == 13 || r8(f_buf + i) == 32)) { i = i + 1; }
+            if (i >= sz) { break; }
+            if (r8(f_buf + i) == '#') {
+                while (i < sz && r8(f_buf + i) != 10) { i = i + 1; }
+                continue;
+            }
+            // Format: N<digit>|<name>|<deps>|<artifact>
+            if (r8(f_buf + i) == 'N' && i + 2 < sz && r8(f_buf + i + 2) == '|') {
+                id = r8(f_buf + i + 1) - '0';
+                i = i + 3;
+                if (id < 0 || id >= MAX_N) { while (i < sz && r8(f_buf + i) != 10) { i = i + 1; } continue; }
+                np = n_name + (id << 4); p = 0;
+                while (i < sz && r8(f_buf + i) != '|' && r8(f_buf + i) != 10) {
+                    if (p < 15) { w8(np + p, r8(f_buf + i)); p = p + 1; }
+                    i = i + 1;
+                }
+                w8(np + p, 0);
+                if (i < sz && r8(f_buf + i) == '|') { i = i + 1; }
+
+                // Parse dep bitmask ("none" or comma-separated digits "1,2")
+                dm = 0;
+                while (i < sz && r8(f_buf + i) != '|' && r8(f_buf + i) != 10) {
+                    c = r8(f_buf + i);
+                    if (c >= '0' && c <= '7') { dm = dm | (1 << (c - '0')); }
+                    i = i + 1;
+                }
+                n_dmask[id] = dm;
+                if (i < sz && r8(f_buf + i) == '|') { i = i + 1; }
+
+                ap = n_art + (id << 5); p = 0;
+                while (i < sz && r8(f_buf + i) != 10 && r8(f_buf + i) != 13) {
+                    if (p < 31) { w8(ap + p, r8(f_buf + i)); p = p + 1; }
+                    i = i + 1;
+                }
+                w8(ap + p, 0);
+                if (id + 1 > n_cnt) { n_cnt = id + 1; }
+            } else {
+                while (i < sz && r8(f_buf + i) != 10) { i = i + 1; }
+            }
+        }
+        return n_cnt;
+    }
+
+    // Kahn's Topological Sort + Cycle Detection
+    func topo_sort() {
+        var i = 0; var j = 0; var k = 0; var pick = -1;
+        topo_n = 0; acyclic = 0;
+        while (i < n_cnt) {
+            t_done[i] = 0; t_indeg[i] = 0;
+            j = 0;
+            while (j < n_cnt) {
+                if ((n_dmask[i] & (1 << j)) != 0) { t_indeg[i] = t_indeg[i] + 1; }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        k = 0;
+        while (k < n_cnt) {
+            pick = -1; i = 0;
+            while (i < n_cnt) {
+                if (t_done[i] == 0 && t_indeg[i] == 0) { pick = i; break; }
+                i = i + 1;
+            }
+            if (pick < 0) { return -1; } // Cycle detected!
+            topo[topo_n] = pick;
+            topo_n = topo_n + 1;
+            t_done[pick] = 1;
+            i = 0;
+            while (i < n_cnt) {
+                if ((n_dmask[i] & (1 << pick)) != 0) { t_indeg[i] = t_indeg[i] - 1; }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        acyclic = 1;
+        return topo_n;
+    }
+
+    func save_chk() {
+        var p = 0; var i = 0;
+        p = ap_s(c_buf, p, "CHK1|");
+        i = 0;
+        while (i < n_cnt) {
+            w8(c_buf + p, '0' + n_stat[i]); p = p + 1;
+            w8(c_buf + p, ',');             p = p + 1;
+            w8(c_buf + p, '0' + n_ec[i]);   p = p + 1;
+            w8(c_buf + p, ';');             p = p + 1;
+            i = i + 1;
+        }
+        w8(c_buf + p, 10); p = p + 1;
+        w8(c_buf + p, 0);
+        chk_sz = p;
+        cnd_fs_write("/var/conductor/state.chk", c_buf, p);
+        return p;
+    }
+
+    func load_chk() {
+        var sz = 0; var p = 5; var i = 0;
+        var src = f_buf;
+        sz = cnd_fs_read("/var/conductor/state.chk", f_buf, 250);
+        if (sz <= 5) { src = c_buf; sz = chk_sz; }
+        if (r8(src + 0) != 'C' || r8(src + 1) != 'H' || r8(src + 2) != 'K') { return -1; }
+        i = 0;
+        while (i < n_cnt && p + 3 < sz) {
+            n_stat[i] = r8(src + p) - '0';
+            n_ec[i]   = r8(src + p + 2) - '0';
+            p = p + 4;
+            i = i + 1;
+        }
+        return n_cnt;
+    }
+
+    func save_rep() {
+        var p = 0;
+        p = ap_s(c_buf, p, "CONDUCTOR_REPORT|nodes="); p = ap_i(c_buf, p, n_cnt);
+        p = ap_s(c_buf, p, "|done=");    p = ap_i(c_buf, p, done_n);
+        p = ap_s(c_buf, p, "|skipped="); p = ap_i(c_buf, p, r2_skip);
+        p = ap_s(c_buf, p, "|resumed="); p = ap_i(c_buf, p, r2_exec);
+        p = ap_s(c_buf, p, "\n");
+        rep_sz = p;
+        cnd_fs_write("/var/conductor/report.txt", c_buf, p);
+        return p;
+    }
+
+    func deps_ok(id) {
+        var j = 0; var st = 0;
+        while (j < n_cnt) {
+            if ((n_dmask[id] & (1 << j)) != 0) {
+                st = n_stat[j];
+                if (st != ST_DONE && st != ST_SKIP && st != ST_RSM) { return 0; }
+            }
+            j = j + 1;
+        }
+        return 1;
+    }
+
+    // Run DAG pass: fail_id >= 0 injects fault (-50); from_chk != 0 cold-resumes!
+    func run_pass(fail_id, from_chk) {
+        var k = 0; var id = 0; var was_fail = 0;
+        if (from_chk != 0) {
+            k = 0; while (k < n_cnt) { n_stat[k] = ST_PEND; n_ec[k] = 0; k = k + 1; }
+            try load_chk();
+            r2_skip = 0; r2_exec = 0;
+        } else {
+            reset_st();
+        }
+
+        done_n = 0;
+        k = 0;
+        while (k < topo_n) {
+            id = topo[k];
+            if (n_stat[id] == ST_DONE || n_stat[id] == ST_SKIP || n_stat[id] == ST_RSM) {
+                n_stat[id] = ST_SKIP;
+                r2_skip    = r2_skip + 1;
+                done_n     = done_n + 1;
+                k = k + 1;
+                continue;
+            }
+            if (deps_ok(id) == 0) { k = k + 1; continue; }
+
+            was_fail = (n_stat[id] == ST_FAIL);
+            n_ec[id] = n_ec[id] + 1;
+            if (from_chk != 0) { r2_exec = r2_exec + 1; }
+
+            if (id == fail_id) {
+                n_stat[id] = ST_FAIL;
+                r1_rc = -50;
+                save_chk();
+                return -50;
+            }
+
+            // Execute node work (verify upstream artifact or publish final report)
+            if (id < 4) { cnd_fs_read(n_art + (id << 5), f_buf, 64); }
+            if (was_fail != 0) { n_stat[id] = ST_RSM; }
+            else               { n_stat[id] = ST_DONE; }
+            done_n = done_n + 1;
+            save_chk();
+            k = k + 1;
+        }
+        if (done_n == n_cnt) { save_rep(); }
+        return 0;
+    }
+
+    func demo_e2e() {
+        try load_dag();
+        try topo_sort();
+        run_pass(2, 0);    // Run #1: N0,N1 DONE -> N2 FAIL (-50) -> checkpoint saved!
+        run_pass(-1, 1);   // Run #2: Cold load checkpoint -> N0,N1 SKIPPED -> N2,N3,N4 DONE!
+        return done_n;
+    }
+
+    func get_cnt()    { return n_cnt; }
+    func get_acyc()   { return acyclic; }
+    func get_topo(i)  { return topo[i]; }
+    func get_name(i)  { return n_name + (i << 4); }
+    func get_st(i)    { return n_stat[i]; }
+    func get_ec(i)    { return n_ec[i]; }
+    func get_r1rc()   { return r1_rc; }
+    func get_skip()   { return r2_skip; }
+    func get_exec()   { return r2_exec; }
+    func get_done()   { return done_n; }
+    func get_chksz()  { return chk_sz; }
+    func get_rpsz()   { return rep_sz; }
+}
