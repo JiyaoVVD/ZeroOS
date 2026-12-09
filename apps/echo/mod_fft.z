@@ -1,0 +1,220 @@
+// =============================================================================
+// /src/apps/echo/mod_fft.z - ECHO 64-Point Radix-2 FFT & 7-Tap FIR Low-Pass DSP
+// ZLang 10.0 Namespaced Module (`module echo` -> __mod_echo__*)
+// Q10 Fixed-Point Cooley-Tukey FFT (6 Stages) + Linear-Phase FIR + SNR Analysis
+// =============================================================================
+
+module echo {
+    const N_FFT = 64;
+    const N_BIN = 32;
+
+    static_assert(N_FFT == 64);
+    static_assert(N_BIN == 32);
+
+    // Quarter-wave Q10 Sine Table: round(1024 * sin(2*pi*k/64)) for k=0..16
+    var qsin[17];
+    var qsin_ok = 0;
+
+    // Time-Domain Signals (64 samples each)
+    var sig_noisy[64];
+    var sig_filt[64];
+
+    // FFT Scratch & 32-Bin Magnitude Spectra (before & after FIR)
+    var fft_re[64];
+    var fft_im[64];
+    var mag_raw[32];
+    var mag_flt[32];
+
+    // Telemetry Metrics
+    var pk1_bin  = 0;
+    var pk2_bin  = 0;
+    var att_pct  = 0;
+    var snr_pre  = 0; // dB (integer)
+    var snr_post = 0; // dB (integer)
+    var snr_gain = 0; // dB (integer)
+
+    func init_tab() {
+        if (qsin_ok != 0) { return 0; }
+        qsin_ok = 1;
+        qsin[0]=0;    qsin[1]=100;  qsin[2]=200;  qsin[3]=297;
+        qsin[4]=392;  qsin[5]=483;  qsin[6]=569;  qsin[7]=650;
+        qsin[8]=724;  qsin[9]=792;  qsin[10]=851; qsin[11]=903;
+        qsin[12]=946; qsin[13]=980; qsin[14]=1004; qsin[15]=1019;
+        qsin[16]=1024;
+        return 0;
+    }
+
+    func sin64(k) {
+        var idx = k & 63;
+        if (idx <= 16) { return qsin[idx]; }
+        if (idx <= 32) { return qsin[32 - idx]; }
+        if (idx <= 48) { return 0 - qsin[idx - 32]; }
+        return 0 - qsin[64 - idx];
+    }
+
+    func cos64(k) { return sin64((k + 16) & 63); }
+
+    func isqrt(n) {
+        var x = n; var y = 0;
+        if (n <= 0) { return 0; }
+        y = (x + 1) / 2;
+        while (y < x) { x = y; y = (x + n / x) / 2; }
+        return x;
+    }
+
+    // Approximate 20 * log10(num / den) in integer dB via integer log2
+    func ratio_db(num, den) {
+        var r100 = 0; var db = 0;
+        if (den <= 0) { den = 1; }
+        if (num <= 0) { return 0; }
+        r100 = (num * 100) / den;
+        // Step by factors of 2 (+6 dB per 2x) and 1.122 (+1 dB)
+        while (r100 >= 200) { r100 = r100 >> 1; db = db + 6; }
+        while (r100 >= 112) { r100 = (r100 * 100) / 112; db = db + 1; }
+        return db;
+    }
+
+    func bit_rev6(x) {
+        var r = 0; var i = 0;
+        while (i < 6) {
+            r = (r << 1) | (x & 1);
+            x = x >>> 1;
+            i = i + 1;
+        }
+        return r;
+    }
+
+    // 64-Point Radix-2 Cooley-Tukey FFT (Q10 fixed-point, 6 butterfly stages)
+    func fft64(in_arr, mag_out) {
+        var i = 0; var j = 0; var len = 0; var half = 0; var step = 0;
+        var k = 0; var a = 0; var b = 0;
+        var wr = 0; var wi = 0; var tr = 0; var ti = 0;
+        var ur = 0; var ui = 0; var m2 = 0;
+
+        init_tab();
+        // Bit-reversal permutation
+        i = 0;
+        while (i < N_FFT) {
+            j = bit_rev6(i);
+            fft_re[j] = r32(in_arr + (i << 2));
+            fft_im[j] = 0;
+            i = i + 1;
+        }
+
+        // 6 Butterfly Stages: len = 2, 4, 8, 16, 32, 64
+        len = 2;
+        while (len <= N_FFT) {
+            half = len >> 1;
+            step = N_FFT / len;
+            i = 0;
+            while (i < N_FFT) {
+                k = 0;
+                while (k < half) {
+                    a  = i + k;
+                    b  = a + half;
+                    wr = cos64(k * step);
+                    wi = 0 - sin64(k * step);
+                    tr = (wr * fft_re[b] - wi * fft_im[b]) >> 10;
+                    ti = (wr * fft_im[b] + wi * fft_re[b]) >> 10;
+                    ur = fft_re[a];
+                    ui = fft_im[a];
+                    fft_re[a] = ur + tr;
+                    fft_im[a] = ui + ti;
+                    fft_re[b] = ur - tr;
+                    fft_im[b] = ui - ti;
+                    k = k + 1;
+                }
+                i = i + len;
+            }
+            len = len << 1;
+        }
+
+        // Compute 32 non-negative frequency bin magnitudes
+        i = 0;
+        while (i < N_BIN) {
+            ur = fft_re[i] >> 5;
+            ui = fft_im[i] >> 5;
+            m2 = ur * ur + ui * ui;
+            w32(mag_out + (i << 2), isqrt(m2));
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    // Synthesize dual-tone noisy signal: Bin 4 (1000) + Bin 22 (750)
+    func synth_sig() {
+        var n = 0; var c = 0; var hi = 0;
+        init_tab();
+        while (n < N_FFT) {
+            c  = (1000 * sin64((4  * n) & 63)) >> 10;
+            hi = (750  * sin64((22 * n) & 63)) >> 10;
+            sig_noisy[n] = c + hi;
+            n = n + 1;
+        }
+        return N_FFT;
+    }
+
+    // 7-Tap Symmetric Linear-Phase FIR Low-Pass: [1, 3, 6, 8, 6, 3, 1] / 28
+    func fir_lp() {
+        var n = 0; var acc = 0;
+        while (n < N_FFT) {
+            acc = sig_noisy[(n - 3) & 63] * 1
+                + sig_noisy[(n - 2) & 63] * 3
+                + sig_noisy[(n - 1) & 63] * 6
+                + sig_noisy[n]            * 8
+                + sig_noisy[(n + 1) & 63] * 6
+                + sig_noisy[(n + 2) & 63] * 3
+                + sig_noisy[(n + 3) & 63] * 1;
+            sig_filt[n] = acc / 28;
+            n = n + 1;
+        }
+        return N_FFT;
+    }
+
+    func run_suite() {
+        var i = 0; var m1 = 0; var m2 = 0;
+        var b4_pre = 0; var b22_pre = 0; var b4_post = 0; var b22_post = 0;
+
+        synth_sig();
+        fft64(sig_noisy, mag_raw);
+        fir_lp();
+        fft64(sig_filt,  mag_flt);
+
+        // Find top-2 peaks in mag_raw[1..31]
+        pk1_bin = 1; m1 = 0; pk2_bin = 1; m2 = 0;
+        i = 1;
+        while (i < N_BIN) {
+            if (mag_raw[i] > m1) {
+                m2 = m1; pk2_bin = pk1_bin;
+                m1 = mag_raw[i]; pk1_bin = i;
+            } else if (mag_raw[i] > m2) {
+                m2 = mag_raw[i]; pk2_bin = i;
+            }
+            i = i + 1;
+        }
+
+        b4_pre   = mag_raw[4];
+        b22_pre  = mag_raw[22];
+        b4_post  = mag_flt[4];
+        b22_post = mag_flt[22];
+
+        if (b22_pre > 0) { att_pct = ((b22_pre - b22_post) * 100) / b22_pre; }
+        else             { att_pct = 0; }
+
+        snr_pre  = ratio_db(b4_pre,  b22_pre);
+        snr_post = ratio_db(b4_post, b22_post);
+        snr_gain = snr_post - snr_pre;
+        return snr_gain;
+    }
+
+    func get_noisy(i) { return sig_noisy[i]; }
+    func get_filt(i)  { return sig_filt[i]; }
+    func get_mraw(i)  { return mag_raw[i]; }
+    func get_mflt(i)  { return mag_flt[i]; }
+    func get_pk1()    { return pk1_bin; }
+    func get_pk2()    { return pk2_bin; }
+    func get_att()    { return att_pct; }
+    func get_snpre()  { return snr_pre; }
+    func get_snpost() { return snr_post; }
+    func get_sngain() { return snr_gain; }
+}

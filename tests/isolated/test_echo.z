@@ -1,0 +1,74 @@
+// =============================================================================
+// /src/tests/test_echo.z - ECHO 64-Point Radix-2 FFT & 7-Tap FIR Low-Pass E2E
+// =============================================================================
+
+import echo;
+
+func te_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { break; }
+        w32(0x003F0024, c); i = i + 1;
+    }
+    return 0;
+}
+
+func te_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    te_puts(nb);
+    return 0;
+}
+
+func main() {
+    var fail = 0;
+
+    te_puts("=== ECHO 64-Point Radix-2 FFT & 7-Tap FIR Low-Pass DSP E2E ===\n");
+    echo::run_suite();
+
+    // Stage 1: Dual-Tone Noisy Signal & Pre-Filter 64-Point FFT Dual Peaks
+    te_puts("[1/4] Dual-Tone Signal (Bin 4 + Bin 22) & 64-Point Radix-2 FFT...\n");
+    te_puts("  peak1=Bin "); te_put_int(echo::get_pk1());
+    te_puts(" (mag="); te_put_int(echo::get_mraw(4));
+    te_puts(") peak2=Bin "); te_put_int(echo::get_pk2());
+    te_puts(" (mag="); te_put_int(echo::get_mraw(22)); te_puts(")\n");
+    if (echo::get_pk1() != 4 || echo::get_pk2() != 22) {
+        te_puts("  FAIL: FFT dual peaks mismatch!\n");
+        fail = fail + 1;
+    } else {
+        te_puts("  RADIX-2 64-PT FFT DUAL PEAKS PASS (Bin 4 & Bin 22)\n");
+    }
+
+    // Stage 2: 7-Tap FIR Low-Pass Filter & High-Frequency Attenuation
+    te_puts("[2/4] 7-Tap Linear-Phase FIR Low-Pass Filter & Post-Filter FFT...\n");
+    te_puts("  Bin4_post="); te_put_int(echo::get_mflt(4));
+    te_puts(" Bin22_post="); te_put_int(echo::get_mflt(22));
+    te_puts(" attenuation=-"); te_put_int(echo::get_att()); te_puts("%\n");
+    if (echo::get_att() < 80 || echo::get_mflt(4) < 700) {
+        te_puts("  FAIL: FIR attenuation < 80% or fundamental lost!\n");
+        fail = fail + 1;
+    } else {
+        te_puts("  7-TAP FIR LOW-PASS PASS (Bin 22 Attenuated >= 80%)\n");
+    }
+
+    // Stage 3: SNR Gain Quantification
+    te_puts("[3/4] Signal-to-Noise Ratio (SNR) Gain Analysis...\n");
+    te_puts("  snr_before=+"); te_put_int(echo::get_snpre());
+    te_puts("dB snr_after=+"); te_put_int(echo::get_snpost());
+    te_puts("dB snr_gain=+"); te_put_int(echo::get_sngain()); te_puts("dB\n");
+    if (echo::get_sngain() < 8) {
+        te_puts("  FAIL: SNR gain < +8 dB!\n");
+        fail = fail + 1;
+    } else {
+        te_puts("  SNR GAIN PASS (>= +8 dB Verified)\n");
+    }
+
+    // Stage 4: Final Verdict
+    te_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        te_puts("ECHO 64-POINT RADIX-2 FFT & FIR LOW-PASS DSP E2E PASS!\n");
+    } else {
+        te_puts("ECHO E2E FAILED! errs="); te_put_int(fail); te_puts("\n");
+    }
+    return 0;
+}
