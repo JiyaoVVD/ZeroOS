@@ -1,0 +1,87 @@
+// =============================================================================
+// /src/tests/test_mirage.z - MIRAGE Virtual L3 LPM Router, Firewall & QoS E2E
+// =============================================================================
+
+import mirage;
+
+func tm_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func tm_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tm_puts(nb);
+    return 0;
+}
+
+func main() {
+    var fail = 0;
+    var r0 = 0; var r1 = 0; var r2 = 0; var r3 = 0;
+    var a1 = 0; var a2 = 0; var a3 = 0; var a4 = 0;
+    var i = 0;
+
+    tm_puts("=== MIRAGE Virtual L3 LPM Router, Stateful Firewall & QoS E2E ===\n");
+    mirage::init();
+
+    // Stage 1: Longest Prefix Match (LPM) 4-Way CIDR Routing
+    tm_puts("[1/4] CIDR Longest Prefix Match (LPM) 4-Way Routing...\n");
+    r3 = mirage::lpm_route(mirage::ip4(10, 20, 30, 5)); // expect 3 (eth3 /24)
+    r2 = mirage::lpm_route(mirage::ip4(10, 20, 99, 1)); // expect 2 (eth2 /16)
+    r1 = mirage::lpm_route(mirage::ip4(10, 99, 1,  1)); // expect 1 (eth1 /8)
+    r0 = mirage::lpm_route(mirage::ip4(8,  8,  8,  8)); // expect 0 (eth0 /0)
+    tm_puts("  10.20.30.5 -> "); tm_puts(mirage::if_name(r3)); tm_puts("\n");
+    tm_puts("  10.20.99.1 -> "); tm_puts(mirage::if_name(r2)); tm_puts("\n");
+    tm_puts("  10.99.1.1  -> "); tm_puts(mirage::if_name(r1)); tm_puts("\n");
+    tm_puts("  8.8.8.8    -> "); tm_puts(mirage::if_name(r0)); tm_puts("\n");
+    if (r3 != 3 || r2 != 2 || r1 != 1 || r0 != 0) { fail = fail + 1; }
+    else { tm_puts("  CIDR LPM ROUTING 4/4 PASS\n"); }
+
+    // Stage 2: 5-Tuple Stateful Firewall + Conntrack Return Flow + ACL/Blacklist
+    tm_puts("[2/4] 5-Tuple Stateful Firewall + Conntrack + ACL/Blacklist...\n");
+    a1 = mirage::fw_eval(mirage::ip4(10, 20, 1, 5),    mirage::ip4(10, 20, 30, 5), 6, 51000, 443);
+    a2 = mirage::fw_eval(mirage::ip4(10, 20, 30, 5),   mirage::ip4(10, 20, 1,  5), 6, 443,   51000);
+    a3 = mirage::fw_eval(mirage::ip4(198, 51, 100, 9), mirage::ip4(10, 20, 30, 5), 6, 42000, 23);
+    a4 = mirage::fw_eval(mirage::ip4(203, 0, 113, 66), mirage::ip4(10, 20, 30, 5), 6, 43000, 443);
+    tm_puts("  HTTPS_OUT="); tm_put_int(a1);
+    tm_puts(" RETURN_ESTAB="); tm_put_int(a2);
+    tm_puts(" TELNET_23="); tm_put_int(a3);
+    tm_puts(" BLACKLIST="); tm_put_int(a4);
+    tm_puts(" conntrack="); tm_put_int(mirage::get_ctn()); tm_puts("\n");
+    if (a1 != 1 || a2 != 2 || a3 != -1 || a4 != -2 || mirage::get_ctn() != 1) {
+        tm_puts("  FAIL: firewall/conntrack mismatch!\n");
+        fail = fail + 1;
+    } else {
+        tm_puts("  STATEFUL FIREWALL & ACL PASS\n");
+    }
+
+    // Stage 3: Token-Bucket QoS Flood Burst (25 pkts, burst=10 -> 10 pass, 15 limited)
+    tm_puts("[3/4] Token-Bucket QoS Flood Burst (25 pkts, burst=10)...\n");
+    mirage::qos_reset(10);
+    i = 0;
+    while (i < 25) { mirage::qos_send(); i = i + 1; }
+    tm_puts("  passed="); tm_put_int(mirage::get_qpass());
+    tm_puts(" limited="); tm_put_int(mirage::get_qdrop()); tm_puts("\n");
+    if (mirage::get_qpass() != 10 || mirage::get_qdrop() != 15) {
+        tm_puts("  FAIL: QoS token bucket counts wrong!\n");
+        fail = fail + 1;
+    } else {
+        tm_puts("  TOKEN-BUCKET QOS PASS (10 Allowed / 15 Rate-Limited)\n");
+    }
+
+    // Stage 4: Final Verdict
+    tm_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tm_puts("MIRAGE VIRTUAL L3 LPM ROUTER, FIREWALL & QOS E2E PASS!\n");
+    } else {
+        tm_puts("MIRAGE E2E FAILED! errs="); tm_put_int(fail); tm_puts("\n");
+    }
+    return 0;
+}
