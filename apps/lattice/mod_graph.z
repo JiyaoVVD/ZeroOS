@@ -1,0 +1,258 @@
+// =============================================================================
+// /src/apps/lattice/mod_graph.z - LATTICE Property Graph, Dijkstra & PageRank
+// ZLang 10.0 Namespaced Module (`module lattice` -> __mod_lattice__*)
+// =============================================================================
+
+module lattice {
+    const MAX_V = 8;
+    const MAX_E = 32;
+    const INF   = 999999;
+
+    static_assert(MAX_V == 8);
+    static_assert(MAX_E == 32);
+
+    // Property Graph Adjacency & Edge Lists
+    var  v_cnt = 0;
+    var  e_cnt = 0;
+    var  e_u[32];
+    var  e_v[32];
+    var  e_w[32];
+    var  out_deg[8];
+
+    // Dijkstra State
+    var  dist[8];
+    var  prev[8];
+    var  vis[8];
+    var  sp_path[8];
+    var  sp_len  = 0;
+    var  sp_dist = 0;
+    var  sp_emask = 0; // bitmask of edges on shortest path
+
+    // PageRank (fixed-point x1000)
+    var  pr[8];
+    var  pr_nxt[8];
+    var  pr_ord[8];
+    var  pr_sum  = 0;
+
+    // DFS Cycle Detection
+    var  dfs_col[8];
+    var  cyc_ok  = 0;
+    var  file_sz = 0;
+
+    byte ser_buf[512];
+    byte num_t[16];
+
+    func v_name(id) {
+        if (id == 0) { return "Gateway"; }
+        if (id == 1) { return "Auth"; }
+        if (id == 2) { return "Cache"; }
+        if (id == 3) { return "Search"; }
+        if (id == 4) { return "Ledger"; }
+        return "Vault";
+    }
+
+    func ap_s(pos, s) {
+        var i = 0; var c = 0;
+        while (pos < 490) {
+            c = r8(s + i); if (c == 0) { break; }
+            w8(ser_buf + pos, c); pos = pos + 1; i = i + 1;
+        }
+        w8(ser_buf + pos, 0);
+        return pos;
+    }
+
+    func ap_i(pos, n) {
+        int_to_str(n, num_t);
+        return ap_s(pos, num_t);
+    }
+
+    func add_edge(u, v, w) {
+        if (e_cnt >= MAX_E) { return -1; }
+        e_u[e_cnt] = u; e_v[e_cnt] = v; e_w[e_cnt] = w;
+        out_deg[u] = out_deg[u] + 1;
+        e_cnt = e_cnt + 1;
+        return 0;
+    }
+
+    func build_demo() {
+        var i = 0;
+        v_cnt = 6; e_cnt = 0;
+        while (i < MAX_V) { out_deg[i] = 0; i = i + 1; }
+        // 6-node ZeroOS microservice topology (10 weighted directed edges)
+        add_edge(0, 1, 4);  // Gateway -> Auth (4ms)
+        add_edge(0, 2, 2);  // Gateway -> Cache (2ms)
+        add_edge(1, 3, 5);  // Auth    -> Search (5ms)
+        add_edge(2, 1, 1);  // Cache   -> Auth (1ms)
+        add_edge(2, 3, 8);  // Cache   -> Search (8ms)
+        add_edge(2, 4, 10); // Cache   -> Ledger (10ms)
+        add_edge(3, 5, 3);  // Search  -> Vault (3ms)
+        add_edge(4, 5, 2);  // Ledger  -> Vault (2ms)
+        add_edge(1, 4, 6);  // Auth    -> Ledger (6ms)
+        add_edge(5, 0, 9);  // Vault   -> Gateway (9ms feedback loop)
+        return e_cnt;
+    }
+
+    func save_ltc() {
+        var p = 0; var i = 0;
+        p = ap_s(0, "LTC1|V="); p = ap_i(p, v_cnt);
+        p = ap_s(p, "|E=");     p = ap_i(p, e_cnt); p = ap_s(p, "\n");
+        while (i < e_cnt) {
+            p = ap_i(p, e_u[i]); p = ap_s(p, "->");
+            p = ap_i(p, e_v[i]); p = ap_s(p, ":");
+            p = ap_i(p, e_w[i]); p = ap_s(p, "\n");
+            i = i + 1;
+        }
+        file_sz = p;
+        ltc_fs_write("/var/lattice/graph.ltc", ser_buf, p);
+        return p;
+    }
+
+    // Dijkstra Weighted Shortest Path (src -> dst)
+    func dijkstra(src, dst) {
+        var i = 0; var k = 0; var u = -1; var best = INF;
+        var v = 0; var nd = 0; var cur = 0; var rev = 0; var tmp = 0;
+        while (i < v_cnt) { dist[i] = INF; prev[i] = -1; vis[i] = 0; i = i + 1; }
+        dist[src] = 0;
+
+        k = 0;
+        while (k < v_cnt) {
+            u = -1; best = INF; i = 0;
+            while (i < v_cnt) {
+                if (vis[i] == 0 && dist[i] < best) { best = dist[i]; u = i; }
+                i = i + 1;
+            }
+            if (u < 0) { break; }
+            vis[u] = 1;
+            i = 0;
+            while (i < e_cnt) {
+                if (e_u[i] == u) {
+                    v  = e_v[i];
+                    nd = dist[u] + e_w[i];
+                    if (nd < dist[v]) { dist[v] = nd; prev[v] = u; }
+                }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+
+        sp_dist = dist[dst];
+        sp_len  = 0;
+        sp_emask = 0;
+        cur = dst;
+        while (cur >= 0 && sp_len < MAX_V) {
+            sp_path[sp_len] = cur;
+            sp_len = sp_len + 1;
+            if (cur == src) { break; }
+            cur = prev[cur];
+        }
+        // Reverse path in-place
+        i = 0; rev = sp_len - 1;
+        while (i < rev) {
+            tmp = sp_path[i]; sp_path[i] = sp_path[rev]; sp_path[rev] = tmp;
+            i = i + 1; rev = rev - 1;
+        }
+        // Build shortest-path edge bitmask
+        k = 0;
+        while (k + 1 < sp_len) {
+            i = 0;
+            while (i < e_cnt) {
+                if (e_u[i] == sp_path[k] && e_v[i] == sp_path[k + 1]) {
+                    sp_emask = sp_emask | (1 << i);
+                }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        return sp_dist;
+    }
+
+    // 20-Iteration PageRank (d = 0.85, fixed-point x1000)
+    func pagerank() {
+        var it = 0; var i = 0; var a = 0; var b = 0; var tmp = 0;
+        var u = 0; var v = 0; var share = 0;
+        while (i < v_cnt) { pr[i] = 1000 / v_cnt; pr_ord[i] = i; i = i + 1; }
+        it = 0;
+        while (it < 20) {
+            i = 0;
+            while (i < v_cnt) { pr_nxt[i] = 150 / v_cnt; i = i + 1; }
+            i = 0;
+            while (i < e_cnt) {
+                u = e_u[i]; v = e_v[i];
+                if (out_deg[u] > 0) {
+                    share = (850 * pr[u]) / (1000 * out_deg[u]);
+                    pr_nxt[v] = pr_nxt[v] + share;
+                }
+                i = i + 1;
+            }
+            pr_sum = 0;
+            i = 0;
+            while (i < v_cnt) { pr[i] = pr_nxt[i]; pr_sum = pr_sum + pr[i]; i = i + 1; }
+            it = it + 1;
+        }
+        // Sort node indices descending by PageRank
+        a = 0;
+        while (a < v_cnt) {
+            b = a + 1;
+            while (b < v_cnt) {
+                if (pr[pr_ord[b]] > pr[pr_ord[a]]) {
+                    tmp = pr_ord[a]; pr_ord[a] = pr_ord[b]; pr_ord[b] = tmp;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        return pr_ord[0];
+    }
+
+    // 3-Color DFS Directed Cycle Detection
+    func dfs_visit(u) {
+        var i = 0; var v = 0;
+        dfs_col[u] = 1; // GRAY
+        while (i < e_cnt) {
+            if (e_u[i] == u) {
+                v = e_v[i];
+                if (dfs_col[v] == 1) { cyc_ok = 1; return 1; }
+                if (dfs_col[v] == 0) { if (dfs_visit(v) != 0) { return 1; } }
+            }
+            i = i + 1;
+        }
+        dfs_col[u] = 2; // BLACK
+        return 0;
+    }
+
+    func has_cycle() {
+        var i = 0;
+        cyc_ok = 0;
+        while (i < v_cnt) { dfs_col[i] = 0; i = i + 1; }
+        i = 0;
+        while (i < v_cnt) {
+            if (dfs_col[i] == 0) { dfs_visit(i); }
+            i = i + 1;
+        }
+        return cyc_ok;
+    }
+
+    func run_suite() {
+        build_demo();
+        save_ltc();
+        dijkstra(0, 5);
+        pagerank();
+        has_cycle();
+        return sp_dist;
+    }
+
+    func get_vcnt()   { return v_cnt; }
+    func get_ecnt()   { return e_cnt; }
+    func get_eu(i)    { return e_u[i]; }
+    func get_ev(i)    { return e_v[i]; }
+    func get_ew(i)    { return e_w[i]; }
+    func get_dist()   { return sp_dist; }
+    func get_plen()   { return sp_len; }
+    func get_pnode(i) { return sp_path[i]; }
+    func get_emask()  { return sp_emask; }
+    func get_pr(i)    { return pr[i]; }
+    func get_prord(i) { return pr_ord[i]; }
+    func get_prsum()  { return pr_sum; }
+    func get_cyc()    { return cyc_ok; }
+    func get_fsz()    { return file_sz; }
+}

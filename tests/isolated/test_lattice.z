@@ -1,0 +1,96 @@
+// =============================================================================
+// /src/tests/test_lattice.z - LATTICE Property Graph, Dijkstra & PageRank E2E
+// =============================================================================
+
+import lattice;
+
+var g_fs_ok = 0;
+
+func tl_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { break; }
+        w32(0x003F0024, c); i = i + 1;
+    }
+    return 0;
+}
+
+func tl_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tl_puts(nb);
+    return 0;
+}
+
+func ltc_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func main() {
+    var fail = 0;
+    var i = 0; var top = 0;
+
+    g_fs_ok = fs_mount();
+    tl_puts("=== LATTICE Property Graph DB, Dijkstra & PageRank E2E ===\n");
+
+    lattice::run_suite();
+
+    // Stage 1: Property Graph Build & /var/lattice/graph.ltc Persistence
+    tl_puts("[1/4] Build 6-Node 10-Edge Property Graph -> /var/lattice/graph.ltc...\n");
+    tl_puts("  nodes="); tl_put_int(lattice::get_vcnt());
+    tl_puts(" edges="); tl_put_int(lattice::get_ecnt());
+    tl_puts(" file_sz="); tl_put_int(lattice::get_fsz()); tl_puts(" B\n");
+    if (lattice::get_vcnt() != 6 || lattice::get_ecnt() != 10 || lattice::get_fsz() < 50) { fail = fail + 1; }
+    else { tl_puts("  PROPERTY GRAPH PERSIST PASS\n"); }
+
+    // Stage 2: Dijkstra Weighted Shortest Path (0:Gateway -> 5:Vault)
+    tl_puts("[2/4] Dijkstra Shortest Path (Gateway[0] -> Vault[5])...\n");
+    tl_puts("  dist="); tl_put_int(lattice::get_dist());
+    tl_puts("ms path=");
+    i = 0;
+    while (i < lattice::get_plen()) {
+        tl_put_int(lattice::get_pnode(i));
+        if (i + 1 < lattice::get_plen()) { tl_puts("->"); }
+        i = i + 1;
+    }
+    tl_puts("\n");
+    if (lattice::get_dist() != 11 || lattice::get_plen() != 5 ||
+        lattice::get_pnode(0) != 0 || lattice::get_pnode(1) != 2 ||
+        lattice::get_pnode(2) != 1 || lattice::get_pnode(3) != 3 ||
+        lattice::get_pnode(4) != 5) {
+        tl_puts("  FAIL: expected dist=11 path=0->2->1->3->5!\n");
+        fail = fail + 1;
+    } else {
+        tl_puts("  DIJKSTRA SHORTEST PATH PASS (11ms: 0->2->1->3->5)\n");
+    }
+
+    // Stage 3: PageRank 20-Iter Convergence & DFS Cycle Detection
+    tl_puts("[3/4] PageRank (20-iter, d=0.85) & DFS Cycle Detection...\n");
+    tl_puts("  PR(x1000): ");
+    i = 0;
+    while (i < 6) {
+        tl_puts(lattice::v_name(i)); tl_puts("="); tl_put_int(lattice::get_pr(i)); tl_puts(" ");
+        i = i + 1;
+    }
+    top = lattice::get_prord(0);
+    tl_puts("\n  sum="); tl_put_int(lattice::get_prsum());
+    tl_puts(" top_hub="); tl_puts(lattice::v_name(top));
+    tl_puts("("); tl_put_int(lattice::get_pr(top)); tl_puts(")");
+    tl_puts(" has_cycle="); tl_put_int(lattice::get_cyc()); tl_puts("\n");
+    if (lattice::get_prsum() < 900 || lattice::get_prsum() > 1050 || lattice::get_cyc() != 1) {
+        tl_puts("  FAIL: PageRank sum or DFS cycle check failed!\n");
+        fail = fail + 1;
+    } else {
+        tl_puts("  PAGERANK & DFS CYCLE GUARD PASS\n");
+    }
+
+    // Stage 4: Final Verdict
+    tl_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tl_puts("LATTICE PROPERTY GRAPH DB, DIJKSTRA & PAGERANK E2E PASS!\n");
+    } else {
+        tl_puts("LATTICE E2E FAILED! errs="); tl_put_int(fail); tl_puts("\n");
+    }
+    return 0;
+}
