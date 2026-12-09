@@ -1,0 +1,150 @@
+// =============================================================================
+// /src/tests/test_aegis2.z - AEGIS 2.0 Measured Boot PCR & Code Signing E2E
+// =============================================================================
+
+import trust;
+
+var g_fs_ok = 0;
+
+func ta_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func ta_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    ta_puts(nb);
+    return 0;
+}
+
+func ta_streq(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (i < 64) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func ta_copy(dst, src, maxl) {
+    var i = 0; var c = 0;
+    while (i < maxl - 1) {
+        c = r8(src + i);
+        if (c == 0) { break; }
+        w8(dst + i, c);
+        i = i + 1;
+    }
+    w8(dst + i, 0);
+    return i;
+}
+
+func tr_fs_read(path, dst, maxl) {
+    var r = 0;
+    if (g_fs_ok != 0) {
+        r = fs_read(path, dst, maxl);
+        if (r > 0) { return r; }
+    }
+    if (ta_streq(path, "/etc/aegis.keys") != 0) {
+        return ta_copy(dst, "KEY_ID=root_key_v2\nKEY_SECRET=AEGIS2-ZEROOS-2026-TRUST-ROOT-V2\n", maxl);
+    }
+    if (ta_streq(path, "/home/zeroos_next.rom") != 0) {
+        return ta_copy(dst, "ZROM_KERNEL_26_0_HYPERION_239145B_IMAGE_HEADER_0001_VERIFIED", maxl);
+    }
+    if (ta_streq(path, "/lib/libui.zso") != 0) {
+        return ta_copy(dst, "ZSO2_LIBUI_RO_WX_002C0000_ABI_V2_WIDGETS_LAYOUT_BINARY_DATA", maxl);
+    }
+    if (ta_streq(path, "/lib/libcore.zso") != 0) {
+        return ta_copy(dst, "ZSO2_LIBCORE_RO_WX_002D0000_ABI_V2_FMT_HASH_CSV_BINARY_DATA", maxl);
+    }
+    if (ta_streq(path, "/lib/libmath.zso") != 0) {
+        return ta_copy(dst, "ZSO2_LIBMATH_RO_WX_002E0000_ABI_V2_TRIG_VEC_MAT_BINARY_DATA", maxl);
+    }
+    if (ta_streq(path, "/bin/atlas.app") != 0) {
+        return ta_copy(dst, "ZEXE_ATLAS_APPHUB_LOCK_SHA256_ROLLBACK_DESKTOP_MANIFEST_BIN", maxl);
+    }
+    if (ta_streq(path, "/bin/helix.app") != 0) {
+        return ta_copy(dst, "ZEXE_HELIX_INVERTED_INDEX_BM25_FULLTEXT_SEARCH_ENGINE_BIN", maxl);
+    }
+    if (ta_streq(path, "/bin/solaris.app") != 0) {
+        return ta_copy(dst, "ZEXE_SOLARIS_FAULT_TOLERANT_MAPREDUCE_SHUFFLE_REDUCE_BIN", maxl);
+    }
+    return -1;
+}
+
+func tr_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func main() {
+    var fail = 0;
+    var sv = 0; var trc = 0; var i = 0;
+
+    g_fs_ok = fs_mount();
+    ta_puts("=== AEGIS 2.0 Measured Boot PCR & Code Signing E2E ===\n");
+
+    // Stage 1: Trust Root Keyring + 3-Stage Cascaded PCR Extend
+    ta_puts("[1/4] Keyring (/etc/aegis.keys) & 3-Stage Measured Boot PCR Extend...\n");
+    trust::load_keys();
+    trust::measure_pcr();
+    ta_puts("  PCR0 (Kernel)  = "); ta_puts(trust::get_pcr0()); ta_puts("\n");
+    ta_puts("  PCR1 (ZSO 2.0) = "); ta_puts(trust::get_pcr1()); ta_puts("\n");
+    ta_puts("  PCR2 (Apps)    = "); ta_puts(trust::get_pcr2()); ta_puts("\n");
+    ta_puts("  /var/log/aegis_pcr.log = "); ta_put_int(trust::get_plogsz()); ta_puts(" B\n");
+    if (trust::get_key_ok() != 1 || trust::get_plogsz() < 60) {
+        ta_puts("  FAIL: PCR extend/log error!\n");
+        fail = fail + 1;
+    } else {
+        ta_puts("  MEASURED BOOT PCR CHAIN PASS\n");
+    }
+
+    // Stage 2: HMAC-SHA256 Binary Code Signing & 4/4 Verification
+    ta_puts("[2/4] HMAC-SHA256 Binary Code Signing (/etc/aegis.sigs) & Verify...\n");
+    trust::sign_all();
+    sv = trust::verify_all();
+    i = 0;
+    while (i < 4) {
+        ta_puts("  "); ta_puts(trust::bin_name(i));
+        ta_puts(" sig="); ta_puts(trust::get_shex(i));
+        ta_puts(" valid="); ta_put_int(trust::get_sok(i)); ta_puts("\n");
+        i = i + 1;
+    }
+    ta_puts("  Verified: "); ta_put_int(sv); ta_puts("/4 | /etc/aegis.sigs=");
+    ta_put_int(trust::get_sigsz()); ta_puts(" B\n");
+    if (sv != 4) {
+        ta_puts("  FAIL: expected 4/4 valid signatures!\n");
+        fail = fail + 1;
+    } else {
+        ta_puts("  BINARY CODE SIGNING 4/4 PASS\n");
+    }
+
+    // Stage 3: 1-Bit Binary Tamper Attack Gate (-14 ERR_BAD_SIG)
+    ta_puts("[3/4] 1-Bit Binary Tamper Attack Gate (flip bit 0 of byte 17)...\n");
+    trc = trust::tamper_test();
+    ta_puts("  verify_buf(tampered) rc="); ta_put_int(trc);
+    ta_puts(" tamper_blocked="); ta_put_int(trust::get_tblk()); ta_puts("\n");
+    if (trc != -14 || trust::get_tblk() != 1) {
+        ta_puts("  FAIL: 1-bit tamper not rejected with -14!\n");
+        fail = fail + 1;
+    } else {
+        ta_puts("  1-BIT TAMPER GATE PASS (BLOCKED rc=-14 ERR_BAD_SIG)\n");
+    }
+
+    // Stage 4: Final Verdict
+    ta_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        ta_puts("AEGIS 2.0 MEASURED BOOT PCR & CODE SIGNING E2E PASS!\n");
+    } else {
+        ta_puts("AEGIS 2.0 E2E FAILED! errs="); ta_put_int(fail); ta_puts("\n");
+    }
+    return 0;
+}

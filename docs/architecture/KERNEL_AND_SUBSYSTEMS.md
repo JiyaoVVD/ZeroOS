@@ -54,6 +54,7 @@ Ring3 CRT（`sdk/crt/app_crt0.s`）同时提供 `_F_simd_vdot4` 封装，直接�
 
 - **数据结构**：`proc_cap[17]`（6 位掩码：`R=1, W=2, N=4, X=8, A=16, M=32`，默认 `0x3F`，非 `CAP_ADMIN` 仅允许单向收紧）、`proc_jail[17]`（置 1 后不可逆，限定路径前缀 `/var/sandbox/`）与 `aegis_stats[4]`（总拦截次数、最近 PID、被拒 Syscall 号、原因码）。
 - **拦截点**：植入 `SYS_FS_READ`、`SYS_FS_WRITE` 与 `SYS_NEXUS` 入口；越权或沙箱逃逸直接返回 `-13 (EACCES)`，不进入底层 I/O 路径。
+- **`AEGIS 2.0` 可信启动与代码签名（Release 49，`apps/aegis/mod_trust.z`）**：建立信任根密钥环 `/etc/aegis.keys`、3 级 SHA-256 级联 PCR 度量链（`PCR0=Kernel`, `PCR1=ZSO 2.0`, `PCR2=Apps`，落盘 `/var/log/aegis_pcr.log`）以及 HMAC-SHA256 二进制验签门禁（`/etc/aegis.sigs`，1-bit 篡改拦截返回 `-14 ERR_BAD_SIG`）。
 
 ---
 

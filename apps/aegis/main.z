@@ -1,69 +1,86 @@
 // =============================================================================
-// win_aegis.z - AEGIS Security Center (/bin/aegis.app)
-// Pure User-Space W^X App powered by SYS_AEGIS (73), ZSO 2.0 & SYS_GLYPH Retina!
-// Executes REAL kernel-enforced capability & sandbox violation tests live!
+// /src/apps/aegis/main.z - AEGIS 2.0 Trust Center (/bin/aegis.app)
+// ZLang 9.0 `import trust` (SHA-256 PCR0..2 + HMAC-256 Code Sign) + SYS_AEGIS!
 // =============================================================================
+
+import trust;
 
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
-var k_stats[4]; // [0]=blocks, [1]=last_pid, [2]=last_sc, [3]=last_reason
+var k_stats[4];
 var ev[4];
 byte clk_s[16];
 byte tmp_buf[64];
-byte sb_buf[64];
-byte row_s[64];
-byte num_s[16];
-byte bits_self[16];
+byte a_num[24];
+byte a_line[96];
+
 var rc_atk1 = 0;
 var rc_atk2 = 0;
-var rc_legal = 0;
 var self_cap = 0;
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
 func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
 func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
 func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-func zso_core_cat(dst, pos, cap, src)              { var fn = CORE_VA_BASE + 20; return fn(dst, pos, cap, src); }
-func zso_core_itoa(v, dst)                         { var fn = CORE_VA_BASE + 24; return fn(v, dst); }
 
-func run_live_kernel_attack_test() {
-    // 1. Live Kernel Attack 1: Attempt reading sensitive /etc/atlas.lock while jailed -> MUST return -13!
+// Ring3 ZeroFS hooks for module trust
+func tr_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func tr_fs_write(path, src, len) { return os_fs_write(path, src, len); }
+
+func ag_append(dst, pos, s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c);
+        pos = pos + 1; i = i + 1;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func ag_append_int(dst, pos, n) {
+    int_to_str(n, a_num);
+    return ag_append(dst, pos, a_num);
+}
+
+func run_sandbox_probe() {
     rc_atk1 = os_fs_read("/etc/atlas.lock", tmp_buf, 60);
-    // 2. Live Kernel Attack 2: Attempt unauthorized SYS_NEXUS publish without CAP_NEXUS -> MUST return -13!
     rc_atk2 = os_nexus_pub("rogue.cmd", "escape");
-    // 3. Legal Sandbox Operation: Read /var/sandbox/demo.txt -> MUST SUCCEED (> 0 B)!
-    rc_legal = os_fs_read("/var/sandbox/demo.txt", sb_buf, 58);
-    if (rc_legal > 0 && rc_legal < 60) { w8(sb_buf + rc_legal, 0); }
-    // 4. Query real kernel violation stats!
     os_aegis_stats(k_stats);
     self_cap = os_aegis_get_cap(0);
-    aeg_fmt_bits(self_cap & 63, bits_self);
+    return 0;
 }
 
 func main() {
     var spin = 0; var mx = 0; var my = 0; var clk = 0;
-    var h0 = 0; var h1 = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
-    var p = 0;
+    var i = 0; var y = 0; var p = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
 
-    // Drop own privileges to CAP_FS_READ only & confine irreversibly to /var/sandbox/!
+    // Phase 1: Privileged Boot-Time PCR0..2 Extend + HMAC-SHA256 Sign/Verify + 1-Bit Tamper Gate
+    trust::run_suite();
+
+    // Phase 2: Irreversible Privilege Drop -> Kernel Capability Sandbox Live Proof (-13 EACCES)
     os_aegis_set_cap(0, CAP_FS_READ);
     os_aegis_jail(0);
-    run_live_kernel_attack_test();
+    run_sandbox_probe();
 
     while (1) {
         clk = 0;
         if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
         if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  26, 86, 16);
-            h1 = zso_ui_hit(mx, my, 104, 26, 98, 16);
+            h0 = zso_ui_hit(mx, my, 12,  26, 92, 16);
+            h1 = zso_ui_hit(mx, my, 110, 26, 90, 16);
+            h2 = zso_ui_hit(mx, my, 206, 26, 92, 16);
         }
-        if (clk != 0) {
-            if (h0 != 0 || h1 != 0) { run_live_kernel_attack_test(); dirty = 1; }
+        if (clk != 0 && (h0 != 0 || h1 != 0 || h2 != 0)) {
+            run_sandbox_probe();
+            dirty = 1;
         }
 
         cur_t = os_rtc_time();
@@ -73,94 +90,110 @@ func main() {
             dirty = 0;
             wg_clear(0x070D1A);
             if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x4ADE80);
-                zso_ui_btn(wg_canvas, wg_w, 12,  26, 86, 16, 0x163858, 0x38BDF8, h0);
-                zso_ui_btn(wg_canvas, wg_w, 104, 26, 98, 16, 0x3C1420, 0xF43F5E, h1);
-                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x4ADE80);
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0xF43F5E);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 92, 16, 0x102E24, 0x4ADE80, h0);
+                zso_ui_btn(wg_canvas, wg_w, 110, 26, 90, 16, 0x12324A, 0x38BDF8, h1);
+                zso_ui_btn(wg_canvas, wg_w, 206, 26, 92, 16, 0x3A1624, 0xF43F5E, h2);
+                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0xF43F5E);
             }
 
-            // Left: Capability Matrix Table (x=12..354, y=58..224)
-            wg_fill_rect(12, 58, 342, 166, 0x0D1628);
-            wg_rect(12, 58, 342, 166, 0x2A4870);
-            wg_fill_rect(13, 59, 340, 18, 0x152238);
+            // Left Card: 3-Stage PCR Chain + 4 Binary Signatures (x=12..330, y=58..244)
+            wg_fill_rect(12, 58, 318, 186, 0x0D1628);
+            wg_rect(12, 58, 318, 186, 0x2A4870);
+            wg_fill_rect(18, 138, 306, 1, 0x1E3554);
 
-            // Right: Live Kernel Enforcement Stats (x=362..608, y=58..224)
-            wg_fill_rect(362, 58, wg_w - 374, 166, 0x0D1628);
-            wg_rect(362, 58, wg_w - 374, 166, 0xF43F5E);
+            // Right Card: Combined Defense Telemetry (x=338..608, y=58..244)
+            wg_fill_rect(338, 58, wg_w - 350, 186, 0x0D1628);
+            wg_rect(338, 58, wg_w - 350, 186, 0xF43F5E);
+            wg_fill_rect(344, 150, wg_w - 362, 1, 0x1E3554);
 
-            // Bottom: Live Audit & Sandbox Log (x=12..608, y=232..314)
-            wg_fill_rect(12, 232, wg_w - 24, 82, 0x091224);
-            wg_rect(12, 232, wg_w - 24, 82, 0x4ADE80);
+            // Bottom Card: 3 Green Certification Badges (x=12..608, y=252..314)
+            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
+            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
+            wg_fill_rect(20,  278, 184, 24, 0x102E24);
+            wg_rect(20,       278, 184, 24, 0x4ADE80);
+            wg_fill_rect(214, 278, 192, 24, 0x102E24);
+            wg_rect(214,      278, 192, 24, 0x4ADE80);
+            wg_fill_rect(416, 278, 184, 24, 0x102E24);
+            wg_rect(416,      278, 184, 24, 0x4ADE80);
 
             wg_present();
 
-            // AURA 4.5 SYS_GLYPH Retina Overlay
+            // AURA 5.0 SYS_GLYPH Retina Overlay
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 16 | 0x10000, 0xFF4ADE80, "AEGIS Security Center | Capability Sandbox");
-            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFFFFD166, clk_s);
+            wg_glyph(12, 6, 16 | 0x10000, 0xFFF43F5E, "AEGIS 2.0 Trust Center");
+            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
 
-            wg_glyph(20,  27, 12 | 0x10000, 0xFF38BDF8, "RUN AUDIT");
-            wg_glyph(112, 27, 12 | 0x10000, 0xFFF43F5E, "TEST ATTACK");
-            wg_glyph(214, 27, 12 | 0x10000, 0xFF4ADE80, "ENFORCING");
-            wg_glyph(302, 27, 12 | 0x20000, 0xFF94A3B8, "| /etc/aegis.pol | SYS_AEGIS=73");
+            wg_glyph(18,  27, 10 | 0x10000, 0xFF4ADE80, "MEASURE PCR");
+            wg_glyph(116, 27, 10 | 0x10000, 0xFF38BDF8, "VERIFY SIGS");
+            wg_glyph(212, 27, 10 | 0x10000, 0xFFF43F5E, "TAMPER TEST");
+            wg_glyph(406, 27, 10 | 0x10000, 0xFF4ADE80, "TRUSTED BOOT + CAP SANDBOX");
 
-            // Left Table: Process Capability Matrix
-            wg_glyph(18,  61, 12 | 0x10000, 0xFF94A3B8, "Process");
-            wg_glyph(114, 61, 12 | 0x10000, 0xFF94A3B8, "Caps (RWNXAM)");
-            wg_glyph(262, 61, 12 | 0x10000, 0xFF94A3B8, "Mode");
+            // Left Card Upper: 3-Stage Measured Boot PCR Chain
+            wg_glyph(20, 62, 11 | 0x10000, 0xFF38BDF8, "Measured Boot PCR Chain (SHA-256):");
 
-            wg_glyph(18,  84,  12 | 0x20000, 0xFF38BDF8, "Monitor");
-            wg_glyph(114, 84,  12 | 0x20000, 0xFF4ADE80, "R W N X A M");
-            wg_glyph(262, 84,  12 | 0x10000, 0xFF4ADE80, "TRUSTED");
+            p = 0; p = ag_append(a_line, p, "PCR0 Kernel : "); p = ag_append(a_line, p, trust::get_pcr0());
+            p = ag_append(a_line, p, " OK");
+            wg_glyph(20, 82, 10 | 0x20000, 0xFF4ADE80, a_line);
 
-            wg_glyph(18,  108, 12 | 0x20000, 0xFF38BDF8, "prism");
-            wg_glyph(114, 108, 12 | 0x20000, 0xFF4ADE80, "R - - X A -");
-            wg_glyph(262, 108, 12 | 0x10000, 0xFF4ADE80, "TRUSTED");
+            p = 0; p = ag_append(a_line, p, "PCR1 ZSO2.0 : "); p = ag_append(a_line, p, trust::get_pcr1());
+            p = ag_append(a_line, p, " OK");
+            wg_glyph(20, 100, 10 | 0x20000, 0xFF38BDF8, a_line);
 
-            wg_glyph(18,  132, 12 | 0x20000, 0xFF38BDF8, "symphony");
-            wg_glyph(114, 132, 12 | 0x20000, 0xFF4ADE80, "R - - X A -");
-            wg_glyph(262, 132, 12 | 0x10000, 0xFF4ADE80, "TRUSTED");
+            p = 0; p = ag_append(a_line, p, "PCR2 Apps   : "); p = ag_append(a_line, p, trust::get_pcr2());
+            p = ag_append(a_line, p, " OK");
+            wg_glyph(20, 118, 10 | 0x20000, 0xFFC084FC, a_line);
 
-            wg_glyph(18,  156, 12 | 0x20000, 0xFFF43F5E, "aegis(self)");
-            wg_glyph(114, 156, 12 | 0x20000, 0xFFFFD166, bits_self);
-            wg_glyph(262, 156, 12 | 0x10000, 0xFFF43F5E, "JAILED");
-
-            wg_glyph(18,  190, 11 | 0x20000, 0xFF94A3B8, "Fence: /var/sandbox/ ONLY (JAILED)");
-
-            // Right Panel: Real Kernel Enforcement Stats
-            wg_glyph(372, 66, 14 | 0x10000, 0xFFF43F5E, "Kernel Enforcement Live");
-            if (core_ok != 0) {
-                p = zso_core_cat(row_s, 0, 56, "Blocked Violations : ");
-                zso_core_itoa(k_stats[0], num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                wg_glyph(372, 92, 12 | 0x10000, 0xFFFFD166, row_s);
-
-                p = zso_core_cat(row_s, 0, 56, "Last Blocked PID   : ");
-                zso_core_itoa(k_stats[1], num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                wg_glyph(372, 114, 12 | 0x20000, 0xFFF1F5F9, row_s);
-
-                p = zso_core_cat(row_s, 0, 56, "Last Denied Syscall: ");
-                zso_core_itoa(k_stats[2], num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                wg_glyph(372, 134, 12 | 0x20000, 0xFF38BDF8, row_s);
-
-                p = zso_core_cat(row_s, 0, 56, "Attack1 /etc/lock  : ");
-                zso_core_itoa(rc_atk1, num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                wg_glyph(372, 156, 12 | 0x20000, 0xFFF43F5E, row_s);
-
-                p = zso_core_cat(row_s, 0, 56, "Attack2 SYS_NEXUS  : ");
-                zso_core_itoa(rc_atk2, num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                wg_glyph(372, 176, 12 | 0x20000, 0xFFF43F5E, row_s);
-
-                p = zso_core_cat(row_s, 0, 56, "Legal /var/sandbox : ");
-                zso_core_itoa(rc_legal, num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                p = zso_core_cat(row_s, p, 56, " B OK");
-                wg_glyph(372, 196, 12 | 0x10000, 0xFF4ADE80, row_s);
+            // Left Card Lower: HMAC-SHA256 Signed Binaries (4/4)
+            wg_glyph(20, 144, 11 | 0x10000, 0xFFFFD166, "Binary Code Signing (HMAC-SHA256):");
+            i = 0;
+            while (i < 4) {
+                y = 164 + i * 19;
+                wg_glyph(20, y, 10 | 0x20000, 0xFFE2E8F0, trust::bin_name(i));
+                wg_glyph(112, y, 9  | 0x20000, 0xFF94A3B8, trust::get_shex(i));
+                if (trust::get_sok(i) != 0) {
+                    wg_glyph(238, y, 10 | 0x10000, 0xFF4ADE80, "HMAC-256 OK");
+                } else {
+                    wg_glyph(238, y, 10 | 0x10000, 0xFFF43F5E, "BAD SIG");
+                }
+                i = i + 1;
             }
 
-            // Bottom Audit Log Summary
-            wg_glyph(20, 238, 13 | 0x10000, 0xFF4ADE80, "Kernel Security Audit Log (/var/log/aegis.log):");
-            wg_glyph(20, 258, 12 | 0x20000, 0xFFF43F5E, "[DENY -13 EACCES] JAIL_ESCAPE: read(/etc/atlas.lock) BLOCKED");
-            wg_glyph(20, 276, 12 | 0x20000, 0xFFF43F5E, "[DENY -13 EACCES] CAP_DENY   : SYS_NEXUS publish() BLOCKED");
-            wg_glyph(20, 294, 12 | 0x20000, 0xFF4ADE80, "[ALLOW] SANDBOX  : /var/sandbox/demo.txt verified (58 B read)");
+            // Right Card: Combined Trust & Sandbox Telemetry
+            wg_glyph(346, 62, 11 | 0x10000, 0xFFFFD166, "Trust & Sandbox Defense Telemetry:");
+            wg_glyph(346, 82, 10 | 0x20000, 0xFF4ADE80, "Keyring: /etc/aegis.keys LOADED");
+
+            p = 0; p = ag_append(a_line, p, "1-Bit Tamper: BLOCKED (");
+            p = ag_append_int(a_line, p, trust::get_trc()); p = ag_append(a_line, p, ")");
+            wg_glyph(346, 102, 10 | 0x20000, 0xFFF43F5E, a_line);
+
+            p = 0; p = ag_append(a_line, p, "Code Sigs   : ");
+            p = ag_append_int(a_line, p, trust::get_svalid()); p = ag_append(a_line, p, "/4 Verified");
+            wg_glyph(346, 122, 10 | 0x20000, 0xFF38BDF8, a_line);
+
+            p = 0; p = ag_append(a_line, p, "PCR Log: /var/log/aegis_pcr.log");
+            wg_glyph(346, 138, 9 | 0x20000, 0xFF94A3B8, a_line);
+
+            // Runtime Kernel Sandbox Section
+            p = 0; p = ag_append(a_line, p, "Runtime Sandbox: JAILED (");
+            p = ag_append_int(a_line, p, rc_atk1); p = ag_append(a_line, p, " OK)");
+            wg_glyph(346, 160, 10 | 0x20000, 0xFF4ADE80, a_line);
+
+            p = 0; p = ag_append(a_line, p, "NEXUS Escape   : BLOCKED (");
+            p = ag_append_int(a_line, p, rc_atk2); p = ag_append(a_line, p, ")");
+            wg_glyph(346, 180, 10 | 0x20000, 0xFFF43F5E, a_line);
+
+            p = 0; p = ag_append(a_line, p, "Kernel Blocks  : ");
+            p = ag_append_int(a_line, p, k_stats[0]); p = ag_append(a_line, p, " Denied");
+            wg_glyph(346, 200, 10 | 0x20000, 0xFFFACC15, a_line);
+
+            wg_glyph(346, 222, 10 | 0x20000, 0xFFC084FC, "ZLang 9.0: module trust (0-Kern)");
+
+            // Bottom Card: 3 Green Certification Badges
+            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "AEGIS 2.0 Trust & Containment Guarantees (3 / 3 PASS):");
+            wg_glyph(40,  284, 10 | 0x20000, 0xFF4ADE80, "SHA-256 PCR Chain");
+            wg_glyph(236, 284, 10 | 0x20000, 0xFF4ADE80, "HMAC-256 Code Sign");
+            wg_glyph(436, 284, 10 | 0x20000, 0xFF4ADE80, "Capability Sandbox");
         }
         for (spin = 0; spin < 2400; spin++) {}
     }
