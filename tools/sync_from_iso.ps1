@@ -46,4 +46,5 @@ foreach ($ln in $lines) {
     }
 }
 Remove-Item $TmpD -Recurse -Force -ErrorAction SilentlyContinue
-Write-Host "[SYNC OK] Exported $synced guest /src/ files from build/zeroos_iso.img to host repo!" -ForegroundColor Green
+Copy-Item $Disk "$Build\zeroos.img" -Force
+Write-Host "[SYNC OK] Exported $synced guest /src/ files & mirrored zeroos_iso.img -> zeroos.img!" -ForegroundColor Green
