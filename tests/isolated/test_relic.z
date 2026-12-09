@@ -1,0 +1,112 @@
+// =============================================================================
+// test_relic.z - RELIC CoW Snapshot & Encrypted Compressed Vault 5-Stage E2E
+// =============================================================================
+
+import relic;
+
+func tr_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func tr_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tr_puts(nb);
+}
+
+func tr_strlen(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { i = i + 1; }
+    return i;
+}
+
+func tr_streq(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (i < 128) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func main() {
+    var s1 = 0; var s2 = 0; var s3 = 0;
+    var diff = 0; var leak = 0; var rc = 0; var pass = 1;
+
+    var c0 = "NET_CFG=10.0.0.1|DNS=1.1.1.1|PADDING=AAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    var c1 = "AEGIS_POL=ENFORCING|SANDBOX=/var/sandbox|PAD=BBBBBBBBBBBBBBBBBBBB";
+    var c2 = "ATLAS_LOCK=VERIFIED|REPO=MERIDIAN|PAD=CCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    var c3 = "CRONOS_SVC=ACTIVE|WATCHDOG=ON|PAD=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    var c2_v2 = "ATLAS_LOCK=PATCH_V2|REPO=MERIDIAN|PAD=CCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    var bad = "CORRUPTED_DATA_WIPED_BY_DISASTER_XXXX";
+
+    tr_puts("=== RELIC CoW Snapshot & Encrypted Compressed Vault E2E Suite ===\n");
+    relic::init();
+
+    // Stage 1: Create 4 system config objects & Snap #1 (baseline)
+    tr_puts("[1/5] Create 4 Config Objects & Snap #1 (baseline):\n");
+    relic::set_obj(0, "net.cfg",    c0, tr_strlen(c0));
+    relic::set_obj(1, "aegis.pol",  c1, tr_strlen(c1));
+    relic::set_obj(2, "atlas.lock", c2, tr_strlen(c2));
+    relic::set_obj(3, "cronos.cfg", c3, tr_strlen(c3));
+    s1 = relic::snap_create("baseline");
+    tr_puts("      Snap #"); tr_put_int(s1);
+    tr_puts(" | phys_blks="); tr_put_int(relic::get_blk_cnt());
+    tr_puts(" | raw="); tr_put_int(relic::get_raw_bytes());
+    tr_puts(" B | comp="); tr_put_int(relic::get_comp_bytes());
+    tr_puts(" B ("); tr_put_int(relic::comp_pct()); tr_puts("% saved)\n");
+    if (s1 != 1 || relic::get_blk_cnt() != 4 || relic::comp_pct() < 25) { pass = 0; }
+
+    // Stage 2: Mutate 1 object -> Snap #2 (patch-v2), verify 3/4 CoW Dedup
+    tr_puts("[2/5] Modify 1 Object -> Snap #2 (patch-v2) & CoW Dedup Check:\n");
+    relic::set_obj(2, "atlas.lock", c2_v2, tr_strlen(c2_v2));
+    s2 = relic::snap_create("patch-v2");
+    diff = relic::snap_diff(s1, s2);
+    tr_puts("      Snap #"); tr_put_int(s2);
+    tr_puts(" | diff(1,2)="); tr_put_int(diff);
+    tr_puts(" obj | phys_blks="); tr_put_int(relic::get_blk_cnt());
+    tr_puts(" (3 shared!) | dedup_hits="); tr_put_int(relic::get_dedup_hits());
+    tr_puts(" | dedup="); tr_put_int(relic::dedup_pct()); tr_puts("%\n");
+    if (s2 != 2 || diff != 1 || relic::get_blk_cnt() != 5 || relic::get_dedup_hits() != 3) { pass = 0; }
+
+    // Stage 3: Verify /var/relic/vault.rlc encrypted at-rest & smaller than raw
+    tr_puts("[3/5] At-Rest Encryption & Vault Size Audit (/var/relic/vault.rlc):\n");
+    leak = relic::has_plaintext("AEGIS_POL", 9) + relic::has_plaintext("NET_CFG", 7) + relic::has_plaintext("MERIDIAN", 8);
+    tr_puts("      vault_len="); tr_put_int(relic::get_vault_len());
+    tr_puts(" B vs raw="); tr_put_int(relic::get_raw_bytes());
+    tr_puts(" B | plaintext_leaks="); tr_put_int(leak); tr_puts(" (expect 0)\n");
+    if (leak != 0 || relic::get_vault_len() >= relic::get_raw_bytes()) { pass = 0; }
+
+    // Stage 4: Disaster Corruption + Instant Rollback to Snap #1
+    tr_puts("[4/5] Disaster Corruption & Instant Rollback -> Snap #1:\n");
+    relic::set_obj(0, "net.cfg",    bad, tr_strlen(bad));
+    relic::set_obj(2, "atlas.lock", bad, tr_strlen(bad));
+    s3 = relic::snap_create("corrupt-test");
+    rc = relic::snap_rollback(s1);
+    tr_puts("      Injected CORRUPTED -> rollback(#1) rc="); tr_put_int(rc);
+    tr_puts(" | obj0_ok="); tr_put_int(tr_streq(relic::get_ws_ptr(0), c0));
+    tr_puts(" | obj2_ok="); tr_put_int(tr_streq(relic::get_ws_ptr(2), c2)); tr_puts("\n");
+    if (rc == 0 && tr_streq(relic::get_ws_ptr(0), c0) && tr_streq(relic::get_ws_ptr(2), c2)) {
+        tr_puts("      ROLLBACK VERIFIED PASS (100% lossless restore!)\n");
+    } else {
+        tr_puts("      FAIL: Rollback data mismatch!\n");
+        pass = 0;
+    }
+
+    // Stage 5: Final Verdict
+    tr_puts("[5/5] Final Verdict:\n");
+    if (pass == 1) {
+        tr_puts("RELIC COW SNAPSHOT & ENCRYPTED VAULT E2E PASS!\n");
+    } else {
+        tr_puts("RELIC E2E FAILED!\n");
+    }
+    return 0;
+}

@@ -1,0 +1,8 @@
+exec=/bin/relic.app
+x=626
+y=236
+w=620
+h=326
+accent=cyan
+title=RELIC Snapshot Vault
+name=relic

@@ -1,0 +1,322 @@
+// =============================================================================
+// /src/apps/relic/mod_vault.z - RELIC CoW Snapshot & Encrypted Compressed Vault
+// ZLang 7.0 Namespaced Module (`module relic` -> __mod_relic__*)
+// =============================================================================
+
+module relic {
+    var RLC_MAGIC = 0x524C4331; // "RLC1"
+
+    // 4 workspace config objects (128 B each)
+    byte ws_names[64];     // 4 * 16
+    byte ws_data[512];     // 4 * 128
+    var  ws_len[4];
+
+    // Content-addressed CoW physical block pool (up to 16 blocks)
+    var  blk_hash[16];
+    var  blk_raw_len[16];
+    var  blk_comp_len[16];
+    byte blk_enc[2048];    // 16 * 128
+    var  blk_cnt = 0;
+
+    // Snapshots (up to 8 snapshots, each maps 4 objects -> physical block IDs)
+    byte snap_lbl[128];    // 8 * 16
+    var  snap_map[32];     // 8 * 4
+    var  snap_cnt = 0;
+
+    // Telemetry
+    var  tot_logical_blks = 0;
+    var  dedup_hits = 0;
+    var  tot_raw_bytes = 0;
+    var  tot_comp_bytes = 0;
+    var  last_diff_cnt = 0;
+    var  last_diff_mask = 0;
+
+    // Scratch & serialized vault buffer
+    byte comp_tmp[256];
+    byte dec_tmp[256];
+    byte vault_buf[2560];
+    var  vault_len = 0;
+
+    func fnv1a(ptr, len) {
+        var h = -2128831035;
+        var i = 0;
+        while (i < len) {
+            h = (h ^ (r8(ptr + i) & 255)) * 16777619;
+            i = i + 1;
+        }
+        return h;
+    }
+
+    func copy_str(dst, src, maxl) {
+        var i = 0; var c = 0;
+        while (i < maxl - 1) {
+            c = r8(src + i);
+            w8(dst + i, c);
+            if (c == 0) { break; }
+            i = i + 1;
+        }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func streq_n(a, b, n) {
+        var i = 0;
+        while (i < n) {
+            if ((r8(a + i) & 255) != (r8(b + i) & 255)) { return 0; }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    // Lossless RLE/LZ-style compressor: 0xFE <count> <byte> for runs >= 3
+    func compress(src, slen, dst) {
+        var i = 0; var o = 0; var b = 0; var run = 0;
+        while (i < slen && o < 124) {
+            b = r8(src + i) & 255;
+            run = 1;
+            while ((i + run) < slen && run < 250 && (r8(src + i + run) & 255) == b) {
+                run = run + 1;
+            }
+            if (run >= 3 || b == 0xFE) {
+                w8(dst + o + 0, 0xFE);
+                w8(dst + o + 1, run);
+                w8(dst + o + 2, b);
+                o = o + 3;
+                i = i + run;
+            } else {
+                w8(dst + o, b);
+                o = o + 1;
+                i = i + 1;
+            }
+        }
+        return o;
+    }
+
+    func decompress(src, clen, dst, max_out) {
+        var i = 0; var o = 0; var b = 0; var run = 0; var val = 0; var k = 0;
+        while (i < clen && o < max_out) {
+            b = r8(src + i) & 255;
+            if (b == 0xFE && (i + 2) < clen) {
+                run = r8(src + i + 1) & 255;
+                val = r8(src + i + 2) & 255;
+                k = 0;
+                while (k < run && o < max_out) {
+                    w8(dst + o, val);
+                    o = o + 1;
+                    k = k + 1;
+                }
+                i = i + 3;
+            } else {
+                w8(dst + o, b);
+                o = o + 1;
+                i = i + 1;
+            }
+        }
+        return o;
+    }
+
+    // Derived keystream XOR cipher (symmetric encrypt/decrypt)
+    func xor_cipher(buf, len, blk_id, hval) {
+        var st = 0x52454C49 ^ hval ^ (blk_id * 0x9E3779B9);
+        var i = 0; var ks = 0;
+        while (i < len) {
+            st = st * 1664525 + 1013904223;
+            ks = ((st >>> 16) ^ (st >>> 24)) & 255;
+            if (ks == 0) { ks = 0xA5; }
+            w8(buf + i, (r8(buf + i) ^ ks) & 255);
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func init() {
+        blk_cnt = 0;
+        snap_cnt = 0;
+        tot_logical_blks = 0;
+        dedup_hits = 0;
+        tot_raw_bytes = 0;
+        tot_comp_bytes = 0;
+        last_diff_cnt = 0;
+        last_diff_mask = 0;
+        vault_len = 0;
+        ws_len[0] = 0; ws_len[1] = 0; ws_len[2] = 0; ws_len[3] = 0;
+        return 0;
+    }
+
+    func set_obj(idx, name, data_ptr, dlen) {
+        var i = 0;
+        if (idx < 0 || idx >= 4) { return -1; }
+        if (dlen > 120) { dlen = 120; }
+        copy_str(ws_names + (idx << 4), name, 16);
+        i = 0;
+        while (i < dlen) {
+            w8(ws_data + (idx << 7) + i, r8(data_ptr + i));
+            i = i + 1;
+        }
+        w8(ws_data + (idx << 7) + dlen, 0);
+        ws_len[idx] = dlen;
+        return dlen;
+    }
+
+    func put_block(raw_ptr, raw_len) {
+        var h = fnv1a(raw_ptr, raw_len);
+        var i = 0; var clen = 0; var id = 0;
+        tot_logical_blks = tot_logical_blks + 1;
+
+        // Content-addressed CoW deduplication lookup
+        i = 0;
+        while (i < blk_cnt) {
+            if (blk_hash[i] == h && blk_raw_len[i] == raw_len) {
+                dedup_hits = dedup_hits + 1;
+                return i;
+            }
+            i = i + 1;
+        }
+        if (blk_cnt >= 16) { return 15; }
+        id = blk_cnt;
+        blk_cnt = blk_cnt + 1;
+        clen = compress(raw_ptr, raw_len, comp_tmp);
+        xor_cipher(comp_tmp, clen, id, h);
+        blk_hash[id] = h;
+        blk_raw_len[id] = raw_len;
+        blk_comp_len[id] = clen;
+        i = 0;
+        while (i < clen) {
+            w8(blk_enc + (id << 7) + i, r8(comp_tmp + i));
+            i = i + 1;
+        }
+        tot_raw_bytes = tot_raw_bytes + raw_len;
+        tot_comp_bytes = tot_comp_bytes + clen;
+        return id;
+    }
+
+    func get_block(id, out_raw) {
+        var i = 0; var clen = 0; var rlen = 0;
+        if (id < 0 || id >= blk_cnt) { return -1; }
+        clen = blk_comp_len[id];
+        i = 0;
+        while (i < clen) {
+            w8(dec_tmp + i, r8(blk_enc + (id << 7) + i));
+            i = i + 1;
+        }
+        xor_cipher(dec_tmp, clen, id, blk_hash[id]);
+        rlen = decompress(dec_tmp, clen, out_raw, 124);
+        w8(out_raw + rlen, 0);
+        if (fnv1a(out_raw, rlen) != blk_hash[id]) { return -2; }
+        return rlen;
+    }
+
+    func w32_v(off, v) {
+        w8(vault_buf + off + 0, v & 255);
+        w8(vault_buf + off + 1, (v >>> 8) & 255);
+        w8(vault_buf + off + 2, (v >>> 16) & 255);
+        w8(vault_buf + off + 3, (v >>> 24) & 255);
+    }
+
+    func pack_vault() {
+        var off = 16; var i = 0; var k = 0; var cl = 0;
+        w32_v(0, RLC_MAGIC);
+        w32_v(4, snap_cnt);
+        w32_v(8, blk_cnt);
+        w32_v(12, dedup_hits);
+        i = 0;
+        while (i < blk_cnt && off + 12 + blk_comp_len[i] < 2540) {
+            cl = blk_comp_len[i];
+            w32_v(off + 0, blk_hash[i]);
+            w32_v(off + 4, blk_raw_len[i]);
+            w32_v(off + 8, cl);
+            off = off + 12;
+            k = 0;
+            while (k < cl) {
+                w8(vault_buf + off + k, r8(blk_enc + (i << 7) + k));
+                k = k + 1;
+            }
+            off = off + cl;
+            i = i + 1;
+        }
+        vault_len = off;
+        return off;
+    }
+
+    // Create CoW snapshot (returns 1-based snap_id)
+    func snap_create(label) {
+        var sid = 0; var i = 0; var bid = 0;
+        if (snap_cnt >= 8) { return -1; }
+        sid = snap_cnt;
+        snap_cnt = snap_cnt + 1;
+        copy_str(snap_lbl + (sid << 4), label, 16);
+        i = 0;
+        while (i < 4) {
+            bid = put_block(ws_data + (i << 7), ws_len[i]);
+            snap_map[(sid << 2) + i] = bid;
+            i = i + 1;
+        }
+        pack_vault();
+        return sid + 1;
+    }
+
+    // Diff two 1-based snapshot IDs
+    func snap_diff(s1, s2) {
+        var i = 0; var cnt = 0; var mask = 0;
+        var a = s1 - 1; var b = s2 - 1;
+        if (a < 0 || a >= snap_cnt || b < 0 || b >= snap_cnt) { return -1; }
+        i = 0;
+        while (i < 4) {
+            if (snap_map[(a << 2) + i] != snap_map[(b << 2) + i]) {
+                cnt = cnt + 1;
+                mask = mask | (1 << i);
+            }
+            i = i + 1;
+        }
+        last_diff_cnt = cnt;
+        last_diff_mask = mask;
+        return cnt;
+    }
+
+    // Rollback workspace to 1-based snap_id (decrypt + decompress + verify)
+    func snap_rollback(snap_id) {
+        var s = snap_id - 1; var i = 0; var bid = 0; var rl = 0;
+        if (s < 0 || s >= snap_cnt) { return -1; }
+        i = 0;
+        while (i < 4) {
+            bid = snap_map[(s << 2) + i];
+            rl = get_block(bid, ws_data + (i << 7));
+            if (rl < 0) { return -2; }
+            ws_len[i] = rl;
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    // Verify zero plaintext leakage inside encrypted vault_buf
+    func has_plaintext(needle, nlen) {
+        var i = 0;
+        while (i + nlen <= vault_len) {
+            if (streq_n(vault_buf + i, needle, nlen) != 0) { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func comp_pct() {
+        if (tot_raw_bytes <= 0) { return 0; }
+        return ((tot_raw_bytes - tot_comp_bytes) * 100) / tot_raw_bytes;
+    }
+
+    func dedup_pct() {
+        if (tot_logical_blks <= 0) { return 0; }
+        return (dedup_hits * 100) / tot_logical_blks;
+    }
+
+    func get_vault_ptr()  { return vault_buf; }
+    func get_vault_len()  { return vault_len; }
+    func get_blk_cnt()    { return blk_cnt; }
+    func get_snap_cnt()   { return snap_cnt; }
+    func get_dedup_hits() { return dedup_hits; }
+    func get_raw_bytes()  { return tot_raw_bytes; }
+    func get_comp_bytes() { return tot_comp_bytes; }
+    func get_diff_cnt()   { return last_diff_cnt; }
+    func get_ws_ptr(i)    { return ws_data + (i << 7); }
+    func get_ws_len(i)    { return ws_len[i]; }
+    func get_snap_lbl(i)  { return snap_lbl + (i << 4); }
+}
