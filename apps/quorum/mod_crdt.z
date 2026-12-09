@@ -1,0 +1,206 @@
+// =============================================================================
+// /src/apps/quorum/mod_crdt.z - QUORUM CRDT Strong Eventual Consistency Engine
+// ZLang 11.0 Compound Const + Static Assert + G-Counter + LWW-Set + LWW-Reg
+// =============================================================================
+
+module crdt {
+    const N_REPS    = 3;
+    const N_SLOTS   = 6;
+    const N_ELEMS   = 8;
+    const GC_TOTAL  = N_SLOTS * N_REPS;
+    const SET_TOTAL = N_SLOTS * N_ELEMS;
+
+    static_assert((N_REPS == 3) && (N_SLOTS == 6));
+    static_assert((GC_TOTAL == 18) && (SET_TOTAL == 48));
+
+    // State Slots: 0=RepA, 1=RepB, 2=RepC, 3=Path1((A+B)+C), 4=Path2((C+A)+B), 5=Path3(P1+B)
+    var gc[18];
+    var add_ts[48];
+    var rem_ts[48];
+    var reg_val[6];
+    var reg_ts[6];
+    var reg_rid[6];
+
+    // Verification & Telemetry Results
+    var h_p1      = 0;
+    var h_p2      = 0;
+    var h_p3      = 0;
+    var gc_sum    = 0;
+    var lww_live  = 0;
+    var reg_win   = 0;
+    var comm_ok   = 0;
+    var assoc_ok  = 0;
+    var idemp_ok  = 0;
+    var all_ok    = 0;
+    byte hex_h[16];
+
+    func clear_slot(s) {
+        var i = 0;
+        while (i < N_REPS)  { gc[s * N_REPS + i] = 0; i = i + 1; }
+        i = 0;
+        while (i < N_ELEMS) { add_ts[s * N_ELEMS + i] = 0; rem_ts[s * N_ELEMS + i] = 0; i = i + 1; }
+        reg_val[s] = 0; reg_ts[s] = 0; reg_rid[s] = 0;
+    }
+
+    func copy_slot(dst, src) {
+        var i = 0;
+        while (i < N_REPS) {
+            gc[dst * N_REPS + i] = gc[src * N_REPS + i];
+            i = i + 1;
+        }
+        i = 0;
+        while (i < N_ELEMS) {
+            add_ts[dst * N_ELEMS + i] = add_ts[src * N_ELEMS + i];
+            rem_ts[dst * N_ELEMS + i] = rem_ts[src * N_ELEMS + i];
+            i = i + 1;
+        }
+        reg_val[dst] = reg_val[src];
+        reg_ts[dst]  = reg_ts[src];
+        reg_rid[dst] = reg_rid[src];
+    }
+
+    func gc_inc(s, rep, d) {
+        var idx = s * N_REPS + rep;
+        gc[idx] = gc[idx] + d;
+    }
+
+    func gc_val(s) {
+        return gc[s * N_REPS + 0] + gc[s * N_REPS + 1] + gc[s * N_REPS + 2];
+    }
+
+    func set_add(s, e, ts) {
+        var idx = s * N_ELEMS + e;
+        if (ts > add_ts[idx]) { add_ts[idx] = ts; }
+    }
+
+    func set_rem(s, e, ts) {
+        var idx = s * N_ELEMS + e;
+        if (ts > rem_ts[idx]) { rem_ts[idx] = ts; }
+    }
+
+    func set_live(s) {
+        var i = 0; var cnt = 0; var idx = 0;
+        while (i < N_ELEMS) {
+            idx = s * N_ELEMS + i;
+            if (add_ts[idx] > rem_ts[idx]) { cnt = cnt + 1; }
+            i = i + 1;
+        }
+        return cnt;
+    }
+
+    func reg_set(s, v, ts, rid) {
+        if (ts > reg_ts[s] || (ts == reg_ts[s] && rid > reg_rid[s])) {
+            reg_val[s] = v; reg_ts[s] = ts; reg_rid[s] = rid;
+        }
+    }
+
+    // Semilattice Join (Merge): Commutative, Associative, Idempotent!
+    func merge(dst, src) {
+        var i = 0; var d = 0; var r = 0;
+        while (i < N_REPS) {
+            d = dst * N_REPS + i; r = src * N_REPS + i;
+            if (gc[r] > gc[d]) { gc[d] = gc[r]; }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < N_ELEMS) {
+            d = dst * N_ELEMS + i; r = src * N_ELEMS + i;
+            if (add_ts[r] > add_ts[d]) { add_ts[d] = add_ts[r]; }
+            if (rem_ts[r] > rem_ts[d]) { rem_ts[d] = rem_ts[r]; }
+            i = i + 1;
+        }
+        reg_set(dst, reg_val[src], reg_ts[src], reg_rid[src]);
+    }
+
+    func fnv_mix(h, v) {
+        h = (h ^ (v & 255)) * 16777619;
+        h = (h ^ ((v >>> 8)  & 255)) * 16777619;
+        h = (h ^ ((v >>> 16) & 255)) * 16777619;
+        h = (h ^ ((v >>> 24) & 255)) * 16777619;
+        return h;
+    }
+
+    func state_hash(s) {
+        var h = 2166136261; var i = 0;
+        while (i < N_REPS)  { h = fnv_mix(h, gc[s * N_REPS + i]); i = i + 1; }
+        i = 0;
+        while (i < N_ELEMS) {
+            h = fnv_mix(h, add_ts[s * N_ELEMS + i]);
+            h = fnv_mix(h, rem_ts[s * N_ELEMS + i]);
+            i = i + 1;
+        }
+        h = fnv_mix(h, reg_val[s]);
+        h = fnv_mix(h, reg_ts[s]);
+        h = fnv_mix(h, reg_rid[s]);
+        return h;
+    }
+
+    func fmt_hex8(v) {
+        var i = 0; var nib = 0;
+        w8(hex_h + 0, 48); w8(hex_h + 1, 120); // "0x"
+        while (i < 8) {
+            nib = (v >>> (28 - (i << 2))) & 15;
+            if (nib < 10) { w8(hex_h + 2 + i, 48 + nib); }
+            else          { w8(hex_h + 2 + i, 55 + nib); }
+            i = i + 1;
+        }
+        w8(hex_h + 10, 0);
+    }
+
+    func run_suite() {
+        var s = 0;
+        while (s < N_SLOTS) { clear_slot(s); s = s + 1; }
+
+        // 1. Offline Partitioned Concurrent Writes on Replica A (0), B (1), C (2)
+        // Replica A: +5, add{0@10, 1@12}, rem{2@15}, reg(101, ts=20, rid=0)
+        gc_inc(0, 0, 5);
+        set_add(0, 0, 10); set_add(0, 1, 12); set_rem(0, 2, 15);
+        reg_set(0, 101, 20, 0);
+
+        // Replica B: +8, add{2@11, 3@18}, rem{1@25}, reg(202, ts=25, rid=1)
+        gc_inc(1, 1, 8);
+        set_add(1, 2, 11); set_add(1, 3, 18); set_rem(1, 1, 25);
+        reg_set(1, 202, 25, 1);
+
+        // Replica C: +3, add{4@22, 1@14}, reg(303, ts=25, rid=2 -> wins tie-break!)
+        gc_inc(2, 2, 3);
+        set_add(2, 4, 22); set_add(2, 1, 14);
+        reg_set(2, 303, 25, 2);
+
+        // 2. Path 1: merge(merge(A, B), C)
+        copy_slot(3, 0); merge(3, 1); merge(3, 2);
+
+        // 3. Path 2: merge(merge(C, A), B)  [Commutativity + Associativity]
+        copy_slot(4, 2); merge(4, 0); merge(4, 1);
+
+        // 4. Path 3: merge(Path1, B)        [Idempotency under duplicate delivery]
+        copy_slot(5, 3); merge(5, 1);
+
+        h_p1     = state_hash(3);
+        h_p2     = state_hash(4);
+        h_p3     = state_hash(5);
+        gc_sum   = gc_val(3);
+        lww_live = set_live(3);
+        reg_win  = reg_val[3];
+
+        comm_ok  = (h_p1 == h_p2);
+        assoc_ok = (h_p1 == h_p2 && gc_val(3) == gc_val(4) && set_live(3) == set_live(4));
+        idemp_ok = (h_p1 == h_p3 && gc_val(3) == gc_val(5) && set_live(3) == set_live(5));
+        all_ok   = (comm_ok != 0 && assoc_ok != 0 && idemp_ok != 0
+                 && gc_sum == 16 && lww_live == 3 && reg_win == 303);
+        fmt_hex8(h_p1);
+        return all_ok;
+    }
+
+    func get_gcsum()  { return gc_sum; }
+    func get_live()   { return lww_live; }
+    func get_reg()    { return reg_win; }
+    func get_comm()   { return comm_ok; }
+    func get_assoc()  { return assoc_ok; }
+    func get_idemp()  { return idemp_ok; }
+    func get_ok()     { return all_ok; }
+    func get_hp1()    { return h_p1; }
+    func get_hp2()    { return h_p2; }
+    func get_hp3()    { return h_p3; }
+    func get_hex()    { return hex_h; }
+}

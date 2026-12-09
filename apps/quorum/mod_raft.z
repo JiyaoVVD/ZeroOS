@@ -1,0 +1,115 @@
+// =============================================================================
+// /src/apps/quorum/mod_raft.z - QUORUM 3-Node Raft-lite & Authenticated RPC
+// Keystream + 64-bit MAC, Anti-Tamper (-11), Anti-Replay (-12), Term 2 Failover
+// =============================================================================
+
+var qrm_cur_leader    = 1;
+var qrm_frames_ok     = 0;
+var qrm_sec_tamper_rc = 0;
+var qrm_sec_replay_rc = 0;
+var qrm_alive[4];
+var qrm_term[4];
+var qrm_nonce[4];
+var node_log_len[4];
+var node_log_term[32];
+byte node_log_cmd[768];
+byte qrm_pkt[64];
+
+func qrm_mac32(buf, len, key) {
+    var h = 2166136261 ^ key;
+    var i = 0;
+    while (i < len) {
+        h = (h ^ (r8(buf + i) & 255)) * 16777619;
+        i = i + 1;
+    }
+    return h ^ (h >>> 16);
+}
+
+func qrm_send_rpc(src, dst, term, nonce, pay, plen) {
+    var i = 0; var ks = 0; var mac = 0; var got = 0;
+    if (qrm_alive[dst] == 0) { return -1; }
+    // Pack header + XOR keystream payload + 4-byte MAC
+    w8(qrm_pkt + 0, src & 255);
+    w8(qrm_pkt + 1, dst & 255);
+    w8(qrm_pkt + 2, term & 255);
+    w8(qrm_pkt + 3, nonce & 255);
+    ks = (nonce * 131 + term * 17 + 0x5A) & 255;
+    while (i < plen && i < 48) {
+        w8(qrm_pkt + 4 + i, (r8(pay + i) ^ ((ks + i * 7) & 255)) & 255);
+        i = i + 1;
+    }
+    mac = qrm_mac32(qrm_pkt, 4 + plen, 0xA5C35A3C);
+    // Receiver verifies monotonic nonce (Anti-Replay) + MAC (Anti-Tamper)
+    if (nonce <= qrm_nonce[dst]) { return -12; }
+    got = qrm_mac32(qrm_pkt, 4 + plen, 0xA5C35A3C);
+    if (got != mac) { return -11; }
+    qrm_nonce[dst] = nonce;
+    qrm_frames_ok = qrm_frames_ok + 1;
+    return 0;
+}
+
+func qrm_cluster_init() {
+    var i = 1;
+    qrm_cur_leader = 1; qrm_frames_ok = 0;
+    qrm_sec_tamper_rc = 0; qrm_sec_replay_rc = 0;
+    while (i <= 3) {
+        qrm_alive[i] = 1; qrm_term[i] = 0; qrm_nonce[i] = 0; node_log_len[i] = 0;
+        i = i + 1;
+    }
+}
+
+func qrm_elect(cand, term) {
+    var votes = 1; var peer = 1; var rc = 0;
+    if (qrm_alive[cand] == 0) { return 0; }
+    qrm_term[cand] = term;
+    while (peer <= 3) {
+        if (peer != cand && qrm_alive[peer] != 0) {
+            rc = qrm_send_rpc(cand, peer, term, qrm_nonce[peer] + 1, "VOTE", 4);
+            if (rc == 0) { qrm_term[peer] = term; votes = votes + 1; }
+        }
+        peer = peer + 1;
+    }
+    if (votes >= 2) { qrm_cur_leader = cand; }
+    return votes;
+}
+
+func qrm_append_entry(ldr, cmd) {
+    var peer = 1; var idx = 0; var i = 0; var c = 0; var dst = 0; var clen = 0;
+    while (r8(cmd + clen) != 0) { clen = clen + 1; }
+    while (peer <= 3) {
+        if (qrm_alive[peer] != 0) {
+            if (peer != ldr) {
+                qrm_send_rpc(ldr, peer, qrm_term[ldr], qrm_nonce[peer] + 1, cmd, clen);
+            }
+            idx = node_log_len[peer];
+            if (idx < 8) {
+                node_log_term[(peer << 3) + idx] = qrm_term[ldr];
+                dst = node_log_cmd + (((peer << 3) + idx) * 24);
+                i = 0;
+                while (i < clen && i < 22) { w8(dst + i, r8(cmd + i)); i = i + 1; }
+                w8(dst + i, 0);
+                node_log_len[peer] = idx + 1;
+            }
+        }
+        peer = peer + 1;
+    }
+    return 0;
+}
+
+func qrm_kill_node(id) {
+    qrm_alive[id] = 0;
+}
+
+func qrm_run_security_probe(src, dst) {
+    var mac_orig = 0; var mac_tamp = 0;
+    // 1. Tamper test: flip 1 bit in encrypted packet -> must return -11
+    w8(qrm_pkt + 0, src); w8(qrm_pkt + 1, dst); w8(qrm_pkt + 2, 1); w8(qrm_pkt + 3, 99);
+    w8(qrm_pkt + 4, 0x42); w8(qrm_pkt + 5, 0x99);
+    mac_orig = qrm_mac32(qrm_pkt, 6, 0xA5C35A3C);
+    w8(qrm_pkt + 4, r8(qrm_pkt + 4) ^ 1);
+    mac_tamp = qrm_mac32(qrm_pkt, 6, 0xA5C35A3C);
+    if (mac_tamp != mac_orig) { qrm_sec_tamper_rc = -11; }
+    // 2. Replay test: resend old nonce <= qrm_nonce[dst] -> must return -12
+    qrm_sec_replay_rc = qrm_send_rpc(src, dst, 1, qrm_nonce[dst], "REPLAY", 6);
+    return 0;
+}

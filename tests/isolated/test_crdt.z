@@ -1,0 +1,66 @@
+// ============================================================================
+// test_crdt.z - Release 66: QUORUM CRDT G-Counter, LWW-Set & SEC 4-Stage E2E
+// ============================================================================
+import crdt;
+
+func tc_putc(c) { w32(0x003F0024, c); }
+
+func tc_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { return; }
+        tc_putc(c); i = i + 1;
+    }
+}
+
+func tc_puti(n) {
+    byte b[16]; var i = 0; var neg = 0; var d = 0;
+    if (n == 0) { tc_putc(48); return; }
+    if (n < 0) { neg = 1; n = 0 - n; }
+    while (n > 0) {
+        d = n % 10; w8(b + i, 48 + d); n = n / 10; i = i + 1;
+    }
+    if (neg) { tc_putc(45); }
+    while (i > 0) { i = i - 1; tc_putc(r8(b + i)); }
+}
+
+func main() {
+    var ok = 0;
+    var gcs = 0; var live = 0; var reg = 0;
+    var comm = 0; var assoc = 0; var idemp = 0;
+    var pass = 0;
+
+    tc_puts("=== Release 66: QUORUM CRDT Strong Eventual Consistency 4-Stage E2E ===\n");
+    ok = crdt::run_suite();
+
+    gcs   = crdt::get_gcsum();
+    live  = crdt::get_live();
+    reg   = crdt::get_reg();
+    comm  = crdt::get_comm();
+    assoc = crdt::get_assoc();
+    idemp = crdt::get_idemp();
+
+    // Stage 1: Offline Partitioned Writes on Replicas A/B/C
+    tc_puts("[Stage 1] 3-Replica Offline Writes (A:+5, B:+8, C:+3): G-Counter=");
+    tc_puti(gcs); tc_puts(" LWW-Set_Live="); tc_puti(live);
+    tc_puts(" LWW-Reg="); tc_puti(reg); tc_puts("\n");
+
+    // Stage 2: Commutativity & Associativity Proof
+    tc_puts("[Stage 2] Commutativity & Associativity: merge(A,B,C)==merge(C,A,B) comm=");
+    tc_puti(comm); tc_puts(" assoc="); tc_puti(assoc);
+    tc_puts(" hash="); tc_puts(crdt::get_hex()); tc_puts("\n");
+
+    // Stage 3: Idempotency Proof under Duplicate Delivery
+    tc_puts("[Stage 3] Idempotency (dup merge B): idempotent=");
+    tc_puti(idemp); tc_puts(" hash="); tc_puts(crdt::get_hex());
+    tc_puts(" (100% invariant)\n");
+
+    // Stage 4: Final Verdict
+    pass = (ok == 1 && gcs == 16 && live == 3 && reg == 303 && comm == 1 && assoc == 1 && idemp == 1);
+    if (pass) {
+        tc_puts("[Stage 4] QUORUM CRDT G-COUNTER, LWW-SET & STRONG EVENTUAL CONSISTENCY E2E PASS!\n");
+    } else {
+        tc_puts("[Stage 4] QUORUM CRDT E2E FAIL!\n");
+    }
+    return 0;
+}
