@@ -1,0 +1,341 @@
+// =============================================================================
+// /src/apps/orion/mod_async.z - ORION Async Fibers, MPSC Channel & Work-Stealing
+// ZLang 9.0 Namespaced Module (`module orion` -> __mod_orion__*)
+// =============================================================================
+
+module orion {
+    const ST_FREE    = 0;
+    const ST_READY   = 1;
+    const ST_WAIT_CH = 2;
+    const ST_SLEEP   = 3;
+    const ST_DONE    = 4;
+
+    const K_PROD     = 1;
+    const K_CONS     = 2;
+    const K_TIMER    = 3;
+
+    const MAX_T      = 128;
+    const W_CAP      = 128;
+
+    // 128-slot Fiber Task Table
+    var t_state[128];
+    var t_step[128];
+    var t_arg[128];
+    var t_val[128];
+    var t_kind[128];
+    var t_wake[128];
+    var t_wkr[128];
+    var t_count  = 0;
+    var t_done   = 0;
+
+    // 4-Worker Work-Stealing Deques (4 * 128 = 512 slots)
+    var wq[512];
+    var wq_head[4];
+    var wq_tail[4];
+    var w_done[4];
+
+    // Bounded MPSC Channel (cap <= 16)
+    var ch_buf[16];
+    var ch_head  = 0;
+    var ch_tail  = 0;
+    var ch_len   = 0;
+    var ch_cap   = 8;
+
+    // Runtime Telemetry & Fan-In Accumulator
+    var steal_cnt  = 0;
+    var yield_cnt  = 0;
+    var bp_cnt     = 0;
+    var cur_tick   = 0;
+    var fan_sum    = 0;
+    var fan_cnt    = 0;
+    var fan_target = 100;
+
+    // Cooperative Timer Wakeup Log
+    var timer_log[8];
+    var timer_done = 0;
+
+    func ch_init(cap) {
+        if (cap < 1)  { cap = 1; }
+        if (cap > 16) { cap = 16; }
+        ch_head = 0; ch_tail = 0; ch_len = 0; ch_cap = cap;
+        return 0;
+    }
+
+    func ch_send(val) {
+        if (ch_len >= ch_cap) { return -1; }
+        ch_buf[ch_tail] = val;
+        ch_tail = ch_tail + 1;
+        if (ch_tail >= ch_cap) { ch_tail = 0; }
+        ch_len = ch_len + 1;
+        return 0;
+    }
+
+    func ch_recv() {
+        var v = 0;
+        if (ch_len <= 0) { return -1; }
+        v = ch_buf[ch_head];
+        ch_head = ch_head + 1;
+        if (ch_head >= ch_cap) { ch_head = 0; }
+        ch_len = ch_len - 1;
+        return v;
+    }
+
+    func init() {
+        var i = 0;
+        while (i < MAX_T) {
+            t_state[i] = ST_FREE;
+            t_step[i]  = 0;
+            t_arg[i]   = 0;
+            t_val[i]   = 0;
+            t_kind[i]  = 0;
+            t_wake[i]  = 0;
+            t_wkr[i]   = 0;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 4) {
+            wq_head[i] = 0;
+            wq_tail[i] = 0;
+            w_done[i]  = 0;
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 8) { timer_log[i] = 0; i = i + 1; }
+        t_count    = 0;
+        t_done     = 0;
+        steal_cnt  = 0;
+        yield_cnt  = 0;
+        bp_cnt     = 0;
+        cur_tick   = 0;
+        fan_sum    = 0;
+        fan_cnt    = 0;
+        fan_target = 100;
+        timer_done = 0;
+        ch_init(8);
+        return 0;
+    }
+
+    func wq_len(w) {
+        var d = wq_tail[w] - wq_head[w];
+        if (d < 0) { d = d + W_CAP; }
+        return d;
+    }
+
+    func wq_push(w, tid) {
+        var t = wq_tail[w];
+        var nt = t + 1;
+        if (nt >= W_CAP) { nt = 0; }
+        if (nt == wq_head[w]) { return -1; }
+        wq[(w << 7) + t] = tid;
+        wq_tail[w] = nt;
+        return 0;
+    }
+
+    // Chase-Lev Deque: Owner pops from TAIL (LIFO, hot cache)
+    func wq_pop(w) {
+        var t = wq_tail[w];
+        if (wq_head[w] == t) { return -1; }
+        t = t - 1;
+        if (t < 0) { t = W_CAP - 1; }
+        wq_tail[w] = t;
+        return wq[(w << 7) + t];
+    }
+
+    // Chase-Lev Work-Stealing: Thief steals from victim's HEAD (FIFO, cold)
+    func wq_steal(v) {
+        var h = wq_head[v];
+        var tid = 0;
+        if (h == wq_tail[v]) { return -1; }
+        tid = wq[(v << 7) + h];
+        h = h + 1;
+        if (h >= W_CAP) { h = 0; }
+        wq_head[v] = h;
+        return tid;
+    }
+
+    func spawn(w, kind, arg) {
+        var id = t_count;
+        if (id >= MAX_T) { return -1; }
+        t_state[id] = ST_READY;
+        t_step[id]  = 0;
+        t_arg[id]   = arg;
+        t_val[id]   = 0;
+        t_kind[id]  = kind;
+        t_wake[id]  = 0;
+        t_wkr[id]   = w;
+        t_count     = t_count + 1;
+        try wq_push(w, id);
+        return id;
+    }
+
+    // Helper using ZLang 9.0 `try` for non-blocking channel send
+    func send_item(v) {
+        try ch_send(v);
+        return 0;
+    }
+
+    func step_task(tid, w) {
+        var k = t_kind[tid];
+        var st = t_step[tid];
+        var a = t_arg[tid];
+        var rc = 0;
+        var v = 0;
+        var n = 0;
+
+        if (k == K_PROD) {
+            if (st == 0) {
+                t_val[tid]  = a * a;
+                t_step[tid] = 1;
+                yield_cnt   = yield_cnt + 1;
+                wq_push(w, tid);
+                return 0;
+            }
+            rc = send_item(t_val[tid]);
+            if (rc < 0) {
+                t_state[tid] = ST_WAIT_CH;
+                bp_cnt       = bp_cnt + 1;
+                yield_cnt    = yield_cnt + 1;
+                return 0;
+            }
+            t_state[tid] = ST_DONE;
+            t_done       = t_done + 1;
+            w_done[w]    = w_done[w] + 1;
+            return 1;
+        }
+
+        if (k == K_CONS) {
+            n = 0;
+            while (n < 8 && fan_cnt < fan_target) {
+                v = ch_recv();
+                if (v < 0) { break; }
+                fan_sum = fan_sum + v;
+                fan_cnt = fan_cnt + 1;
+                n = n + 1;
+            }
+            if (fan_cnt >= fan_target) {
+                t_state[tid] = ST_DONE;
+                t_done       = t_done + 1;
+                w_done[w]    = w_done[w] + 1;
+                return 1;
+            }
+            t_state[tid] = ST_WAIT_CH;
+            yield_cnt    = yield_cnt + 1;
+            return 0;
+        }
+
+        if (k == K_TIMER) {
+            if (st == 0) {
+                t_wake[tid]  = cur_tick + a;
+                t_step[tid]  = 1;
+                t_state[tid] = ST_SLEEP;
+                yield_cnt    = yield_cnt + 1;
+                return 0;
+            }
+            if (timer_done < 8) {
+                timer_log[timer_done] = a;
+                timer_done = timer_done + 1;
+            }
+            t_state[tid] = ST_DONE;
+            t_done       = t_done + 1;
+            w_done[w]    = w_done[w] + 1;
+            return 1;
+        }
+        return 0;
+    }
+
+    func wake_parked() {
+        var i = 0; var st = 0; var k = 0;
+        while (i < t_count) {
+            st = t_state[i];
+            if (st == ST_SLEEP) {
+                if (cur_tick >= t_wake[i]) {
+                    t_state[i] = ST_READY;
+                    wq_push(t_wkr[i], i);
+                }
+            } else if (st == ST_WAIT_CH) {
+                k = t_kind[i];
+                if (k == K_CONS && (ch_len >= 6 || t_done >= 100)) {
+                    t_state[i] = ST_READY;
+                    wq_push(t_wkr[i], i);
+                } else if (k == K_PROD && ch_len < ch_cap) {
+                    t_state[i] = ST_READY;
+                    wq_push(t_wkr[i], i);
+                }
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func run_idle() {
+        var guard = 0;
+        var w = 0; var tid = 0;
+        var best_v = -1; var best_n = 0; var v = 0; var n = 0;
+
+        while (t_done < t_count && guard < 2000) {
+            cur_tick = cur_tick + 1;
+            wake_parked();
+            w = 0;
+            while (w < 4) {
+                tid = wq_pop(w);
+                if (tid < 0) {
+                    // Idle worker steals from busiest victim!
+                    best_v = -1; best_n = 0;
+                    v = 0;
+                    while (v < 4) {
+                        if (v != w) {
+                            n = wq_len(v);
+                            if (n > best_n) { best_n = n; best_v = v; }
+                        }
+                        v = v + 1;
+                    }
+                    if (best_v >= 0 && best_n > 0) {
+                        tid = wq_steal(best_v);
+                        if (tid >= 0) {
+                            t_wkr[tid] = w;
+                            steal_cnt  = steal_cnt + 1;
+                        }
+                    }
+                }
+                if (tid >= 0) {
+                    step_task(tid, w);
+                }
+                w = w + 1;
+            }
+            guard = guard + 1;
+        }
+        return t_done;
+    }
+
+    // Convenience full benchmark: 100 skewed producers on W0 + 1 fan-in consumer + 3 timers
+    func bench_all() {
+        var i = 1;
+        init();
+        fan_target = 100;
+        // Skewed submission: ALL 100 producers pushed onto W0 only!
+        while (i <= 100) {
+            try spawn(0, K_PROD, i);
+            i = i + 1;
+        }
+        // 1 Fan-in consumer on W3
+        try spawn(3, K_CONS, 0);
+        // 3 Cooperative timer fibers (sleep 6, 2, 4 ticks -> should wake in order 2, 4, 6!)
+        try spawn(1, K_TIMER, 6);
+        try spawn(2, K_TIMER, 2);
+        try spawn(3, K_TIMER, 4);
+        run_idle();
+        return t_done;
+    }
+
+    func get_total()  { return t_count; }
+    func get_done()   { return t_done; }
+    func get_wdone(w) { return w_done[w]; }
+    func get_steals() { return steal_cnt; }
+    func get_yields() { return yield_cnt; }
+    func get_bp()     { return bp_cnt; }
+    func get_sum()    { return fan_sum; }
+    func get_msgs()   { return fan_cnt; }
+    func get_tdone()  { return timer_done; }
+    func get_tlog(i)  { return timer_log[i]; }
+    func get_ticks()  { return cur_tick; }
+}

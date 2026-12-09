@@ -20,7 +20,7 @@ function Map-HostPath($gPath) {
     if ($gPath -eq "/src/toolchain/zsasm2.z")  { return "$Root\toolchain\assembler\zsasm2.z" }
     if ($gPath -eq "/src/toolchain/zld.z")     { return "$Root\toolchain\linker\zld.z" }
     if ($gPath -match "^/src/toolchain/(.+)$") { return "$Root\toolchain\$($Matches[1])" }
-    if ($gPath -match "^/src/apps/(apphub|zso_mon|forge|dbg|legacy)/") { return $null } # Consolidated/archived in Release 35
+    if ($gPath -match "^/src/apps/(apphub|zso_mon|forge|dbg|legacy|stdlib|rune|pack|orion|photon|borealis|lattice|helix|mirage|cipher|aether|conductor|solaris|vulcan|veritas|tessera|echo|foundry|nexus_bus|spectrum|ledger|chronicle|epoch|nebula)/") { return $null } # Consolidated/archived in Release 35 & 67
     if ($gPath -match "^/src/apps/([^/]+/.+)$") { return "$Root\apps\$($Matches[1])" }
     if ($gPath -match "^/src/apps/[^/]+$")     { return $null } # Skip legacy flat /src/apps/*.z after Release 34 refactor
     if ($gPath -match "^/src/crt/(.+)$")       { return "$Root\sdk\crt\$($Matches[1])" }

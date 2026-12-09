@@ -1,0 +1,427 @@
+// =============================================================================
+// /src/apps/rune/mod_regex.z - RUNE Thompson NFA Linear Regex & RFC 3629 UTF-8
+// ZLang 10.0 Namespaced Module (`module rune` -> __mod_rune__*)
+// O(N * M) Lockstep State-Set Simulation (100% Immune to Exponential ReDoS!)
+// =============================================================================
+
+module rune {
+    const MAX_ST       = 256;
+    const MAX_CC       = 16;
+    const ERR_BAD_UTF8 = -31;
+
+    static_assert(MAX_ST == 256);
+    static_assert(MAX_CC == 16);
+
+    // NFA State Opcodes
+    const OP_ANY   = 1;
+    const OP_CLASS = 2;
+    const OP_SPLIT = 3;
+    const OP_MATCH = 4;
+    const OP_CHAR  = 5;
+
+    // Internal Postfix Tokens
+    const TK_CAT   = 1;
+    const TK_ALT   = 2;
+    const TK_STAR  = 3;
+    const TK_PLUS  = 4;
+    const TK_QUES  = 5;
+    const TK_LP    = 6;
+    const TK_RP    = 7;
+    const TK_ANY   = 8;
+    const TK_CLS   = 9;   // arg in parallel array
+    const TK_LIT   = 10;  // arg in parallel array
+
+    // Expanded Pattern & Shunting-Yard Buffers
+    byte exp_buf[256];
+    var  in_tk[256];  var in_arg[256];  var in_n = 0;
+    var  po_tk[256];  var po_arg[256];  var po_n = 0;
+    var  op_stk[128]; var op_sp = 0;
+
+    // Character Classes (16 * 4 words = 128-bit ASCII bitset per class)
+    var  cc_bits[64];
+    var  cc_n = 0;
+
+    // Thompson NFA State Graph
+    var  st_op[256];
+    var  st_arg[256];
+    var  st_o1[256];
+    var  st_o2[256];
+    var  st_n = 0;
+    var  nfa_start = -1;
+    var  anc_s = 0;
+    var  anc_e = 0;
+
+    // Fragment Stack for Thompson Construction
+    var  fr_s[128];
+    var  fr_e[128];
+    var  fr_sp = 0;
+
+    // Lockstep State-Set Simulation Buffers
+    var  cur_l[256]; var cur_n = 0;
+    var  nxt_l[256]; var nxt_n = 0;
+    var  eps_s[256];
+    var  seen[256];  var gen_id = 0;
+    var  sim_steps = 0;
+    var  hit_start = -1;
+    var  hit_end   = -1;
+
+    func new_st(op, arg, o1, o2) {
+        var id = st_n;
+        if (id >= MAX_ST) { return -1; }
+        st_op[id]  = op;
+        st_arg[id] = arg;
+        st_o1[id]  = o1;
+        st_o2[id]  = o2;
+        st_n = st_n + 1;
+        return id;
+    }
+
+    func cc_clear(cid) {
+        var i = 0;
+        while (i < 4) { cc_bits[(cid << 2) + i] = 0; i = i + 1; }
+        return 0;
+    }
+
+    func cc_set(cid, ch) {
+        if (ch < 0 || ch >= 128) { return 0; }
+        cc_bits[(cid << 2) + (ch >>> 5)] = cc_bits[(cid << 2) + (ch >>> 5)] | (1 << (ch & 31));
+        return 0;
+    }
+
+    func cc_has(cid, ch) {
+        if (ch < 0 || ch >= 128) { return 0; }
+        return ((cc_bits[(cid << 2) + (ch >>> 5)] & (1 << (ch & 31))) != 0);
+    }
+
+    // Pre-pass: expand {N} repetition quantifiers (e.g. (a?){16}a{16})
+    func expand_pat(pat) {
+        var i = 0; var o = 0; var c = 0; var rep = 0;
+        var as = 0; var al = 0; var depth = 0; var r = 0; var k = 0;
+        while (1) {
+            c = r8(pat + i);
+            if (c == 0 || o >= 248) { break; }
+            if (c == '{' && o > 0) {
+                // Parse decimal N inside {N}
+                i = i + 1; rep = 0;
+                while (r8(pat + i) >= '0' && r8(pat + i) <= '9') {
+                    rep = rep * 10 + (r8(pat + i) - '0');
+                    i = i + 1;
+                }
+                if (r8(pat + i) == '}') { i = i + 1; }
+                // Locate previous atom in exp_buf[0..o-1]
+                if (r8(exp_buf + o - 1) == ')') {
+                    depth = 1; as = o - 2;
+                    while (as > 0 && depth > 0) {
+                        if (r8(exp_buf + as) == ')')      { depth = depth + 1; }
+                        else if (r8(exp_buf + as) == '(') { depth = depth - 1; }
+                        if (depth > 0) { as = as - 1; }
+                    }
+                    al = o - as;
+                } else {
+                    as = o - 1; al = 1;
+                }
+                // Append (rep - 1) extra copies
+                r = 1;
+                while (r < rep && o + al < 250) {
+                    k = 0;
+                    while (k < al) { w8(exp_buf + o, r8(exp_buf + as + k)); o = o + 1; k = k + 1; }
+                    r = r + 1;
+                }
+                continue;
+            }
+            w8(exp_buf + o, c);
+            o = o + 1; i = i + 1;
+        }
+        w8(exp_buf + o, 0);
+        return o;
+    }
+
+    func push_in(tk, arg) {
+        if (in_n < 254) { in_tk[in_n] = tk; in_arg[in_n] = arg; in_n = in_n + 1; }
+        return 0;
+    }
+
+    func prec(tk) {
+        if (tk == TK_ALT) { return 1; }
+        if (tk == TK_CAT) { return 2; }
+        return 0;
+    }
+
+    func compile(pat) {
+        var plen = 0; var i = 0; var c = 0; var prev_atom = 0;
+        var cid = 0; var lo = 0; var hi = 0; var ch = 0;
+        var tk = 0; var arg = 0; var op = 0;
+        var s = 0; var e = 0; var as = 0; var ae = 0; var bs = 0; var be = 0;
+
+        st_n = 0; cc_n = 0; in_n = 0; po_n = 0; op_sp = 0; fr_sp = 0;
+        anc_s = 0; anc_e = 0; nfa_start = -1;
+
+        plen = expand_pat(pat);
+        if (plen > 0 && r8(exp_buf) == '^') { anc_s = 1; i = 1; }
+        if (plen > i && r8(exp_buf + plen - 1) == '$') { anc_e = 1; plen = plen - 1; }
+
+        // Tokenize & insert explicit TK_CAT
+        while (i < plen) {
+            c = r8(exp_buf + i) & 255;
+            if (c == '(') {
+                if (prev_atom != 0) { push_in(TK_CAT, 0); }
+                push_in(TK_LP, 0);
+                prev_atom = 0; i = i + 1;
+            } else if (c == ')') {
+                push_in(TK_RP, 0);
+                prev_atom = 1; i = i + 1;
+            } else if (c == '|') {
+                push_in(TK_ALT, 0);
+                prev_atom = 0; i = i + 1;
+            } else if (c == '*') {
+                push_in(TK_STAR, 0); prev_atom = 1; i = i + 1;
+            } else if (c == '+') {
+                push_in(TK_PLUS, 0); prev_atom = 1; i = i + 1;
+            } else if (c == '?') {
+                push_in(TK_QUES, 0); prev_atom = 1; i = i + 1;
+            } else if (c == '.') {
+                if (prev_atom != 0) { push_in(TK_CAT, 0); }
+                push_in(TK_ANY, 0); prev_atom = 1; i = i + 1;
+            } else if (c == '[') {
+                if (prev_atom != 0) { push_in(TK_CAT, 0); }
+                cid = cc_n;
+                if (cid >= MAX_CC) { return -1; }
+                cc_n = cc_n + 1;
+                cc_clear(cid);
+                i = i + 1;
+                while (i < plen && r8(exp_buf + i) != ']') {
+                    lo = r8(exp_buf + i) & 255;
+                    if (i + 2 < plen && r8(exp_buf + i + 1) == '-' && r8(exp_buf + i + 2) != ']') {
+                        hi = r8(exp_buf + i + 2) & 255;
+                        ch = lo;
+                        while (ch <= hi) { cc_set(cid, ch); ch = ch + 1; }
+                        i = i + 3;
+                    } else {
+                        cc_set(cid, lo);
+                        i = i + 1;
+                    }
+                }
+                if (i < plen && r8(exp_buf + i) == ']') { i = i + 1; }
+                push_in(TK_CLS, cid);
+                prev_atom = 1;
+            } else {
+                if (c == 92 && i + 1 < plen) { i = i + 1; c = r8(exp_buf + i) & 255; }
+                if (prev_atom != 0) { push_in(TK_CAT, 0); }
+                push_in(TK_LIT, c);
+                prev_atom = 1; i = i + 1;
+            }
+        }
+
+        // Shunting-Yard -> Postfix
+        i = 0;
+        while (i < in_n) {
+            tk = in_tk[i]; arg = in_arg[i];
+            if (tk == TK_LIT || tk == TK_ANY || tk == TK_CLS || tk == TK_STAR || tk == TK_PLUS || tk == TK_QUES) {
+                po_tk[po_n] = tk; po_arg[po_n] = arg; po_n = po_n + 1;
+            } else if (tk == TK_LP) {
+                op_stk[op_sp] = TK_LP; op_sp = op_sp + 1;
+            } else if (tk == TK_RP) {
+                while (op_sp > 0 && op_stk[op_sp - 1] != TK_LP) {
+                    op_sp = op_sp - 1;
+                    po_tk[po_n] = op_stk[op_sp]; po_arg[po_n] = 0; po_n = po_n + 1;
+                }
+                if (op_sp > 0) { op_sp = op_sp - 1; }
+            } else {
+                while (op_sp > 0 && prec(op_stk[op_sp - 1]) >= prec(tk)) {
+                    op_sp = op_sp - 1;
+                    po_tk[po_n] = op_stk[op_sp]; po_arg[po_n] = 0; po_n = po_n + 1;
+                }
+                op_stk[op_sp] = tk; op_sp = op_sp + 1;
+            }
+            i = i + 1;
+        }
+        while (op_sp > 0) {
+            op_sp = op_sp - 1;
+            po_tk[po_n] = op_stk[op_sp]; po_arg[po_n] = 0; po_n = po_n + 1;
+        }
+
+        // Thompson NFA Construction
+        i = 0;
+        while (i < po_n) {
+            tk = po_tk[i]; arg = po_arg[i];
+            if (tk == TK_LIT || tk == TK_ANY || tk == TK_CLS) {
+                e = new_st(OP_SPLIT, 0, -1, -1);
+                if (tk == TK_LIT)      { s = new_st(OP_CHAR,  arg, e, -1); }
+                else if (tk == TK_ANY) { s = new_st(OP_ANY,   0,   e, -1); }
+                else                   { s = new_st(OP_CLASS, arg, e, -1); }
+                fr_s[fr_sp] = s; fr_e[fr_sp] = e; fr_sp = fr_sp + 1;
+            } else if (tk == TK_CAT && fr_sp >= 2) {
+                fr_sp = fr_sp - 1; bs = fr_s[fr_sp]; be = fr_e[fr_sp];
+                fr_sp = fr_sp - 1; as = fr_s[fr_sp]; ae = fr_e[fr_sp];
+                st_o1[ae] = bs;
+                fr_s[fr_sp] = as; fr_e[fr_sp] = be; fr_sp = fr_sp + 1;
+            } else if (tk == TK_ALT && fr_sp >= 2) {
+                fr_sp = fr_sp - 1; bs = fr_s[fr_sp]; be = fr_e[fr_sp];
+                fr_sp = fr_sp - 1; as = fr_s[fr_sp]; ae = fr_e[fr_sp];
+                s = new_st(OP_SPLIT, 0, as, bs);
+                e = new_st(OP_SPLIT, 0, -1, -1);
+                st_o1[ae] = e; st_o1[be] = e;
+                fr_s[fr_sp] = s; fr_e[fr_sp] = e; fr_sp = fr_sp + 1;
+            } else if (tk == TK_STAR && fr_sp >= 1) {
+                fr_sp = fr_sp - 1; as = fr_s[fr_sp]; ae = fr_e[fr_sp];
+                e = new_st(OP_SPLIT, 0, -1, -1);
+                s = new_st(OP_SPLIT, 0, as, e);
+                st_o1[ae] = as; st_o2[ae] = e;
+                fr_s[fr_sp] = s; fr_e[fr_sp] = e; fr_sp = fr_sp + 1;
+            } else if (tk == TK_PLUS && fr_sp >= 1) {
+                fr_sp = fr_sp - 1; as = fr_s[fr_sp]; ae = fr_e[fr_sp];
+                e = new_st(OP_SPLIT, 0, -1, -1);
+                st_o1[ae] = as; st_o2[ae] = e;
+                fr_s[fr_sp] = as; fr_e[fr_sp] = e; fr_sp = fr_sp + 1;
+            } else if (tk == TK_QUES && fr_sp >= 1) {
+                fr_sp = fr_sp - 1; as = fr_s[fr_sp]; ae = fr_e[fr_sp];
+                e = new_st(OP_SPLIT, 0, -1, -1);
+                s = new_st(OP_SPLIT, 0, as, e);
+                st_o1[ae] = e;
+                fr_s[fr_sp] = s; fr_e[fr_sp] = e; fr_sp = fr_sp + 1;
+            }
+            i = i + 1;
+        }
+        if (fr_sp <= 0) { return -1; }
+        nfa_start = fr_s[fr_sp - 1];
+        st_op[fr_e[fr_sp - 1]] = OP_MATCH;
+        return st_n;
+    }
+
+    func add_eps(s, is_nxt) {
+        var sp = 0; var cur = 0;
+        if (s < 0) { return 0; }
+        eps_s[0] = s; sp = 1;
+        while (sp > 0) {
+            sp = sp - 1;
+            cur = eps_s[sp];
+            if (cur < 0 || seen[cur] == gen_id) { continue; }
+            seen[cur] = gen_id;
+            sim_steps = sim_steps + 1;
+            if (st_op[cur] == OP_SPLIT) {
+                if (st_o2[cur] >= 0 && sp < 254) { eps_s[sp] = st_o2[cur]; sp = sp + 1; }
+                if (st_o1[cur] >= 0 && sp < 254) { eps_s[sp] = st_o1[cur]; sp = sp + 1; }
+            } else {
+                if (is_nxt == 0) { cur_l[cur_n] = cur; cur_n = cur_n + 1; }
+                else             { nxt_l[nxt_n] = cur; nxt_n = nxt_n + 1; }
+            }
+        }
+        return 0;
+    }
+
+    func has_match() {
+        var i = 0;
+        while (i < cur_n) {
+            if (st_op[cur_l[i]] == OP_MATCH) { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    // O(N * M) Lockstep NFA Match (returns 1 on match, 0 otherwise)
+    func match(text) {
+        var tlen = 0; var sp = 0; var pos = 0; var c = 0;
+        var i = 0; var s = 0; var op = 0; var ok = 0; var best_e = -1;
+        while (r8(text + tlen) != 0) { tlen = tlen + 1; }
+        sim_steps = 0; hit_start = -1; hit_end = -1;
+        if (nfa_start < 0) { return 0; }
+
+        sp = 0;
+        while (sp <= tlen) {
+            cur_n = 0;
+            gen_id = gen_id + 1;
+            add_eps(nfa_start, 0);
+            best_e = -1;
+            if (has_match() != 0 && (anc_e == 0 || sp == tlen)) { best_e = sp; }
+
+            pos = sp;
+            while (pos < tlen && cur_n > 0) {
+                c = r8(text + pos) & 255;
+                nxt_n = 0;
+                gen_id = gen_id + 1;
+                i = 0;
+                while (i < cur_n) {
+                    s  = cur_l[i];
+                    op = st_op[s];
+                    ok = 0;
+                    if (op == OP_CHAR && st_arg[s] == c)         { ok = 1; }
+                    else if (op == OP_ANY && c != 10)            { ok = 1; }
+                    else if (op == OP_CLASS && cc_has(st_arg[s], c) != 0) { ok = 1; }
+                    if (ok != 0) { add_eps(st_o1[s], 1); }
+                    i = i + 1;
+                }
+                i = 0;
+                while (i < nxt_n) { cur_l[i] = nxt_l[i]; i = i + 1; }
+                cur_n = nxt_n;
+                pos = pos + 1;
+                if (has_match() != 0 && (anc_e == 0 || pos == tlen)) { best_e = pos; }
+            }
+            if (best_e >= 0) {
+                hit_start = sp; hit_end = best_e;
+                return 1;
+            }
+            if (anc_s != 0) { break; }
+            sp = sp + 1;
+        }
+        return 0;
+    }
+
+    // ---- RFC 3629 UTF-8 Encoder & Strict Validator/Decoder ----
+    func utf8_enc(cp, dst) {
+        if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) { return ERR_BAD_UTF8; }
+        if (cp <= 0x7F) {
+            w8(dst + 0, cp); return 1;
+        }
+        if (cp <= 0x7FF) {
+            w8(dst + 0, 0xC0 | (cp >>> 6));
+            w8(dst + 1, 0x80 | (cp & 0x3F));
+            return 2;
+        }
+        if (cp <= 0xFFFF) {
+            w8(dst + 0, 0xE0 | (cp >>> 12));
+            w8(dst + 1, 0x80 | ((cp >>> 6) & 0x3F));
+            w8(dst + 2, 0x80 | (cp & 0x3F));
+            return 3;
+        }
+        w8(dst + 0, 0xF0 | (cp >>> 18));
+        w8(dst + 1, 0x80 | ((cp >>> 12) & 0x3F));
+        w8(dst + 2, 0x80 | ((cp >>> 6)  & 0x3F));
+        w8(dst + 3, 0x80 | (cp & 0x3F));
+        return 4;
+    }
+
+    func utf8_dec(src, len) {
+        var b0 = 0; var b1 = 0; var b2 = 0; var b3 = 0; var cp = 0;
+        if (len <= 0) { return ERR_BAD_UTF8; }
+        b0 = r8(src + 0) & 255;
+        if (b0 <= 0x7F) { return b0; }
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (len < 2) { return ERR_BAD_UTF8; }
+            b1 = r8(src + 1) & 255;
+            if ((b1 & 0xC0) != 0x80) { return ERR_BAD_UTF8; }
+            return ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+        }
+        if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (len < 3) { return ERR_BAD_UTF8; }
+            b1 = r8(src + 1) & 255; b2 = r8(src + 2) & 255;
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { return ERR_BAD_UTF8; }
+            cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) { return ERR_BAD_UTF8; }
+            return cp;
+        }
+        if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (len < 4) { return ERR_BAD_UTF8; }
+            b1 = r8(src + 1) & 255; b2 = r8(src + 2) & 255; b3 = r8(src + 3) & 255;
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) { return ERR_BAD_UTF8; }
+            cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) { return ERR_BAD_UTF8; }
+            return cp;
+        }
+        return ERR_BAD_UTF8;
+    }
+
+    func get_stn()   { return st_n; }
+    func get_steps() { return sim_steps; }
+    func get_hs()    { return hit_start; }
+    func get_he()    { return hit_end; }
+}

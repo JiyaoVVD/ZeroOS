@@ -604,7 +604,7 @@ func hor_card(x, y, w, h, title, sub, acc, alias) {
 // =============================================================================
 // AURA 5.0 Dynamic /etc/apps/*.desktop Launcher Scanner & Paginated Spotlight
 // =============================================================================
-byte hor_aliases[512];  // 32 * 16 B
+byte hor_aliases[1024]; // 64 * 16 B
 byte hor_titles[768];   // 32 * 24 B
 byte hor_subs[768];     // 32 * 24 B
 var  hor_accs[32];
@@ -634,6 +634,7 @@ func hor_scan_desktops() {
     var b = 0; var blk = 0; var i = 0; var ent = 0;
     var alen = 0; var k = 0; var n = 0; var p = 0;
     var adst = 0; var tdst = 0; var sdst = 0;
+    var raw_cnt = 0; var out = 0; var odst = 0;
 
     hor_cnt = 0;
     hor_scanned = 1;
@@ -641,47 +642,56 @@ func hor_scan_desktops() {
     if (dir_ino <= 0) { return 0; }
     dp = fs_inode_ptr(dir_ino);
     nb = r32(dp + 12);
-    for (b = 0; b < nb && hor_cnt < 32; b++) {
+    for (b = 0; b < nb && raw_cnt < 64; b++) {
         blk = fs_inode_get_blk(dir_ino, b);
         if (blk == 0) { continue; }
         fs_read_blk(blk, FS_DIR_BLK);
-        for (i = 0; i < 32 && hor_cnt < 32; i++) {
+        for (i = 0; i < 32 && raw_cnt < 64; i++) {
             ent = FS_DIR_BLK + (i << 5);
             if (r32(ent + 28) == 0 || r8(ent) == 0) { continue; }
             alen = hor_ends_desktop(ent);
             if (alen <= 0) { continue; }
             if (alen > 15) { alen = 15; }
-            adst = hor_aliases + (hor_cnt << 4);
+            adst = hor_aliases + (raw_cnt << 4);
             for (k = 0; k < alen; k++) { w8(adst + k, r8(ent + k)); }
             w8(adst + alen, 0);
-            hor_cnt++;
+            raw_cnt++;
         }
     }
 
-    // Parse title, exec (subtitle) & accent for each discovered .desktop manifest
-    for (i = 0; i < hor_cnt; i++) {
+    // Parse title, exec (subtitle), accent & filter hidden=1 (NoDisplay)
+    for (i = 0; i < raw_cnt && out < 32; i++) {
         adst = hor_aliases + (i << 4);
-        tdst = hor_titles  + (i * 24);
-        sdst = hor_subs    + (i * 24);
         strcpy(hor_tmp_p, "/etc/apps/");
         p = 10; k = 0;
         while (r8(adst + k) != 0 && p < 50) { w8(hor_tmp_p + p, r8(adst + k)); p++; k++; }
         strcpy(hor_tmp_p + p, ".desktop");
-        hor_accs[i] = 0xFF38BDF8;
-        strcpy(tdst, adst);
-        strcpy(sdst, "/bin/");
         n = fs_read(hor_tmp_p, hor_tmp_b, 380);
         if (n > 0) {
             w8(hor_tmp_b + n, 0);
-            if (dsk_kv_get(hor_tmp_b, "title", tdst, 22) == 0) { strcpy(tdst, adst); }
-            if (dsk_kv_get(hor_tmp_b, "exec",  sdst, 22) == 0) { strcpy(sdst, adst); }
-            if (dsk_kv_get(hor_tmp_b, "accent", hor_tmp_v, 16) != 0) {
-                if (str_eq(hor_tmp_v, "yellow"))  { hor_accs[i] = 0xFFFFD166; }
-                if (str_eq(hor_tmp_v, "green"))   { hor_accs[i] = 0xFF4ADE80; }
-                if (str_eq(hor_tmp_v, "magenta")) { hor_accs[i] = 0xFFC084FC; }
+            if (dsk_kv_get(hor_tmp_b, "hidden", hor_tmp_v, 16) != 0 && str_eq(hor_tmp_v, "1")) {
+                continue;
             }
         }
+        odst = hor_aliases + (out << 4);
+        if (out != i) { strcpy(odst, adst); }
+        tdst = hor_titles  + (out * 24);
+        sdst = hor_subs    + (out * 24);
+        hor_accs[out] = 0xFF38BDF8;
+        strcpy(tdst, odst);
+        strcpy(sdst, "/bin/");
+        if (n > 0) {
+            if (dsk_kv_get(hor_tmp_b, "title", tdst, 22) == 0) { strcpy(tdst, odst); }
+            if (dsk_kv_get(hor_tmp_b, "exec",  sdst, 22) == 0) { strcpy(sdst, odst); }
+            if (dsk_kv_get(hor_tmp_b, "accent", hor_tmp_v, 16) != 0) {
+                if (str_eq(hor_tmp_v, "yellow"))  { hor_accs[out] = 0xFFFFD166; }
+                if (str_eq(hor_tmp_v, "green"))   { hor_accs[out] = 0xFF4ADE80; }
+                if (str_eq(hor_tmp_v, "magenta")) { hor_accs[out] = 0xFFC084FC; }
+            }
+        }
+        out++;
     }
+    hor_cnt = out;
     return hor_cnt;
 }
 
@@ -896,7 +906,7 @@ func draw_desktop_aura() {
     if (aura_dock_item(132, ICO_SQL,   "STRATA 2",   "WAL+BTree",  COL_CYAN,    "Open STRATA 2.0 ACID WAL+B-Tree SQL Engine")) {
         spawn_alias_safe("strata2");
     }
-    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 7.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
+    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 11.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
         spawn_alias_safe("ide");
     }
     if (aura_dock_item(228, ICO_WEB,   "MERIDIAN",   "HTTPS+DNS",  COL_BLUE,    "Open MERIDIAN TLS/HTTPS Network Client")) {
