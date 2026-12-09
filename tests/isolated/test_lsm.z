@@ -1,0 +1,76 @@
+// ============================================================================
+// test_lsm.z - Release 64: STRATA LSM-Tree Compaction & Bloom Filter 4-Stage E2E
+// ============================================================================
+import lsm;
+
+func tl_putc(c) { w32(0x003F0024, c); }
+
+func tl_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { return; }
+        tl_putc(c); i = i + 1;
+    }
+}
+
+func tl_puti(n) {
+    byte b[16]; var i = 0; var neg = 0; var d = 0;
+    if (n == 0) { tl_putc(48); return; }
+    if (n < 0) { neg = 1; n = 0 - n; }
+    while (n > 0) {
+        d = n % 10; w8(b + i, 48 + d); n = n / 10; i = i + 1;
+    }
+    if (neg) { tl_putc(45); }
+    while (i > 0) { i = i - 1; tl_putc(r8(b + i)); }
+}
+
+func lsm_fs_write(path, buf, len) { return len; }
+
+func main() {
+    var ok = 0;
+    var l0k = 0; var l0b = 0; var l1k = 0; var l1b = 0;
+    var tomb = 0; var ovw = 0; var nblk = 0; var nfp = 0;
+    var phit = 0; var fneg = 0; var pass = 0;
+
+    tl_puts("=== Release 64: STRATA LSM-Tree Compaction & Bloom Filter 4-Stage E2E ===\n");
+    ok = lsm::run_suite();
+
+    l0k  = lsm::get_l0k();
+    l0b  = lsm::get_l0b();
+    l1k  = lsm::get_l1k();
+    l1b  = lsm::get_l1b();
+    tomb = lsm::get_tomb();
+    ovw  = lsm::get_ovw();
+    nblk = lsm::get_nblk();
+    nfp  = lsm::get_nfp();
+    phit = lsm::get_phit();
+    fneg = lsm::get_fneg();
+
+    // Stage 1: MemTable & Dual L0 SSTable Flush
+    tl_puts("[Stage 1] MemTable -> Dual L0 SSTables (/var/db/l0_0.sst + l0_1.sst): keys=");
+    tl_puti(l0k); tl_puts(" bytes="); tl_puti(l0b); tl_puts("B\n");
+
+    // Stage 2: L0 -> L1 Compaction & Tombstone Purge
+    tl_puts("[Stage 2] L0->L1 Compaction (/var/db/l1_0.sst): ");
+    tl_puti(l0k); tl_puts(" -> "); tl_puti(l1k);
+    tl_puts(" keys ("); tl_puti(l0b); tl_puts("B -> "); tl_puti(l1b);
+    tl_puts("B) | ovw_merged="); tl_puti(ovw);
+    tl_puts(" tombstones_purged="); tl_puti(tomb);
+    tl_puts(" ok="); tl_puti(ok); tl_puts("\n");
+
+    // Stage 3: Bloom Filter Negative Lookup Guard & Zero False Negatives
+    tl_puts("[Stage 3] 256-bit Dual-Hash Bloom Filter: 100 absent keys -> ");
+    tl_puti(nblk); tl_puts("% blocked in RAM (0 disk I/O), fp=");
+    tl_puti(nfp); tl_puts(" | live=");
+    tl_puti(phit); tl_puts("/"); tl_puti(l1k);
+    tl_puts(" (false_neg="); tl_puti(fneg); tl_puts(")\n");
+
+    // Stage 4: Final Verdict
+    pass = (ok == 1 && l1k == 9 && tomb == 3 && nblk >= 90 && phit == 9 && fneg == 0);
+    if (pass) {
+        tl_puts("[Stage 4] STRATA LSM-TREE COMPACTION & BLOOM FILTER E2E PASS!\n");
+    } else {
+        tl_puts("[Stage 4] STRATA LSM-TREE E2E FAIL!\n");
+    }
+    return 0;
+}

@@ -45,7 +45,7 @@
 ### B. 存储、通信、脚本与计算引擎
 | 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |
 | :--- | :--- | :--- | :--- |
-| **`STRATA 2.0`** | `apps/strata2/` + `sdk/strata_db.z` | Order-4 B-Tree 真多路节点分裂索引 + 40 B/帧二进制 WAL（`/var/db/strata.wal`）+ 2-Pass 掉电崩溃恢复重放 + SQL 聚合执行器 | `tests/isolated/test_strata2.z` |
+| **`STRATA Data Studio`** | `apps/strata2/` + `sdk/strata_db.z` | Order-4 B-Tree + WAL 崩溃恢复 SQL 引擎 + `mod_lsm.z`（MemTable→L0/L1 SSTable Compaction `-50%` 回收、墓碑清理与 256-bit 双哈希 Bloom Filter 零磁盘负查拦截） | `test_strata2.z` / `test_lsm.z` |
 | **`RELIC`** | `apps/relic/` | `module relic` 无损块级 RLE/LZ 压缩 + 派生 Keystream 静态加密（0 明文泄露）+ FNV-1a 内容寻址 CoW 块去重池 + 快照回滚（`/var/relic/vault.rlc`） | `tests/isolated/test_relic.z` |
 | **`QUORUM`** | `apps/quorum/` + `sdk/quorum_mesh.z` | Encrypt-then-MAC（Keystream + HMAC-SHA256）`QRM1` RPC 帧、单调 Nonce 防重放（`-11/-12` 拦截）与 3 节点 Raft-lite 选主/故障切换 | `tests/isolated/test_quorum.z` |
 | **`MERIDIAN 2.0`** | `apps/meridian/` | `module meridian` 嵌入式 HTTP/1.1 请求解析/响应构建、JSON 编解码、Bearer 401 鉴权中间件与 `/proc` 实时桥接 | `tests/isolated/test_meridian2.z` |
