@@ -1,0 +1,131 @@
+// =============================================================================
+// test_zlang80.z - ZLang 8.0 defer + module std Arena & Containers 5-Stage E2E
+// =============================================================================
+
+import std;
+
+var defer_log[8];
+var defer_cnt = 0;
+
+func z8_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func z8_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    z8_puts(nb);
+}
+
+func rec_defer(id) {
+    defer_log[defer_cnt] = id;
+    defer_cnt = defer_cnt + 1;
+    return 0;
+}
+
+// Test function exercising LIFO defer + early return + automatic std::free()
+func test_early_defer(early) {
+    var p = std::alloc(64);
+    defer std::free(p);
+    defer rec_defer(1);
+    defer rec_defer(2);
+    defer rec_defer(3);
+    w32(p, 12345);
+    if (early != 0) {
+        return 42;
+    }
+    return 99;
+}
+
+func main() {
+    var ret = 0; var v = 0; var m = 0; var sb = 0;
+    var i = 0; var ok_v = 1; var ok_m = 1; var p_ovf = 0; var rc_ovf = 0;
+    var pass = 1;
+
+    z8_puts("=== ZLang 8.0 defer + module std Arena & Containers E2E Suite ===\n");
+    std::heap_init();
+
+    // Stage 1: defer LIFO automatic cleanup & early return value preservation
+    z8_puts("[1/5] defer LIFO Cleanup & Early Return (return 42 + std::free):\n");
+    defer_cnt = 0;
+    ret = test_early_defer(1);
+    z8_puts("      ret="); z8_put_int(ret);
+    z8_puts(" (expect 42) | order=");
+    z8_put_int(defer_log[0]); z8_puts("->");
+    z8_put_int(defer_log[1]); z8_puts("->");
+    z8_put_int(defer_log[2]);
+    z8_puts(" | live_blocks="); z8_put_int(std::live_blocks()); z8_puts(" (ZERO LEAK)\n");
+    if (ret != 42 || defer_cnt != 3 || defer_log[0] != 3 || defer_log[1] != 2 || defer_log[2] != 1 || std::live_blocks() != 0) {
+        pass = 0;
+    }
+
+    // Stage 2: Vec 2x dynamic growth (cap 4 -> 128, 100 items)
+    z8_puts("[2/5] Dynamic Vec<int> 2x Growth (cap 4 -> 128, 100 items):\n");
+    v = std::vec_new(4);
+    i = 0;
+    while (i < 100) {
+        std::vec_push(v, i * 10 + 7);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 100) {
+        if (std::vec_get(v, i) != i * 10 + 7) { ok_v = 0; }
+        i = i + 1;
+    }
+    z8_puts("      len="); z8_put_int(std::vec_len(v));
+    z8_puts(" | cap="); z8_put_int(std::vec_cap(v));
+    z8_puts(" | verify="); z8_put_int(ok_v); z8_puts("\n");
+    std::vec_free(v);
+    if (ok_v != 1 || std::vec_len(v) != 100 || std::vec_cap(v) != 128) { pass = 0; }
+
+    // Stage 3: HashMap (32 KV) + StrBuf dynamic concatenation
+    z8_puts("[3/5] HashMap (32 KV) & StrBuf Dynamic Concatenation:\n");
+    m = std::map_new(64);
+    i = 0;
+    while (i < 32) {
+        std::map_put(m, 1000 + i * 3, 5000 + i * 17);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 32) {
+        if (std::map_get(m, 1000 + i * 3) != 5000 + i * 17) { ok_m = 0; }
+        i = i + 1;
+    }
+    std::map_free(m);
+
+    sb = std::sb_new();
+    std::sb_append(sb, "ZeroOS-26.0:");
+    std::sb_append(sb, "ZLang-8.0:");
+    std::sb_append(sb, "defer+Arena+Vec+HashMap+StrBuf!");
+    z8_puts("      HashMap 32/32="); z8_put_int(ok_m);
+    z8_puts(" | StrBuf("); z8_put_int(std::sb_len(sb));
+    z8_puts("B)='"); z8_puts(std::sb_cstr(sb)); z8_puts("'\n");
+    if (ok_m != 1 || std::sb_len(sb) < 40) { pass = 0; }
+    std::sb_free(sb);
+
+    // Stage 4: Canary Buffer Overflow Guard Test
+    z8_puts("[4/5] Heap Canary Overflow Guard (Corrupt Tail Canary -> -21):\n");
+    p_ovf = std::alloc(16);
+    w32(p_ovf + 16, 0x11223344); // Intentional out-of-bounds tail canary overwrite!
+    rc_ovf = std::free(p_ovf);
+    z8_puts("      std::free(corrupt) rc="); z8_put_int(rc_ovf);
+    z8_puts(" (expect -21) | canary_errs="); z8_put_int(std::canary_errs());
+    z8_puts(" | live_blocks="); z8_put_int(std::live_blocks());
+    z8_puts(" | peak="); z8_put_int(std::peak_heap()); z8_puts(" B\n");
+    if (rc_ovf != -21 || std::canary_errs() != 1 || std::live_blocks() != 0) { pass = 0; }
+
+    // Stage 5: Final Verdict
+    z8_puts("[5/5] Final Verdict:\n");
+    if (pass == 1) {
+        z8_puts("ZLANG 8.0 DEFER + STDLIB ARENA & CONTAINERS E2E PASS!\n");
+    } else {
+        z8_puts("ZLANG 8.0 E2E FAILED!\n");
+    }
+    return 0;
+}

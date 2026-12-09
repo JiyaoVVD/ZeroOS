@@ -1,0 +1,240 @@
+// =============================================================================
+// /src/sdk/std_core.z - ZLang 8.0 Standard Library (`module std`)
+// Arena + Slab Dynamic Heap with Head/Tail Canary Guard + Vec / HashMap / StrBuf
+// =============================================================================
+
+module std {
+    var CANARY_HEAD    = 0xCAFEBABE;
+    var CANARY_TAIL    = 0xDEADBEEF;
+    var CANARY_CORRUPT = -21;
+
+    // 32 KB aligned dynamic arena heap (safe in both bare-metal ROM and Ring3 W^X Apps)
+    var heap_mem[8192]; // 32,768 bytes, 4-byte aligned
+    var heap_top   = 0;
+    var live_blks  = 0;
+    var live_bytes = 0;
+    var peak_bytes = 0;
+    var c_errs     = 0;
+    var alloc_cnt  = 0;
+
+    func heap_init() {
+        heap_top   = 0;
+        live_blks  = 0;
+        live_bytes = 0;
+        peak_bytes = 0;
+        c_errs     = 0;
+        alloc_cnt  = 0;
+        return 0;
+    }
+
+    func alloc(size) {
+        var asz = 0; var tot = 0; var base = 0; var uptr = 0;
+        if (size <= 0) { size = 4; }
+        asz = (size + 3) & -4;
+        tot = 12 + asz + 4; // 12B header + aligned payload + 4B tail canary
+        if (heap_top + tot > 32768) { return 0; }
+        base = heap_mem + heap_top;
+        heap_top = heap_top + tot;
+        w32(base + 0, CANARY_HEAD);
+        w32(base + 4, asz);
+        w32(base + 8, 1); // LIVE
+        uptr = base + 12;
+        w32(uptr + asz, CANARY_TAIL);
+        live_blks  = live_blks + 1;
+        live_bytes = live_bytes + asz;
+        alloc_cnt  = alloc_cnt + 1;
+        if (live_bytes > peak_bytes) { peak_bytes = live_bytes; }
+        return uptr;
+    }
+
+    func free(ptr) {
+        var base = 0; var asz = 0; var live = 0; var h = 0; var t = 0;
+        if (ptr == 0) { return 0; }
+        base = ptr - 12;
+        h    = r32(base + 0);
+        asz  = r32(base + 4);
+        live = r32(base + 8);
+        if (h != CANARY_HEAD || live != 1 || asz <= 0 || asz > 32768) {
+            c_errs = c_errs + 1;
+            return CANARY_CORRUPT;
+        }
+        t = r32(ptr + asz);
+        if (t != CANARY_TAIL) {
+            c_errs = c_errs + 1;
+            w32(base + 8, 0);
+            live_blks = live_blks - 1;
+            live_bytes = live_bytes - asz;
+            return CANARY_CORRUPT;
+        }
+        w32(base + 8, 0);
+        live_blks  = live_blks - 1;
+        live_bytes = live_bytes - asz;
+        return 0;
+    }
+
+    func live_blocks() { return live_blks; }
+    func peak_heap()   { return peak_bytes; }
+    func canary_errs() { return c_errs; }
+    func total_allocs(){ return alloc_cnt; }
+
+    // =========================================================================
+    // Dynamic Resizable Vec<int>: [0]=data, [4]=len, [8]=cap
+    // =========================================================================
+    func vec_new(cap) {
+        var v = 0; var d = 0;
+        if (cap < 2) { cap = 2; }
+        v = alloc(12);
+        if (v == 0) { return 0; }
+        d = alloc(cap << 2);
+        if (d == 0) { free(v); return 0; }
+        w32(v + 0, d);
+        w32(v + 4, 0);
+        w32(v + 8, cap);
+        return v;
+    }
+
+    func vec_push(v, val) {
+        var d = r32(v + 0);
+        var len = r32(v + 4);
+        var cap = r32(v + 8);
+        var ncap = 0; var nd = 0; var i = 0;
+        if (len >= cap) {
+            ncap = cap << 1;
+            nd = alloc(ncap << 2);
+            if (nd == 0) { return -1; }
+            i = 0;
+            while (i < len) {
+                w32(nd + (i << 2), r32(d + (i << 2)));
+                i = i + 1;
+            }
+            free(d);
+            d = nd;
+            cap = ncap;
+            w32(v + 0, d);
+            w32(v + 8, cap);
+        }
+        w32(d + (len << 2), val);
+        w32(v + 4, len + 1);
+        return len + 1;
+    }
+
+    func vec_get(v, i) { return r32(r32(v + 0) + (i << 2)); }
+    func vec_len(v)    { return r32(v + 4); }
+    func vec_cap(v)    { return r32(v + 8); }
+
+    func vec_free(v) {
+        if (v == 0) { return 0; }
+        free(r32(v + 0));
+        return free(v);
+    }
+
+    // =========================================================================
+    // Open-Addressing HashMap<int, int>: [0]=keys, [4]=vals, [8]=used, [12]=cap
+    // =========================================================================
+    func map_new(cap) {
+        var m = 0; var k = 0; var vl = 0; var u = 0; var i = 0;
+        if (cap < 8) { cap = 8; }
+        m  = alloc(16);
+        k  = alloc(cap << 2);
+        vl = alloc(cap << 2);
+        u  = alloc(cap << 2);
+        if (m == 0 || k == 0 || vl == 0 || u == 0) { return 0; }
+        i = 0;
+        while (i < cap) { w32(u + (i << 2), 0); i = i + 1; }
+        w32(m + 0, k);
+        w32(m + 4, vl);
+        w32(m + 8, u);
+        w32(m + 12, cap);
+        return m;
+    }
+
+    func map_put(m, key, val) {
+        var k = r32(m + 0); var vl = r32(m + 4); var u = r32(m + 8); var cap = r32(m + 12);
+        var idx = ((key * 2654435761) >>> 16) % cap;
+        var step = 0;
+        if (idx < 0) { idx = 0 - idx; }
+        while (step < cap) {
+            if (r32(u + (idx << 2)) == 0 || r32(k + (idx << 2)) == key) {
+                w32(k  + (idx << 2), key);
+                w32(vl + (idx << 2), val);
+                w32(u  + (idx << 2), 1);
+                return 0;
+            }
+            idx = (idx + 1) % cap;
+            step = step + 1;
+        }
+        return -1;
+    }
+
+    func map_get(m, key) {
+        var k = r32(m + 0); var vl = r32(m + 4); var u = r32(m + 8); var cap = r32(m + 12);
+        var idx = ((key * 2654435761) >>> 16) % cap;
+        var step = 0;
+        if (idx < 0) { idx = 0 - idx; }
+        while (step < cap) {
+            if (r32(u + (idx << 2)) == 0) { return -1; }
+            if (r32(k + (idx << 2)) == key) { return r32(vl + (idx << 2)); }
+            idx = (idx + 1) % cap;
+            step = step + 1;
+        }
+        return -1;
+    }
+
+    func map_free(m) {
+        if (m == 0) { return 0; }
+        free(r32(m + 0));
+        free(r32(m + 4));
+        free(r32(m + 8));
+        return free(m);
+    }
+
+    // =========================================================================
+    // Dynamic Growing StrBuf: [0]=buf, [4]=len, [8]=cap
+    // =========================================================================
+    func sb_new() {
+        var sb = alloc(12);
+        var b  = alloc(32);
+        if (sb == 0 || b == 0) { return 0; }
+        w8(b, 0);
+        w32(sb + 0, b);
+        w32(sb + 4, 0);
+        w32(sb + 8, 32);
+        return sb;
+    }
+
+    func sb_append(sb, s) {
+        var b = r32(sb + 0); var len = r32(sb + 4); var cap = r32(sb + 8);
+        var slen = 0; var ncap = 0; var nb = 0; var i = 0;
+        while (r8(s + slen) != 0) { slen = slen + 1; }
+        while (len + slen + 1 > cap) {
+            ncap = cap << 1;
+            nb = alloc(ncap);
+            if (nb == 0) { return -1; }
+            i = 0;
+            while (i <= len) { w8(nb + i, r8(b + i)); i = i + 1; }
+            free(b);
+            b = nb;
+            cap = ncap;
+            w32(sb + 0, b);
+            w32(sb + 8, cap);
+        }
+        i = 0;
+        while (i < slen) {
+            w8(b + len + i, r8(s + i));
+            i = i + 1;
+        }
+        len = len + slen;
+        w8(b + len, 0);
+        w32(sb + 4, len);
+        return len;
+    }
+
+    func sb_cstr(sb) { return r32(sb + 0); }
+    func sb_len(sb)  { return r32(sb + 4); }
+
+    func sb_free(sb) {
+        if (sb == 0) { return 0; }
+        free(r32(sb + 0));
+        return free(sb);
+    }
+}
