@@ -32,6 +32,7 @@
 | **`SENTINEL`** | `apps/sentinel/` | `module sentinel` 解析内核 `/proc/trace` 64 槽事件环、PID 过滤与 4 档延迟直方图 / `P50-P95-P99` 估算 | `tests/isolated/test_sentinel.z` |
 | **`POLARIS Shell 2.0`** | `apps/shell/` | `module polaris` 乒乓缓冲多级管道 `\|`、`>`/`>>` 重定向、`$VAR` 环境变量表与 `for`/`if` 批处理解释器 | `tests/isolated/test_polaris.z` |
 | **`CODEX IDE 2.0`** | `apps/ide/` | `module codex` 4 标签真实源码/文档加载、7 色 `ZLang 10.0` 实时词法语法着色、侧栏项目树与括号平衡静态诊断器 | `tests/isolated/test_codex.z` |
+| **`VERITAS`** | `apps/veritas/` | `module veritas` 多策略变异 Fuzzer、2,000+ 组 `RELIC`/`BOREALIS` 往返属性轰炸、隐藏 Bug 猎杀与二分/单字节 Delta Shrinking（`31B → 4B`） | `tests/isolated/test_veritas.z` |
 
 ### B. 存储、通信、脚本与计算引擎
 | 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |

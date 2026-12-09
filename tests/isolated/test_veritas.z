@@ -1,0 +1,82 @@
+// =============================================================================
+// /src/tests/test_veritas.z - VERITAS Mutation Fuzzer & Delta Shrinking E2E
+// =============================================================================
+
+import veritas;
+
+var g_fs_ok = 0;
+
+func tv_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func tv_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tv_puts(nb);
+    return 0;
+}
+
+func vrt_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func main() {
+    var fail = 0;
+    var rep = 0;
+
+    g_fs_ok = fs_mount();
+    tv_puts("=== VERITAS Mutation Fuzzer & Delta Shrinking E2E ===\n");
+
+    veritas::run_suite();
+
+    // Stage 1: Target A - RELIC Codec Roundtrip Property (1000 mutated runs)
+    tv_puts("[1/4] Target A (RELIC RLE Roundtrip Property)...\n");
+    tv_puts("  passed="); tv_put_int(veritas::get_apass());
+    tv_puts("/1000 fails="); tv_put_int(veritas::get_afail()); tv_puts("\n");
+    if (veritas::get_apass() != 1000 || veritas::get_afail() != 0) { fail = fail + 1; }
+    else { tv_puts("  RELIC ROUNDTRIP 1000/1000 PASS\n"); }
+
+    // Stage 2: Target B - BOREALIS ZigZag + Delta Varint Property (1000 runs)
+    tv_puts("[2/4] Target B (BOREALIS ZigZag Delta Roundtrip Property)...\n");
+    tv_puts("  passed="); tv_put_int(veritas::get_bpass());
+    tv_puts("/1000 fails="); tv_put_int(veritas::get_bfail()); tv_puts("\n");
+    if (veritas::get_bpass() != 1000 || veritas::get_bfail() != 0) { fail = fail + 1; }
+    else { tv_puts("  BOREALIS ZIGZAG ROUNDTRIP 1000/1000 PASS\n"); }
+
+    // Stage 3: Target C - Hidden Bug Hunt + Delta Shrinking
+    tv_puts("[3/4] Target C (Edge-Case Bug Hunt + Automatic Delta Shrinking)...\n");
+    rep = veritas::repro_min();
+    tv_puts("  found_iter="); tv_put_int(veritas::get_found());
+    tv_puts(" orig_len="); tv_put_int(veritas::get_olen());
+    tv_puts("B -> shrunk_len="); tv_put_int(veritas::get_mlen());
+    tv_puts("B (-"); tv_put_int(veritas::get_spct());
+    tv_puts("%) steps="); tv_put_int(veritas::get_steps());
+    tv_puts(" repro_rc="); tv_put_int(rep); tv_puts("\n");
+    tv_puts("  min_hex=["); tv_puts(veritas::get_mhex()); tv_puts("]");
+    tv_puts(" total_execs="); tv_put_int(veritas::get_tot());
+    tv_puts(" log="); tv_put_int(veritas::get_logsz()); tv_puts(" B\n");
+    if (veritas::get_found() <= 0 || veritas::get_mlen() > 4 || rep != -99) {
+        tv_puts("  FAIL: bug not found or shrink > 4B!\n");
+        fail = fail + 1;
+    } else {
+        tv_puts("  BUG HUNT & DELTA SHRINKING PASS (Minimized to 4B, 100% Repro)\n");
+    }
+
+    // Stage 4: Final Verdict
+    tv_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tv_puts("VERITAS MUTATION FUZZER & DELTA SHRINKING E2E PASS!\n");
+    } else {
+        tv_puts("VERITAS E2E FAILED! errs="); tv_put_int(fail); tv_puts("\n");
+    }
+    return 0;
+}

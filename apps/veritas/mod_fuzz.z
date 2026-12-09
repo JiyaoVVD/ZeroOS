@@ -1,0 +1,368 @@
+// =============================================================================
+// /src/apps/veritas/mod_fuzz.z - VERITAS Mutation Fuzzer & Delta Shrinking
+// ZLang 10.0 Namespaced Module (`module veritas` -> __mod_veritas__*)
+// =============================================================================
+
+module veritas {
+    const MAX_IN   = 64;
+    const N_ROUNDS = 1000;
+
+    static_assert(MAX_IN == 64);
+    static_assert(N_ROUNDS == 1000);
+
+    var  rng_s = 0x56455249; // "VERI"
+
+    // Fuzz & Shrink Scratch Buffers
+    byte in_buf[64];
+    byte enc_buf[144];
+    byte dec_buf[64];
+    var  ts_in[16];
+    var  ts_out[16];
+    byte min_buf[64];
+    byte try_buf[64];
+    byte min_hex[48];
+    byte log_buf[512];
+    byte num_tmp[16];
+
+    // Telemetry Counters
+    var a_pass = 0; var a_fail = 0;
+    var b_pass = 0; var b_fail = 0;
+    var c_exec = 0; var c_found = 0;
+    var orig_len = 0; var min_len = 0; var sh_steps = 0; var sh_pct = 0;
+    var tot_exec = 0; var log_sz = 0; var dec_p = 0;
+
+    func rng_next() {
+        var x = rng_s;
+        x = x ^ (x << 13);
+        x = x ^ (x >>> 17);
+        x = x ^ (x << 5);
+        rng_s = x;
+        return x;
+    }
+
+    func rand_u(mod_v) {
+        var r = rng_next() & 0x7FFFFFFF;
+        return r % mod_v;
+    }
+
+    // ---- Target A: RELIC-style RLE Codec (tag 0xFE = run: [0xFE, count, byte]) ----
+    func rle_enc(src, slen, dst) {
+        var i = 0; var p = 0; var c = 0; var run = 0;
+        while (i < slen) {
+            c = r8(src + i) & 255;
+            run = 1;
+            while (i + run < slen && run < 250 && (r8(src + i + run) & 255) == c) {
+                run = run + 1;
+            }
+            if (run >= 3 || c == 0xFE) {
+                w8(dst + p + 0, 0xFE);
+                w8(dst + p + 1, run);
+                w8(dst + p + 2, c);
+                p = p + 3;
+                i = i + run;
+            } else {
+                w8(dst + p, c);
+                p = p + 1;
+                i = i + 1;
+            }
+        }
+        return p;
+    }
+
+    func rle_dec(src, slen, dst) {
+        var i = 0; var p = 0; var c = 0; var cnt = 0; var val = 0; var k = 0;
+        while (i < slen) {
+            c = r8(src + i) & 255;
+            if (c == 0xFE && i + 2 < slen) {
+                cnt = r8(src + i + 1) & 255;
+                val = r8(src + i + 2) & 255;
+                k = 0;
+                while (k < cnt && p < MAX_IN) { w8(dst + p, val); p = p + 1; k = k + 1; }
+                i = i + 3;
+            } else {
+                if (p < MAX_IN) { w8(dst + p, c); p = p + 1; }
+                i = i + 1;
+            }
+        }
+        return p;
+    }
+
+    func mut_bytes(buf, len) {
+        var i = 0; var strat = 0; var pos = 0; var b = 0;
+        while (i < len) {
+            w8(buf + i, rng_next() & 255);
+            i = i + 1;
+        }
+        strat = rand_u(3);
+        if (strat == 0 && len > 0) {
+            // BIT_FLIP
+            pos = rand_u(len);
+            w8(buf + pos, (r8(buf + pos) ^ (1 << rand_u(8))) & 255);
+        } else if (strat == 1 && len >= 4) {
+            // BYTE_SPLICE: repeated boundary run (0x00, 0xFE, 0xFF)
+            pos = rand_u(len - 3);
+            b = 0xFE;
+            if (rand_u(2) == 0) { b = 0xFF; }
+            w8(buf + pos, b); w8(buf + pos + 1, b); w8(buf + pos + 2, b);
+        } else if (len >= 2) {
+            // BOUNDARY_BYTE
+            w8(buf + rand_u(len), 0x00);
+            w8(buf + rand_u(len), 0xFF);
+        }
+        return 0;
+    }
+
+    func fuzz_relic() {
+        var r = 0; var len = 0; var el = 0; var dl = 0; var i = 0; var ok = 0;
+        a_pass = 0; a_fail = 0;
+        while (r < N_ROUNDS) {
+            len = 1 + rand_u(48);
+            mut_bytes(in_buf, len);
+            el = rle_enc(in_buf, len, enc_buf);
+            dl = rle_dec(enc_buf, el, dec_buf);
+            ok = (dl == len);
+            i = 0;
+            while (ok != 0 && i < len) {
+                if ((r8(dec_buf + i) & 255) != (r8(in_buf + i) & 255)) { ok = 0; }
+                i = i + 1;
+            }
+            if (ok != 0) { a_pass = a_pass + 1; }
+            else         { a_fail = a_fail + 1; }
+            tot_exec = tot_exec + 1;
+            r = r + 1;
+        }
+        return a_fail;
+    }
+
+    // ---- Target B: BOREALIS ZigZag + Delta Varint Codec ----
+    func zz_enc(v) { return (v << 1) ^ (v >> 31); }
+    func zz_dec(u) { return (u >>> 1) ^ (0 - (u & 1)); }
+
+    func put_var(buf, pos, sv) {
+        var u = zz_enc(sv); var b = 0;
+        while (1) {
+            b = u & 127; u = u >>> 7;
+            if (u != 0) { w8(buf + pos, b | 128); pos = pos + 1; }
+            else        { w8(buf + pos, b);       pos = pos + 1; break; }
+        }
+        return pos;
+    }
+
+    func get_var(buf) {
+        var u = 0; var sh = 0; var b = 0;
+        while (sh < 35) {
+            b = r8(buf + dec_p) & 255;
+            dec_p = dec_p + 1;
+            u = u | ((b & 127) << sh);
+            if ((b & 128) == 0) { break; }
+            sh = sh + 7;
+        }
+        return zz_dec(u);
+    }
+
+    func bound_int(k) {
+        if (k == 0) { return 0; }
+        if (k == 1) { return -1; }
+        if (k == 2) { return 1; }
+        if (k == 3) { return 127; }
+        if (k == 4) { return -128; }
+        if (k == 5) { return 32767; }
+        if (k == 6) { return -32768; }
+        return 1000000;
+    }
+
+    func fuzz_tsdb() {
+        var r = 0; var n = 0; var i = 0; var p = 0; var ok = 0;
+        b_pass = 0; b_fail = 0;
+        while (r < N_ROUNDS) {
+            n = 2 + rand_u(14);
+            i = 0;
+            while (i < n) {
+                if (rand_u(3) == 0) { ts_in[i] = bound_int(rand_u(8)); }
+                else                { ts_in[i] = (rng_next() >> 12); }
+                i = i + 1;
+            }
+            p = put_var(enc_buf, 0, ts_in[0]);
+            i = 1;
+            while (i < n) {
+                p = put_var(enc_buf, p, ts_in[i] - ts_in[i - 1]);
+                i = i + 1;
+            }
+            dec_p = 0;
+            ts_out[0] = get_var(enc_buf);
+            i = 1;
+            while (i < n) {
+                ts_out[i] = ts_out[i - 1] + get_var(enc_buf);
+                i = i + 1;
+            }
+            ok = 1; i = 0;
+            while (i < n) {
+                if (ts_out[i] != ts_in[i]) { ok = 0; break; }
+                i = i + 1;
+            }
+            if (ok != 0) { b_pass = b_pass + 1; }
+            else         { b_fail = b_fail + 1; }
+            tot_exec = tot_exec + 1;
+            r = r + 1;
+        }
+        return b_fail;
+    }
+
+    // ---- Target C: Hidden Edge-Case Parser Bug + Automatic Delta Shrinking ----
+    // Bug condition: len >= 4 and contains [A..Z] immediately followed by 0xFF -> returns -99!
+    func buggy_parse(buf, len) {
+        var i = 0; var c = 0; var nxt = 0;
+        if (len < 4) { return 0; }
+        while (i + 1 < len) {
+            c   = r8(buf + i) & 255;
+            nxt = r8(buf + i + 1) & 255;
+            if (c >= 'A' && c <= 'Z' && nxt == 0xFF) { return -99; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func fmt_hex(buf, len, dst) {
+        var i = 0; var p = 0; var b = 0; var hi = 0; var lo = 0;
+        while (i < len && p < 42) {
+            b  = r8(buf + i) & 255;
+            hi = b >>> 4; lo = b & 15;
+            if (hi < 10) { w8(dst + p, 48 + hi); } else { w8(dst + p, 55 + hi); }
+            p = p + 1;
+            if (lo < 10) { w8(dst + p, 48 + lo); } else { w8(dst + p, 55 + lo); }
+            p = p + 1;
+            if (i + 1 < len) { w8(dst + p, 32); p = p + 1; }
+            i = i + 1;
+        }
+        w8(dst + p, 0);
+        return p;
+    }
+
+    func shrink() {
+        var cur_l = orig_len;
+        var changed = 1;
+        var half = 0; var i = 0; var j = 0; var k = 0;
+
+        sh_steps = 0;
+        // Phase 1: Binary Half-Split Shrinking
+        while (cur_l >= 8) {
+            half = cur_l / 2;
+            i = 0;
+            while (i < half) { w8(try_buf + i, r8(min_buf + i)); i = i + 1; }
+            sh_steps = sh_steps + 1; tot_exec = tot_exec + 1;
+            if (buggy_parse(try_buf, half) == -99) {
+                i = 0; while (i < half) { w8(min_buf + i, r8(try_buf + i)); i = i + 1; }
+                cur_l = half;
+                continue;
+            }
+            i = 0;
+            while (i < cur_l - half) { w8(try_buf + i, r8(min_buf + half + i)); i = i + 1; }
+            sh_steps = sh_steps + 1; tot_exec = tot_exec + 1;
+            if (buggy_parse(try_buf, cur_l - half) == -99) {
+                i = 0; while (i < cur_l - half) { w8(min_buf + i, r8(try_buf + i)); i = i + 1; }
+                cur_l = cur_l - half;
+                continue;
+            }
+            break;
+        }
+
+        // Phase 2: Iterative Single-Byte Delta Removal
+        while (changed != 0 && cur_l > 1) {
+            changed = 0;
+            i = 0;
+            while (i < cur_l) {
+                k = 0; j = 0;
+                while (j < cur_l) {
+                    if (j != i) { w8(try_buf + k, r8(min_buf + j)); k = k + 1; }
+                    j = j + 1;
+                }
+                sh_steps = sh_steps + 1; tot_exec = tot_exec + 1;
+                if (buggy_parse(try_buf, k) == -99) {
+                    j = 0; while (j < k) { w8(min_buf + j, r8(try_buf + j)); j = j + 1; }
+                    cur_l = k;
+                    changed = 1;
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+
+        min_len = cur_l;
+        if (orig_len > 0) { sh_pct = ((orig_len - min_len) * 100) / orig_len; }
+        fmt_hex(min_buf, min_len, min_hex);
+        return min_len;
+    }
+
+    func fuzz_bug() {
+        var it = 0; var len = 0; var i = 0;
+        c_exec = 0; c_found = 0; orig_len = 0; min_len = 0; sh_steps = 0; sh_pct = 0;
+        while (it < 1500) {
+            it = it + 1; c_exec = it; tot_exec = tot_exec + 1;
+            len = 24 + rand_u(17); // 24..40 byte dirty input
+            mut_bytes(in_buf, len);
+            if (buggy_parse(in_buf, len) == -99) {
+                c_found  = it;
+                orig_len = len;
+                i = 0;
+                while (i < len) { w8(min_buf + i, r8(in_buf + i)); i = i + 1; }
+                shrink();
+                return it;
+            }
+        }
+        return -1;
+    }
+
+    func log_s(pos, s) {
+        var i = 0; var c = 0;
+        while (pos < 490) {
+            c = r8(s + i); if (c == 0) { break; }
+            w8(log_buf + pos, c); pos = pos + 1; i = i + 1;
+        }
+        return pos;
+    }
+
+    func log_i(pos, n) {
+        int_to_str(n, num_tmp);
+        return log_s(pos, num_tmp);
+    }
+
+    func save_log() {
+        var p = 0;
+        p = log_s(p, "VERITAS_FUZZ_REPORT\n");
+        p = log_s(p, "RELIC_PBT=");    p = log_i(p, a_pass); p = log_s(p, "/1000\n");
+        p = log_s(p, "BOREALIS_PBT="); p = log_i(p, b_pass); p = log_s(p, "/1000\n");
+        p = log_s(p, "BUG_FOUND_IT="); p = log_i(p, c_found);
+        p = log_s(p, " SHRINK=");      p = log_i(p, orig_len); p = log_s(p, "B->");
+        p = log_i(p, min_len);         p = log_s(p, "B ("); p = log_s(p, min_hex); p = log_s(p, ")\n");
+        p = log_s(p, "TOTAL_EXECS=");  p = log_i(p, tot_exec); p = log_s(p, "\n");
+        w8(log_buf + p, 0);
+        log_sz = p;
+        vrt_fs_write("/var/log/veritas_fuzz.log", log_buf, p);
+        return p;
+    }
+
+    func run_suite() {
+        rng_s = 0x56455249;
+        tot_exec = 0;
+        fuzz_relic();
+        fuzz_tsdb();
+        fuzz_bug();
+        save_log();
+        return tot_exec;
+    }
+
+    func repro_min() { return buggy_parse(min_buf, min_len); }
+
+    func get_apass()  { return a_pass; }
+    func get_afail()  { return a_fail; }
+    func get_bpass()  { return b_pass; }
+    func get_bfail()  { return b_fail; }
+    func get_found()  { return c_found; }
+    func get_olen()   { return orig_len; }
+    func get_mlen()   { return min_len; }
+    func get_steps()  { return sh_steps; }
+    func get_spct()   { return sh_pct; }
+    func get_mhex()   { return min_hex; }
+    func get_tot()    { return tot_exec; }
+    func get_logsz()  { return log_sz; }
+}
