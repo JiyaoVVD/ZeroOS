@@ -1,0 +1,63 @@
+// =============================================================================
+// test_sentinel.z - SENTINEL Kernel Live Tracer E2E Verification Suite
+// Reuses ZLang 7.0 `module sentinel` (/src/apps/sentinel/mod_trace.z)
+// =============================================================================
+
+import sentinel;
+
+func ts_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func ts_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    ts_puts(nb);
+}
+
+func main() {
+    var sample = "S 20342 19363 353 390 236 7 14426\nE 4 7 68 241 50996261\nE 4 7 16 485 0\nE 3 12 16 481 0\nE 2 15 2 3120 198664\nE 1 1 69 9100 112\n";
+    var n_all = 0; var n_p4 = 0; var pass = 1;
+
+    ts_puts("=== SENTINEL Kernel Live Syscall Tracer E2E Suite ===\n");
+
+    // 1. Parse /proc/trace payload (All PIDs)
+    sentinel::set_filter(0);
+    n_all = sentinel::parse(sample);
+    ts_puts("[1/3] /proc/trace Parse & Histogram:\n");
+    ts_puts("      total="); ts_put_int(sentinel::total());
+    ts_puts(" | bkt=["); ts_put_int(sentinel::bkt(0)); ts_puts(",");
+    ts_put_int(sentinel::bkt(1)); ts_puts(",");
+    ts_put_int(sentinel::bkt(2)); ts_puts(",");
+    ts_put_int(sentinel::bkt(3)); ts_puts("] | top_core=C");
+    ts_put_int(sentinel::top_core()); ts_puts(" | events="); ts_put_int(n_all); ts_puts("\n");
+    if (sentinel::total() != 20342 || n_all != 5 || sentinel::top_core() != 7) { pass = 0; }
+
+    // 2. Percentile estimation (P50 / P95 / P99)
+    ts_puts("[2/3] Latency Percentiles:\n");
+    ts_puts("      P50="); ts_put_int(sentinel::p50());
+    ts_puts("c | P95="); ts_put_int(sentinel::p95());
+    ts_puts("c | P99="); ts_put_int(sentinel::p99()); ts_puts("c\n");
+    if (sentinel::p50() <= 0 || sentinel::p95() < sentinel::p50() || sentinel::p99() < sentinel::p95()) { pass = 0; }
+
+    // 3. PID Filter Verification (filter PID 4 -> expect 2 events)
+    sentinel::set_filter(4);
+    n_p4 = sentinel::parse(sample);
+    ts_puts("[3/3] PID Filter (pid=4):\n");
+    ts_puts("      matched_events="); ts_put_int(n_p4);
+    ts_puts(" (expect 2) | ev0_sys="); ts_puts(sentinel::sys_name(sentinel::ev_sys(0))); ts_puts("\n");
+    if (n_p4 != 2 || sentinel::ev_pid(0) != 4 || sentinel::ev_sys(0) != 68) { pass = 0; }
+
+    if (pass == 1) {
+        ts_puts("SENTINEL KERNEL LIVE TRACER E2E PASS!\n");
+    } else {
+        ts_puts("SENTINEL E2E FAILED!\n");
+    }
+    return 0;
+}

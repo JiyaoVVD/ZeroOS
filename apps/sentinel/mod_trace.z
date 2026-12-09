@@ -1,0 +1,160 @@
+// =============================================================================
+// /src/apps/sentinel/mod_trace.z - ZLang 7.0 Namespaced /proc/trace Parser
+// All symbols isolated inside `module sentinel` (__mod_sentinel__*)
+// =============================================================================
+
+module sentinel {
+    var s_total = 0;
+    var s_bkt[4];
+    var s_top_core = 0;
+    var s_top_cnt = 0;
+    var s_ev_cnt = 0;
+    var s_ev_pid[16];
+    var s_ev_core[16];
+    var s_ev_sys[16];
+    var s_ev_lat[16];
+    var s_ev_rc[16];
+    var s_p50 = 0;
+    var s_p95 = 0;
+    var s_p99 = 0;
+    var s_filter_pid = 0;
+    var cur_p = 0;
+
+    func skip_sp(buf) {
+        var c = 0;
+        while (1) {
+            c = r8(buf + cur_p);
+            if (c != 32 && c != 9) { break; }
+            cur_p = cur_p + 1;
+        }
+        return 0;
+    }
+
+    func next_int(buf) {
+        var v = 0; var neg = 0; var c = 0;
+        skip_sp(buf);
+        if (r8(buf + cur_p) == 45) { neg = 1; cur_p = cur_p + 1; }
+        while (1) {
+            c = r8(buf + cur_p);
+            if (c < 48 || c > 57) { break; }
+            v = v * 10 + (c - 48);
+            cur_p = cur_p + 1;
+        }
+        if (neg != 0) { v = 0 - v; }
+        return v;
+    }
+
+    func skip_line(buf) {
+        var c = 0;
+        while (1) {
+            c = r8(buf + cur_p);
+            if (c == 0) { break; }
+            cur_p = cur_p + 1;
+            if (c == 10) { break; }
+        }
+        return 0;
+    }
+
+    func est_pct(pct) {
+        var tot = s_bkt[0] + s_bkt[1] + s_bkt[2] + s_bkt[3];
+        var tgt = 0; var acc = 0;
+        if (tot <= 0) { return 0; }
+        tgt = (tot * pct) / 100;
+        acc = s_bkt[0];
+        if (tgt <= acc) {
+            if (s_bkt[0] <= 0) { return 250; }
+            return (tgt * 500) / s_bkt[0];
+        }
+        acc = acc + s_bkt[1];
+        if (tgt <= acc) {
+            if (s_bkt[1] <= 0) { return 1200; }
+            return 500 + ((tgt - s_bkt[0]) * 1500) / s_bkt[1];
+        }
+        acc = acc + s_bkt[2];
+        if (tgt <= acc) {
+            if (s_bkt[2] <= 0) { return 5000; }
+            return 2000 + ((tgt - s_bkt[0] - s_bkt[1]) * 6000) / s_bkt[2];
+        }
+        return 8500;
+    }
+
+    func parse(buf) {
+        var c = 0; var pid = 0; var cid = 0; var sys = 0; var lat = 0; var rc = 0;
+        var slot = 0;
+        cur_p = 0;
+        s_total = 0;
+        s_bkt[0] = 0; s_bkt[1] = 0; s_bkt[2] = 0; s_bkt[3] = 0;
+        s_top_core = 0; s_top_cnt = 0;
+        s_ev_cnt = 0;
+
+        while (1) {
+            c = r8(buf + cur_p);
+            if (c == 0) { break; }
+            if (c == 83) { // 'S' summary line
+                cur_p = cur_p + 1;
+                s_total    = next_int(buf);
+                s_bkt[0]   = next_int(buf);
+                s_bkt[1]   = next_int(buf);
+                s_bkt[2]   = next_int(buf);
+                s_bkt[3]   = next_int(buf);
+                s_top_core = next_int(buf);
+                s_top_cnt  = next_int(buf);
+                skip_line(buf);
+            } else if (c == 69) { // 'E' event line
+                cur_p = cur_p + 1;
+                pid = next_int(buf);
+                cid = next_int(buf);
+                sys = next_int(buf);
+                lat = next_int(buf);
+                rc  = next_int(buf);
+                skip_line(buf);
+                if ((s_filter_pid == 0 || pid == s_filter_pid) && s_ev_cnt < 12) {
+                    slot = s_ev_cnt;
+                    s_ev_pid[slot]  = pid;
+                    s_ev_core[slot] = cid;
+                    s_ev_sys[slot]  = sys;
+                    s_ev_lat[slot]  = lat;
+                    s_ev_rc[slot]   = rc;
+                    s_ev_cnt = s_ev_cnt + 1;
+                }
+            } else {
+                skip_line(buf);
+            }
+        }
+        s_p50 = est_pct(50);
+        s_p95 = est_pct(95);
+        s_p99 = est_pct(99);
+        return s_ev_cnt;
+    }
+
+    func set_filter(pid) { s_filter_pid = pid; return pid; }
+    func get_filter()    { return s_filter_pid; }
+    func total()         { return s_total; }
+    func bkt(i)          { return s_bkt[i]; }
+    func top_core()      { return s_top_core; }
+    func top_cnt()       { return s_top_cnt; }
+    func p50()           { return s_p50; }
+    func p95()           { return s_p95; }
+    func p99()           { return s_p99; }
+    func ev_cnt()        { return s_ev_cnt; }
+    func ev_pid(i)       { return s_ev_pid[i]; }
+    func ev_core(i)      { return s_ev_core[i]; }
+    func ev_sys(i)       { return s_ev_sys[i]; }
+    func ev_lat(i)       { return s_ev_lat[i]; }
+    func ev_rc(i)        { return s_ev_rc[i]; }
+
+    func sys_name(num) {
+        if (num == 1)  { return "WIN_INFO"; }
+        if (num == 2)  { return "WIN_BLIT"; }
+        if (num == 3)  { return "WIN_POLL"; }
+        if (num == 10) { return "FS_READ"; }
+        if (num == 11) { return "FS_WRITE"; }
+        if (num == 68) { return "RTC_TIME"; }
+        if (num == 69) { return "GLYPH_AA"; }
+        if (num == 70) { return "IMGDEC"; }
+        if (num == 71) { return "GPU3D"; }
+        if (num == 72) { return "NEXUS"; }
+        if (num == 73) { return "AEGIS"; }
+        return "SYSCALL";
+    }
+}

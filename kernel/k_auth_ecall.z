@@ -189,11 +189,51 @@ func vfs_cat_int(dst, pos, v) {
     return vfs_cat(dst, pos, nb);
 }
 
+// =============================================================================
+// Release 38: SENTINEL Kernel Live Syscall Trace Ring (64 slots + /proc/trace)
+// =============================================================================
+var tr_pid[64];
+var tr_core[64];
+var tr_sys[64];
+var tr_lat[64];
+var tr_rc[64];
+var tr_core_cnt[16];
+var tr_bkt[4]; // <500, 500..2K, 2K..8K, >8K cycles
+var tr_head  = 0;
+var tr_total = 0;
+
 func vfs_read_hook(p, dst, max_len) {
     var i = 0; var n = 0; var d = 0; var t = 0; var seed = 0;
+    var k = 0; var idx = 0; var top_c = 0; var top_v = 0;
     if (r8(p) != '/') { return -99; }
     // --- 1. /proc/ ProcFS ---
     if (r8(p+1)=='p' && r8(p+2)=='r' && r8(p+3)=='o' && r8(p+4)=='c' && r8(p+5)=='/') {
+        if (str_eq(p, "/proc/trace")) {
+            top_c = 0; top_v = 0;
+            for (i = 0; i < 16; i++) {
+                if (tr_core_cnt[i] > top_v) { top_v = tr_core_cnt[i]; top_c = i; }
+            }
+            n = vfs_cat(dst, 0, "S ");
+            n = vfs_cat_int(dst, n, tr_total); n = vfs_cat(dst, n, " ");
+            n = vfs_cat_int(dst, n, tr_bkt[0]); n = vfs_cat(dst, n, " ");
+            n = vfs_cat_int(dst, n, tr_bkt[1]); n = vfs_cat(dst, n, " ");
+            n = vfs_cat_int(dst, n, tr_bkt[2]); n = vfs_cat(dst, n, " ");
+            n = vfs_cat_int(dst, n, tr_bkt[3]); n = vfs_cat(dst, n, " ");
+            n = vfs_cat_int(dst, n, top_c);     n = vfs_cat(dst, n, " ");
+            n = vfs_cat_int(dst, n, top_v);     n = vfs_cat(dst, n, "\n");
+            k = tr_head;
+            if (k > 12) { k = 12; }
+            for (i = 0; i < k && n < max_len - 40; i++) {
+                idx = (tr_head - 1 - i) & 63;
+                n = vfs_cat(dst, n, "E ");
+                n = vfs_cat_int(dst, n, tr_pid[idx]);  n = vfs_cat(dst, n, " ");
+                n = vfs_cat_int(dst, n, tr_core[idx]); n = vfs_cat(dst, n, " ");
+                n = vfs_cat_int(dst, n, tr_sys[idx]);  n = vfs_cat(dst, n, " ");
+                n = vfs_cat_int(dst, n, tr_lat[idx]);  n = vfs_cat(dst, n, " ");
+                n = vfs_cat_int(dst, n, tr_rc[idx]);   n = vfs_cat(dst, n, "\n");
+            }
+            return n;
+        }
         if (str_eq(p, "/proc/modules")) {
             n = vfs_cat(dst, 0, "core_mm Ring0\ncore_sched Ring0\nbridge_vfs Ring0\naegis_sec Ring0\nnexus_bus Ring0\nlibui Ring3\nlibcore Ring3\nlibmath Ring3\n");
             return n;
@@ -936,9 +976,27 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
 }
 
 func kernel_syscall(num, a1, a2, a3, a4) {
-    var rc = 0;
+    var rc = 0; var t0 = 0; var dt = 0; var cid = 0; var idx = 0; var pid = 0;
     spin_lock();
+    t0 = r32(MMIO_CYCLES_LO);
     rc = kernel_syscall_locked(num, a1, a2, a3, a4);
+    dt = r32(MMIO_CYCLES_LO) - t0;
+    if (dt < 0) { dt = 0 - dt; }
+    cid = r32(MMIO_CORE_ID) & 15;
+    pid = cur_pid_core[cid];
+    idx = tr_head & 63;
+    tr_pid[idx]  = pid;
+    tr_core[idx] = cid;
+    tr_sys[idx]  = num;
+    tr_lat[idx]  = dt;
+    tr_rc[idx]   = rc;
+    tr_head++;
+    tr_total++;
+    tr_core_cnt[cid]++;
+    if (dt < 500)       { tr_bkt[0]++; }
+    else if (dt < 2000) { tr_bkt[1]++; }
+    else if (dt < 8000) { tr_bkt[2]++; }
+    else                { tr_bkt[3]++; }
     spin_unlock();
     return rc;
 }

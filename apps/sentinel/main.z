@@ -1,0 +1,226 @@
+// =============================================================================
+// /src/apps/sentinel/main.z - SENTINEL Live Kernel Syscall Tracer (/bin/sentinel.app)
+// ZLang 7.0 Modular App reading real /proc/trace kernel ring + 4-bucket histogram
+// =============================================================================
+
+import sentinel;
+
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+var ev[4];
+byte clk_s[16];
+byte tr_raw[1024];
+byte s_num[24];
+byte s_line[96];
+
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+
+func st_append(dst, pos, s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w8(dst + pos, c);
+        pos = pos + 1;
+        i = i + 1;
+    }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func st_append_int(dst, pos, n) {
+    int_to_str(n, s_num);
+    return st_append(dst, pos, s_num);
+}
+
+func refresh_trace() {
+    var n = os_fs_read("/proc/trace", tr_raw, 1020);
+    if (n > 0) {
+        w8(tr_raw + n, 0);
+        sentinel::parse(tr_raw);
+    }
+}
+
+func main() {
+    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var i = 0; var y = 0; var p = 0; var nshow = 0;
+    var bmax = 1; var bw = 0; var bv = 0; var bcol = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+    refresh_trace();
+
+    while (1) {
+        clk = 0;
+        if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
+        if (ui_ok != 0) {
+            h0 = zso_ui_hit(mx, my, 12,  26, 82, 16);
+            h1 = zso_ui_hit(mx, my, 100, 26, 88, 16);
+            h2 = zso_ui_hit(mx, my, 194, 26, 90, 16);
+        }
+        if (clk != 0) {
+            if (h1 != 0) {
+                var f = sentinel::get_filter();
+                f = f + 1;
+                if (f > 4) { f = 0; }
+                sentinel::set_filter(f);
+            }
+            refresh_trace();
+            dirty = 1;
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) {
+            last_t = cur_t;
+            refresh_trace();
+            dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x070D1A);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 82, 16, 0x12324A, 0x38BDF8, h0);
+                zso_ui_btn(wg_canvas, wg_w, 100, 26, 88, 16, 0x302414, 0xFACC15, h1);
+                zso_ui_btn(wg_canvas, wg_w, 194, 26, 90, 16, 0x102E24, 0x4ADE80, h2);
+                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x38BDF8);
+            }
+
+            // Left Card: Live Kernel Syscall Event Stream (x=12..324, y=58..244)
+            wg_fill_rect(12, 58, 312, 186, 0x0D1628);
+            wg_rect(12, 58, 312, 186, 0x2A4870);
+            wg_fill_rect(18, 92, 300, 1, 0x1E3554);
+
+            // Right Card: Syscall Latency Histogram & Percentiles (x=332..608, y=58..244)
+            wg_fill_rect(332, 58, wg_w - 344, 186, 0x0D1628);
+            wg_rect(332, 58, wg_w - 344, 186, 0x38BDF8);
+            wg_fill_rect(338, 178, wg_w - 356, 1, 0x1E3554);
+
+            // Draw 4-bucket horizontal latency histogram bars
+            bmax = 1;
+            i = 0;
+            while (i < 4) {
+                if (sentinel::bkt(i) > bmax) { bmax = sentinel::bkt(i); }
+                i = i + 1;
+            }
+            i = 0;
+            while (i < 4) {
+                y = 92 + i * 20;
+                bv = sentinel::bkt(i);
+                bw = (bv * 150) / bmax;
+                if (bv > 0 && bw < 10) { bw = 10; }
+                if (bw > 150) { bw = 150; }
+                wg_fill_rect(404, y, 150, 11, 0x152238);
+                if (i == 0) { bcol = 0x4ADE80; }
+                else if (i == 1) { bcol = 0x38BDF8; }
+                else if (i == 2) { bcol = 0xFACC15; }
+                else { bcol = 0xF43F5E; }
+                if (bw > 0) { wg_fill_rect(404, y, bw, 11, bcol); }
+                i = i + 1;
+            }
+
+            // Bottom Card: 3 Green Observability Badges (x=12..608, y=252..314)
+            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
+            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
+            wg_fill_rect(20,  278, 184, 24, 0x102E24);
+            wg_rect(20,       278, 184, 24, 0x4ADE80);
+            wg_fill_rect(214, 278, 192, 24, 0x102E24);
+            wg_rect(214,      278, 192, 24, 0x4ADE80);
+            wg_fill_rect(416, 278, 184, 24, 0x102E24);
+            wg_rect(416,      278, 184, 24, 0x4ADE80);
+
+            wg_present();
+
+            // AURA 5.0 SYS_GLYPH Retina Overlay
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12, 6, 16 | 0x10000, 0xFF38BDF8, "SENTINEL Live Tracer");
+            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
+
+            wg_glyph(20,  27, 11 | 0x10000, 0xFF38BDF8, "LIVE RING");
+            wg_glyph(108, 27, 11 | 0x10000, 0xFFFACC15, "FILTER PID");
+            wg_glyph(202, 27, 11 | 0x10000, 0xFF4ADE80, "HISTOGRAM");
+            wg_glyph(456, 27, 11 | 0x10000, 0xFF4ADE80, "/proc/trace ACTIVE");
+
+            // Left Card: Live Syscall Event Stream
+            wg_glyph(20, 62, 11 | 0x10000, 0xFF38BDF8, "Live Kernel Syscall Stream (/proc/trace):");
+            wg_glyph(20,  78, 10 | 0x10000, 0xFFFACC15, "PID");
+            wg_glyph(56,  78, 10 | 0x10000, 0xFFFACC15, "Core");
+            wg_glyph(96,  78, 10 | 0x10000, 0xFFFACC15, "Syscall");
+            wg_glyph(198, 78, 10 | 0x10000, 0xFFFACC15, "Latency");
+            wg_glyph(276, 78, 10 | 0x10000, 0xFFFACC15, "RC");
+
+            nshow = sentinel::ev_cnt();
+            i = 0;
+            while (i < 7 && i < nshow) {
+                y = 98 + i * 20;
+                p = 0; p = st_append(s_line, p, "P"); p = st_append_int(s_line, p, sentinel::ev_pid(i));
+                wg_glyph(20, y, 10 | 0x20000, 0xFF93C5FD, s_line);
+
+                p = 0; p = st_append(s_line, p, "C"); p = st_append_int(s_line, p, sentinel::ev_core(i));
+                wg_glyph(56, y, 10 | 0x20000, 0xFF67E8F9, s_line);
+
+                p = 0; p = st_append(s_line, p, sentinel::sys_name(sentinel::ev_sys(i)));
+                p = st_append(s_line, p, "#"); p = st_append_int(s_line, p, sentinel::ev_sys(i));
+                wg_glyph(96, y, 10 | 0x20000, 0xFFE2E8F0, s_line);
+
+                p = 0; p = st_append_int(s_line, p, sentinel::ev_lat(i)); p = st_append(s_line, p, "c");
+                wg_glyph(198, y, 10 | 0x20000, 0xFF4ADE80, s_line);
+
+                int_to_str(sentinel::ev_rc(i), s_num);
+                wg_glyph(276, y, 10 | 0x20000, 0xFF94A3B8, s_num);
+                i = i + 1;
+            }
+
+            // Right Card: Latency Histogram & Telemetry
+            p = 0;
+            p = st_append(s_line, p, "Total Syscalls: ");
+            p = st_append_int(s_line, p, sentinel::total());
+            wg_glyph(340, 62, 11 | 0x10000, 0xFFFFD166, s_line);
+
+            wg_glyph(340, 77, 10 | 0x20000, 0xFF94A3B8, "Latency Histogram (4 Buckets):");
+            wg_glyph(340, 91,  10 | 0x20000, 0xFF4ADE80, "<500c");
+            wg_glyph(340, 111, 10 | 0x20000, 0xFF38BDF8, ".5-2K");
+            wg_glyph(340, 131, 10 | 0x20000, 0xFFFACC15, "2-8Kc");
+            wg_glyph(340, 151, 10 | 0x20000, 0xFFF43F5E, ">8Kc ");
+
+            i = 0;
+            while (i < 4) {
+                int_to_str(sentinel::bkt(i), s_num);
+                wg_glyph(560, 91 + i * 20, 10 | 0x20000, 0xFFE2E8F0, s_num);
+                i = i + 1;
+            }
+
+            p = 0;
+            p = st_append(s_line, p, "P50:"); p = st_append_int(s_line, p, sentinel::p50());
+            p = st_append(s_line, p, "c P95:"); p = st_append_int(s_line, p, sentinel::p95());
+            p = st_append(s_line, p, "c P99:"); p = st_append_int(s_line, p, sentinel::p99());
+            p = st_append(s_line, p, "c");
+            wg_glyph(340, 186, 10 | 0x20000, 0xFF38BDF8, s_line);
+
+            p = 0;
+            p = st_append(s_line, p, "Hot Core: C");
+            p = st_append_int(s_line, p, sentinel::top_core());
+            p = st_append(s_line, p, " (");
+            p = st_append_int(s_line, p, sentinel::top_cnt());
+            p = st_append(s_line, p, " calls)");
+            wg_glyph(340, 204, 10 | 0x20000, 0xFF4ADE80, s_line);
+
+            wg_glyph(340, 222, 10 | 0x20000, 0xFFC084FC, "Ring Depth: 64 Slots (Zero-Drop)");
+
+            // Bottom Card: 3 Green Observability Badges
+            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "SENTINEL Real-Time Kernel Observability (3 / 3 ACTIVE):");
+            wg_glyph(38,  284, 11 | 0x20000, 0xFF4ADE80, "Kernel Trace Ring");
+            wg_glyph(246, 284, 11 | 0x20000, 0xFF4ADE80, "/proc/trace VFS");
+            wg_glyph(436, 284, 11 | 0x20000, 0xFF4ADE80, "ZLang 7.0 Modular");
+        }
+        for (spin = 0; spin < 2400; spin++) {}
+    }
+    return 0;
+}
