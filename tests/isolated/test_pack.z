@@ -1,0 +1,146 @@
+// ============================================================================
+// test_pack.z - Release 63: ZLang 11.0 + PACK Binary Protocol 4-Stage E2E Test
+// ============================================================================
+import pack;
+
+const T_WIRE_V   = 0;
+const T_WIRE_B   = 2;
+const T_WIRE_F32 = 5;
+const T_TAG1     = (1 << 3) | T_WIRE_V;
+const T_TAG5     = (5 << 3) | T_WIRE_F32;
+const T_MASK     = (T_TAG1 ^ T_TAG5) & 0xFF;
+
+static_assert(T_TAG1 == 8);
+static_assert(T_TAG5 == 45);
+static_assert(T_MASK == (8 ^ 45));
+static_assert((T_TAG1 < T_TAG5) && (T_WIRE_B == 2));
+
+func tp_putc(c) { w32(0x003F0024, c); }
+
+func tp_puts(s) {
+    var i;
+    var c;
+    i = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { return; }
+        tp_putc(c);
+        i = i + 1;
+    }
+}
+
+func tp_puti(n) {
+    byte b[16];
+    var i;
+    var neg;
+    var d;
+    if (n == 0) { tp_putc(48); return; }
+    neg = 0;
+    if (n < 0) { neg = 1; n = 0 - n; }
+    i = 0;
+    while (n > 0) {
+        d = n % 10;
+        w8(b + i, 48 + d);
+        n = n / 10;
+        i = i + 1;
+    }
+    if (neg) { tp_putc(45); }
+    while (i > 0) {
+        i = i - 1;
+        tp_putc(r8(b + i));
+    }
+}
+
+func pck_fs_write(path, buf, len) {
+    return len;
+}
+
+func pck_cycles() {
+    return r32(0x003F0090);
+}
+
+func main() {
+    var ok;
+    var v1l;
+    var v2l;
+    var jsz;
+    var save;
+    var rtok;
+    var crcrc;
+    var v2ok;
+    var skip;
+    var jcyc;
+    var pcyc;
+    var spd;
+    var pass;
+
+    tp_puts("=== Release 63: ZLang 11.0 + PACK Binary Protocol 4-Stage E2E ===\n");
+
+    // Stage 1: ZLang 11.0 compound const & static_assert
+    tp_puts("[Stage 1] ZLang 11.0 Compound Const: TAG1=");
+    tp_puti(T_TAG1);
+    tp_puts(" TAG5=");
+    tp_puti(T_TAG5);
+    tp_puts(" MASK=");
+    tp_puti(T_MASK);
+    tp_puts(" (static_assert OK)\n");
+
+    ok = pack::run_suite();
+    v1l   = pack::get_v1len();
+    v2l   = pack::get_v2len();
+    jsz   = pack::get_jsz();
+    save  = pack::get_save();
+    rtok  = pack::get_rtok();
+    crcrc = pack::get_crcrc();
+    v2ok  = pack::get_v2ok();
+    skip  = pack::get_skip();
+    jcyc  = pack::get_jcyc();
+    pcyc  = pack::get_pcyc();
+    spd   = pack::get_spd10();
+
+    // Stage 2: Nested roundtrip + CRC32 tamper detection
+    tp_puts("[Stage 2] Nested TLV Roundtrip=");
+    tp_puti(rtok);
+    tp_puts(" host=");
+    tp_puts(pack::get_host());
+    tp_puts(" CRC32_Tamper_RC=");
+    tp_puti(crcrc);
+    tp_puts(" (expect -51)\n");
+    tp_puts("          Wire Hex: ");
+    tp_puts(pack::get_hex());
+    tp_puts("\n");
+
+    // Stage 3: v2 -> v1 Forward Compatibility (unknown field skipping)
+    tp_puts("[Stage 3] v2->v1 Forward Compat: v2_len=");
+    tp_puti(v2l);
+    tp_puts("B v2_ok=");
+    tp_puti(v2ok);
+    tp_puts(" unk_skip=");
+    tp_puti(skip);
+    tp_puts(" (expect 2)\n");
+
+    // Stage 4: PACK vs JSON Size & Hardware Cycle Benchmark
+    tp_puts("[Stage 4] PACK=");
+    tp_puti(v1l);
+    tp_puts("B vs JSON=");
+    tp_puti(jsz);
+    tp_puts("B (-");
+    tp_puti(save);
+    tp_puts("% size) | JSON_cyc=");
+    tp_puti(jcyc);
+    tp_puts(" PACK_cyc=");
+    tp_puti(pcyc);
+    tp_puts(" (");
+    tp_puti(spd / 10);
+    tp_puts(".");
+    tp_puti(spd % 10);
+    tp_puts("x faster)\n");
+
+    pass = (T_TAG1 == 8 && T_TAG5 == 45 && rtok == 1 && crcrc == -51 && v2ok == 1 && skip == 2 && save >= 60);
+    if (pass) {
+        tp_puts("PACK BINARY PROTOCOL & ZLANG 11.0 E2E PASS!\n");
+    } else {
+        tp_puts("PACK E2E FAIL!\n");
+    }
+    return 0;
+}

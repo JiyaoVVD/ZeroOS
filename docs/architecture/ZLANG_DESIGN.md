@@ -1,4 +1,4 @@
-# ZLang 5.5 → 10.0 编译器与标准库实现设计（Host Design Doc）
+# ZLang 5.5 → 11.0 编译器与标准库实现设计（Host Design Doc）
 
 > 面向编译器与工具链开发者的实现级设计文档（对应源码 [zsc3.z](file:///D:/ZeroStack/toolchain/compiler/zsc3.z) 与 [std_core.z](file:///D:/ZeroStack/sdk/std_core.z)）。  
 > 用户侧语法与 API 速查请参见虚拟机镜像内的 `/docs/ZLANG_GUIDE.md`。
@@ -8,7 +8,7 @@
 ## 1. 自举链路与固定点验证
 
 - **独立 ROM 格式**：`/sys/zsc3.rom`（链接 `/src/crt/crt0.s`，`.org 0x00000000`，退出执行 `HALT`），由 [isolated_bridge.ps1](file:///D:/ZeroStack/tools/isolated_bridge.ps1) 的 `Get-GuestZsc3()` 在每次 `compile-app` / `compile-rom` 时直接从镜像导出执行，实现 100% 镜像内全自举闭环。
-- **当前规模（ZLang 10.0，Release 51）**：源码 `98,672 B` → Stage 1 `95,554 B` → Stage 2 自优化 **`94,822 B`（`-732 B`）** == Stage 3 **`94,822 B`**（逐字节固定点一致）。
+- **当前规模（ZLang 11.0，Release 63）**：Stage 1 == Stage 2 == Stage 3 == **`95,118 B`**（3 阶段逐字节固定点一致）。
 - **固定点自举保证**：每次编译器大版本升级均强制验证 `Stage 1 == Stage 2`（由新编译器编译自身源码，产出的二进制与 Stage 1 逐字节完全一致）。
 
 ---
@@ -23,6 +23,7 @@
 | **ZLang 8.0** | R41 | `defer <stmt>;` 作用域清理 | **Source-Span Replay**：记录每个 `defer` 语句在源码缓冲区的 `(start_pos, end_pos)` 跨度；在函数内所有 `return` 与函数末尾自动保存/恢复 `R1`（`PUSH R1` / `POP R1`）并按 **LIFO** 逆序重放解析发射清理代码 |
 | **ZLang 9.0** | R45 | `try <expr>` 结构化错误传播 | 新增 `TK_TRY`（支持语句、`var x = try expr;`、赋值）；求值至 `R1` 后发射 `CMP R1, 0 / JGE ok_lbl`，负值分支直接触发当前函数的 **LIFO `defer` 展开** 并保持 `R1` 错误码早退返回 |
 | **ZLang 10.0** | R51 | 后端优化器 2.0 + `static_assert` | 强度削减（`*2..4096→SHLI`、`*-1→SUB`）、代数化简（`+0/-0/*1/*0/<<0/&0/\|0/^0`）、窥孔融合 2.0（`PUSH R0/Rk`、`MOV R2,R1`、常量移位折叠）与编译期 `static_assert(expr)`（0 B 发射，失败中止），自举自优化 `-732 B`、热点循环提速 `1.82x` |
+| **ZLang 11.0** | R63 | 增强编译期复合 `const` 表达式 | `const` 与 `static_assert` 完整支持 `^`/`!`/`&&`/`\|\|`、括号优先级与已定义 `const` 递归展开，零运行时开销（Stage 1==2==3 == `95,118 B`） |
 
 ---
 

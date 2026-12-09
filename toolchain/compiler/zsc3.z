@@ -1386,7 +1386,8 @@ func parse_const_atom() {
         return -parse_const_atom();
     }
     if (cur_tok == '~') { next_tok(); return ~parse_const_atom(); }
-    if (cur_tok == '(') { next_tok(); v = parse_const_val(); expect(')'); return v; }
+    if (cur_tok == '!') { next_tok(); return (parse_const_atom() == 0); }
+    if (cur_tok == '(') { next_tok(); v = parse_const_cond(); expect(')'); return v; }
     if (cur_tok == TK_SIZEOF) {
         next_tok(); expect('(');
         sid = struct_find(tok_str);
@@ -1431,12 +1432,13 @@ func parse_const_add() {
 func parse_const_val() {
     var v = parse_const_add();
     var op = 0;
-    while (cur_tok == TK_SHL || cur_tok == TK_SAR || cur_tok == TK_SHR || cur_tok == '|' || cur_tok == '&') {
+    while (cur_tok == TK_SHL || cur_tok == TK_SAR || cur_tok == TK_SHR || cur_tok == '|' || cur_tok == '&' || cur_tok == '^') {
         op = cur_tok; next_tok();
         if (op == TK_SHL) { v = v << parse_const_add(); }
         else if (op == TK_SAR) { v = v >> parse_const_add(); }
         else if (op == TK_SHR) { v = v >>> parse_const_add(); }
         else if (op == '|') { v = v | parse_const_add(); }
+        else if (op == '^') { v = v ^ parse_const_add(); }
         else { v = v & parse_const_add(); }
     }
     return v;
@@ -1448,7 +1450,7 @@ func parse_const_val() {
 func parse_const_cond() {
     var v = parse_const_val();
     var op = 0; var r = 0;
-    while (cur_tok == TK_EQ || cur_tok == TK_NE || cur_tok == '<' || cur_tok == '>' || cur_tok == TK_LE || cur_tok == TK_GE) {
+    while (cur_tok == TK_EQ || cur_tok == TK_NE || cur_tok == '<' || cur_tok == '>' || cur_tok == TK_LE || cur_tok == TK_GE || cur_tok == TK_ANDAND || cur_tok == TK_OROR) {
         op = cur_tok; next_tok();
         r = parse_const_val();
         if (op == TK_EQ)      { v = (v == r); }
@@ -1456,7 +1458,9 @@ func parse_const_cond() {
         else if (op == '<')   { v = (v < r); }
         else if (op == '>')   { v = (v > r); }
         else if (op == TK_LE) { v = (v <= r); }
-        else                  { v = (v >= r); }
+        else if (op == TK_GE) { v = (v >= r); }
+        else if (op == TK_ANDAND) { v = (v != 0 && r != 0); }
+        else { v = (v != 0 || r != 0); }
     }
     return v;
 }

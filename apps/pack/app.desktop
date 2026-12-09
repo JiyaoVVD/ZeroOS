@@ -1,0 +1,8 @@
+name=pack
+title=PACK Binary Protocol
+exec=/bin/pack.app
+x=626
+y=236
+w=620
+h=326
+accent=0x22C55E
