@@ -34,6 +34,7 @@
 | **`CODEX IDE 2.0`** | `apps/ide/` | `module codex` 4 标签真实源码/文档加载、7 色 `ZLang 10.0` 实时词法语法着色、侧栏项目树与括号平衡静态诊断器 | `tests/isolated/test_codex.z` |
 | **`VERITAS`** | `apps/veritas/` | `module veritas` 多策略变异 Fuzzer、2,000+ 组 `RELIC`/`BOREALIS` 往返属性轰炸、隐藏 Bug 猎杀与二分/单字节 Delta Shrinking（`31B → 4B`） | `tests/isolated/test_veritas.z` |
 | **`CONDUCTOR`** | `apps/conductor/` | `module conductor` 声明式菱形 DAG（`/etc/conductor/nightly.dag`）、Kahn 拓扑检测、持久化检查点 `/var/conductor/state.chk` 零重跑断点续跑与跨模块 `photon::aa_line` 拓扑图 | `tests/isolated/test_conductor.z` |
+| **`RUNE`** | `apps/rune/` | `module rune` Thompson NFA 线性时间 $O(N\cdot M)$ 正则编译器（支持 `{N}`/`[a-z]`/`\|`/`()`/`^$`，免疫 ReDoS）与 RFC 3629 UTF-8 1~4 字节编解码及非法序列拦截 `-31` | `tests/isolated/test_rune.z` |
 
 ### B. 存储、通信、脚本与计算引擎
 | 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |

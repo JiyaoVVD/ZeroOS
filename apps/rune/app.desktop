@@ -1,0 +1,8 @@
+exec=/bin/rune.app
+x=626
+y=236
+w=620
+h=326
+accent=purple
+title=RUNE Regex & UTF-8 Lab
+name=rune

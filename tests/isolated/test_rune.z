@@ -1,0 +1,109 @@
+// =============================================================================
+// /src/tests/test_rune.z - RUNE Thompson NFA Regex & RFC 3629 UTF-8 E2E
+// =============================================================================
+
+import rune;
+
+func tr_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func tr_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tr_puts(nb);
+    return 0;
+}
+
+func check_rx(pat, txt, expect) {
+    var m = 0;
+    rune::compile(pat);
+    m = rune::match(txt);
+    if (m != expect) {
+        tr_puts("  FAIL pat="); tr_puts(pat); tr_puts(" txt="); tr_puts(txt);
+        tr_puts(" got="); tr_put_int(m); tr_puts("\n");
+        return 0;
+    }
+    return 1;
+}
+
+func main() {
+    var fail = 0;
+    var ok = 1;
+    var t0 = 0; var t1 = 0; var cyc = 0; var st = 0; var steps = 0;
+    var n1 = 0; var n2 = 0; var n3 = 0; var n4 = 0;
+    var d1 = 0; var d2 = 0; var d3 = 0; var d4 = 0;
+    var bad_rc = 0;
+    byte ub[8];
+    byte bad_b[4];
+
+    tr_puts("=== RUNE Thompson NFA Linear Regex & UTF-8 Engine E2E ===\n");
+
+    // Stage 1: Full Regex Syntax Suite (pos + neg)
+    tr_puts("[1/4] Full Regex Syntax Suite (alt/class/quant/anchors)...\n");
+    if (check_rx("(cat|dog)+",         "dogcatdog", 1) == 0) { ok = 0; }
+    if (check_rx("^(cat|dog)+$",       "bird",      0) == 0) { ok = 0; }
+    if (check_rx("[a-z]+[0-9]+",       "zlang10",   1) == 0) { ok = 0; }
+    if (check_rx("^[a-z]+[0-9]+$",     "123abc",    0) == 0) { ok = 0; }
+    if (check_rx("v[0-9]+\\.[0-9]+",   "ZeroOS v26.0", 1) == 0) { ok = 0; }
+    if (check_rx("^ZeroOS.*$",         "ZeroOS 26.0 HYPERION", 1) == 0) { ok = 0; }
+    if (check_rx("^ZeroOS.*$",         "OtherOS 26.0", 0) == 0) { ok = 0; }
+    if (ok == 1) { tr_puts("  REGEX SYNTAX 7/7 PASS\n"); }
+    else         { fail = fail + 1; }
+
+    // Stage 2: Pathological ReDoS Stress Test: (a?){16}a{16} on "aaaaaaaaaaaaaaaa"
+    tr_puts("[2/4] ReDoS Stress Test: (a?){16}a{16} on 16x 'a'...\n");
+    st = rune::compile("(a?){16}a{16}");
+    t0 = r32(0x003F0090);
+    ok = rune::match("aaaaaaaaaaaaaaaa");
+    t1 = r32(0x003F0090);
+    cyc   = t1 - t0;
+    steps = rune::get_steps();
+    tr_puts("  match="); tr_put_int(ok);
+    tr_puts(" nfa_states="); tr_put_int(st);
+    tr_puts(" steps="); tr_put_int(steps);
+    tr_puts(" cycles="); tr_put_int(cyc); tr_puts("\n");
+    if (ok != 1 || steps > 4000) {
+        tr_puts("  FAIL: ReDoS match failed or non-linear steps!\n");
+        fail = fail + 1;
+    } else {
+        tr_puts("  REDOS IMMUNITY PASS (O(N*M) Linear, 0 Exponential Backtrack)\n");
+    }
+
+    // Stage 3: RFC 3629 UTF-8 1/2/3/4-Byte Roundtrip & Invalid Sequence Guard
+    tr_puts("[3/4] RFC 3629 UTF-8 1/2/3/4-Byte Codec & Invalid Byte Guard...\n");
+    n1 = rune::utf8_enc(0x005A,  ub); d1 = rune::utf8_dec(ub, n1); // 'Z' (1B)
+    n2 = rune::utf8_enc(0x00E9,  ub); d2 = rune::utf8_dec(ub, n2); // e-acute (2B)
+    n3 = rune::utf8_enc(0x96F6,  ub); d3 = rune::utf8_dec(ub, n3); // 'ling' (3B)
+    n4 = rune::utf8_enc(0x1F680, ub); d4 = rune::utf8_dec(ub, n4); // rocket (4B)
+    w8(bad_b + 0, 0xFF); w8(bad_b + 1, 0x80);
+    bad_rc = rune::utf8_dec(bad_b, 2);
+    tr_puts("  1B="); tr_put_int(n1); tr_puts("(U+5A->"); tr_put_int(d1);
+    tr_puts(") 2B="); tr_put_int(n2); tr_puts("(U+E9->"); tr_put_int(d2);
+    tr_puts(") 3B="); tr_put_int(n3); tr_puts("(U+96F6->"); tr_put_int(d3);
+    tr_puts(") 4B="); tr_put_int(n4); tr_puts("(U+1F680->"); tr_put_int(d4);
+    tr_puts(") bad_rc="); tr_put_int(bad_rc); tr_puts("\n");
+    if (n1 != 1 || d1 != 0x005A || n2 != 2 || d2 != 0x00E9 ||
+        n3 != 3 || d3 != 0x96F6 || n4 != 4 || d4 != 0x1F680 || bad_rc != -31) {
+        tr_puts("  FAIL: UTF-8 roundtrip or invalid guard failed!\n");
+        fail = fail + 1;
+    } else {
+        tr_puts("  UTF-8 1/2/3/4-BYTE & INVALID GUARD (-31) PASS\n");
+    }
+
+    // Stage 4: Final Verdict
+    tr_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tr_puts("RUNE THOMPSON NFA REGEX & UTF-8 ENGINE E2E PASS!\n");
+    } else {
+        tr_puts("RUNE E2E FAILED! errs="); tr_put_int(fail); tr_puts("\n");
+    }
+    return 0;
+}
