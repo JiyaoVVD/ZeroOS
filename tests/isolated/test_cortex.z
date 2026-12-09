@@ -1,0 +1,80 @@
+// =============================================================================
+// test_cortex.z - CORTEX 128-bit SIMD AI Runtime & Vector Search 4-Stage E2E
+// =============================================================================
+
+import cortex;
+
+func tx_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func tx_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tx_puts(nb);
+}
+
+func main() {
+    var sp = 0; var c0 = 0; var c1 = 0; var c3 = 0;
+    var q_sec = 0; var q_sto0 = 0; var q_sto1 = 0;
+    var pass = 1;
+
+    tx_puts("=== CORTEX 128-bit SIMD Local AI & Vector Search E2E Suite ===\n");
+    cortex::init();
+
+    // Stage 1: 8x8 FP32 GEMM Scalar vs HCR-003 128-bit SIMD
+    tx_puts("[1/4] 8x8 FP32 GEMM (Scalar FPU vs HCR-003 128-bit SIMD VDOT4):\n");
+    sp = cortex::bench_gemm();
+    tx_puts("      Scalar="); tx_put_int(cortex::get_sc_cyc());
+    tx_puts(" cyc | SIMD="); tx_put_int(cortex::get_sm_cyc());
+    tx_puts(" cyc | Speedup="); tx_put_int(sp / 100); tx_puts(".");
+    if ((sp % 100) < 10) { tx_puts("0"); }
+    tx_put_int(sp % 100);
+    tx_puts("x | err_cells="); tx_put_int(cortex::get_err_cnt()); tx_puts("\n");
+    if (cortex::get_err_cnt() != 0 || sp < 130) { pass = 0; }
+
+    // Stage 2: Local MLP Neural Classifier (8 -> 8 ReLU -> 4)
+    tx_puts("[2/4] Local MLP Classifier (8 -> 8 ReLU -> 4):\n");
+    c0 = cortex::mlp_infer(150, 200, 120, 100,   0,  80, 100, 920); // OPTIMAL
+    c1 = cortex::mlp_infer(950, 400, 150, 100,   0, 200, 900, 500); // COMPUTE_BOUND
+    c3 = cortex::mlp_infer(400, 500, 300, 200, 950, 880, 100, 100); // ANOMALY
+    tx_puts("      Case1="); tx_puts(cortex::class_name(c0));
+    tx_puts(" | Case2="); tx_puts(cortex::class_name(c1));
+    tx_puts(" | Case3="); tx_puts(cortex::class_name(c3)); tx_puts("\n");
+    if (c0 != 0 || c1 != 1 || c3 != 3) { pass = 0; }
+
+    // Stage 3: Persistent Vector DB (/var/cortex/docs.vec) & Top-3 Cosine Search
+    tx_puts("[3/4] SIMD Cosine Top-3 Semantic Vector Search (docs.vec=");
+    tx_put_int(cortex::get_vec_len()); tx_puts(" B):\n");
+
+    // Security query -> expect #1 AEGIS Security (id=0)
+    q_sec = cortex::vec_search(980, 100, 100, 50, 350, 200, 100, 50);
+    tx_puts("      Query[Security] -> #1 "); tx_puts(cortex::get_doc_name(q_sec));
+    tx_puts(" (sim=0."); tx_put_int(cortex::get_top_sim(0)); tx_puts(")\n");
+
+    // Storage + Encryption query -> expect Top-2 RELIC CoW Vault (4) & STRATA WAL DB (3)
+    cortex::vec_search(150, 350, 100, 960, 650, 100, 50, 50);
+    q_sto0 = cortex::get_top_id(0);
+    q_sto1 = cortex::get_top_id(1);
+    tx_puts("      Query[Storage]  -> #1 "); tx_puts(cortex::get_doc_name(q_sto0));
+    tx_puts(" (0."); tx_put_int(cortex::get_top_sim(0));
+    tx_puts("), #2 "); tx_puts(cortex::get_doc_name(q_sto1));
+    tx_puts(" (0."); tx_put_int(cortex::get_top_sim(1)); tx_puts(")\n");
+
+    if (q_sec != 0 || q_sto0 != 4 || q_sto1 != 3) { pass = 0; }
+
+    // Stage 4: Final Verdict
+    tx_puts("[4/4] Final Verdict:\n");
+    if (pass == 1) {
+        tx_puts("CORTEX 128-BIT SIMD AI & VECTOR SEARCH E2E PASS!\n");
+    } else {
+        tx_puts("CORTEX E2E FAILED!\n");
+    }
+    return 0;
+}

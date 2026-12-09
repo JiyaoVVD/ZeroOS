@@ -103,3 +103,16 @@ afc_d:
     POP  FP
     POP  LR
     RET
+; HCR-003 128-bit SIMD VDOT4 intrinsic for Ring3 User Apps (Release 40)
+_F_simd_vdot4:
+    PUSH LR
+    PUSH FP
+    MOV  FP, SP
+    LDW  R2, FP, 12
+    LDW  R3, FP, 8
+    MOV  R1, R0
+    .word 0xE048C000
+    MOV  SP, FP
+    POP  FP
+    POP  LR
+    RET
