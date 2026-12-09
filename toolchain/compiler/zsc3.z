@@ -100,6 +100,7 @@ const TK_DO        = 171;
 const TK_MODULE    = 172;
 const TK_IMPORT    = 173;
 const TK_DEFER     = 174;
+const TK_TRY       = 175;
 
 const GK_CONST     = 1;
 const GK_VAR       = 2;
@@ -995,6 +996,7 @@ func next_tok() {
         if (z_streq(tok_str, "module"))   { cur_tok = TK_MODULE; return; }
         if (z_streq(tok_str, "import"))   { cur_tok = TK_IMPORT; return; }
         if (z_streq(tok_str, "defer"))    { cur_tok = TK_DEFER; return; }
+        if (z_streq(tok_str, "try"))      { cur_tok = TK_TRY; return; }
         // ZLang 7.0 Qualified Namespace Identifier: mod::sym -> __mod_<mod>__<sym>
         if (r8(src_p) == ':' && r8(src_p + 1) == ':') {
             src_p += 2;
@@ -1710,7 +1712,16 @@ func parse_unary() {
     var e = 0;
     var k = 0;
     var sid = 0;
-    if (cur_tok == '-') {
+    var l_ok = 0;
+    if (cur_tok == TK_TRY) {
+        next_tok();
+        parse_expr();
+        l_ok = new_lbl();
+        emit_s("  BGE R1, R0, "); emit_lbl(l_ok); emit_nl();
+        emit_defers();
+        emit_epilogue();
+        emit_lbl_def(l_ok);
+    } else if (cur_tok == '-') {
         next_tok();
         if (cur_tok == TK_FNUM) {
             emit_li_r1(tok_val ^ 0x80000000);
@@ -2374,6 +2385,7 @@ func parse_stmt() {
         return;
     }
 
+    if (cur_tok == TK_TRY) { parse_expr(); expect(';'); return; }
     if (cur_tok == '{') { parse_block(); return; }
     if (cur_tok == ';') { next_tok(); return; }
     if (cur_tok == TK_VAR || cur_tok == TK_FLOAT) { parse_local_var(); return; }

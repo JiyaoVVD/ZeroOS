@@ -128,6 +128,46 @@ module std {
         return free(v);
     }
 
+    // ZLang 9.0 Higher-Order Functional Pipeline (map / filter / reduce)
+    func vec_map(v, fn) {
+        var n = r32(v + 4);
+        var out = vec_new(n);
+        var i = 0; var x = 0; var r = 0;
+        if (out == 0) { return 0; }
+        while (i < n) {
+            x = r32(r32(v + 0) + (i << 2));
+            r = fn(x);
+            vec_push(out, r);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    func vec_filter(v, pred) {
+        var n = r32(v + 4);
+        var out = vec_new(4);
+        var i = 0; var x = 0;
+        if (out == 0) { return 0; }
+        while (i < n) {
+            x = r32(r32(v + 0) + (i << 2));
+            if (pred(x) != 0) { vec_push(out, x); }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    func vec_reduce(v, init, acc_fn) {
+        var n = r32(v + 4);
+        var acc = init;
+        var i = 0; var x = 0;
+        while (i < n) {
+            x = r32(r32(v + 0) + (i << 2));
+            acc = acc_fn(acc, x);
+            i = i + 1;
+        }
+        return acc;
+    }
+
     // =========================================================================
     // Open-Addressing HashMap<int, int>: [0]=keys, [4]=vals, [8]=used, [12]=cap
     // =========================================================================

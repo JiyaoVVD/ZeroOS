@@ -1,0 +1,162 @@
+// =============================================================================
+// /src/tests/test_zlang90.z - ZLang 9.0 try + defer & Functional Pipeline E2E
+// =============================================================================
+
+import std;
+
+var dlog[8];
+var dlog_n = 0;
+
+func t9_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+    return 0;
+}
+
+func t9_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    t9_puts(nb);
+    return 0;
+}
+
+func log_step(id) {
+    if (dlog_n < 8) { dlog[dlog_n] = id; dlog_n = dlog_n + 1; }
+    return 0;
+}
+
+func ok_step(x)   { return x * 2; }
+func fail_step(e) { return e; }
+
+func chain_ok(x) {
+    var a = try ok_step(x);
+    var b = try ok_step(a);
+    return b;
+}
+
+func inner_fail() {
+    var p1 = std::alloc(32);
+    var r = 0;
+    defer std::free(p1);
+    defer log_step(11);
+    defer log_step(12);
+    r = try fail_step(-42);
+    log_step(99); // MUST NOT EXECUTE
+    return r;
+}
+
+func outer_fail() {
+    var p2 = std::alloc(48);
+    var r = 0;
+    defer std::free(p2);
+    defer log_step(21);
+    r = try inner_fail();
+    log_step(98); // MUST NOT EXECUTE
+    return r;
+}
+
+// Higher-order functions for std::vec_map / vec_filter / vec_reduce
+func fn_square(x)   { return x * x; }
+func fn_is_even(x)  { return (x & 1) == 0; }
+func fn_add(a, b)   { return a + b; }
+
+func run_pipeline() {
+    var v0 = std::vec_new(4);
+    var v1 = 0;
+    var v2 = 0;
+    var i = 1;
+    var sum = 0;
+    defer std::vec_free(v0);
+    while (i <= 10) {
+        try std::vec_push(v0, i);
+        i = i + 1;
+    }
+    v1 = std::vec_map(v0, &fn_square);
+    defer std::vec_free(v1);
+    v2 = std::vec_filter(v1, &fn_is_even);
+    defer std::vec_free(v2);
+    sum = std::vec_reduce(v2, 0, &fn_add);
+    return sum;
+}
+
+enum RegMode { RM_OFF = 0, RM_ON = 7 };
+
+func main() {
+    var fail = 0;
+    var r1 = 0; var r2 = 0; var r3 = 0;
+    var live = 0; var sw_ok = 0; var sh_ok = 0;
+    var m = 0;
+
+    std::heap_init();
+    t9_puts("=== ZLang 9.0 try + defer & Functional Pipeline E2E ===\n");
+
+    // Stage 1: try Normal Path
+    t9_puts("[1/5] try Normal Path (chain_ok(10) -> 40)...\n");
+    r1 = chain_ok(10);
+    t9_puts("  result="); t9_put_int(r1); t9_puts("\n");
+    if (r1 != 40) { t9_puts("  FAIL!\n"); fail = fail + 1; }
+    else          { t9_puts("  TRY NORMAL PATH PASS\n"); }
+
+    // Stage 2: try Error Propagation + Multi-Level LIFO defer Auto-Linkage
+    t9_puts("[2/5] try Error Propagation (-42) + Multi-Level LIFO defer...\n");
+    dlog_n = 0;
+    r2 = outer_fail();
+    live = std::live_blocks();
+    t9_puts("  rc="); t9_put_int(r2);
+    t9_puts(" defer_seq=");
+    if (dlog_n >= 3) {
+        t9_put_int(dlog[0]); t9_puts("->"); t9_put_int(dlog[1]); t9_puts("->"); t9_put_int(dlog[2]);
+    }
+    t9_puts(" live_blocks="); t9_put_int(live); t9_puts("\n");
+    if (r2 != -42 || dlog_n != 3 || dlog[0] != 12 || dlog[1] != 11 || dlog[2] != 21 || live != 0) {
+        t9_puts("  FAIL: error propagation or defer LIFO mismatch!\n");
+        fail = fail + 1;
+    } else {
+        t9_puts("  TRY+DEFER PROPAGATION PASS (rc=-42, LIFO 12->11->21, 0 LEAK)\n");
+    }
+
+    // Stage 3: Functional Pipeline (map -> filter -> reduce) + defer 0-Leak
+    t9_puts("[3/5] Functional Pipeline ([1..10] -> map(x^2) -> filter(even) -> reduce(sum))...\n");
+    r3 = run_pipeline();
+    live = std::live_blocks();
+    t9_puts("  sum="); t9_put_int(r3);
+    t9_puts(" live_blocks="); t9_put_int(live); t9_puts("\n");
+    if (r3 != 220 || live != 0) {
+        t9_puts("  FAIL: pipeline sum or leak check failed!\n");
+        fail = fail + 1;
+    } else {
+        t9_puts("  FUNCTIONAL PIPELINE PASS (sum=220, 0 LEAK)\n");
+    }
+
+    // Stage 4: Legacy ZLang Regression (enum, switch, >>, >>>, HashMap)
+    t9_puts("[4/5] Backward Compatibility Regression (enum/switch/shift/HashMap)...\n");
+    switch (RM_ON) {
+        case 0: sw_ok = 0; break;
+        case 7: sw_ok = 1; break;
+        default: sw_ok = 0; break;
+    }
+    if (((-1024 >> 2) == -256) && ((-1 >>> 24) == 255)) { sh_ok = 1; }
+    m = std::map_new(16);
+    std::map_put(m, 90, 900);
+    if (sw_ok == 1 && sh_ok == 1 && std::map_get(m, 90) == 900) {
+        t9_puts("  LEGACY REGRESSION PASS (enum+switch+shifts+HashMap OK)\n");
+    } else {
+        t9_puts("  FAIL: legacy regression!\n");
+        fail = fail + 1;
+    }
+    std::map_free(m);
+
+    // Stage 5: Final Verdict
+    t9_puts("[5/5] Final Verdict:\n");
+    if (fail == 0) {
+        t9_puts("ZLANG 9.0 TRY+DEFER & FUNCTIONAL PIPELINE E2E PASS!\n");
+    } else {
+        t9_puts("ZLANG 9.0 E2E FAILED! errs="); t9_put_int(fail); t9_puts("\n");
+    }
+    return 0;
+}

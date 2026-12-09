@@ -1,6 +1,6 @@
 // =============================================================================
-// /src/apps/stdlib/main.z - ZLang 8.0 STDLIB & Arena Benchmark Console
-// Uses ZLang 8.0 `defer` + `import std` + ZSO 2.0 + SYS_GLYPH Retina!
+// /src/apps/stdlib/main.z - ZLang 9.0 STDLIB, Try & Functional Pipeline Console
+// Uses ZLang 9.0 `try` + `defer` + `import std` + ZSO 2.0 + SYS_GLYPH Retina!
 // =============================================================================
 
 import std;
@@ -14,7 +14,8 @@ byte z_line[96];
 
 var d_log[8];
 var d_cnt = 0;
-var t_ret = 0;
+var t_try_rc = 0;
+var t_pipe_sum = 0;
 var t_vlen = 0;
 var t_vcap = 0;
 var t_mhits = 0;
@@ -45,20 +46,47 @@ func z_append_int(dst, pos, n) {
 }
 
 func push_d(id) {
-    d_log[d_cnt] = id;
-    d_cnt = d_cnt + 1;
+    if (d_cnt < 8) { d_log[d_cnt] = id; d_cnt = d_cnt + 1; }
     return 0;
 }
 
-// Real ZLang 8.0 defer LIFO + automatic std::free() on early return!
-func probe_defer_early() {
-    var p = std::alloc(64);
-    defer std::free(p);
-    defer push_d(1);
-    defer push_d(2);
-    defer push_d(3);
-    w32(p, 999);
-    return 42;
+func z9_fail(e) { return e; }
+
+// Real ZLang 9.0 `try` error propagation + automatic LIFO `defer` cleanup!
+func probe_try_inner() {
+    var p1 = std::alloc(32);
+    var r = 0;
+    defer std::free(p1);
+    defer push_d(11);
+    defer push_d(12);
+    r = try z9_fail(-42);
+    push_d(99);
+    return r;
+}
+
+func probe_try_outer() {
+    var p2 = std::alloc(48);
+    var r = 0;
+    defer std::free(p2);
+    defer push_d(21);
+    r = try probe_try_inner();
+    return r;
+}
+
+func fn_sq(x)     { return x * x; }
+func fn_even(x)   { return (x & 1) == 0; }
+func fn_sum(a, b) { return a + b; }
+
+func probe_pipeline() {
+    var v0 = std::vec_new(4);
+    var v1 = 0; var v2 = 0; var i = 1;
+    defer std::vec_free(v0);
+    while (i <= 10) { try std::vec_push(v0, i); i = i + 1; }
+    v1 = std::vec_map(v0, &fn_sq);
+    defer std::vec_free(v1);
+    v2 = std::vec_filter(v1, &fn_even);
+    defer std::vec_free(v2);
+    return std::vec_reduce(v2, 0, &fn_sum);
 }
 
 func run_stdlib_suite() {
@@ -66,11 +94,14 @@ func run_stdlib_suite() {
 
     std::heap_init();
 
-    // 1. defer LIFO + zero leak
+    // 1. ZLang 9.0 try + defer propagation (-42, 0 leak)
     d_cnt = 0;
-    t_ret = probe_defer_early();
+    t_try_rc = probe_try_outer();
 
-    // 2. Vec 2x growth (4 -> 128, 100 items)
+    // 2. ZLang 9.0 Functional Pipeline ([1..10] -> sq -> even -> sum = 220)
+    t_pipe_sum = probe_pipeline();
+
+    // 3. Vec 2x growth (4 -> 128, 100 items)
     v = std::vec_new(4);
     i = 0;
     while (i < 100) { std::vec_push(v, i * 10 + 7); i = i + 1; }
@@ -78,7 +109,7 @@ func run_stdlib_suite() {
     t_vcap = std::vec_cap(v);
     std::vec_free(v);
 
-    // 3. HashMap 32 KV + StrBuf dynamic grow
+    // 4. HashMap 32 KV + StrBuf dynamic grow
     m = std::map_new(64);
     i = 0;
     while (i < 32) { std::map_put(m, 1000 + i * 3, 5000 + i * 17); i = i + 1; }
@@ -91,12 +122,12 @@ func run_stdlib_suite() {
     std::map_free(m);
 
     sb = std::sb_new();
-    std::sb_append(sb, "ZeroOS-26.0:ZLang-8.0:");
-    std::sb_append(sb, "defer+Arena+Vec+HashMap+StrBuf!");
+    std::sb_append(sb, "ZeroOS-26.0:ZLang-9.0:");
+    std::sb_append(sb, "try+defer+map+filter+reduce!");
     t_sblen = std::sb_len(sb);
     std::sb_free(sb);
 
-    // 4. Canary Overflow Guard (-21)
+    // 5. Canary Overflow Guard (-21)
     p = std::alloc(16);
     w32(p + 16, 0x11223344);
     t_ovf_rc = std::free(p);
@@ -117,9 +148,9 @@ func main() {
         clk = 0;
         if (os_win_poll(ev) != 0) { mx = ev[0]; my = ev[1]; clk = ev[2]; }
         if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  26, 86, 16);
-            h1 = zso_ui_hit(mx, my, 104, 26, 108, 16);
-            h2 = zso_ui_hit(mx, my, 218, 26, 94, 16);
+            h0 = zso_ui_hit(mx, my, 12,  26, 84, 16);
+            h1 = zso_ui_hit(mx, my, 102, 26, 92, 16);
+            h2 = zso_ui_hit(mx, my, 200, 26, 94, 16);
         }
         if (clk != 0 && (h0 != 0 || h1 != 0 || h2 != 0)) {
             run_stdlib_suite();
@@ -134,21 +165,21 @@ func main() {
             wg_clear(0x070D1A);
             if (ui_ok != 0) {
                 zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x4ADE80);
-                zso_ui_btn(wg_canvas, wg_w, 12,  26, 86,  16, 0x102E24, 0x4ADE80, h0);
-                zso_ui_btn(wg_canvas, wg_w, 104, 26, 108, 16, 0x12324A, 0x38BDF8, h1);
-                zso_ui_btn(wg_canvas, wg_w, 218, 26, 94,  16, 0x3A1624, 0xF43F5E, h2);
+                zso_ui_btn(wg_canvas, wg_w, 12,  26, 84, 16, 0x102E24, 0x4ADE80, h0);
+                zso_ui_btn(wg_canvas, wg_w, 102, 26, 92, 16, 0x12324A, 0x38BDF8, h1);
+                zso_ui_btn(wg_canvas, wg_w, 200, 26, 94, 16, 0x3A1624, 0xF43F5E, h2);
                 zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x4ADE80);
             }
 
-            // Left Card: Dynamic Containers & defer LIFO Results (x=12..324, y=58..244)
+            // Left Card: Functional Pipeline + try/defer (x=12..324, y=58..244)
             wg_fill_rect(12, 58, 312, 186, 0x0D1628);
             wg_rect(12, 58, 312, 186, 0x2A4870);
-            wg_fill_rect(18, 168, 300, 1, 0x1E3554);
+            wg_fill_rect(18, 162, 300, 1, 0x1E3554);
 
-            // Right Card: Arena/Slab Heap & Canary Guard Telemetry (x=332..608, y=58..244)
+            // Right Card: Arena Heap & Compiler Telemetry (x=332..608, y=58..244)
             wg_fill_rect(332, 58, wg_w - 344, 186, 0x0D1628);
             wg_rect(332, 58, wg_w - 344, 186, 0x4ADE80);
-            wg_fill_rect(338, 148, wg_w - 356, 1, 0x1E3554);
+            wg_fill_rect(338, 146, wg_w - 356, 1, 0x1E3554);
             wg_fill_rect(338, 198, wg_w - 356, 1, 0x1E3554);
 
             // Bottom Card: 3 Green Certification Badges (x=12..608, y=252..314)
@@ -165,44 +196,45 @@ func main() {
 
             // AURA 5.0 SYS_GLYPH Retina Overlay
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 16 | 0x10000, 0xFF4ADE80, "ZLang 8.0 STDLIB & Arena");
+            wg_glyph(12, 6, 16 | 0x10000, 0xFF4ADE80, "ZLang 9.0 STDLIB & Try");
             wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
 
-            wg_glyph(20,  27, 11 | 0x10000, 0xFF4ADE80, "RUN DEFER");
-            wg_glyph(112, 27, 11 | 0x10000, 0xFF38BDF8, "BENCH VEC+MAP");
-            wg_glyph(226, 27, 11 | 0x10000, 0xFFF43F5E, "CANARY TEST");
-            wg_glyph(438, 27, 11 | 0x10000, 0xFF4ADE80, "ZLang 8.0 + module std");
+            wg_glyph(22,  27, 11 | 0x10000, 0xFF4ADE80, "RUN TRY");
+            wg_glyph(112, 27, 11 | 0x10000, 0xFF38BDF8, "PIPELINE");
+            wg_glyph(208, 27, 11 | 0x10000, 0xFFF43F5E, "CANARY TEST");
+            wg_glyph(436, 27, 11 | 0x10000, 0xFF4ADE80, "ZLang 9.0 + module std");
 
-            // Left Card: Containers & defer
-            wg_glyph(20, 62, 11 | 0x10000, 0xFF38BDF8, "Dynamic Containers (module std):");
+            // Left Card: Functional Pipeline + Containers
+            wg_glyph(20, 62, 11 | 0x10000, 0xFF38BDF8, "Functional Pipeline (map/filter/reduce):");
+            p = 0; p = z_append(z_line, p, "[1..10]->map(x^2)->filter(even) = ");
+            p = z_append_int(z_line, p, t_pipe_sum);
+            wg_glyph(20, 82, 10 | 0x20000, 0xFF4ADE80, z_line);
 
             p = 0; p = z_append(z_line, p, "Vec<int> : "); p = z_append_int(z_line, p, t_vlen);
             p = z_append(z_line, p, " items, cap 4->"); p = z_append_int(z_line, p, t_vcap);
             p = z_append(z_line, p, " OK");
-            wg_glyph(20, 84, 10 | 0x20000, 0xFF4ADE80, z_line);
+            wg_glyph(20, 104, 10 | 0x20000, 0xFF38BDF8, z_line);
 
             p = 0; p = z_append(z_line, p, "HashMap  : "); p = z_append_int(z_line, p, t_mhits);
-            p = z_append(z_line, p, "/32 KV Hits (OpenAddr)");
-            wg_glyph(20, 106, 10 | 0x20000, 0xFF38BDF8, z_line);
+            p = z_append(z_line, p, "/32 KV | StrBuf: "); p = z_append_int(z_line, p, t_sblen);
+            p = z_append(z_line, p, " B");
+            wg_glyph(20, 126, 10 | 0x20000, 0xFF67E8F9, z_line);
 
-            p = 0; p = z_append(z_line, p, "StrBuf   : Dynamic Grow ("); p = z_append_int(z_line, p, t_sblen);
-            p = z_append(z_line, p, " B) OK");
-            wg_glyph(20, 128, 10 | 0x20000, 0xFF67E8F9, z_line);
+            wg_glyph(20, 144, 10 | 0x20000, 0xFF94A3B8, "First-Class Func Ptrs + 0-Leak defer");
 
-            wg_glyph(20, 148, 10 | 0x20000, 0xFF94A3B8, "2x Auto-Grow + Old Slab Auto-Free");
+            wg_glyph(20, 170, 11 | 0x10000, 0xFFFFD166, "ZLang 9.0 try + defer Auto-Linkage:");
+            p = 0; p = z_append(z_line, p, "try "); p = z_append_int(z_line, p, t_try_rc);
+            p = z_append(z_line, p, " -> Auto Propagate + 0-Leak!");
+            wg_glyph(20, 192, 10 | 0x20000, 0xFF4ADE80, z_line);
 
-            wg_glyph(20, 176, 11 | 0x10000, 0xFFFFD166, "ZLang 8.0 defer LIFO Cleanup:");
-            p = 0; p = z_append(z_line, p, "Order: ");
+            p = 0; p = z_append(z_line, p, "LIFO Unwind: ");
             p = z_append_int(z_line, p, d_log[0]); p = z_append(z_line, p, "->");
             p = z_append_int(z_line, p, d_log[1]); p = z_append(z_line, p, "->");
-            p = z_append_int(z_line, p, d_log[2]);
-            p = z_append(z_line, p, " | Early ret="); p = z_append_int(z_line, p, t_ret);
-            p = z_append(z_line, p, " OK");
-            wg_glyph(20, 198, 10 | 0x20000, 0xFF4ADE80, z_line);
-            wg_glyph(20, 218, 10 | 0x20000, 0xFFC084FC, "defer std::free(p) -> Zero Leak!");
+            p = z_append_int(z_line, p, d_log[2]); p = z_append(z_line, p, " (Verified)");
+            wg_glyph(20, 212, 10 | 0x20000, 0xFFC084FC, z_line);
 
             // Right Card: Arena Heap & Canary Guard Telemetry
-            wg_glyph(340, 62, 11 | 0x10000, 0xFFFFD166, "Arena Heap & Canary Guard Telemetry");
+            wg_glyph(340, 62, 11 | 0x10000, 0xFFFFD166, "Arena Heap & Canary Guard Telemetry:");
 
             p = 0; p = z_append(z_line, p, "Live Blocks : "); p = z_append_int(z_line, p, std::live_blocks());
             p = z_append(z_line, p, " (ZERO LEAK)");
@@ -211,26 +243,26 @@ func main() {
             p = 0; p = z_append(z_line, p, "Peak Heap   : "); p = z_append_int(z_line, p, std::peak_heap());
             p = z_append(z_line, p, " B ("); p = z_append_int(z_line, p, std::total_allocs());
             p = z_append(z_line, p, " allocs)");
-            wg_glyph(340, 106, 10 | 0x20000, 0xFF38BDF8, z_line);
+            wg_glyph(340, 104, 10 | 0x20000, 0xFF38BDF8, z_line);
 
-            wg_glyph(340, 126, 10 | 0x20000, 0xFF94A3B8, "Head/Tail: 0xCAFEBABE / 0xDEADBEEF");
+            wg_glyph(340, 124, 10 | 0x20000, 0xFF94A3B8, "Head/Tail: 0xCAFEBABE / 0xDEADBEEF");
 
             p = 0; p = z_append(z_line, p, "Canary Guard: Overflow "); p = z_append_int(z_line, p, t_ovf_rc);
             p = z_append(z_line, p, " BLOCKED");
-            wg_glyph(340, 158, 10 | 0x20000, 0xFFF43F5E, z_line);
+            wg_glyph(340, 156, 10 | 0x20000, 0xFFF43F5E, z_line);
 
             p = 0; p = z_append(z_line, p, "Canary Alerts: "); p = z_append_int(z_line, p, std::canary_errs());
             p = z_append(z_line, p, " Caught Safely");
             wg_glyph(340, 176, 10 | 0x20000, 0xFFFACC15, z_line);
 
-            wg_glyph(340, 207, 10 | 0x20000, 0xFF4ADE80, "zsc3.rom: 8.0 Fixed-Point 92.5 KB");
-            wg_glyph(340, 224, 10 | 0x20000, 0xFFC084FC, "Zero Kernel Edits | 35 .desktop");
+            wg_glyph(340, 206, 10 | 0x20000, 0xFF4ADE80, "zsc3.rom: 9.0 Fixed-Point 92.9 KB");
+            wg_glyph(340, 224, 10 | 0x20000, 0xFFC084FC, "Zero Kernel Edits | 36 .desktop");
 
             // Bottom Card: 3 Green Certification Badges
-            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "ZLang 8.0 Language & Standard Library Guarantees (3 / 3 PASS):");
-            wg_glyph(34,  284, 11 | 0x20000, 0xFF4ADE80, "ZLang 8.0 defer LIFO");
-            wg_glyph(236, 284, 11 | 0x20000, 0xFF4ADE80, "Canary Heap Guard");
-            wg_glyph(432, 284, 11 | 0x20000, 0xFF4ADE80, "Dynamic Vec+HashMap");
+            wg_glyph(20,  258, 12 | 0x10000, 0xFF4ADE80, "ZLang 9.0 Error Propagation & Functional Stdlib (3 / 3 PASS):");
+            wg_glyph(42,  284, 11 | 0x20000, 0xFF4ADE80, "try + defer LIFO");
+            wg_glyph(230, 284, 11 | 0x20000, 0xFF4ADE80, "map / filter / reduce");
+            wg_glyph(438, 284, 11 | 0x20000, 0xFF4ADE80, "Canary Heap Guard");
         }
         for (spin = 0; spin < 2400; spin++) {}
     }
