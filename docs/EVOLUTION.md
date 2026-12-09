@@ -180,4 +180,21 @@ flowchart LR
 
 ---
 
+## 六、孤立自举分支演进（`exp/isolated-bootstrap`，Release 1 → Release 46）
+
+从 `ZeroOS 26.0.0`（`dba0dd1`）分叉出的 **`exp/isolated-bootstrap`** 分支验证了“**完全在 ZeroOS 镜像内自主自举开发**”的极限工程范式：所有内核、编译器、SDK 与应用均由隔离在 `build/zeroos_iso.img` 内的自举工具链独立编译与 A/B 晋升，宿主机仅审核 8 项硬件变更单（`HCR-001 ~ HCR-008`）并归档源码。
+
+| 阶段 | Release 范围 | 核心里程碑 |
+| :--- | :---: | :--- |
+| **硬件加速与桌面跃升** | R1 ~ R18 | 8 项 HCR 落地（RTC、WinHTTP TLS、128-bit SIMD SSE2、8-Ch FM/DSP、GFX2 毛玻璃、GLYPH 视网膜字体、IMGDEC PNG/JPEG、GPU3D Z-Buffer），诞生 `PRISM`、`SYMPHONY`、`NEBULA`、`ORACLE`、`CHRONICLE`、`LEDGER`、`SPECTRUM`、`TITAN`、`KINETIC` 与 `AURA 4.5` |
+| **四大软件生态支柱** | R19 ~ R22 | `ZSO 2.0` 多库 RO W^X 共享、`NEXUS` (`SYS_NEXUS=72`) IPC 总线、`ZLang 5.5` + `FOUNDRY` 增量 DAG 构建、`ATLAS 2.0` 依赖求解/SHA-256 锁与原子回滚 |
+| **四大系统基础设施** | R23 ~ R26 | `AEGIS` (`SYS_AEGIS=73`) 能力沙箱、`BRIDGE` 统一内核 VFS（`/proc /tmp /dev`）、`CRONOS` 服务看门狗、`ZLang 6.0` + `LUMEN` 符号化火焰图 |
+| **内核瘦身与分布式底座** | R27 ~ R31 | `HELIOS` 内核瘦身回收 `28.8 KB`、`VALENCE` Gas 沙箱字节码 VM、`STRATA 2.0` WAL+B-Tree SQL、`QUORUM` 加密 RPC + Raft-lite、`CANVAS` 声明式 FlexBox UI 2.0 |
+| **模块化与彻底解耦治理** | R32 ~ R36 | `ZLang 7.0`（`module/import/ns::sym` 固定点自举）、移除 `k_sched.z` 全部 35 行硬编码应用表改用 `/etc/apps/*.desktop`、全量目录重构为 `apps/<name>/` + `apps/legacy/`、合并 `ATLAS AppHub` & `HELIOS System Map`、修复等比例窗口缩放 |
+| **现代 OS 纵深能力爆发** | R37 ~ R46 | `AURA 5.0` 动态 `.desktop` 启动器与 8 向缩放、`SENTINEL` 内核 `/proc/trace`、`RELIC` 加密压缩 CoW 快照卷、`CORTEX` `4.34x` SIMD 本地 AI、`ZLang 8.0 / 9.0`（`defer` + `try` + `module std` Canary 堆与函数式管道）、`POLARIS` Shell 2.0、`MERIDIAN 2.0` API 网关、`PHOTON` 矢量物理动效、`ORION` 异步协程与 Work-Stealing |
+
+详细实现设计请参见 [docs/architecture/KERNEL_AND_SUBSYSTEMS.md](architecture/KERNEL_AND_SUBSYSTEMS.md)、[docs/architecture/ZLANG_DESIGN.md](architecture/ZLANG_DESIGN.md) 与 [docs/architecture/APPS_AND_RUNTIMES_DESIGN.md](architecture/APPS_AND_RUNTIMES_DESIGN.md)；面向 OS 用户的操作与接口手册位于虚拟机镜像内 `/docs/`。
+
+---
+
 *本文档随 ZeroStack 主干演进持续更新。关于完整架构细则与规范，请参见 [README.md](../README.md)、[ENGINEERING.md](ENGINEERING.md) 与 [ISA_SPEC.md](ISA_SPEC.md)。*

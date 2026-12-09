@@ -1,0 +1,52 @@
+# ZeroOS 26.0 应用架构与用户态运行时实现设计（Host Design Doc）
+
+> 面向系统与应用开发者的工程架构文档（截至 **Release 46**）。  
+> 用户侧操作与命令手册请参见虚拟机镜像内的 `/docs/APPS_MANUAL.md`。
+
+---
+
+## 1. 应用与内核彻底解耦规范（Release 33 ~ 35）
+
+- **独立目录结构**：所有活跃应用统一组织在 `apps/<name>/` 下（虚拟机对应 `/src/apps/<name>/`），早期基线原型与压测 demo 统一归档至 `apps/legacy/`：
+  ```text
+  apps/<name>/
+    main.z         # 应用入口与 UI/事件循环
+    mod_*.z        # 可选：ZLang 7.0+ 独立命名空间业务模块（module <name>）
+    app.desktop    # 声明式启动清单（同步部署至 /etc/apps/<name>.desktop）
+  ```
+- **零内核修改接入流程**：新增独立应用只需编译输出 `/bin/<name>.app` 并写入 `/etc/apps/<name>.desktop`（含 `exec`、`x/y/w/h`、`accent`、`title`、`name`），**无需修改或重编内核 1 个字节**，即可被 `AURA 5.0 HORIZON` 自动扫描发现并启动。
+- **宿主/镜像同步链路**：[sync_from_iso.ps1](file:///D:/ZeroStack/tools/sync_from_iso.ps1) 将镜像 `/src/` 下的内核、工具链、SDK、应用目录与测试源码单向导出到宿主机 Git 仓库存档，同时跳过已归档的旧目录。
+
+---
+
+## 2. 核心用户态运行时与平台子系统实现总览
+
+### A. 开发、构建与治理生态
+| 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |
+| :--- | :--- | :--- | :--- |
+| **`ATLAS AppHub`** | `apps/atlas/` + `sdk/atlas_v2.z` | Kahn 拓扑依赖求解、版本约束冲突拦截、纯 ZLang FIPS 180-4 SHA-256 `/etc/atlas.lock` 审计、`/var/atlas/rollback/` 原子回滚，融合 `mod_desktop.z` `.desktop` 扫描器 | `tests/isolated/test_atlas2.z` |
+| **`FOUNDRY`** | `apps/foundry/` + `sdk/foundry_ci.z` | `/etc/foundry.cfg` DAG 依赖图 + FNV-1a 内容哈希缓存与精准脏传递重编 + 6/6 生态回归矩阵 | `tools/guest/foundry.z` |
+| **`CRONOS`** | `apps/cronos/` + `sdk/cronos_svc.z` | 解析 `/etc/cronos.d/*.svc` 拓扑启动、同步 `/proc/procs`、崩溃退避自愈看门狗与 `/var/log/journal.log` 结构化日志 | `tests/isolated/test_cronos.z` |
+| **`LUMEN`** | `apps/lumen/` + `sdk/lumen_prof.z` | 解析 `ZLang 6.0` 导出的 `.zsym` 符号表，基于硬件周期采样渲染水平火焰图并将裸 PC 反解为 `func() :line` 调用栈 | `tests/isolated/test_zlang60.z` |
+| **`HELIOS System Map`** | `apps/helios/` | 读取 `/proc/modules` 与 `ZSO 2.0` 物理页映射，可视化呈现 256 KB 内核 ROM 瘦身余量与共享库映射 | `tests/isolated/test_helios.z` |
+| **`SENTINEL`** | `apps/sentinel/` | `module sentinel` 解析内核 `/proc/trace` 64 槽事件环、PID 过滤与 4 档延迟直方图 / `P50-P95-P99` 估算 | `tests/isolated/test_sentinel.z` |
+| **`POLARIS Shell 2.0`** | `apps/shell/` | `module polaris` 乒乓缓冲多级管道 `\|`、`>`/`>>` 重定向、`$VAR` 环境变量表与 `for`/`if` 批处理解释器 | `tests/isolated/test_polaris.z` |
+
+### B. 存储、通信、脚本与计算引擎
+| 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |
+| :--- | :--- | :--- | :--- |
+| **`STRATA 2.0`** | `apps/strata2/` + `sdk/strata_db.z` | Order-4 B-Tree 真多路节点分裂索引 + 40 B/帧二进制 WAL（`/var/db/strata.wal`）+ 2-Pass 掉电崩溃恢复重放 + SQL 聚合执行器 | `tests/isolated/test_strata2.z` |
+| **`RELIC`** | `apps/relic/` | `module relic` 无损块级 RLE/LZ 压缩 + 派生 Keystream 静态加密（0 明文泄露）+ FNV-1a 内容寻址 CoW 块去重池 + 快照回滚（`/var/relic/vault.rlc`） | `tests/isolated/test_relic.z` |
+| **`QUORUM`** | `apps/quorum/` + `sdk/quorum_mesh.z` | Encrypt-then-MAC（Keystream + HMAC-SHA256）`QRM1` RPC 帧、单调 Nonce 防重放（`-11/-12` 拦截）与 3 节点 Raft-lite 选主/故障切换 | `tests/isolated/test_quorum.z` |
+| **`MERIDIAN 2.0`** | `apps/meridian/` | `module meridian` 嵌入式 HTTP/1.1 请求解析/响应构建、JSON 编解码、Bearer 401 鉴权中间件与 `/proc` 实时桥接 | `tests/isolated/test_meridian2.z` |
+| **`VALENCE`** | `apps/valence/` + `sdk/valence_vm.z` | `.val` 递归下降编译器、15 指令栈式沙箱 VM、指令级确定性 Gas 熔断器（`-7`）与 FNV-1a 运行期热重载 | `tests/isolated/test_valence.z` |
+| **`CORTEX`** | `apps/cortex/` | `module cortex` 直调 Ring3 `HCR-003` 128-bit `VDOT4` 指令实现 `4.34x` FP32 GEMM、微型 MLP（`8→8→4`）与持久化向量库 `/var/cortex/docs.vec` 余弦 Top-K 检索 | `tests/isolated/test_cortex.z` |
+| **`ORION`** | `apps/orion/` | `module orion` 128 槽状态机协程池、4-Worker Chase-Lev Work-Stealing 双端队列、有界 MPSC Channel（`cap=8` 背压）与协作式 Timer | `tests/isolated/test_orion.z` |
+
+### C. UI、图形与多媒体生态
+| 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |
+| :--- | :--- | :--- | :--- |
+| **`CANVAS` (`libui 2.0`)** | `apps/canvas/` + `sdk/canvas_ui.z` | 7 类声明式组件节点、递归 FlexBox 自动布局引擎、Dark Neon / Frost Light 双主题 Design Token 与 FNV-1a 脏矩形 Diffing（98% 像素节省） | `tests/isolated/test_canvas.z` |
+| **`PHOTON`** | `apps/photon/` | `module photon` Xiaolin Wu 亚像素抗锯齿线段、三次贝塞尔曲线、整型 SDF 抗锯齿环形仪表盘与阻尼谐振子弹簧物理求解器 | `tests/isolated/test_photon.z` |
+| **`PRISM` / `NEBULA` / `TITAN` / `KINETIC`** | `apps/{prism,nebula,titan,kinetic}/` | 分别基于 `HCR-003` 128-bit SIMD（光追 `1.53x`、N-Body `1.78x`）与 `HCR-008` GPU3D 硬件 Z-Buffer（576 三角形环面与 3D 迷宫） | 实机 720p 渲染验真 |
+| **`SYMPHONY` / `SPECTRUM` / `ORACLE` / `LEDGER` / `CHRONICLE`** | `apps/{symphony,spectrum,oracle,ledger,chronicle}/` | 分别覆盖 `HCR-004` 8 通道 FM/DSP 音频与剪贴板、`HCR-007` PNG/JPEG 图库、云端 AI 助手、电子表格与 `SYS_GLYPH` 视网膜 Markdown 阅读器 | 实机 720p 渲染验真 |

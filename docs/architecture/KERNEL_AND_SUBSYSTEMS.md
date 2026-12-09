@@ -1,0 +1,82 @@
+# ZeroOS 26.0 内核与底层子系统实现设计（Host Design Doc）
+
+> 面向 ZeroStack 底层开发者的实现级设计文档（对应分支 `exp/isolated-bootstrap`，截至 **Release 46**）。  
+> 用户侧操作与接口速查请参见虚拟机镜像内的 `/docs/SYSTEM_GUIDE.md`。
+
+---
+
+## 1. 微内核 ROM 布局与 `HELIOS` 模块化瘦身
+
+- **硬上限**：`262,144 B`（256 KB，`.org 0x00000000`）。
+- **当前体积（Release 46）**：`239,145 B`（`91.2%`，保留 `22,999 B / 22.5 KB` 余量）。
+- **源码拆分（5 核心模块）**：
+  - `kernel/k_mm.z`：物理页帧管理器（PMM 位图 `0x00500000`，`114,688 × 4 KB = 448 MB` 池 @ `0x04000000..0x1FFFFFFF`）、COW 引用计数（`0x00510000`）、ZEXE W^X 加载器、`ZSO 2.0` 共享物理页映射与 `AEGIS` 进程能力数组。
+  - `kernel/k_sched.z`：16 核对称 SMP 轮转调度（`Core 0` 专职桌面合成与内核服务，`Core 1..15` 抢占式调度 16 个用户态进程）、进程回收与 Release 33 声明式 `/etc/apps/<alias>.desktop` 启动器（原 35 行硬编码应用表已归零）。
+  - `kernel/k_auth_ecall.z`：硬件 `ECALL` 统一分发入口、`BRIDGE` VFS 拦截钩子、`AEGIS` 能力与沙箱钩子、`SENTINEL` 64 槽环形追踪缓冲、`NEXUS` 服务总线与 `SYS_WIN_BLIT` 步幅安全提交（上限 `851,968 B` / 832 KB）。
+  - `kernel/k_syscall.z`：`fork` / `exec` / `waitpid` / `pipe` / `ZSO 2.0` / `init` / `signal`。
+  - `kernel/k_desktop.z`：`AURA 5.0` 1280×720×32bpp 合成器、动态 `.desktop` `HORIZON` 启动器、全 8 向等比例缩放与边缘贴靠预览。
+- **A/B 内核安全晋升**：`tools/isolated_bridge.ps1 swap-kernel` 在晋升前对候选 `/home/zeroos_next.rom` 执行 30 帧 headless 多核健康检查，通过后备份 `zeroos_good.rom` 并原子切换，失败自动回滚。
+
+---
+
+## 2. 地址空间与 `ZSO 2.0` 多共享库内存映射
+
+每个用户态进程拥有独立的 4 KB 硬件页表（`PT_BASE = 0x00190000`，每槽 `4 KB`）：
+
+| 虚拟地址区间 | 用途 | 权限 | 物理页策略 |
+| :--- | :--- | :--- | :--- |
+| `0x00080000..` | `.text`（ZEXE 代码段） | `PTE_V \| PTE_U`（RO W^X） | 加载时分配 |
+| `data_va..` | `.data` / `.bss` | `PTE_V \| PTE_W \| PTE_U` | 加载时分配 |
+| `0x001C0000..0x002BFFFF` | 用户堆与窗口离屏帧缓冲 | `RW User` | 硬件缺页按需分页（Demand Paging） |
+| `0x002C0000` | `/lib/libui.zso`（Slot 0） | `RO User`（W^X） | 跨进程零拷贝共享物理帧 |
+| `0x002D0000` | `/lib/libcore.zso`（Slot 1） | `RO User`（W^X） | 跨进程零拷贝共享物理帧 |
+| `0x002E0000` | `/lib/libmath.zso`（Slot 2） | `RO User`（W^X） | 跨进程零拷贝共享物理帧 |
+| `0x00300000..0x0033FFFF` | 用户栈（顶页 `0x0033F000` 预映射） | `RW User` | 向下按需分页增长 |
+
+Ring3 CRT（`sdk/crt/app_crt0.s`）同时提供 `_F_simd_vdot4` 封装，直接暴露 `HCR-003` 128-bit SSE2 `VDOT4` 硬件指令给所有用户态应用。
+
+---
+
+## 3. 新增核心系统调用（Syscall 68 ~ 73）
+
+| Syscall 号 | 名称 | 定义位置 | 核心实现机制 |
+| :---: | :--- | :--- | :--- |
+| `68` | `SYS_RTC` | `k_auth_ecall.z` | 读取 `HCR-001` MMIO 硬件日历/时钟/Epoch |
+| `69` | `SYS_GLYPH` | `k_auth_ecall.z` | Spinlock 保护调用 `HCR-006` 抗锯齿矢量字体渲染至用户帧缓冲 |
+| `70` | `SYS_IMGDEC` | `k_auth_ecall.z` | 调用 `HCR-007` GDI+ 硬件解码 PNG/JPEG |
+| `71` | `SYS_GPU3D` | `k_auth_ecall.z` | 调用 `HCR-008` 批量 Gouraud 三角形光栅化 + 32-bit Z-Buffer |
+| `72` | `SYS_NEXUS` | `k_auth_ecall.z` | 服务注册表、按名查询与 Pub/Sub 主题事件投递（配套 `/etc/mime.cfg`） |
+| `73` | `SYS_AEGIS` | `k_auth_ecall.z` | 6 位能力掩码单向降权、不可逆 `/var/sandbox/` 路径围栏与拦截统计 |
+
+---
+
+## 4. `AEGIS` 能力安全与沙箱拦截
+
+- **数据结构**：`proc_cap[17]`（6 位掩码：`R=1, W=2, N=4, X=8, A=16, M=32`，默认 `0x3F`，非 `CAP_ADMIN` 仅允许单向收紧）、`proc_jail[17]`（置 1 后不可逆，限定路径前缀 `/var/sandbox/`）与 `aegis_stats[4]`（总拦截次数、最近 PID、被拒 Syscall 号、原因码）。
+- **拦截点**：植入 `SYS_FS_READ`、`SYS_FS_WRITE` 与 `SYS_NEXUS` 入口；越权或沙箱逃逸直接返回 `-13 (EACCES)`，不进入底层 I/O 路径。
+
+---
+
+## 5. `BRIDGE` 统一内核 VFS 与 `SENTINEL` 追踪环
+
+`BRIDGE` 零新增私有 syscall，直接在 `SYS_FS_READ` / `SYS_FS_WRITE` 入口按路径前缀透明路由：
+
+```mermaid
+flowchart LR
+    APP["User App (os_fs_read / os_fs_write)"] --> ECALL["k_auth_ecall.z VFS Router"]
+    ECALL -->|"/proc/*"| PROC["ProcFS 动态合成<br/>mounts, cpuinfo, meminfo, uptime, procs, modules, trace"]
+    ECALL -->|"/tmp/*"| RAM["RamFS 零磁盘 I/O<br/>低内存 0x03900000 (8 x 4KB)"]
+    ECALL -->|"/dev/*"| DEV["DevFS 设备节点<br/>null, zero, random(LCG熵), rtc"]
+    ECALL -->|"其他路径"| ZFS["ZeroFS 2.5 持久化磁盘 (128 MB)"]
+```
+
+- **`SENTINEL` 追踪环（`/proc/trace`）**：在 `kernel_syscall()` 入口/出口读取硬件周期计数器 `MMIO_CYCLES_LO`，零侵入写入 64 槽环形缓冲（`pid, core, sys, cycles, rc`）、16 核计数 `tr_core_cnt[16]` 与 4 档延迟直方图 `tr_bkt[4]`（`<500c`, `500..2K`, `2K..8K`, `>8K`），由 `/proc/trace` 格式化输出。
+
+---
+
+## 6. `AURA 5.0` 桌面合成与窗口管理器设计
+
+- **动态 `.desktop` 启动器**：`hor_scan_desktops()` 枚举 `/etc/apps/*.desktop`（最多 32 槽，缓存 `title/exec/alias/accent`），支持实时关键字过滤与 `3×4` 分页。
+- **全 8 向等比例缩放**：`rmask` 4 位掩码（`1=R, 2=L, 4=B, 8=T`），左/顶边拖拽保持右/底边缘锚定；`win_apply_resize_locked()` 采用 720p `max_px = 212,000` 与**等比例面积钳制**（`nw = nw*31>>5; nh = nh*31>>5;`），根除宽高无法同时增大的问题。
+- **边缘贴靠（Edge Snap）**：标题栏拖拽至左/右/顶边缘时渲染半透明青色预览框，释放即自动左半屏、右半屏或最大化贴靠。
+- **硬件外设映射**：全部 8 项 HCR（`HCR-001` RTC ~ `HCR-008` GPU3D）MMIO 寄存器定义详见 [VM_MMIO_MAP.md](file:///D:/ZeroStack/docs/isolation/VM_MMIO_MAP.md)。
