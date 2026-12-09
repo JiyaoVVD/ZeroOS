@@ -1,8 +1,8 @@
 exec=/bin/wshell.app
-x=150
-y=312
-w=480
-h=280
+x=626
+y=236
+w=620
+h=326
 accent=green
-title=Terminal
-name=Terminal
+title=POLARIS Shell 2.0
+name=polrs

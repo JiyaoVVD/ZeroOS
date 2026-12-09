@@ -1,0 +1,113 @@
+// =============================================================================
+// test_polaris.z - POLARIS Shell 2.0 Pipeline, Redir, $ENV & .sh 5-Stage E2E
+// =============================================================================
+
+import polaris;
+
+byte sim_tmp_file[512];
+var  sim_tmp_len = 0;
+
+func tp_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { break; }
+        w32(0x003F0024, c);
+        i = i + 1;
+    }
+}
+
+func tp_streq(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (i < 64) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func tp_copy(dst, src, maxl) {
+    var i = 0; var c = 0;
+    while (i < maxl - 1) {
+        c = r8(src + i);
+        w8(dst + i, c);
+        if (c == 0) { break; }
+        i = i + 1;
+    }
+    w8(dst + i, 0);
+    return i;
+}
+
+// Virtual /proc + /tmp I/O hooks for standalone ROM CLI verification
+func pol_io_read(path, dst, maxl) {
+    var p_mods = "core_mm Ring0\ncore_sched Ring0\nbridge_vfs Ring0\naegis_sec Ring0\nnexus_bus Ring0\nlibui Ring3\nlibcore Ring3\nlibmath Ring3\n";
+    var p_demo = "# POLARIS Shell 2.0 Batch Script Demo\nexport SHELL=POLARIS-2.0\nfor item in core_mm bridge_vfs sentinel\n    echo [unit] $item -> OK\nend\nif $SHELL == POLARIS-2.0\n    echo [check] Shell=$SHELL VERIFIED!\nend\n";
+    if (tp_streq(path, "/proc/modules")) { return tp_copy(dst, p_mods, maxl); }
+    if (tp_streq(path, "/etc/polaris_demo.sh")) { return tp_copy(dst, p_demo, maxl); }
+    if (tp_streq(path, "/tmp/polaris_out.txt")) {
+        if (sim_tmp_len <= 0) { return -1; }
+        return tp_copy(dst, sim_tmp_file, maxl);
+    }
+    return -1;
+}
+
+func pol_io_write(path, src, len) {
+    if (tp_streq(path, "/tmp/polaris_out.txt")) {
+        sim_tmp_len = tp_copy(sim_tmp_file, src, 512);
+        return sim_tmp_len;
+    }
+    return -1;
+}
+
+func main() {
+    var out = 0; var pass = 1;
+
+    tp_puts("=== POLARIS Shell 2.0 Pipeline, Redir, $ENV & .sh E2E Suite ===\n");
+    polaris::init();
+
+    // Stage 1: 3-Stage Pipeline: cat /proc/modules | grep Ring3 | wc -l
+    tp_puts("[1/5] 3-Stage Pipeline: cat /proc/modules | grep Ring3 | wc -l\n");
+    polaris::exec_line("cat /proc/modules | grep Ring3 | wc -l");
+    out = polaris::out_ptr();
+    tp_puts("      Output: "); tp_puts(out);
+    if (r8(out) != '3') { pass = 0; }
+
+    // Stage 2: Redirection > (overwrite) and >> (append)
+    tp_puts("[2/5] Redirection > and >> (/tmp/polaris_out.txt):\n");
+    polaris::exec_line("echo line1_init > /tmp/polaris_out.txt");
+    polaris::exec_line("echo line2_appended >> /tmp/polaris_out.txt");
+    polaris::exec_line("cat /tmp/polaris_out.txt");
+    out = polaris::out_ptr();
+    tp_puts("      File Content:\n"); tp_puts(out);
+    if (!polaris::has_sub(out, "line1_init") || !polaris::has_sub(out, "line2_appended")) { pass = 0; }
+
+    // Stage 3: Environment Variables export & $VAR expansion
+    tp_puts("[3/5] Environment Variables (export OS=ZeroOS26 & echo Hello $OS!):\n");
+    polaris::exec_line("export OS=ZeroOS26");
+    polaris::exec_line("echo Hello $OS!");
+    out = polaris::out_ptr();
+    tp_puts("      Output: "); tp_puts(out);
+    if (!polaris::has_sub(out, "Hello ZeroOS26!")) { pass = 0; }
+
+    // Stage 4: Batch .sh Script Execution (for loop + if branch)
+    tp_puts("[4/5] Batch Script Execution (sh /etc/polaris_demo.sh):\n");
+    polaris::exec_line("sh /etc/polaris_demo.sh");
+    out = polaris::out_ptr();
+    tp_puts(out);
+    if (!polaris::has_sub(out, "[unit] core_mm -> OK")
+     || !polaris::has_sub(out, "[unit] sentinel -> OK")
+     || !polaris::has_sub(out, "[check] Shell=POLARIS-2.0 VERIFIED!")) {
+        pass = 0;
+    }
+
+    // Stage 5: Final Verdict
+    tp_puts("[5/5] Final Verdict:\n");
+    if (pass == 1) {
+        tp_puts("POLARIS SHELL 2.0 PIPELINE & SCRIPTING E2E PASS!\n");
+    } else {
+        tp_puts("POLARIS E2E FAILED!\n");
+    }
+    return 0;
+}

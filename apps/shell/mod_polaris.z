@@ -1,0 +1,472 @@
+// =============================================================================
+// /src/apps/shell/mod_polaris.z - POLARIS Shell 2.0 Pipeline & Scripting Engine
+// ZLang 8.0 Namespaced Module (`module polaris` -> __mod_polaris__*)
+// Features: Multi-Stage Pipes | > / >> Redir | $ENV | POSIX Builtins | .sh Flow
+// =============================================================================
+
+module polaris {
+    // Environment variables (16 slots: 16B key, 32B val)
+    byte env_k[256];
+    byte env_v[512];
+    var  env_cnt = 0;
+
+    // Pipeline ping-pong & output buffers
+    byte exp_buf[256];
+    byte seg_buf[256];
+    byte redir_path[64];
+    byte pipe_in[1024];
+    byte pipe_out[1024];
+    byte tmp_rd[1024];
+    byte line_tmp[128];
+    byte script_out[1024];
+    byte num_b[24];
+    byte tok_a[64];
+    byte tok_b[64];
+    byte tok_c[64];
+
+    // For-loop & script scratch
+    byte for_var[24];
+    byte for_items[128]; // 8 * 16B
+    var  for_icnt = 0;
+    byte for_body[256];
+    var  last_out_len = 0;
+    var  pipes_run = 0;
+    var  cmds_run = 0;
+
+    func slen(s) {
+        var i = 0;
+        while (r8(s + i) != 0) { i = i + 1; }
+        return i;
+    }
+
+    func scopy(dst, src, maxl) {
+        var i = 0; var c = 0;
+        while (i < maxl - 1) {
+            c = r8(src + i);
+            w8(dst + i, c);
+            if (c == 0) { break; }
+            i = i + 1;
+        }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func steq(a, b) {
+        var i = 0; var ca = 0; var cb = 0;
+        while (i < 64) {
+            ca = r8(a + i); cb = r8(b + i);
+            if (ca != cb) { return 0; }
+            if (ca == 0) { return 1; }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    func sapp(dst, pos, s, maxl) {
+        var i = 0; var c = 0;
+        while (pos < maxl - 1) {
+            c = r8(s + i);
+            if (c == 0) { break; }
+            w8(dst + pos, c);
+            pos = pos + 1; i = i + 1;
+        }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func sapp_i(dst, pos, n, maxl) {
+        int_to_str(n, num_b);
+        return sapp(dst, pos, num_b, maxl);
+    }
+
+    func has_sub(hay, ndl) {
+        var i = 0; var j = 0; var ok = 0;
+        if (r8(ndl) == 0) { return 1; }
+        while (r8(hay + i) != 0) {
+            ok = 1; j = 0;
+            while (r8(ndl + j) != 0) {
+                if (r8(hay + i + j) != r8(ndl + j)) { ok = 0; break; }
+                j = j + 1;
+            }
+            if (ok != 0) { return 1; }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func init() {
+        env_cnt = 0;
+        pipes_run = 0;
+        cmds_run = 0;
+        last_out_len = 0;
+        w8(pipe_out, 0);
+        w8(script_out, 0);
+        polaris::set_env("USER", "zero");
+        polaris::set_env("OS", "ZeroOS26");
+        polaris::set_env("SHELL", "POLARIS-2.0");
+        return 0;
+    }
+
+    func set_env(k, v) {
+        var i = 0;
+        while (i < env_cnt) {
+            if (steq(env_k + (i << 4), k)) {
+                scopy(env_v + (i << 5), v, 32);
+                return i;
+            }
+            i = i + 1;
+        }
+        if (env_cnt >= 16) { return -1; }
+        scopy(env_k + (env_cnt << 4), k, 16);
+        scopy(env_v + (env_cnt << 5), v, 32);
+        env_cnt = env_cnt + 1;
+        return env_cnt - 1;
+    }
+
+    func get_env(k) {
+        var i = 0;
+        while (i < env_cnt) {
+            if (steq(env_k + (i << 4), k)) { return env_v + (i << 5); }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func is_vchar(c) {
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return 1; }
+        return 0;
+    }
+
+    // Expand $VAR references inside src into dst
+    func expand_vars(src, dst, maxl) {
+        var i = 0; var o = 0; var c = 0; var ki = 0; var vp = 0;
+        byte ktmp[24];
+        while (r8(src + i) != 0 && o < maxl - 1) {
+            c = r8(src + i);
+            if (c == 36 && is_vchar(r8(src + i + 1)) != 0) { // '$'
+                i = i + 1; ki = 0;
+                while (is_vchar(r8(src + i)) != 0 && ki < 22) {
+                    w8(ktmp + ki, r8(src + i));
+                    ki = ki + 1; i = i + 1;
+                }
+                w8(ktmp + ki, 0);
+                vp = get_env(ktmp);
+                if (vp != 0) { o = sapp(dst, o, vp, maxl); }
+            } else {
+                w8(dst + o, c);
+                o = o + 1; i = i + 1;
+            }
+        }
+        w8(dst + o, 0);
+        return o;
+    }
+
+    func next_word(src, pos, out, maxl) {
+        var i = 0; var c = 0;
+        while (r8(src + pos) == 32 || r8(src + pos) == 9) { pos = pos + 1; }
+        while (i < maxl - 1) {
+            c = r8(src + pos);
+            if (c == 0 || c == 32 || c == 9 || c == 10 || c == 13) { break; }
+            w8(out + i, c);
+            i = i + 1; pos = pos + 1;
+        }
+        w8(out + i, 0);
+        return pos;
+    }
+
+    // Execute a single pipeline stage: in_buf -> out_buf
+    func exec_stage(cmd_str, in_buf, out_buf) {
+        var p = 0; var o = 0; var n = 0; var i = 0; var c = 0;
+        var lcnt = 0; var lim = 5; var eqp = 0;
+        w8(out_buf, 0);
+        p = next_word(cmd_str, 0, tok_a, 64);
+        if (r8(tok_a) == 0) { return 0; }
+        cmds_run = cmds_run + 1;
+
+        if (steq(tok_a, "echo")) {
+            while (r8(cmd_str + p) == 32 || r8(cmd_str + p) == 9) { p = p + 1; }
+            o = sapp(out_buf, 0, cmd_str + p, 1020);
+            o = sapp(out_buf, o, "\n", 1024);
+            return o;
+        }
+        if (steq(tok_a, "uname")) {
+            return sapp(out_buf, 0, "ZeroOS 26.0 AURA 5.0 (ZS-32 16C SMP + POLARIS 2.0)\n", 1024);
+        }
+        if (steq(tok_a, "ls")) {
+            return sapp(out_buf, 0, "/bin /etc/apps /proc /tmp /dev /var /home\n", 1024);
+        }
+        if (steq(tok_a, "export")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            eqp = 0;
+            while (r8(tok_b + eqp) != 0 && r8(tok_b + eqp) != 61) { eqp = eqp + 1; }
+            if (r8(tok_b + eqp) == 61) {
+                w8(tok_b + eqp, 0);
+                set_env(tok_b, tok_b + eqp + 1);
+            }
+            return 0;
+        }
+        if (steq(tok_a, "env")) {
+            o = 0; i = 0;
+            while (i < env_cnt) {
+                o = sapp(out_buf, o, env_k + (i << 4), 1024);
+                o = sapp(out_buf, o, "=", 1024);
+                o = sapp(out_buf, o, env_v + (i << 5), 1024);
+                o = sapp(out_buf, o, "\n", 1024);
+                i = i + 1;
+            }
+            return o;
+        }
+        if (steq(tok_a, "cat")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            if (r8(tok_b) == 0) {
+                return scopy(out_buf, in_buf, 1024);
+            }
+            n = pol_io_read(tok_b, out_buf, 1020);
+            if (n < 0) { return sapp(out_buf, 0, "cat: not found\n", 1024); }
+            w8(out_buf + n, 0);
+            return n;
+        }
+        if (steq(tok_a, "ps")) {
+            n = pol_io_read("/proc/procs", out_buf, 1020);
+            if (n < 0) { return sapp(out_buf, 0, "PID 0 desktop | PID 1 Monitor | PID 4 polaris\n", 1024); }
+            w8(out_buf + n, 0);
+            return n;
+        }
+        if (steq(tok_a, "trace")) {
+            n = pol_io_read("/proc/trace", tmp_rd, 1020);
+            if (n <= 0) { return sapp(out_buf, 0, "trace: /proc/trace unavailable\n", 1024); }
+            w8(tmp_rd + n, 0);
+            i = 0;
+            while (i < n && r8(tmp_rd + i) != 10 && i < 90) {
+                w8(out_buf + i, r8(tmp_rd + i)); i = i + 1;
+            }
+            w8(out_buf + i, 10); w8(out_buf + i + 1, 0);
+            return i + 1;
+        }
+        if (steq(tok_a, "grep")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            o = 0; i = 0;
+            while (r8(in_buf + i) != 0) {
+                n = 0;
+                while (r8(in_buf + i) != 0 && r8(in_buf + i) != 10 && n < 124) {
+                    w8(line_tmp + n, r8(in_buf + i));
+                    n = n + 1; i = i + 1;
+                }
+                if (r8(in_buf + i) == 10) { i = i + 1; }
+                w8(line_tmp + n, 0);
+                if (has_sub(line_tmp, tok_b) != 0) {
+                    o = sapp(out_buf, o, line_tmp, 1024);
+                    o = sapp(out_buf, o, "\n", 1024);
+                }
+            }
+            return o;
+        }
+        if (steq(tok_a, "wc")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            lcnt = 0; i = 0;
+            while (r8(in_buf + i) != 0) {
+                if (r8(in_buf + i) == 10) { lcnt = lcnt + 1; }
+                i = i + 1;
+            }
+            if (i > 0 && r8(in_buf + i - 1) != 10) { lcnt = lcnt + 1; }
+            o = sapp_i(out_buf, 0, lcnt, 1024);
+            if (!steq(tok_b, "-l")) {
+                o = sapp(out_buf, o, " lines ", 1024);
+                o = sapp_i(out_buf, o, i, 1024);
+                o = sapp(out_buf, o, " bytes", 1024);
+            }
+            o = sapp(out_buf, o, "\n", 1024);
+            return o;
+        }
+        if (steq(tok_a, "head")) {
+            lim = 5;
+            p = next_word(cmd_str, p, tok_b, 64);
+            if (steq(tok_b, "-n")) {
+                p = next_word(cmd_str, p, tok_c, 64);
+                lim = 0; i = 0;
+                while (r8(tok_c + i) >= 48 && r8(tok_c + i) <= 57) {
+                    lim = lim * 10 + (r8(tok_c + i) - 48); i = i + 1;
+                }
+                if (lim <= 0) { lim = 1; }
+            }
+            lcnt = 0; i = 0; o = 0;
+            while (r8(in_buf + i) != 0 && lcnt < lim && o < 1022) {
+                c = r8(in_buf + i);
+                w8(out_buf + o, c);
+                o = o + 1; i = i + 1;
+                if (c == 10) { lcnt = lcnt + 1; }
+            }
+            w8(out_buf + o, 0);
+            return o;
+        }
+        if (steq(tok_a, "sh")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            n = pol_io_read(tok_b, tmp_rd, 1020);
+            if (n <= 0) { return sapp(out_buf, 0, "sh: script not found\n", 1024); }
+            w8(tmp_rd + n, 0);
+            polaris::run_sh(tmp_rd);
+            return scopy(out_buf, script_out, 1024);
+        }
+        o = sapp(out_buf, 0, "polaris: unknown cmd '", 1024);
+        o = sapp(out_buf, o, tok_a, 1024);
+        o = sapp(out_buf, o, "'\n", 1024);
+        return o;
+    }
+
+    // Execute full command line with $VAR expansion, multi-stage '|' and '>' / '>>'
+    func exec_line(cmdline) {
+        var len = 0; var i = 0; var rmode = 0; var rpos = -1;
+        var st = 0; var ed = 0; var stages = 0; var olen = 0; var k = 0;
+        var oldn = 0;
+
+        expand_vars(cmdline, exp_buf, 254);
+        len = slen(exp_buf);
+        w8(redir_path, 0);
+        rmode = 0; rpos = -1;
+
+        // Detect '>' or '>>' redirection
+        i = 0;
+        while (i < len) {
+            if (i > 0 && r8(exp_buf + i - 1) == 32 && r8(exp_buf + i) == 62) { // '>'
+                rpos = i;
+                if (r8(exp_buf + i + 1) == 62) { rmode = 2; next_word(exp_buf, i + 2, redir_path, 64); }
+                else                           { rmode = 1; next_word(exp_buf, i + 1, redir_path, 64); }
+                w8(exp_buf + rpos, 0);
+                break;
+            }
+            i = i + 1;
+        }
+
+        // Trim trailing spaces
+        len = slen(exp_buf);
+        while (len > 0 && (r8(exp_buf + len - 1) == 32 || r8(exp_buf + len - 1) == 9)) {
+            len = len - 1; w8(exp_buf + len, 0);
+        }
+
+        w8(pipe_in, 0);
+        w8(pipe_out, 0);
+        st = 0; stages = 0;
+        while (st <= len) {
+            ed = st;
+            while (ed < len && r8(exp_buf + ed) != 124) { ed = ed + 1; } // '|'
+            k = 0;
+            while (st + k < ed && k < 250) { w8(seg_buf + k, r8(exp_buf + st + k)); k = k + 1; }
+            w8(seg_buf + k, 0);
+            olen = exec_stage(seg_buf, pipe_in, pipe_out);
+            stages = stages + 1;
+            if (ed >= len) { break; }
+            scopy(pipe_in, pipe_out, 1024);
+            st = ed + 1;
+        }
+        if (stages > 1) { pipes_run = pipes_run + 1; }
+
+        // Handle > (overwrite) or >> (append) redirection
+        if (rmode == 1 && r8(redir_path) != 0) {
+            pol_io_write(redir_path, pipe_out, olen);
+            w8(pipe_out, 0); olen = 0;
+        } else if (rmode == 2 && r8(redir_path) != 0) {
+            oldn = pol_io_read(redir_path, tmp_rd, 900);
+            if (oldn < 0) { oldn = 0; }
+            w8(tmp_rd + oldn, 0);
+            oldn = sapp(tmp_rd, oldn, pipe_out, 1020);
+            pol_io_write(redir_path, tmp_rd, oldn);
+            w8(pipe_out, 0); olen = 0;
+        }
+        last_out_len = olen;
+        return olen;
+    }
+
+    // Batch .sh script runner supporting `for x in a b c ... end` and `if a == b ... end`
+    func run_sh(txt) {
+        var p = 0; var so = 0; var n = 0; var c = 0; var wp = 0;
+        var in_for = 0; var in_if = 0; var if_take = 0; var fb_len = 0;
+        var fi = 0; var bp = 0; var bl = 0;
+        byte fline[128];
+
+        w8(script_out, 0);
+        while (r8(txt + p) != 0) {
+            n = 0;
+            while (r8(txt + p) != 0 && r8(txt + p) != 10 && n < 124) {
+                c = r8(txt + p);
+                if (c != 13) { w8(line_tmp + n, c); n = n + 1; }
+                p = p + 1;
+            }
+            if (r8(txt + p) == 10) { p = p + 1; }
+            w8(line_tmp + n, 0);
+
+            wp = next_word(line_tmp, 0, tok_a, 64);
+            if (r8(tok_a) == 0 || r8(tok_a) == 35) { continue; } // blank or '#'
+
+            if (in_for != 0) {
+
+                if (steq(tok_a, "end")) {
+                    in_for = 0;
+                    fi = 0;
+                    while (fi < for_icnt) {
+                        set_env(for_var, for_items + (fi << 4));
+                        bp = 0;
+                        while (r8(for_body + bp) != 0) {
+                            bl = 0;
+                            while (r8(for_body + bp) != 0 && r8(for_body + bp) != 10 && bl < 124) {
+                                w8(fline + bl, r8(for_body + bp)); bl = bl + 1; bp = bp + 1;
+                            }
+                            if (r8(for_body + bp) == 10) { bp = bp + 1; }
+                            w8(fline + bl, 0);
+                            exec_line(fline);
+                            so = sapp(script_out, so, pipe_out, 1024);
+                        }
+                        fi = fi + 1;
+                    }
+                } else {
+                    fb_len = sapp(for_body, fb_len, line_tmp, 250);
+                    fb_len = sapp(for_body, fb_len, "\n", 254);
+                }
+                continue;
+            }
+
+            if (in_if != 0) {
+                if (steq(tok_a, "end")) { in_if = 0; continue; }
+                if (if_take != 0) {
+                    exec_line(line_tmp);
+                    so = sapp(script_out, so, pipe_out, 1024);
+                }
+                continue;
+            }
+
+            if (steq(tok_a, "for")) {
+                wp = next_word(line_tmp, wp, for_var, 24);
+                wp = next_word(line_tmp, wp, tok_b, 64); // "in"
+                for_icnt = 0;
+                while (for_icnt < 8) {
+                    wp = next_word(line_tmp, wp, for_items + (for_icnt << 4), 16);
+                    if (r8(for_items + (for_icnt << 4)) == 0) { break; }
+                    for_icnt = for_icnt + 1;
+                }
+                fb_len = 0; w8(for_body, 0);
+                in_for = 1;
+                continue;
+            }
+
+            if (steq(tok_a, "if")) {
+                expand_vars(line_tmp + wp, fline, 124);
+                wp = next_word(fline, 0, tok_a, 64);
+                wp = next_word(fline, wp, tok_b, 64); // "=="
+                wp = next_word(fline, wp, tok_c, 64);
+                if (steq(tok_b, "==") && steq(tok_a, tok_c)) { if_take = 1; }
+                else { if_take = 0; }
+                in_if = 1;
+                continue;
+            }
+
+            exec_line(line_tmp);
+            so = sapp(script_out, so, pipe_out, 1024);
+        }
+        return so;
+    }
+
+    func out_ptr()    { return pipe_out; }
+    func out_len()    { return last_out_len; }
+    func script_ptr() { return script_out; }
+    func get_pipes()  { return pipes_run; }
+    func get_cmds()   { return cmds_run; }
+}

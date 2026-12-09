@@ -1,1147 +1,183 @@
 // =============================================================================
-// ZeroOS 5.0 Pure User-Space Interactive Shell (wshell.app)
-// Runs 100% in PRIV_USER with Hardware W^X Read-Only .text on Core 1!
-// Communicates with the Microkernel & ZeroFS 2.0 exclusively via ECALL!
+// /src/apps/shell/main.z - POLARIS Shell 2.0 Retina Interactive Terminal
+// (/bin/wshell.app) | ZLang 8.0 `import polaris` + ZSO 2.0 + SYS_GLYPH Retina!
 // =============================================================================
 
-struct PCB {
-    regs[16];
-    pc;
-    ptbr;
-    priv;
-    pid;
-    state;
-    ticks;
-    win_slot;
-    task_kind;
-    arena_phys;
-    byte name[16];
-};
+import polaris;
 
-const WTERM_ROWS = 16;
-const WTERM_COLS = 38;
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+var ev[4];
+byte clk_s[16];
 
-struct PCB sh_pcb;
-var  ev_buf[4];
-byte lines[640]; // 16 * 40
-var  lcols[16];
-var  line_n = 0;
-var  vis_rows = 12;
-var  vis_cols = 30;
-byte clip_buf[64];
-byte in_buf[64];
-var  in_n   = 0;
-byte arg1[40];
-byte arg2[40];
-byte num_s[16];
-byte ent_buf[64];
-byte cat_buf[256];
-byte net_pkt[512];
-var  net_st[4];
-var  net_seq = 100;
-var  sh_pipe_out = -1;
-byte sh_pbuf[64];
-byte sh_plhs[64];
-byte sh_prhs[64];
-byte sh_perm_b[8];
-byte sh_dig_b[32];
-byte sh_zinfo_b[16];
-byte sh_cr_b[28];
-byte sh_cr_p[32];
+// Terminal scrollback buffer: 14 lines x 80 bytes + color role per line
+byte term_lines[1120]; // 14 * 80
+var  term_cols[14];    // ARGB color per line
+var  term_cnt = 0;
 
-func s_append(dst, src, max_len) {
-    var n = strlen(dst);
-    var i = 0;
-    var c = r8(src);
-    while (c != 0 && n + i < max_len - 1) {
-        w8(dst + n + i, c); i++; c = r8(src + i);
-    }
-    w8(dst + n + i, 0);
-}
+// Interactive command input & history
+byte inp_buf[80];
+var  inp_len = 0;
+byte prompt_line[96];
 
-func fmt_hex6(val, dst) {
-    var i = 0;
-    var d = 0;
-    for (i = 0; i < 6; i++) {
-        d = (val >>> ((5 - i) << 2)) & 15;
-        if (d < 10) { w8(dst + i, '0' + d); }
-        else        { w8(dst + i, 'A' + d - 10); }
-    }
-    w8(dst + 6, 0);
-}
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-func sh_print(msg, col) {
-    var i = 0;
-    var dst = 0;
-    var c = 0;
-    var ln = 0;
-    if (sh_pipe_out >= 0) {
-        ln = strlen(msg);
-        if (ln > 58) { ln = 58; }
-        memcpy8(sh_pbuf, msg, ln);
-        w8(sh_pbuf + ln, 10);
-        os_pipe_write(sh_pipe_out, sh_pbuf, ln + 1);
-        return;
-    }
-    if (line_n >= vis_rows) {
-        for (i = 0; i < vis_rows - 1; i++) {
-            memcpy8(lines + i * 40, lines + (i + 1) * 40, 40);
-            lcols[i] = lcols[i + 1];
-        }
-        line_n = vis_rows - 1;
-    }
-    dst = lines + line_n * 40;
-    for (i = 0; i < vis_cols && i < WTERM_COLS; i++) {
-        c = r8(msg + i);
-        if (c == 0) { break; }
-        w8(dst + i, c);
-    }
-    w8(dst + i, 0);
-    lcols[line_n] = col;
-    line_n++;
-}
+// Real ZeroOS BRIDGE VFS I/O hooks for module polaris
+func pol_io_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
+func pol_io_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
 
-func sh_tok(src, dst, max_n) {
-    var p = src;
-    var i = 0;
-    var c = 0;
-    while (r8(p) == ' ') { p++; }
-    while (i < max_n - 1) {
-        c = r8(p);
-        if (c == 0 || c == ' ') { break; }
-        w8(dst + i, c); i++; p++;
-    }
-    w8(dst + i, 0);
-    return p;
-}
-
-func sh_contains_ci(hay, needle) {
-    var i = 0; var j = 0; var ch = 0; var cn = 0;
-    if (r8(needle) == 0) { return 1; }
-    while (r8(hay + i) != 0) {
-        j = 0;
-        while (1) {
-            cn = r8(needle + j);
-            if (cn == 0) { return 1; }
-            ch = r8(hay + i + j);
-            if (ch == 0) { return 0; }
-            if (ch >= 'A' && ch <= 'Z') { ch += 32; }
-            if (cn >= 'A' && cn <= 'Z') { cn += 32; }
-            if (ch != cn) { break; }
-            j++;
-        }
-        i++;
-    }
-    return 0;
-}
-
-func sh_exec_pipe_rhs(pid_p, rhs) {
-    byte fcmd[20];
-    byte farg[32];
-    byte rx[64];
-    byte ln_buf[64];
-    byte out[48];
-    var p = 0; var n = 0; var i = 0; var c = 0;
-    var llen = 0; var lines_c = 0; var bytes_c = 0; var hits = 0;
-    var is_grep = 0; var is_wc = 0;
-
-    p = sh_tok(rhs, fcmd, 20);
-    sh_tok(p, farg, 32);
-    is_grep = str_eq(fcmd, "grep");
-    is_wc   = str_eq(fcmd, "wc");
-    if (!is_grep && !is_wc) {
-        sh_print("PIPE: USE GREP OR WC", COL_RED);
-        return;
-    }
-
-    while (1) {
-        n = os_pipe_read(pid_p, rx, 60);
-        if (n <= 0) { break; }
-        bytes_c += n;
-        for (i = 0; i < n; i++) {
-            c = r8(rx + i);
-            if (c == 10) {
-                w8(ln_buf + llen, 0);
-                lines_c++;
-                if (is_grep && sh_contains_ci(ln_buf, farg)) {
-                    sh_print(ln_buf, COL_GREEN);
-                    hits++;
-                }
-                llen = 0;
-            } else if (llen < 60) {
-                w8(ln_buf + llen, c); llen++;
-            }
-        }
-    }
-    if (is_wc) {
-        strcpy(out, "LINES:"); int_to_str(lines_c, num_s); s_append(out, num_s, 24);
-        s_append(out, " BYTES:", 24); int_to_str(bytes_c, num_s); s_append(out, num_s, 24);
-        sh_print(out, COL_CYAN);
-    } else if (is_grep && hits == 0) {
-        sh_print("(NO MATCH)", COL_GRAY);
-    }
-}
-
-func sh_exec(line) {
-    var i = 0;
-    var bar = -1;
-    var pid_p = -1;
-    byte hdr[32];
-
-    strcpy(hdr, "> "); s_append(hdr, line, 24);
-    sh_print(hdr, COL_WHITE);
-
-    while (r8(line + i) != 0) {
-        if (r8(line + i) == '|') { bar = i; break; }
-        i++;
-    }
-    if (bar >= 0) {
-        for (i = 0; i < bar && i < 60; i++) { w8(sh_plhs + i, r8(line + i)); }
-        w8(sh_plhs + i, 0);
-        strcpy(sh_prhs, line + bar + 1);
-        pid_p = os_pipe();
-        if (pid_p < 0) { sh_print("PIPE ALLOC ERR", COL_RED); return; }
-        sh_pipe_out = pid_p;
-        sh_exec_single(sh_plhs);
-        sh_pipe_out = -1;
-        os_pipe_close(pid_p, 1);
-        sh_exec_pipe_rhs(pid_p, sh_prhs);
-        os_pipe_close(pid_p, 0);
-        return;
-    }
-    sh_exec_single(line);
-}
-
-func sh_exec_single(line) {
-    byte cmd[20];
-    byte out[64];
-    byte hx[8];
-    var p = 0;
-    var i = 0;
-    var e = 0;
-    var rc = 0;
-    var used_s = 0;
-    var fcnt = 0;
-
-    p = sh_tok(line, cmd, 20);
-    if (r8(cmd) == 0) { return; }
-
-    if (str_eq(cmd, "help")) {
-        sh_print("LS CAT PS PMM | GREP/WC", COL_CYAN);
-        sh_print("SPAWN PIPE/SCRIPT/FILES", COL_CYAN);
-        sh_print("SPAWN FORK/VMM/3D/NET", COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "clear")) { line_n = 0; return; }
-    if (str_eq(cmd, "pwd")) {
-        os_fs_cmd(FSCMD_PWD, 0, 0, out);
-        sh_print(out, COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "cd")) {
-        p = sh_tok(p, arg1, 38);
-        if (os_fs_cmd(FSCMD_CD, arg1, 0, out) == 0) { sh_print(out, COL_CYAN); }
-        else { sh_print("NO SUCH DIRECTORY", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "mkdir")) {
-        p = sh_tok(p, arg1, 38);
-        if (os_fs_cmd(FSCMD_MKDIR, arg1, 0, 0) > 0) { sh_print("DIR CREATED", COL_GREEN); }
-        else { sh_print("MKDIR FAILED", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "rmdir")) {
-        p = sh_tok(p, arg1, 38);
-        if (os_fs_cmd(FSCMD_RMDIR, arg1, 0, 0) == 0) { sh_print("DIR REMOVED", COL_YELLOW); }
-        else { sh_print("RMDIR FAILED", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "rm")) {
-        p = sh_tok(p, arg1, 38);
-        rc = os_fs_delete(arg1);
-        if (rc == 0)       { sh_print("REMOVED", COL_YELLOW); }
-        else if (rc == -2) { sh_print("EACCES: PERMISSION DENIED!", COL_RED); }
-        else               { sh_print("NOT FOUND", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "cat")) {
-        p = sh_tok(p, arg1, 38);
-        rc = os_fs_read(arg1, cat_buf, 220);
-        if (rc == -2) { sh_print("EACCES: PERMISSION DENIED!", COL_RED); return; }
-        if (rc < 0)   { sh_print("FILE NOT FOUND", COL_RED); return; }
-        w8(cat_buf + rc, 0);
-        e = 0; i = 0;
-        while (e < rc && i < 4) {
-            p = 0;
-            while (e < rc && r8(cat_buf + e) != 10 && p < 22) {
-                if (r8(cat_buf + e) != 13) { w8(out + p, r8(cat_buf + e)); p++; }
-                e++;
-            }
-            w8(out + p, 0);
-            if (e < rc && r8(cat_buf + e) == 10) { e++; }
-            sh_print(out, COL_WHITE);
-            i++;
-        }
-        return;
-    }
-    if (str_eq(cmd, "cp")) {
-        p = sh_tok(p, arg1, 38);
-        p = sh_tok(p, arg2, 38);
-        if (os_fs_cmd(FSCMD_CP, arg1, arg2, 0) >= 0) { sh_print("COPIED OK!", COL_GREEN); }
-        else { sh_print("CP FAILED", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "stat")) {
-        p = sh_tok(p, arg1, 38);
-        if (os_fs_cmd(FSCMD_STAT, arg1, 0, ent_buf) == 0) {
-            strcpy(out, "INO#");
-            int_to_str(r32(ent_buf + 40), num_s); s_append(out, num_s, 24);
-            if (r32(ent_buf + 32) == FS_FLAG_DIR) { s_append(out, " DIR ", 24); }
-            else                                  { s_append(out, " FILE ", 24); }
-            int_to_str(r32(ent_buf + 36), num_s); s_append(out, num_s, 24);
-            s_append(out, "B ", 24);
-            int_to_str(r32(ent_buf + 44), num_s); s_append(out, num_s, 24);
-            s_append(out, "K", 24);
-            sh_print(out, COL_YELLOW);
-        } else {
-            sh_print("NOT FOUND", COL_RED);
-        }
-        return;
-    }
-    if (str_eq(cmd, "ls")) {
-        p = sh_tok(p, arg1, 38);
-        i = 0;
-        while (1) {
-            rc = os_fs_cmd(FSCMD_DIR_AT, i, arg1, ent_buf);
-            if (rc < 0) { sh_print("DIR NOT FOUND", COL_RED); return; }
-            if (rc == 0) { break; }
-            if (r32(ent_buf + 32) == FS_FLAG_DIR) {
-                strcpy(out, "[D] ");
-                s_append(out, ent_buf, 24);
-                sh_print(out, COL_YELLOW);
-            } else {
-                strcpy(out, ent_buf);
-                s_append(out, " ", 24);
-                int_to_str(r32(ent_buf + 36), num_s); s_append(out, num_s, 24);
-                s_append(out, "B", 24);
-                sh_print(out, COL_GREEN);
-            }
-            i++;
-        }
-        if (i == 0) { sh_print("(EMPTY)", COL_GRAY); }
-        return;
-    }
-    if (str_eq(cmd, "df")) {
-        rc = os_fs_info(&used_s, &fcnt);
-        strcpy(out, "ZFS2 ");
-        int_to_str(used_s >> 1, num_s); s_append(out, num_s, 30);
-        s_append(out, "/", 30);
-        int_to_str(rc >> 1, num_s); s_append(out, num_s, 30);
-        s_append(out, "K ", 30);
-        int_to_str(fcnt + 1, num_s); s_append(out, num_s, 30);
-        s_append(out, "I", 30);
-        sh_print(out, COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "ps")) {
-        sh_print("ID NAME   C M PTBR", COL_YELLOW);
-        for (i = 0; i < 9; i++) {
-            if (os_proc_info(i, &sh_pcb) != 0) {
-                int_to_str(i, out);
-                s_append(out, " ", 24);
-                w8(sh_pcb.name + 6, 0);
-                s_append(out, sh_pcb.name, 24);
-                if (i == 0) {
-                    s_append(out, " 0 K DIR", 24);
-                    sh_print(out, COL_CYAN);
-                } else {
-                    s_append(out, " 1 U ", 24);
-                    fmt_hex6(sh_pcb.ptbr, hx);
-                    s_append(out, hx, 24);
-                    sh_print(out, COL_YELLOW);
-                }
-            }
-        }
-        return;
-    }
-    if (str_eq(cmd, "spawn")) {
-        p = sh_tok(p, arg1, 38);
-        if (r8(arg1) == 0) { sh_print("PAINT/IPC/BOUNCE/WX/FLT", COL_ORANGE); return; }
-        rc = os_spawn(arg1, "");
-        if (rc > 0) {
-            strcpy(out, "SPAWNED PID ");
-            int_to_str(rc, num_s); s_append(out, num_s, 24);
-            sh_print(out, COL_YELLOW);
-        } else {
-            sh_print("SPAWN FAILED", COL_RED);
-        }
-        return;
-    }
-    if (str_eq(cmd, "kill")) {
-        p = sh_tok(p, arg1, 16);
-        i = r8(arg1) - '0';
-        if (os_kill(i) == 0) { sh_print("KILLED PID", COL_YELLOW); }
-        else { sh_print("INVALID PID", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "send")) {
-        p = sh_tok(p, arg1, 16);
-        while (r8(p) == ' ') { p++; }
-        if (r8(arg1) == 0 || r8(p) == 0) { sh_print("USE: SEND <PID|*> <MSG>", COL_ORANGE); return; }
-        if (r8(arg1) == '*') { rc = os_ipc_send(-1, 2, p, strlen(p)); }
-        else                 { rc = os_ipc_send(r8(arg1) - '0', 2, p, strlen(p)); }
-        if (rc >= 0) { sh_print("IPC SENT OK!", COL_GREEN); }
-        else         { sh_print("IPC SEND FAILED", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "build")) {
-        p = sh_tok(p, arg1, 38);
-        p = sh_tok(p, arg2, 38);
-        sh_print("BUILD ZSC3+ZLD (.ZEXE)", COL_YELLOW);
-        rc = os_build(arg1, arg2);
-        if (rc > 0) {
-            strcpy(out, "ZEXE OK ");
-            int_to_str(rc, num_s); s_append(out, num_s, 24);
-            s_append(out, "B", 24);
-            sh_print(out, COL_GREEN);
-        } else {
-            sh_print("BUILD FAILED!", COL_RED);
-        }
-        return;
-    }
-    if (str_eq(cmd, "run")) {
-        p = sh_tok(p, arg1, 38);
-        os_exec_next(arg1);
-        sh_print("LAUNCHING APP...", COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "zdb")) {
-        os_exec_next("/bin/zdb.app");
-        return;
-    }
-    if (str_eq(cmd, "pmm")) {
-        os_pmm_info(net_st, 0);
-        strcpy(out, "PMM ");
-        int_to_str(net_st[2], num_s); s_append(out, num_s, 30);
-        s_append(out, "/", 30);
-        int_to_str(net_st[0], num_s); s_append(out, num_s, 30);
-        s_append(out, " DP:", 30);
-        int_to_str(net_st[3], num_s); s_append(out, num_s, 30);
-        sh_print(out, COL_CYAN);
-        os_cow_stats(net_st);
-        strcpy(out, "SH:");
-        int_to_str(net_st[2], num_s); s_append(out, num_s, 30);
-        s_append(out, " COW:", 30);
-        int_to_str(net_st[1], num_s); s_append(out, num_s, 30);
-        s_append(out, " FK:", 30);
-        int_to_str(net_st[0], num_s); s_append(out, num_s, 30);
-        sh_print(out, COL_YELLOW);
-        return;
-    }
-    if (str_eq(cmd, "netstat")) {
-        os_net_info(net_st);
-        strcpy(out, "NET P:");
-        int_to_str(net_st[1], num_s); s_append(out, num_s, 24);
-        s_append(out, " TX:", 24);
-        int_to_str(net_st[3] & 65535, num_s); s_append(out, num_s, 24);
-        s_append(out, " RX:", 24);
-        int_to_str((net_st[3] >>> 16) & 65535, num_s); s_append(out, num_s, 24);
-        sh_print(out, COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "ping")) {
-        net_seq++;
-        os_net_send(ZNET_PING, net_seq, "PING", 4);
-        sh_print("ZNET PING SENT!", COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "netput")) {
-        p = sh_tok(p, arg1, 38);
-        p = sh_tok(p, arg2, 22);
-        if (r8(arg1) == 0) { sh_print("USE: NETPUT <SRC> <DST>", COL_ORANGE); return; }
-        if (r8(arg2) == 0) { strcpy(arg2, "rx_file.txt"); }
-        rc = os_fs_read(arg1, net_pkt + 24, 440);
-        if (rc < 0) { sh_print("SRC FILE NOT FOUND", COL_RED); return; }
-        memset8(net_pkt, 0, 24);
-        strcpy(net_pkt, arg2);
-        net_seq++;
-        os_net_send(ZNET_FILE_PUT, net_seq, net_pkt, 24 + rc);
-        strcpy(out, "NETPUT OK ");
-        int_to_str(rc, num_s); s_append(out, num_s, 24);
-        s_append(out, "B", 24);
-        sh_print(out, COL_GREEN);
-        return;
-    }
-    if (str_eq(cmd, "zip")) {
-        p = sh_tok(p, arg1, 38);
-        p = sh_tok(p, arg2, 38);
-        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: ZIP <SRC> <DST>", COL_ORANGE); return; }
-        for (i = 0; i < 16384; i += 4096) { w8(0x00210000 + i, 0); w8(0x00214000 + i, 0); }
-        rc = os_fs_read(arg1, 0x00210000, 16000);
-        if (rc <= 0) { sh_print("ZIP: SRC NOT FOUND", COL_RED); return; }
-        i = lz77_compress(0x00210000, rc, 0x00214000, 16000);
-        if (i <= 0) { sh_print("ZIP: COMPRESS ERR", COL_RED); return; }
-        if (os_fs_write(arg2, 0x00214000, i, FS_FLAG_FILE) < 0) { sh_print("ZIP: FS WRITE ERR", COL_RED); return; }
-        strcpy(out, "ZIP ");
-        int_to_str(rc, num_s); s_append(out, num_s, 30);
-        s_append(out, "->", 30);
-        int_to_str(i, num_s); s_append(out, num_s, 30);
-        s_append(out, "B(", 30);
-        int_to_str((i * 100) / rc, num_s); s_append(out, num_s, 30);
-        s_append(out, "%)", 30);
-        sh_print(out, COL_GREEN);
-        return;
-    }
-    if (str_eq(cmd, "unzip")) {
-        p = sh_tok(p, arg1, 38);
-        p = sh_tok(p, arg2, 38);
-        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: UNZIP <SRC> <DST>", COL_ORANGE); return; }
-        for (i = 0; i < 16384; i += 4096) { w8(0x00210000 + i, 0); w8(0x00214000 + i, 0); }
-        rc = os_fs_read(arg1, 0x00210000, 16000);
-        if (rc <= 0) { sh_print("UNZIP: SRC NOT FOUND", COL_RED); return; }
-        i = lz77_decompress(0x00210000, rc, 0x00214000, 16000);
-        if (i < 0) { sh_print("UNZIP: BAD ZLZ/CRC", COL_RED); return; }
-        if (os_fs_write(arg2, 0x00214000, i, FS_FLAG_FILE) < 0) { sh_print("UNZIP: FS WRITE ERR", COL_RED); return; }
-        strcpy(out, "UNZIP ");
-        int_to_str(i, num_s); s_append(out, num_s, 30);
-        s_append(out, "B CRC:OK", 30);
-        sh_print(out, COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "zget")) {
-        // Usage: zget <port> <path> <dst_file>
-        p = sh_tok(p, arg1, 16);
-        p = sh_tok(p, arg2, 38);
-        p = sh_tok(p, sh_pbuf, 38);
-        if (r8(arg1) == 0 || r8(arg2) == 0 || r8(sh_pbuf) == 0) {
-            sh_print("USE: ZGET <PORT> <URL> <DST>", COL_ORANGE);
-            return;
-        }
-        e = 0; i = 0;
-        while (r8(arg1 + i) >= '0' && r8(arg1 + i) <= '9') {
-            e = e * 10 + (r8(arg1 + i) - '0'); i++;
-        }
-        if (os_tcpc_connect(0, e) < 0) { sh_print("ZGET: CONNECT ERR", COL_RED); return; }
-        strcpy(net_pkt, "GET ");
-        s_append(net_pkt, arg2, 200);
-        s_append(net_pkt, " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 240);
-        os_tcpc_send(net_pkt, strlen(net_pkt));
-        for (i = 0; i < 16384; i += 4096) { w8(0x00210000 + i, 0); }
-        rc = 0;
-        fcnt = os_time_ms();
-        while (rc < 15800) {
-            used_s = os_tcpc_recv(0x00210000 + rc, 15800 - rc);
-            if (used_s > 0) { rc += used_s; fcnt = os_time_ms(); }
-            else if (used_s < 0) { break; }
-            else {
-                if (os_time_ms() - fcnt > 1200) { break; }
-                for (i = 0; i < 200; i++) {}
-            }
-        }
-        os_tcpc_close();
-        if (rc <= 0) { sh_print("ZGET: EMPTY RESP", COL_RED); return; }
-        // Strip HTTP header (\r\n\r\n)
-        e = 0;
-        for (i = 0; i + 3 < rc; i++) {
-            if (r8(0x00210000 + i) == 13 && r8(0x00210000 + i + 1) == 10 &&
-                r8(0x00210000 + i + 2) == 13 && r8(0x00210000 + i + 3) == 10) {
-                e = i + 4; break;
-            }
-        }
-        used_s = rc - e;
-        if (os_fs_write(sh_pbuf, 0x00210000 + e, used_s, FS_FLAG_SRC) < 0) {
-            sh_print("ZGET: FS WRITE ERR", COL_RED); return;
-        }
-        strcpy(out, "ZGET OK ");
-        int_to_str(used_s, num_s); s_append(out, num_s, 36);
-        s_append(out, "B -> ", 36); s_append(out, sh_pbuf, 36);
-        sh_print(out, COL_GREEN);
-        return;
-    }
-    if (str_eq(cmd, "theme")) {
-        p = sh_tok(p, arg1, 16);
-        p = sh_tok(p, arg2, 16);
-        if (r8(arg1) == 0) {
-            rc = os_theme_cfg(0, 0, 0, 0);
-            strcpy(out, "THEME=");
-            int_to_str(rc & 255, num_s); s_append(out, num_s, 36);
-            s_append(out, " GRID=", 36);
-            int_to_str((rc >>> 8) & 255, num_s); s_append(out, num_s, 36);
-            sh_print(out, COL_CYAN);
-            return;
-        }
-        i = r8(arg1) - '0';
-        e = -1;
-        if (r8(arg2) >= '0' && r8(arg2) <= '2') { e = r8(arg2) - '0'; }
-        if (i < 0 || i > 2) { sh_print("USE: THEME <0|1|2> [GRID]", COL_ORANGE); return; }
-        rc = os_theme_cfg(2, i, e, -1);
-        strcpy(out, "THEME SAVED T=");
-        int_to_str(rc & 255, num_s); s_append(out, num_s, 36);
-        s_append(out, " G=", 36);
-        int_to_str((rc >>> 8) & 255, num_s); s_append(out, num_s, 36);
-        sh_print(out, COL_GREEN);
-        return;
-    }
-    if (str_eq(cmd, "clip")) {
-        while (r8(p) == ' ') { p++; }
-        if (r8(p) == 0) {
-            rc = os_clip_get(clip_buf, 60);
-            if (rc > 0) { sh_print(clip_buf, COL_YELLOW); }
-            else        { sh_print("(CLIPBOARD EMPTY)", COL_GRAY); }
-        } else {
-            rc = os_clip_set(p, strlen(p));
-            strcpy(out, "CLIP SET ");
-            int_to_str(rc, num_s); s_append(out, num_s, 36);
-            s_append(out, "B", 36);
-            sh_print(out, COL_GREEN);
-        }
-        return;
-    }
-    if (str_eq(cmd, "paste")) {
-        rc = os_clip_get(clip_buf, 60);
-        if (rc > 0) {
-            strcpy(out, "CLIP: ");
-            s_append(out, clip_buf, 38);
-            sh_print(out, COL_YELLOW);
-        } else {
-            sh_print("(CLIPBOARD EMPTY)", COL_GRAY);
-        }
-        return;
-    }
-    if (str_eq(cmd, "write")) {
-        p = sh_tok(p, arg1, 38);
-        while (r8(p) == ' ') { p++; }
-        if (r8(arg1) == 0) { sh_print("USE: WRITE <PATH> <TEXT>", COL_ORANGE); return; }
-        rc = os_fs_write(arg1, p, strlen(p), FS_FLAG_FILE);
-        if (rc == -2)    { sh_print("EACCES: PERMISSION DENIED!", COL_RED); }
-        else if (rc < 0) { sh_print("WRITE FAILED!", COL_RED); }
-        else             { sh_print("WRITTEN OK", COL_GREEN); }
-        return;
-    }
-    if (str_eq(cmd, "strata")) {
-        while (r8(p) == ' ') { p++; }
-        if (r8(p) == 0) { sh_print("USE: STRATA <SQL>", COL_ORANGE); return; }
-        strata_exec(p);
-        if (sdb_res_ok == 0) { sh_print(sdb_res_msg, COL_RED); return; }
-        if (sdb_res_kind == 1) {
-            strcpy(out, "");
-            for (i = 0; i < sdb_res_ncols; i++) {
-                if (i > 0) { s_append(out, " ", 36); }
-                s_append(out, sdb_col_name(i), 36);
-            }
-            sh_print(out, COL_YELLOW);
-            for (e = 0; e < sdb_res_nrows && e < 6; e++) {
-                strcpy(out, "");
-                for (i = 0; i < sdb_res_ncols; i++) {
-                    if (i > 0) { s_append(out, " ", 36); }
-                    rc = sdb_cell_ptr(sdb_res_rows[e], i);
-                    if (sdb_col_type(i) == 0) { int_to_str(r32(rc), num_s); s_append(out, num_s, 36); }
-                    else                      { s_append(out, rc, 36); }
-                }
-                sh_print(out, COL_CYAN);
-            }
-            sh_print(sdb_res_msg, COL_GREEN);
-        } else {
-            sh_print(sdb_res_msg, COL_GREEN);
-        }
-        return;
-    }
-    if (str_eq(cmd, "chrono")) {
-        p = sh_tok(p, arg1, 16);
-        if (str_eq(arg1, "init")) {
-            if (chr_init() == 0) { sh_print("CHRONO REPO READY (/VAR/CHRONO)", COL_GREEN); }
-            else                 { sh_print("CHRONO INIT ERR", COL_RED); }
-            return;
-        }
-        if (str_eq(arg1, "add")) {
-            p = sh_tok(p, arg2, 38);
-            if (r8(arg2) == 0) { sh_print("USE: CHRONO ADD <FILE>", COL_ORANGE); return; }
-            rc = chr_add(arg2);
-            if (rc >= 0) {
-                strcpy(out, "STAGED "); s_append(out, arg2, 36);
-                sh_print(out, COL_CYAN);
-            } else {
-                sh_print("CHRONO: FILE NOT FOUND", COL_RED);
-            }
-            return;
-        }
-        if (str_eq(arg1, "snap") || str_eq(arg1, "commit")) {
-            while (r8(p) == ' ') { p++; }
-            if (r8(p) == 0) { p = "snapshot"; }
-            rc = chr_snap(p);
-            if (rc == 0) {
-                strcpy(out, "SNAP "); s_append(out, chr_cmt8, 36);
-                s_append(out, " B:", 36); s_append(out, chr_blob8, 36);
-                sh_print(out, COL_GREEN);
-            } else {
-                sh_print("CHRONO SNAP FAILED!", COL_RED);
-            }
-            return;
-        }
-        if (str_eq(arg1, "log")) {
-            rc = os_fs_read("/var/chrono/log", chr_log, 2040);
-            if (rc <= 0) { sh_print("CHRONO LOG EMPTY", COL_GRAY); return; }
-            e = chr_log;
+func term_push_line(s, col) {
+    var i = 0; var r = 0; var c = 0;
+    if (term_cnt >= 12) {
+        r = 0;
+        while (r < 11) {
             i = 0;
-            while (e < chr_log + rc && i < 6) {
-                e = chr_parse_log_line(e, chr_log + rc);
-                strcpy(out, "*"); s_append(out, chr_f_cmt, 36);
-                s_append(out, " ", 36); s_append(out, chr_f_msg, 36);
-                sh_print(out, COL_YELLOW);
-                i++;
+            while (i < 80) {
+                w8(term_lines + r * 80 + i, r8(term_lines + (r + 1) * 80 + i));
+                i = i + 1;
             }
-            return;
+            term_cols[r] = term_cols[r + 1];
+            r = r + 1;
         }
-        if (str_eq(arg1, "status")) {
-            if (chr_read_trim("/var/chrono/head", chr_head, 12) <= 0 || str_eq(chr_head, "00000000")) {
-                sh_print("HEAD: NONE (UNCOMMITTED)", COL_GRAY); return;
-            }
-            if (!chr_find_commit(chr_head)) { sh_print("HEAD CORRUPT", COL_RED); return; }
-            chr_ensure_zso();
-            rc = os_fs_read(chr_f_pth, CHR_RAW_BUF, 15000);
-            chr_sha8(CHR_RAW_BUF, rc, chr_blob8);
-            strcpy(out, "HEAD "); s_append(out, chr_head, 36);
-            if (str_eq(chr_blob8, chr_f_blb)) { s_append(out, " CLEAN", 36); sh_print(out, COL_GREEN); }
-            else                              { s_append(out, " MODIFIED", 36); sh_print(out, COL_YELLOW); }
-            return;
-        }
-        if (str_eq(arg1, "diff")) {
-            if (chr_read_trim("/var/chrono/head", chr_head, 12) <= 0 || !chr_find_commit(chr_head)) {
-                sh_print("DIFF: NO HEAD COMMIT", COL_RED); return;
-            }
-            chr_ensure_zso();
-            chr_make_obj_path(chr_f_blb);
-            rc = os_fs_read(chr_obj_p, CHR_CMP_BUF, 15500);
-            e  = zso_lz77_decompress(CHR_CMP_BUF, rc, CHR_OLD_BUF, 15500);
-            if (e < 0) { sh_print("DIFF: DECOMPRESS ERR", COL_RED); return; }
-            w8(CHR_OLD_BUF + e, 0);
-            rc = os_fs_read(chr_f_pth, CHR_RAW_BUF, 15000);
-            if (rc < 0) { rc = 0; }
-            w8(CHR_RAW_BUF + rc, 0);
-            if (str_eq(CHR_OLD_BUF, CHR_RAW_BUF)) {
-                sh_print("DIFF: NO CHANGES", COL_GREEN);
-                return;
-            }
-            strcpy(out, "- "); s_append(out, CHR_OLD_BUF, 36);
-            for (i = 0; r8(out + i) != 0; i++) { if (r8(out + i) == 10 || r8(out + i) == 13) { w8(out + i, 0); break; } }
-            sh_print(out, COL_RED);
-            strcpy(out, "+ "); s_append(out, CHR_RAW_BUF, 36);
-            for (i = 0; r8(out + i) != 0; i++) { if (r8(out + i) == 10 || r8(out + i) == 13) { w8(out + i, 0); break; } }
-            sh_print(out, COL_GREEN);
-            return;
-        }
-        if (str_eq(arg1, "rewind") || str_eq(arg1, "checkout")) {
-            p = sh_tok(p, arg2, 16);
-            if (r8(arg2) == 0) { sh_print("USE: CHRONO REWIND <HASH>", COL_ORANGE); return; }
-            rc = chr_rewind(arg2);
-            if (rc >= 0) {
-                strcpy(out, "REWIND OK -> "); s_append(out, chr_f_cmt, 36);
-                sh_print(out, COL_CYAN);
-            } else {
-                sh_print("CHRONO REWIND FAILED!", COL_RED);
-            }
-            return;
-        }
-        sh_print("CHRONO: INIT ADD SNAP LOG STATUS DIFF REWIND", COL_ORANGE);
-        return;
+        term_cnt = 11;
     }
-    if (str_eq(cmd, "synapse") || str_eq(cmd, "nn")) {
-        p = sh_tok(p, arg1, 16);
-        if (str_eq(arg1, "train")) {
-            p = sh_tok(p, arg2, 12);
-            e = 40;
-            if (r8(arg2) != 0) {
-                e = 0;
-                for (i = 0; r8(arg2 + i) >= '0' && r8(arg2 + i) <= '9'; i++) {
-                    e = e * 10 + (r8(arg2 + i) - '0');
-                }
-                if (e < 1) { e = 1; }
-                if (e > 200) { e = 200; }
-            }
-            syn_init_mode(0, 0);
-            for (i = 0; i < e; i++) { syn_train_epoch_1c(); }
-            rc = syn_save_model("/var/synapse/digit.syn");
-            strcpy(out, "DIGIT EP:"); int_to_str(syn_epochs, num_s); s_append(out, num_s, 36);
-            s_append(out, " ACC:", 36); int_to_str(syn_acc_pct, num_s); s_append(out, num_s, 36);
-            s_append(out, "% L:", 36); int_to_str(syn_loss_milli, num_s); s_append(out, num_s, 36);
-            sh_print(out, COL_GREEN);
-            if (rc > 0) {
-                strcpy(out, "SAVED /VAR/SYNAPSE/DIGIT.SYN ");
-                int_to_str(rc, num_s); s_append(out, num_s, 36); s_append(out, "B", 36);
-                sh_print(out, COL_CYAN);
-            }
-            return;
-        }
-        if (str_eq(arg1, "spiral")) {
-            p = sh_tok(p, arg2, 12);
-            e = 100;
-            if (r8(arg2) != 0) {
-                e = 0;
-                for (i = 0; r8(arg2 + i) >= '0' && r8(arg2 + i) <= '9'; i++) {
-                    e = e * 10 + (r8(arg2 + i) - '0');
-                }
-                if (e < 1) { e = 1; }
-                if (e > 300) { e = 300; }
-            }
-            syn_init_mode(1, 0);
-            for (i = 0; i < e; i++) { syn_train_epoch_1c(); }
-            syn_save_model("/var/synapse/spiral.syn");
-            strcpy(out, "SPIRAL EP:"); int_to_str(syn_epochs, num_s); s_append(out, num_s, 36);
-            s_append(out, " ACC:", 36); int_to_str(syn_acc_pct, num_s); s_append(out, num_s, 36);
-            s_append(out, "% L:", 36); int_to_str(syn_loss_milli, num_s); s_append(out, num_s, 36);
-            sh_print(out, COL_GREEN);
-            return;
-        }
-        if (str_eq(arg1, "test")) {
-            p = sh_tok(p, arg2, 12);
-            syn_init_mode(0, 0);
-            if (syn_load_model("/var/synapse/digit.syn") < 0) {
-                sh_print("NO /VAR/SYNAPSE/DIGIT.SYN", COL_RED);
-                return;
-            }
-            if (r8(arg2) >= '0' && r8(arg2) <= '9') {
-                e = r8(arg2) - '0';
-                syn_load_pad_digit(e);
-                rc = syn_forward_tid(0, syn_pad);
-                i = ftoi(fmul(syn_out[rc], SF_100));
-                strcpy(out, "IN:"); int_to_str(e, num_s); s_append(out, num_s, 36);
-                s_append(out, " -> PRED:", 36); int_to_str(rc, num_s); s_append(out, num_s, 36);
-                s_append(out, " CONF:", 36); int_to_str(i, num_s); s_append(out, num_s, 36);
-                s_append(out, "%", 36);
-                if (rc == e) { sh_print(out, COL_GREEN); }
-                else         { sh_print(out, COL_RED); }
-            } else {
-                rc = 0;
-                for (e = 0; e < 10; e++) {
-                    syn_load_pad_digit(e);
-                    if (syn_forward_tid(0, syn_pad) == e) { rc++; }
-                }
-                strcpy(out, "SYNAPSE BENCH: "); int_to_str(rc, num_s); s_append(out, num_s, 36);
-                s_append(out, "/10 DIGITS OK!", 36);
-                sh_print(out, COL_GREEN);
-            }
-            return;
-        }
-        if (str_eq(arg1, "info")) {
-            syn_init_mode(0, 0);
-            rc = syn_load_model("/var/synapse/digit.syn");
-            if (rc > 0) {
-                strcpy(out, "DIGIT.SYN EP:"); int_to_str(syn_epochs, num_s); s_append(out, num_s, 36);
-                s_append(out, " ACC:", 36); int_to_str(syn_acc_pct, num_s); s_append(out, num_s, 36);
-                s_append(out, "% ", 36); int_to_str(rc, num_s); s_append(out, num_s, 36); s_append(out, "B", 36);
-                sh_print(out, COL_CYAN);
-            } else {
-                sh_print("DIGIT.SYN: NOT SAVED YET", COL_GRAY);
-            }
-            return;
-        }
-        sh_print("SYNAPSE: TRAIN SPIRAL TEST INFO", COL_ORANGE);
-        return;
+    i = 0;
+    while (i < 78) {
+        c = r8(s + i);
+        if (c == 0 || c == 10 || c == 13) { break; }
+        w8(term_lines + term_cnt * 80 + i, c);
+        i = i + 1;
     }
-    if (str_eq(cmd, "whoami") || str_eq(cmd, "id")) {
-        rc = os_getuid();
-        if (rc == 0) { sh_print("ROOT (UID=0 GID=0)", COL_YELLOW); }
-        else         { sh_print("ZERO (UID=1000 GID=1000)", COL_GREEN); }
-        return;
-    }
-    if (str_eq(cmd, "su")) {
-        p = sh_tok(p, arg1, 16);
-        p = sh_tok(p, arg2, 24);
-        if (str_eq(arg1, "zero"))      { i = 1000; }
-        else if (str_eq(arg1, "root")) { i = 0; }
-        else { sh_print("USE: SU <ROOT|ZERO> [PW]", COL_ORANGE); return; }
-        if (os_su(i, arg2) == 0) {
-            if (i == 0) { sh_print("AUTH OK: ROOT (UID=0)", COL_YELLOW); }
-            else        { sh_print("AUTH OK: ZERO (UID=1000)", COL_GREEN); }
-        } else {
-            sh_print("SU: AUTH FAILED (SHA-256)!", COL_RED);
-        }
-        return;
-    }
-    if (str_eq(cmd, "chmod")) {
-        p = sh_tok(p, arg1, 12);
-        p = sh_tok(p, arg2, 38);
-        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: CHMOD <OCT> <PATH>", COL_ORANGE); return; }
-        e = 0; i = 0;
-        while (r8(arg1 + i) >= '0' && r8(arg1 + i) <= '7') {
-            e = (e << 3) | (r8(arg1 + i) - '0'); i++;
-        }
-        rc = os_chmod(arg2, e, -1);
-        if (rc == 0)       { sh_print("CHMOD OK", COL_GREEN); }
-        else if (rc == -2) { sh_print("EACCES: PERMISSION DENIED!", COL_RED); }
-        else               { sh_print("CHMOD: FILE NOT FOUND", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "stat")) {
-        p = sh_tok(p, arg1, 38);
-        if (r8(arg1) == 0 || os_fs_perm(arg1, sh_perm_b) < 0) { sh_print("STAT: NOT FOUND", COL_RED); return; }
-        e = r32(sh_perm_b + 4);
-        strcpy(out, "UID:"); int_to_str(r32(sh_perm_b), num_s); s_append(out, num_s, 38);
-        s_append(out, " ", 38);
-        strcpy(hx, "---------");
-        if ((e & 256) != 0) { w8(hx + 0, 'r'); }
-        if ((e & 128) != 0) { w8(hx + 1, 'w'); }
-        if ((e & 64)  != 0) { w8(hx + 2, 'x'); }
-        if ((e & 32)  != 0) { w8(hx + 3, 'r'); }
-        if ((e & 16)  != 0) { w8(hx + 4, 'w'); }
-        if ((e & 8)   != 0) { w8(hx + 5, 'x'); }
-        if ((e & 4)   != 0) { w8(hx + 6, 'r'); }
-        if ((e & 2)   != 0) { w8(hx + 7, 'w'); }
-        if ((e & 1)   != 0) { w8(hx + 8, 'x'); }
-        s_append(out, hx, 38);
-        sh_print(out, COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "passwd")) {
-        p = sh_tok(p, arg1, 24);
-        p = sh_tok(p, arg2, 24);
-        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: PASSWD <OLD> <NEW>", COL_ORANGE); return; }
-        if (os_passwd(arg1, arg2) == 0) { sh_print("PASSWD UPDATED (SHA-256)!", COL_GREEN); }
-        else                            { sh_print("PASSWD FAILED!", COL_RED); }
-        return;
-    }
-    if (str_eq(cmd, "lock")) {
-        os_lock_screen();
-        return;
-    }
-    if (str_eq(cmd, "sha256")) {
-        p = sh_tok(p, arg1, 38);
-        if (os_zso_map_lib(ZSO_LIB_ZERO, sh_zinfo_b) != ZSO_VA_BASE) { sh_print("ZSO ERR", COL_RED); return; }
-        zso_sha256(arg1, strlen(arg1), sh_dig_b);
-        strcpy(out, "SHA256:");
-        for (i = 0; i < 8; i++) {
-            e = r8(sh_dig_b + i);
-            rc = e >>> 4;
-            if (rc < 10) { w8(hx + 0, 48 + rc); } else { w8(hx + 0, 55 + rc); }
-            rc = e & 15;
-            if (rc < 10) { w8(hx + 1, 48 + rc); } else { w8(hx + 1, 55 + rc); }
-            w8(hx + 2, 0);
-            s_append(out, hx, 38);
-        }
-        sh_print(out, COL_CYAN);
-        return;
-    }
-    if (str_eq(cmd, "bt")) {
-        rc = os_ptrace(PT_LAST_CRASH, 0, sh_cr_b, sh_cr_p);
-        if (rc <= 0) { sh_print("NO CRASH RECORDED", COL_GRAY); return; }
-        strcpy(out, "CRASH PID:"); int_to_str(rc, num_s); s_append(out, num_s, 36);
-        s_append(out, " EPC:", 36); fmt_hex6(r32(sh_cr_b + 4), hx); s_append(out, hx, 36);
-        sh_print(out, COL_RED);
-        sh_print(sh_cr_p, COL_YELLOW);
-        return;
-    }
-    if (str_eq(cmd, "zso")) {
-        rc = os_zso_map_lib(ZSO_LIB_ZERO, sh_zinfo_b);
-        if (rc == ZSO_VA_BASE) {
-            strcpy(out, "ZSO VA:2A0000 PA:");
-            fmt_hex6(r32(sh_zinfo_b + 4), hx); s_append(out, hx, 38);
-            s_append(out, " R:", 38);
-            int_to_str(r32(sh_zinfo_b + 12), num_s); s_append(out, num_s, 38);
-            sh_print(out, COL_CYAN);
+    w8(term_lines + term_cnt * 80 + i, 0);
+    term_cols[term_cnt] = col;
+    term_cnt = term_cnt + 1;
+}
 
-            strcpy(out, "VER:20.0 CRC:");
-            fmt_hex6(zso_crc16("ZeroOS20", 8), hx); s_append(out, hx + 2, 38);
-            s_append(out, " RO:OK", 38);
-            sh_print(out, COL_GREEN);
-        } else {
-            sh_print("ZSO MAP FAILED!", COL_RED);
+func term_push_multi(text, col) {
+    var p = 0; var k = 0; var c = 0;
+    byte ln[80];
+    while (r8(text + p) != 0) {
+        k = 0;
+        while (r8(text + p) != 0 && r8(text + p) != 10 && k < 76) {
+            c = r8(text + p);
+            if (c != 13) { w8(ln + k, c); k = k + 1; }
+            p = p + 1;
         }
-        rc = os_zso_map_lib(ZSO_LIB_GL, sh_zinfo_b);
-        if (rc == GL_VA_BASE && gl_version() == 0x00150000) {
-            strcpy(out, "GL  VA:2B0000 PA:");
-            fmt_hex6(r32(sh_zinfo_b + 4), hx); s_append(out, hx, 38);
-            s_append(out, " R:", 38);
-            int_to_str(r32(sh_zinfo_b + 12), num_s); s_append(out, num_s, 38);
-            sh_print(out, COL_MAGENTA);
-            strcpy(out, "LIBGL VER:21.0 3D+ZBUF RO:OK");
-            sh_print(out, COL_YELLOW);
-        }
-        return;
+        if (r8(text + p) == 10) { p = p + 1; }
+        w8(ln + k, 0);
+        if (k > 0) { term_push_line(ln, col); }
     }
-    if (str_eq(cmd, "sig")) {
-        p = sh_tok(p, arg1, 16);
-        p = sh_tok(p, arg2, 16);
-        if (r8(arg1) == 0 || r8(arg2) == 0) { sh_print("USE: SIG <PID> <2|9|10|15>", COL_ORANGE); return; }
-        i = r8(arg1) - '0';
-        e = 0; rc = 0;
-        while (r8(arg2 + rc) >= '0' && r8(arg2 + rc) <= '9') {
-            e = e * 10 + (r8(arg2 + rc) - '0'); rc++;
-        }
-        if (os_kill_sig(i, e) == 0) {
-            strcpy(out, "SIG "); int_to_str(e, num_s); s_append(out, num_s, 36);
-            s_append(out, " -> PID ", 36); int_to_str(i, num_s); s_append(out, num_s, 36);
-            sh_print(out, COL_GREEN);
-        } else {
-            sh_print("SIG FAILED", COL_RED);
-        }
-        return;
+}
+
+func run_cmd_interactive(cmd) {
+    var i = 0; var c = 0;
+    byte pfx[96];
+    strcpy(pfx, "zero@zeroos:/$ ");
+    i = 0;
+    while (i < 74) {
+        c = r8(cmd + i);
+        w8(pfx + 15 + i, c);
+        if (c == 0) { break; }
+        i = i + 1;
     }
-    if (str_eq(cmd, "spin")) {
-        sh_print("SPINNING (CTRL+C TO STOP)...", COL_YELLOW);
-        wg_clear(0x060C18);
-        for (i = 0; i < line_n && i < vis_rows; i++) {
-            wg_text(4, 3 + i * 10, lines + i * 40, lcols[i]);
-        }
-        wg_present();
-        rc = 0;
-        while (rc < 2000) {
-            e = os_signal_poll();
-            if ((e & (1 << SIGINT)) != 0) {
-                sh_print("^C SIGINT CAUGHT!", COL_GREEN);
-                return;
-            }
-            if ((e & (1 << SIGUSR1)) != 0) {
-                sh_print("SIGUSR1 CAUGHT!", COL_CYAN);
-                return;
-            }
-            for (i = 0; i < 600; i++) {}
-            rc++;
-        }
-        sh_print("SPIN TIMEOUT", COL_GRAY);
-        return;
+    w8(pfx + 15 + i, 0);
+    term_push_line(pfx, 0xFF4ADE80);
+
+    polaris::exec_line(cmd);
+    if (polaris::out_len() > 0) {
+        term_push_multi(polaris::out_ptr(), 0xFFE2E8F0);
     }
-    if (str_eq(cmd, "zpkg")) {
-        p = sh_tok(p, arg1, 16);
-        if (str_eq(arg1, "remove")) {
-            p = sh_tok(p, arg2, 24);
-            if (r8(arg2) == 0) { sh_print("USE: ZPKG REMOVE <NAME>", COL_ORANGE); return; }
-            strcpy(out, "/bin/"); s_append(out, arg2, 34); s_append(out, ".app", 38);
-            if (os_fs_delete(out) >= 0) { sh_print("PKG REMOVED OK!", COL_GREEN); }
-            else                        { sh_print("PKG NOT FOUND", COL_RED); }
-            return;
-        }
-        if (str_eq(arg1, "install")) {
-            p = sh_tok(p, arg2, 16);
-            p = sh_tok(p, sh_pbuf, 24);
-            if (r8(arg2) == 0 || r8(sh_pbuf) == 0) { sh_print("USE: ZPKG INSTALL <PORT> <NAME>", COL_ORANGE); return; }
-            e = 0; i = 0;
-            while (r8(arg2 + i) >= '0' && r8(arg2 + i) <= '9') { e = e * 10 + (r8(arg2 + i) - '0'); i++; }
-            if (os_tcpc_connect(0, e) < 0) { sh_print("ZPKG: REPO OFFLINE", COL_RED); return; }
-            strcpy(net_pkt, "GET /pkg/"); s_append(net_pkt, sh_pbuf, 120);
-            s_append(net_pkt, ".z HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 240);
-            os_tcpc_send(net_pkt, strlen(net_pkt));
-            for (i = 0; i < 16384; i += 4096) { w8(0x00210000 + i, 0); }
-            rc = 0; fcnt = os_time_ms();
-            while (rc < 15800) {
-                used_s = os_tcpc_recv(0x00210000 + rc, 15800 - rc);
-                if (used_s > 0) { rc += used_s; fcnt = os_time_ms(); }
-                else if (used_s < 0) { break; }
-                else { if (os_time_ms() - fcnt > 1200) { break; } for (i = 0; i < 200; i++) {} }
-            }
-            os_tcpc_close();
-            if (rc <= 0) { sh_print("ZPKG: EMPTY RESP", COL_RED); return; }
-            e = 0;
-            for (i = 0; i + 3 < rc; i++) {
-                if (r8(0x00210000 + i) == 13 && r8(0x00210000 + i + 1) == 10 &&
-                    r8(0x00210000 + i + 2) == 13 && r8(0x00210000 + i + 3) == 10) { e = i + 4; break; }
-            }
-            strcpy(arg1, "/src/pkg_"); s_append(arg1, sh_pbuf, 34); s_append(arg1, ".z", 38);
-            strcpy(arg2, "/bin/"); s_append(arg2, sh_pbuf, 34); s_append(arg2, ".app", 38);
-            if (os_fs_write(arg1, 0x00210000 + e, rc - e, FS_FLAG_SRC) < 0) { sh_print("ZPKG: WRITE ERR", COL_RED); return; }
-            rc = os_build(arg1, arg2);
-            if (rc > 0) {
-                strcpy(out, "ZPKG INSTALLED "); s_append(out, sh_pbuf, 38);
-                sh_print(out, COL_GREEN);
-            } else {
-                sh_print("ZPKG: BUILD ERR", COL_RED);
-            }
-            return;
-        }
-        sh_print("ZPKG: INSTALL <PORT> <NAME> | REMOVE", COL_CYAN);
-        return;
-    }
-    sh_print("UNKNOWN CMD (HELP)", COL_RED);
+}
+
+func run_boot_demo() {
+    polaris::init();
+    run_cmd_interactive("cat /proc/modules | grep Ring3 | wc -l");
+    polaris::exec_line("cat /proc/meminfo > /tmp/mem.txt");
+    run_cmd_interactive("cat /tmp/mem.txt | head -n 2");
+    polaris::exec_line("export MODE=AURA5");
+    run_cmd_interactive("echo Mode=$MODE OS=$OS Shell=$SHELL");
+    run_cmd_interactive("sh /etc/polaris_demo.sh");
 }
 
 func main() {
-    var i = 0;
-    var ch = 0;
-    var flg = 0;
-    var blink = 0;
-    var spin = 0;
-    var in_vis = 28;
-    var cn = 0;
+    var spin = 0; var key = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var i = 0; var y = 0;
 
     wg_init();
-    os_signal(SIGINT, SIG_CATCH);
-    os_signal(SIGUSR1, SIG_CATCH);
-    vis_rows = (wg_h - 16) / 10;
-    if (vis_rows > WTERM_ROWS) { vis_rows = WTERM_ROWS; }
-    if (vis_rows < 4) { vis_rows = 4; }
-    vis_cols = (wg_w - 8) >> 3;
-    if (vis_cols > WTERM_COLS) { vis_cols = WTERM_COLS; }
-    if (wg_w >= 400) {
-        sh_print("ZeroOS 25.0 AURA Terminal (8C / 64MB)", COL_CYAN);
-        sh_print("Try: help | strata | chrono | synapse", COL_YELLOW);
-    } else {
-        sh_print("ZEROOS 16.0 HI-RES SHELL", COL_CYAN);
-        sh_print("640x400 CLIP+WS+RESIZE", COL_YELLOW);
-    }
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+    w8(inp_buf, 0); inp_len = 0;
+    run_boot_demo();
 
     while (1) {
-        blink++;
-        wg_poll(ev_buf);
-        flg = ev_buf[2];
-        ch  = ev_buf[3];
-        if ((flg & 32) != 0) {
-            cn = os_signal_poll();
-            if ((cn & (1 << SIGINT)) != 0) {
-                in_n = 0; w8(in_buf, 0);
-                sh_print("^C (SIGINT)", COL_YELLOW);
-            }
-            if ((cn & (1 << SIGUSR1)) != 0) {
-                sh_print("[SIGUSR1 RECEIVED]", COL_CYAN);
-            }
-        }
-        vis_rows = (wg_h - 16) / 10;
-        if (vis_rows > WTERM_ROWS) { vis_rows = WTERM_ROWS; }
-        if (vis_rows < 4) { vis_rows = 4; }
-        vis_cols = (wg_w - 8) >> 3;
-        if (vis_cols > WTERM_COLS) { vis_cols = WTERM_COLS; }
-        if (vis_cols < 12) { vis_cols = 12; }
-        while (ch != 0) {
-            if (ch == 13 || ch == 10) {
-                w8(in_buf + in_n, 0);
-                sh_exec(in_buf);
-                in_n = 0;
-                w8(in_buf, 0);
-            } else if (ch == 8) {
-                if (in_n > 0) { in_n--; w8(in_buf + in_n, 0); }
-            } else if (ch == 22) { // Ctrl+V paste from global clipboard!
-                cn = os_clip_get(clip_buf, 56 - in_n);
-                for (i = 0; i < cn && in_n < 56; i++) {
-                    w8(in_buf + in_n, r8(clip_buf + i));
-                    in_n++;
+        if (os_win_poll(ev) != 0) {
+            key = ev[3];
+            if (key != 0) {
+                if (key == 10 || key == 13) {
+                    if (inp_len > 0) {
+                        w8(inp_buf + inp_len, 0);
+                        run_cmd_interactive(inp_buf);
+                        inp_len = 0; w8(inp_buf, 0);
+                        dirty = 1;
+                    }
+                } else if (key == 8 || key == 127) {
+                    if (inp_len > 0) {
+                        inp_len = inp_len - 1;
+                        w8(inp_buf + inp_len, 0);
+                        dirty = 1;
+                    }
+                } else if (key >= 32 && key < 127 && inp_len < 62) {
+                    w8(inp_buf + inp_len, key);
+                    inp_len = inp_len + 1;
+                    w8(inp_buf + inp_len, 0);
+                    dirty = 1;
                 }
-                w8(in_buf + in_n, 0);
-            } else if (ch >= 32 && ch <= 126 && in_n < 56) {
-                if (ch >= 'A' && ch <= 'Z') { ch += 32; }
-                w8(in_buf + in_n, ch);
-                in_n++;
-                w8(in_buf + in_n, 0);
             }
-            wg_poll(ev_buf);
-            flg = ev_buf[2];
-            ch  = ev_buf[3];
         }
 
-        wg_clear(0x060C18);
-        for (i = 0; i < line_n && i < vis_rows; i++) {
-            wg_text(4, 3 + i * 10, lines + i * 40, lcols[i]);
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B16);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x4ADE80);
+                zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 68, 0x070E1C, 0x1E3A5F, 0x4ADE80);
+            }
+
+            // Bottom status bar
+            wg_fill_rect(4, wg_h - 28, wg_w - 8, 24, 0x0C1A32);
+            wg_rect(4, wg_h - 28, wg_w - 8, 24, 0x2A5490);
+
+            wg_present();
+
+            // AURA 5.0 SYS_GLYPH Retina Overlay
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12, 9, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 2.0  |  Pipes | Redir | $ENV | .sh");
+            wg_glyph(wg_w - 150, 9, 12 | 0x10000, 0xFF38BDF8, "ZLang 8.0");
+            wg_glyph(wg_w - 72,  9, 13 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Terminal scrollback lines
+            i = 0;
+            while (i < term_cnt && i < 12) {
+                y = 44 + i * 18;
+                wg_glyph(14, y, 11 | 0x20000, term_cols[i], term_lines + i * 80);
+                i = i + 1;
+            }
+
+            // Live interactive prompt line
+            strcpy(prompt_line, "zero@zeroos:/$ ");
+            strcpy(prompt_line + 15, inp_buf);
+            strcpy(prompt_line + 15 + inp_len, "_");
+            wg_glyph(14, 44 + term_cnt * 18, 11 | 0x20000, 0xFF38BDF8, prompt_line);
+
+            // Bottom status bar text
+            wg_glyph(12, wg_h - 22, 10 | 0x20000, 0xFF94A3B8, "Builtins: cat grep wc head ls ps trace export sh  |  Interactive Ready");
         }
-        wg_hline(0, wg_h - 13, wg_w, 0x183454);
-        wg_text(4, wg_h - 10, ">", COL_GREEN);
-        in_vis = vis_cols - 2;
-        if (in_vis < 10) { in_vis = 10; }
-        if (in_n > in_vis) {
-            wg_text(14, wg_h - 10, in_buf + (in_n - in_vis), COL_WHITE);
-            if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(14 + (in_vis << 3), wg_h - 10, 6, 8, COL_GREEN); }
-        } else {
-            wg_text(14, wg_h - 10, in_buf, COL_WHITE);
-            if ((flg & 8) != 0 && (blink & 8) == 0) { wg_fill_rect(14 + (in_n << 3), wg_h - 10, 6, 8, COL_GREEN); }
-        }
-        wg_present();
-        for (spin = 0; spin < 1800; spin++) {}
+        for (spin = 0; spin < 2400; spin++) {}
     }
     return 0;
 }
