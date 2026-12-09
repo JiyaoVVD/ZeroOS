@@ -1,0 +1,112 @@
+// =============================================================================
+// /src/tests/test_vulcan.z - VULCAN Container Cgroups Quota & OOM Guard E2E
+// =============================================================================
+
+import vulcan;
+
+var g_fs_ok = 0;
+
+func tv_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { break; }
+        w32(0x003F0024, c); i = i + 1;
+    }
+    return 0;
+}
+
+func tv_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tv_puts(nb);
+    return 0;
+}
+
+func tv_streq(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (i < 64) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+func tv_copy(dst, src, maxl) {
+    var i = 0; var c = 0;
+    while (i < maxl - 1) {
+        c = r8(src + i); if (c == 0) { break; }
+        w8(dst + i, c); i = i + 1;
+    }
+    w8(dst + i, 0);
+    return i;
+}
+
+func vlc_fs_read(path, dst, maxl) {
+    var r = 0;
+    if (g_fs_ok != 0) {
+        r = fs_read(path, dst, maxl);
+        if (r > 0) { return r; }
+    }
+    if (tv_streq(path, "/etc/vulcan/containers.ctr") != 0) {
+        return tv_copy(dst, "# VULCAN Cgroups\nctr_web|500|64|128|13\nctr_batch|300|128|256|3\nctr_untrusted|200|32|64|1\n", maxl);
+    }
+    return -1;
+}
+
+func vlc_fs_write(path, src, len) {
+    if (g_fs_ok != 0) { return fs_write(path, src, len, FS_FLAG_FILE); }
+    return len;
+}
+
+func main() {
+    var fail = 0;
+
+    g_fs_ok = fs_mount();
+    tv_puts("=== VULCAN Container Cgroups Quota & OOM Guard E2E ===\n");
+
+    vulcan::run_suite();
+
+    // Stage 1: Load 3 Containers & Healthy ctr_web
+    tv_puts("[1/4] Load /etc/vulcan/containers.ctr & Healthy ctr_web...\n");
+    tv_puts("  containers="); tv_put_int(vulcan::get_cnt());
+    tv_puts(" ctr_web: cpu="); tv_put_int(vulcan::get_cuse(0)); tv_puts("/"); tv_put_int(vulcan::get_cmax(0));
+    tv_puts("ms mem="); tv_put_int(vulcan::get_muse(0)); tv_puts("/"); tv_put_int(vulcan::get_mmax(0));
+    tv_puts("p st="); tv_put_int(vulcan::get_stat(0)); tv_puts("\n");
+    if (vulcan::get_cnt() != 3 || vulcan::get_stat(0) != 1 || vulcan::get_muse(0) != 24) { fail = fail + 1; }
+    else { tv_puts("  HEALTHY CONTAINER QUOTA PASS\n"); }
+
+    // Stage 2: CPU Throttle on ctr_batch (450ms > 300ms -> clamped to 300ms)
+    tv_puts("[2/4] CPU Quota Throttle on ctr_batch (450ms > 300ms)...\n");
+    tv_puts("  ctr_batch: cpu="); tv_put_int(vulcan::get_cuse(1)); tv_puts("/"); tv_put_int(vulcan::get_cmax(1));
+    tv_puts("ms throttled_events="); tv_put_int(vulcan::get_thr());
+    tv_puts(" st="); tv_put_int(vulcan::get_stat(1)); tv_puts("\n");
+    if (vulcan::get_cuse(1) != 300 || vulcan::get_thr() != 1 || vulcan::get_stat(1) != 2) { fail = fail + 1; }
+    else { tv_puts("  CPU QUOTA THROTTLE PASS\n"); }
+
+    // Stage 3: Memory OOM Kill (-88) & IO Limit (-89) on ctr_untrusted
+    tv_puts("[3/4] Memory OOM Kill (48>32p -> -88) & IO Limit (-89) on ctr_untrusted...\n");
+    tv_puts("  oom_rc="); tv_put_int(vulcan::get_oomrc());
+    tv_puts(" io_rc="); tv_put_int(vulcan::get_iorc());
+    tv_puts(" mem_reclaimed="); tv_put_int(vulcan::get_muse(2));
+    tv_puts(" oom_kills="); tv_put_int(vulcan::get_oom());
+    tv_puts(" st="); tv_put_int(vulcan::get_stat(2));
+    tv_puts(" log="); tv_put_int(vulcan::get_logsz()); tv_puts(" B\n");
+    if (vulcan::get_oomrc() != -88 || vulcan::get_iorc() != -89 ||
+        vulcan::get_muse(2) != 0 || vulcan::get_oom() != 1 || vulcan::get_stat(2) != 3) {
+        tv_puts("  FAIL: OOM kill or IO limit mismatch!\n");
+        fail = fail + 1;
+    } else {
+        tv_puts("  CGROUP OOM KILL (-88) & IO GUARD (-89) PASS\n");
+    }
+
+    // Stage 4: Final Verdict
+    tv_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tv_puts("VULCAN CONTAINER CGROUPS QUOTA & OOM GUARD E2E PASS!\n");
+    } else {
+        tv_puts("VULCAN E2E FAILED! errs="); tv_put_int(fail); tv_puts("\n");
+    }
+    return 0;
+}

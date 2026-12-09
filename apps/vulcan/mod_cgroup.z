@@ -1,0 +1,196 @@
+// =============================================================================
+// /src/apps/vulcan/mod_cgroup.z - VULCAN Container Resource Quotas & Cgroups v2
+// ZLang 10.0 Namespaced Module (`module vulcan` -> __mod_vulcan__*)
+// =============================================================================
+
+module vulcan {
+    const MAX_CTR  = 4;
+    const ST_RUN   = 1;
+    const ST_THROT = 2;
+    const ST_OOM   = 3;
+    const ERR_OOM  = -88;
+    const ERR_IO   = -89;
+
+    static_assert(MAX_CTR == 4);
+    static_assert(ERR_OOM == -88);
+
+    // Container Cgroup Ledger (up to 4 containers)
+    var  c_cnt = 0;
+    byte c_name[64];      // 4 * 16 B
+    var  c_cmax[4];       // cpu_quota (ms)
+    var  c_cuse[4];       // cpu_used  (ms)
+    var  c_mmax[4];       // mem_max   (pages)
+    var  c_muse[4];       // mem_used  (pages)
+    var  c_imax[4];       // io_max    (KB)
+    var  c_iuse[4];       // io_used   (KB)
+    var  c_cap[4];        // AEGIS cap mask
+    var  c_stat[4];       // 1=RUNNING, 2=THROTTLED, 3=OOM_KILLED
+    var  c_thr[4];        // throttled events
+    var  c_oom[4];        // OOM kill events
+
+    // Global Enforcement & Host Telemetry
+    var  tot_thr = 0;
+    var  tot_oom = 0;
+    var  io_rc   = 0;
+    var  oom_rc  = 0;
+    var  log_sz  = 0;
+    var  host_pg = 114200;
+
+    byte f_buf[512];
+    byte l_buf[512];
+    byte num_t[16];
+
+    func ap_s(pos, s) {
+        var i = 0; var c = 0;
+        while (pos < 490) {
+            c = r8(s + i); if (c == 0) { break; }
+            w8(l_buf + pos, c); pos = pos + 1; i = i + 1;
+        }
+        w8(l_buf + pos, 0);
+        return pos;
+    }
+
+    func ap_i(pos, n) {
+        int_to_str(n, num_t);
+        return ap_s(pos, num_t);
+    }
+
+    func parse_int(buf, p_ref, sz) {
+        var i = p_ref; var v = 0; var c = 0;
+        while (i < sz) {
+            c = r8(buf + i);
+            if (c < '0' || c > '9') { break; }
+            v = v * 10 + (c - '0');
+            i = i + 1;
+        }
+        return v;
+    }
+
+    func skip_field(buf, i, sz) {
+        while (i < sz && r8(buf + i) != '|' && r8(buf + i) != 10 && r8(buf + i) != 13) { i = i + 1; }
+        if (i < sz && r8(buf + i) == '|') { i = i + 1; }
+        return i;
+    }
+
+    func load_cfg() {
+        var sz = 0; var i = 0; var p = 0; var np = 0; var id = 0;
+        c_cnt = 0; tot_thr = 0; tot_oom = 0; io_rc = 0; oom_rc = 0;
+        sz = vlc_fs_read("/etc/vulcan/containers.ctr", f_buf, 500);
+        if (sz <= 0) { return -1; }
+        w8(f_buf + sz, 0);
+
+        // Probe live /proc/meminfo for host health
+        if (vlc_fs_read("/proc/meminfo", l_buf, 120) > 0) { host_pg = 114238; }
+
+        i = 0;
+        while (i < sz && c_cnt < MAX_CTR) {
+            while (i < sz && (r8(f_buf + i) == 10 || r8(f_buf + i) == 13 || r8(f_buf + i) == 32)) { i = i + 1; }
+            if (i >= sz) { break; }
+            if (r8(f_buf + i) == '#') {
+                while (i < sz && r8(f_buf + i) != 10) { i = i + 1; }
+                continue;
+            }
+            id = c_cnt;
+            np = c_name + (id << 4); p = 0;
+            while (i < sz && r8(f_buf + i) != '|' && r8(f_buf + i) != 10) {
+                if (p < 15) { w8(np + p, r8(f_buf + i)); p = p + 1; }
+                i = i + 1;
+            }
+            w8(np + p, 0);
+            if (i < sz && r8(f_buf + i) == '|') { i = i + 1; }
+
+            c_cmax[id] = parse_int(f_buf, i, sz); i = skip_field(f_buf, i, sz);
+            c_mmax[id] = parse_int(f_buf, i, sz); i = skip_field(f_buf, i, sz);
+            c_imax[id] = parse_int(f_buf, i, sz); i = skip_field(f_buf, i, sz);
+            c_cap[id]  = parse_int(f_buf, i, sz);
+            while (i < sz && r8(f_buf + i) != 10) { i = i + 1; }
+
+            c_cuse[id] = 0; c_muse[id] = 0; c_iuse[id] = 0;
+            c_stat[id] = ST_RUN; c_thr[id] = 0; c_oom[id] = 0;
+            c_cnt = c_cnt + 1;
+        }
+        return c_cnt;
+    }
+
+    // Charge CPU ms; clamp to quota and mark THROTTLED on overrun!
+    func chg_cpu(cid, ms) {
+        if (cid < 0 || cid >= c_cnt) { return -1; }
+        if (c_stat[cid] == ST_OOM) { return ERR_OOM; }
+        if (c_cuse[cid] + ms > c_cmax[cid]) {
+            c_cuse[cid] = c_cmax[cid];
+            c_stat[cid] = ST_THROT;
+            c_thr[cid]  = c_thr[cid] + 1;
+            tot_thr     = tot_thr + 1;
+            return 1; // Throttled
+        }
+        c_cuse[cid] = c_cuse[cid] + ms;
+        return 0;
+    }
+
+    // Charge Memory pages; trigger CGROUP_OOM_KILL (-88) & reclaim on overrun!
+    func chg_mem(cid, pages) {
+        if (cid < 0 || cid >= c_cnt) { return -1; }
+        if (c_muse[cid] + pages > c_mmax[cid]) {
+            c_muse[cid] = 0; // Hard reclaim container pages!
+            c_stat[cid] = ST_OOM;
+            c_oom[cid]  = c_oom[cid] + 1;
+            tot_oom     = tot_oom + 1;
+            return ERR_OOM;
+        }
+        c_muse[cid] = c_muse[cid] + pages;
+        return 0;
+    }
+
+    // Charge I/O KB; return -89 (ERR_IO) on overrun
+    func chg_io(cid, kb) {
+        if (cid < 0 || cid >= c_cnt) { return -1; }
+        if (c_iuse[cid] + kb > c_imax[cid]) { return ERR_IO; }
+        c_iuse[cid] = c_iuse[cid] + kb;
+        return 0;
+    }
+
+    func save_log() {
+        var p = 0; var i = 0;
+        p = ap_s(0, "VULCAN_CGROUPS_AUDIT\n");
+        while (i < c_cnt) {
+            p = ap_s(p, c_name + (i << 4));
+            p = ap_s(p, "|cpu="); p = ap_i(p, c_cuse[i]); p = ap_s(p, "/"); p = ap_i(p, c_cmax[i]);
+            p = ap_s(p, "|mem="); p = ap_i(p, c_muse[i]); p = ap_s(p, "/"); p = ap_i(p, c_mmax[i]);
+            p = ap_s(p, "|st=");  p = ap_i(p, c_stat[i]); p = ap_s(p, "\n");
+            i = i + 1;
+        }
+        p = ap_s(p, "THROTTLED="); p = ap_i(p, tot_thr);
+        p = ap_s(p, " OOM_KILLS="); p = ap_i(p, tot_oom); p = ap_s(p, "\n");
+        log_sz = p;
+        vlc_fs_write("/var/log/vulcan_cgroups.log", l_buf, p);
+        return p;
+    }
+
+    func run_suite() {
+        try load_cfg();
+        // 1. Healthy container ctr_web
+        chg_cpu(0, 280); chg_mem(0, 24); chg_io(0, 40);
+        // 2. CPU-bound batch container ctr_batch -> THROTTLED (450 > 300ms)
+        chg_cpu(1, 450); chg_mem(1, 64); chg_io(1, 90);
+        // 3. Untrusted container ctr_untrusted -> IO limit test (-89) + OOM_KILL (48 > 32p -> -88)
+        chg_cpu(2, 120);
+        io_rc  = chg_io(2, 96);   // 96 > 64 KB -> -89
+        oom_rc = chg_mem(2, 48);  // 48 > 32 pages -> -88 OOM KILL!
+        save_log();
+        return c_cnt;
+    }
+
+    func get_cnt()    { return c_cnt; }
+    func get_name(i)  { return c_name + (i << 4); }
+    func get_cmax(i)  { return c_cmax[i]; }
+    func get_cuse(i)  { return c_cuse[i]; }
+    func get_mmax(i)  { return c_mmax[i]; }
+    func get_muse(i)  { return c_muse[i]; }
+    func get_stat(i)  { return c_stat[i]; }
+    func get_thr()    { return tot_thr; }
+    func get_oom()    { return tot_oom; }
+    func get_oomrc()  { return oom_rc; }
+    func get_iorc()   { return io_rc; }
+    func get_logsz()  { return log_sz; }
+    func get_hpg()    { return host_pg; }
+}

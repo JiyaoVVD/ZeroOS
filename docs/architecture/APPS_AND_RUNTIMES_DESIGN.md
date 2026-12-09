@@ -37,6 +37,7 @@
 | **`RUNE`** | `apps/rune/` | `module rune` Thompson NFA 线性时间 $O(N\cdot M)$ 正则编译器（支持 `{N}`/`[a-z]`/`\|`/`()`/`^$`，免疫 ReDoS）与 RFC 3629 UTF-8 1~4 字节编解码及非法序列拦截 `-31` | `tests/isolated/test_rune.z` |
 | **`MIRAGE`** | `apps/mirage/` | `module mirage` RFC 1071 IPv4 校验和、CIDR 最长前缀匹配（LPM）路由表、五元组状态防火墙（`conntrack` + 扫描/黑名单 `DROP`）与令牌桶限流 QoS | `tests/isolated/test_mirage.z` |
 | **`AETHER`** | `apps/aether/` | `module aether` 3 分区持久化追加日志 `/var/aether/topic.log`、双消费者组独立 Offset/Lag（`/var/aether/offsets.chk`）、Offset 0 全量回放与非阻塞毒丸 DLQ 隔离 | `tests/isolated/test_aether.z` |
+| **`VULCAN`** | `apps/vulcan/` | `module vulcan` 声明式容器配额 `/etc/vulcan/containers.ctr`、CPU 配额节流（`THROTTLED`）、内存硬上限 OOM 熔断（`-88`）、I/O 限额（`-89`）与 `/var/log/vulcan_cgroups.log` | `tests/isolated/test_vulcan.z` |
 
 ### B. 存储、通信、脚本与计算引擎
 | 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |
