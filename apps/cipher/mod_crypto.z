@@ -1,0 +1,292 @@
+// =============================================================================
+// /src/apps/cipher/mod_crypto.z - CIPHER DH + HKDF-SHA256 + Forward Ratchet
+// ZLang 10.0 Namespaced Module (`module cipher` -> __mod_cipher__*)
+// =============================================================================
+
+module cipher {
+    const DH_P        = 1000000007; // 10^9 + 7 (prime, < 2^30 -> zero signed overflow)
+    const DH_G        = 5;          // primitive root mod 1000000007
+    const ERR_EVE     = -41;
+    const ERR_OLDKEY  = -42;
+
+    static_assert(DH_P == 1000000007);
+    static_assert(DH_G == 5);
+
+    // SHA-256 / HMAC State
+    var  sk[64];
+    var  sh[8];
+    var  sw[64];
+    var  sk_ok = 0;
+    byte sblk[128];
+    byte ipad[64];
+    byte opad[64];
+    byte h_in[32];
+    byte h_tmp[32];
+    byte ks_buf[32];
+
+    // DH Handshake & Ratchet Keys
+    var  pub_a  = 0;
+    var  pub_b  = 0;
+    var  sh_a   = 0;
+    var  sh_b   = 0;
+    byte key_k0[32];
+    byte key_k1[32];
+    byte key_eve[32];
+    byte k0_hex[20];
+    byte k1_hex[20];
+
+    // Encrypted Frames & Decrypted Outputs
+    byte ct1[64]; byte mac1[32]; byte pt1[64];
+    byte ct2[64]; byte mac2[32]; byte pt2[64];
+    byte tmp_pt[64];
+    byte sh_bytes[8];
+
+    // Verification Telemetry
+    var  dh_ok   = 0;
+    var  m1_ok   = 0;
+    var  m2_ok   = 0;
+    var  eve_rc  = 0;
+    var  old_rc  = 0;
+
+    func init_k() {
+        if (sk_ok != 0) { return 0; }
+        sk_ok = 1;
+        sk[0]=0x428a2f98;  sk[1]=0x71374491;  sk[2]=0xb5c0fbcf;  sk[3]=0xe9b5dba5;
+        sk[4]=0x3956c25b;  sk[5]=0x59f111f1;  sk[6]=0x923f82a4;  sk[7]=0xab1c5ed5;
+        sk[8]=0xd807aa98;  sk[9]=0x12835b01;  sk[10]=0x243185be; sk[11]=0x550c7dc3;
+        sk[12]=0x72be5d74; sk[13]=0x80deb1fe; sk[14]=0x9bdc06a7; sk[15]=0xc19bf174;
+        sk[16]=0xe49b69c1; sk[17]=0xefbe4786; sk[18]=0x0fc19dc6; sk[19]=0x240ca1cc;
+        sk[20]=0x2de92c6f; sk[21]=0x4a7484aa; sk[22]=0x5cb0a9dc; sk[23]=0x76f988da;
+        sk[24]=0x983e5152; sk[25]=0xa831c66d; sk[26]=0xb00327c8; sk[27]=0xbf597fc7;
+        sk[28]=0xc6e00bf3; sk[29]=0xd5a79147; sk[30]=0x06ca6351; sk[31]=0x14292967;
+        sk[32]=0x27b70a85; sk[33]=0x2e1b2138; sk[34]=0x4d2c6dfc; sk[35]=0x53380d13;
+        sk[36]=0x650a7354; sk[37]=0x766a0abb; sk[38]=0x81c2c92e; sk[39]=0x92722c85;
+        sk[40]=0xa2bfe8a1; sk[41]=0xa81a664b; sk[42]=0xc24b8b70; sk[43]=0xc76c51a3;
+        sk[44]=0xd192e819; sk[45]=0xd6990624; sk[46]=0xf40e3585; sk[47]=0x106aa070;
+        sk[48]=0x19a4c116; sk[49]=0x1e376c08; sk[50]=0x2748774c; sk[51]=0x34b0bcb5;
+        sk[52]=0x391c0cb3; sk[53]=0x4ed8aa4a; sk[54]=0x5b9cca4f; sk[55]=0x682e6ff3;
+        sk[56]=0x748f82ee; sk[57]=0x78a5636f; sk[58]=0x84c87814; sk[59]=0x8cc70208;
+        sk[60]=0x90befffa; sk[61]=0xa4506ceb; sk[62]=0xbef9a3f7; sk[63]=0xc67178f2;
+        return 0;
+    }
+
+    func rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+
+    func compress(bp) {
+        var i = 0; var s0 = 0; var s1 = 0;
+        var a = 0; var b = 0; var c = 0; var d = 0;
+        var e = 0; var f = 0; var g = 0; var h = 0;
+        var t1 = 0; var t2 = 0; var ch = 0; var maj = 0;
+        while (i < 16) {
+            sw[i] = ((r8(bp + (i << 2) + 0) & 255) << 24)
+                  | ((r8(bp + (i << 2) + 1) & 255) << 16)
+                  | ((r8(bp + (i << 2) + 2) & 255) << 8)
+                  |  (r8(bp + (i << 2) + 3) & 255);
+            i = i + 1;
+        }
+        i = 16;
+        while (i < 64) {
+            s0 = rotr(sw[i - 15], 7) ^ rotr(sw[i - 15], 18) ^ (sw[i - 15] >>> 3);
+            s1 = rotr(sw[i - 2], 17) ^ rotr(sw[i - 2], 19) ^ (sw[i - 2] >>> 10);
+            sw[i] = sw[i - 16] + s0 + sw[i - 7] + s1;
+            i = i + 1;
+        }
+        a = sh[0]; b = sh[1]; c = sh[2]; d = sh[3];
+        e = sh[4]; f = sh[5]; g = sh[6]; h = sh[7];
+        i = 0;
+        while (i < 64) {
+            s1  = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            ch  = (e & f) ^ ((~e) & g);
+            t1  = h + s1 + ch + sk[i] + sw[i];
+            s0  = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            maj = (a & b) ^ (a & c) ^ (b & c);
+            t2  = s0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+            i = i + 1;
+        }
+        sh[0] = sh[0] + a; sh[1] = sh[1] + b; sh[2] = sh[2] + c; sh[3] = sh[3] + d;
+        sh[4] = sh[4] + e; sh[5] = sh[5] + f; sh[6] = sh[6] + g; sh[7] = sh[7] + h;
+        return 0;
+    }
+
+    func sha_core(pfx64, msg, len, out32) {
+        var off = 0; var rem = 0; var i = 0; var total = len; var bitlen = 0;
+        init_k();
+        sh[0]=0x6a09e667; sh[1]=0xbb67ae85; sh[2]=0x3c6ef372; sh[3]=0xa54ff53a;
+        sh[4]=0x510e527f; sh[5]=0x9b05688c; sh[6]=0x1f83d9ab; sh[7]=0x5be0cd19;
+        if (pfx64 != 0) { compress(pfx64); total = len + 64; }
+        while (off + 64 <= len) { compress(msg + off); off = off + 64; }
+        rem = len - off;
+        i = 0; while (i < 128) { w8(sblk + i, 0); i = i + 1; }
+        i = 0; while (i < rem) { w8(sblk + i, r8(msg + off + i)); i = i + 1; }
+        w8(sblk + rem, 0x80);
+        bitlen = total << 3;
+        if (rem < 56) {
+            w8(sblk+60, (bitlen>>>24)&255); w8(sblk+61, (bitlen>>>16)&255);
+            w8(sblk+62, (bitlen>>>8)&255);  w8(sblk+63, bitlen&255);
+            compress(sblk);
+        } else {
+            w8(sblk+124, (bitlen>>>24)&255); w8(sblk+125, (bitlen>>>16)&255);
+            w8(sblk+126, (bitlen>>>8)&255);  w8(sblk+127, bitlen&255);
+            compress(sblk); compress(sblk + 64);
+        }
+        i = 0;
+        while (i < 8) {
+            w8(out32+(i<<2)+0, (sh[i]>>>24)&255); w8(out32+(i<<2)+1, (sh[i]>>>16)&255);
+            w8(out32+(i<<2)+2, (sh[i]>>>8)&255);  w8(out32+(i<<2)+3, sh[i]&255);
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    func hmac_k(key, klen, msg, mlen, out32) {
+        var i = 0; var kb = 0;
+        while (i < 64) {
+            kb = 0;
+            if (i < klen) { kb = r8(key + i) & 255; }
+            w8(ipad + i, kb ^ 0x36);
+            w8(opad + i, kb ^ 0x5C);
+            i = i + 1;
+        }
+        sha_core(ipad, msg, mlen, h_in);
+        sha_core(opad, h_in, 32, out32);
+        return 0;
+    }
+
+    // Overflow-Free Russian-Peasant Modular Multiplication (a * b mod m)
+    func mod_mul(a, b, m) {
+        var res = 0; var x = a % m; var y = b;
+        if (x < 0) { x = x + m; }
+        while (y > 0) {
+            if ((y & 1) != 0) {
+                res = res + x;
+                if (res >= m) { res = res - m; }
+            }
+            x = x + x;
+            if (x >= m) { x = x - m; }
+            y = y >>> 1;
+        }
+        return res;
+    }
+
+    // Fast Square-and-Multiply Modular Exponentiation (base^exp mod m)
+    func mod_pow(base, exp, m) {
+        var res = 1; var b = base % m; var e = exp;
+        while (e > 0) {
+            if ((e & 1) != 0) { res = mod_mul(res, b, m); }
+            b = mod_mul(b, b, m);
+            e = e >>> 1;
+        }
+        return res;
+    }
+
+    func to_hex16(src32, dst20) {
+        var i = 0; var b = 0; var hi = 0; var lo = 0;
+        while (i < 8) {
+            b = r8(src32 + i) & 255;
+            hi = b >>> 4; lo = b & 15;
+            if (hi < 10) { w8(dst20 + (i << 1), 48 + hi); } else { w8(dst20 + (i << 1), 87 + hi); }
+            if (lo < 10) { w8(dst20 + (i << 1) + 1, 48 + lo); } else { w8(dst20 + (i << 1) + 1, 87 + lo); }
+            i = i + 1;
+        }
+        w8(dst20 + 16, 0);
+        return 0;
+    }
+
+    func enc_msg(key32, pt, len, ct_out, mac_out) {
+        var i = 0;
+        hmac_k(key32, 32, "ks-nonce-01", 11, ks_buf);
+        while (i < len) {
+            w8(ct_out + i, (r8(pt + i) ^ r8(ks_buf + (i & 31))) & 255);
+            i = i + 1;
+        }
+        hmac_k(key32, 32, ct_out, len, mac_out);
+        return len;
+    }
+
+    func dec_msg(key32, ct, len, mac_exp, pt_out, err_code) {
+        var i = 0;
+        hmac_k(key32, 32, ct, len, h_tmp);
+        // Verify 64-bit (8-byte) MAC tag
+        i = 0;
+        while (i < 8) {
+            if (r8(h_tmp + i) != r8(mac_exp + i)) { return err_code; }
+            i = i + 1;
+        }
+        hmac_k(key32, 32, "ks-nonce-01", 11, ks_buf);
+        i = 0;
+        while (i < len) {
+            w8(pt_out + i, (r8(ct + i) ^ r8(ks_buf + (i & 31))) & 255);
+            i = i + 1;
+        }
+        w8(pt_out + len, 0);
+        return len;
+    }
+
+    func streq(a, b, len) {
+        var i = 0;
+        while (i < len) {
+            if (r8(a + i) != r8(b + i)) { return 0; }
+            i = i + 1;
+        }
+        return 1;
+    }
+
+    func run_suite() {
+        var priv_a = 198471;
+        var priv_b = 742913;
+        var msg1 = "ZeroOS-DH-Epoch0-Hello";
+        var msg2 = "Ratchet-Epoch1-Secret!";
+        var l1 = 22; var l2 = 22;
+        var rc = 0;
+
+        // 1. Diffie-Hellman Public-Channel Key Agreement (zero private keys on wire!)
+        pub_a = mod_pow(DH_G, priv_a, DH_P);
+        pub_b = mod_pow(DH_G, priv_b, DH_P);
+        sh_a  = mod_pow(pub_b, priv_a, DH_P);
+        sh_b  = mod_pow(pub_a, priv_b, DH_P);
+        dh_ok = (sh_a == sh_b && sh_a > 1);
+
+        // 2. HKDF-SHA256 Session Key K0 + Forward-Secrecy Ratchet K1
+        w8(sh_bytes+0, (sh_a>>>24)&255); w8(sh_bytes+1, (sh_a>>>16)&255);
+        w8(sh_bytes+2, (sh_a>>>8)&255);  w8(sh_bytes+3,  sh_a&255);
+        hmac_k("ZeroOS-DH-R61", 13, sh_bytes, 4, key_k0);
+        hmac_k(key_k0, 32, "ratchet-step", 12, key_k1);
+        to_hex16(key_k0, k0_hex);
+        to_hex16(key_k1, k1_hex);
+
+        // 3. E2E Encrypted Messaging: Msg #1 under K0, Msg #2 under Ratcheted K1
+        enc_msg(key_k0, msg1, l1, ct1, mac1);
+        rc = dec_msg(key_k0, ct1, l1, mac1, pt1, ERR_EVE);
+        m1_ok = (rc == l1 && streq(pt1, msg1, l1) != 0);
+
+        enc_msg(key_k1, msg2, l2, ct2, mac2);
+        rc = dec_msg(key_k1, ct2, l2, mac2, pt2, ERR_EVE);
+        m2_ok = (rc == l2 && streq(pt2, msg2, l2) != 0);
+
+        // 4. Attack 1: Eve (with public pub_a + pub_b only) tries to decrypt Msg #2 -> -41!
+        w8(sh_bytes+0, (pub_a>>>24)&255); w8(sh_bytes+1, (pub_a>>>16)&255);
+        w8(sh_bytes+2, (pub_b>>>8)&255);  w8(sh_bytes+3,  pub_b&255);
+        hmac_k("ZeroOS-DH-R61", 13, sh_bytes, 4, key_eve);
+        eve_rc = dec_msg(key_eve, ct2, l2, mac2, tmp_pt, ERR_EVE);
+
+        // 5. Attack 2: Revoked Old Key K0 tries to decrypt Msg #2 (Forward Secrecy) -> -42!
+        old_rc = dec_msg(key_k0, ct2, l2, mac2, tmp_pt, ERR_OLDKEY);
+        return dh_ok;
+    }
+
+    func get_puba()  { return pub_a; }
+    func get_pubb()  { return pub_b; }
+    func get_sha()   { return sh_a; }
+    func get_shb()   { return sh_b; }
+    func get_dhok()  { return dh_ok; }
+    func get_k0hex() { return k0_hex; }
+    func get_k1hex() { return k1_hex; }
+    func get_m1ok()  { return m1_ok; }
+    func get_m2ok()  { return m2_ok; }
+    func get_pt1()   { return pt1; }
+    func get_pt2()   { return pt2; }
+    func get_everc() { return eve_rc; }
+    func get_oldrc() { return old_rc; }
+}

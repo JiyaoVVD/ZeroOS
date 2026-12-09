@@ -1,0 +1,74 @@
+// =============================================================================
+// /src/tests/test_cipher.z - CIPHER Diffie-Hellman, HKDF & Ratchet E2E
+// =============================================================================
+
+import cipher;
+
+func tc_puts(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i); if (c == 0) { break; }
+        w32(0x003F0024, c); i = i + 1;
+    }
+    return 0;
+}
+
+func tc_put_int(n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    tc_puts(nb);
+    return 0;
+}
+
+func main() {
+    var fail = 0;
+
+    tc_puts("=== CIPHER Diffie-Hellman, HKDF-SHA256 & Forward-Secrecy Ratchet E2E ===\n");
+    cipher::run_suite();
+
+    // Stage 1: Diffie-Hellman Public-Channel Key Agreement
+    tc_puts("[1/4] Diffie-Hellman Public-Channel Key Exchange (p=1000000007, g=5)...\n");
+    tc_puts("  pub_a="); tc_put_int(cipher::get_puba());
+    tc_puts(" pub_b="); tc_put_int(cipher::get_pubb());
+    tc_puts(" shared_a="); tc_put_int(cipher::get_sha());
+    tc_puts(" shared_b="); tc_put_int(cipher::get_shb()); tc_puts("\n");
+    if (cipher::get_dhok() != 1 || cipher::get_sha() != cipher::get_shb()) {
+        tc_puts("  FAIL: DH shared secret mismatch!\n");
+        fail = fail + 1;
+    } else {
+        tc_puts("  DH KEY EXCHANGE PASS (shared_a == shared_b)\n");
+    }
+
+    // Stage 2: HKDF-SHA256 & 2-Epoch Forward-Secrecy Ratchet E2E
+    tc_puts("[2/4] HKDF-SHA256 & 2-Epoch Ratchet E2E Messaging...\n");
+    tc_puts("  Epoch#0 K0="); tc_puts(cipher::get_k0hex());
+    tc_puts(" msg1=\""); tc_puts(cipher::get_pt1()); tc_puts("\" ok="); tc_put_int(cipher::get_m1ok()); tc_puts("\n");
+    tc_puts("  Epoch#1 K1="); tc_puts(cipher::get_k1hex());
+    tc_puts(" msg2=\""); tc_puts(cipher::get_pt2()); tc_puts("\" ok="); tc_put_int(cipher::get_m2ok()); tc_puts("\n");
+    if (cipher::get_m1ok() != 1 || cipher::get_m2ok() != 1) {
+        tc_puts("  FAIL: E2E decrypt or MAC verify failed!\n");
+        fail = fail + 1;
+    } else {
+        tc_puts("  HKDF & RATCHET E2E PASS (2/2 Authenticated & Decrypted)\n");
+    }
+
+    // Stage 3: Eve Eavesdrop (-41) & Revoked Old Key Forward-Secrecy Guard (-42)
+    tc_puts("[3/4] Eve Eavesdrop (-41) & Revoked Old Key K0 Guard (-42)...\n");
+    tc_puts("  eve_rc="); tc_put_int(cipher::get_everc());
+    tc_puts(" old_key_rc="); tc_put_int(cipher::get_oldrc()); tc_puts("\n");
+    if (cipher::get_everc() != -41 || cipher::get_oldrc() != -42) {
+        tc_puts("  FAIL: Eve or old key attack not blocked!\n");
+        fail = fail + 1;
+    } else {
+        tc_puts("  FORWARD SECRECY & EVE GUARD PASS (rc=-41, rc=-42)\n");
+    }
+
+    // Stage 4: Final Verdict
+    tc_puts("[4/4] Final Verdict:\n");
+    if (fail == 0) {
+        tc_puts("CIPHER DIFFIE-HELLMAN, HKDF & FORWARD-SECRECY RATCHET E2E PASS!\n");
+    } else {
+        tc_puts("CIPHER E2E FAILED! errs="); tc_put_int(fail); tc_puts("\n");
+    }
+    return 0;
+}

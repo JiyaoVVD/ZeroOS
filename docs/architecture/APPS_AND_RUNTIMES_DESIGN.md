@@ -39,6 +39,7 @@
 | **`AETHER`** | `apps/aether/` | `module aether` 3 分区持久化追加日志 `/var/aether/topic.log`、双消费者组独立 Offset/Lag（`/var/aether/offsets.chk`）、Offset 0 全量回放与非阻塞毒丸 DLQ 隔离 | `tests/isolated/test_aether.z` |
 | **`VULCAN`** | `apps/vulcan/` | `module vulcan` 声明式容器配额 `/etc/vulcan/containers.ctr`、CPU 配额节流（`THROTTLED`）、内存硬上限 OOM 熔断（`-88`）、I/O 限额（`-89`）与 `/var/log/vulcan_cgroups.log` | `tests/isolated/test_vulcan.z` |
 | **`LATTICE`** | `apps/lattice/` | `module lattice` 属性图持久化 `/var/lattice/graph.ltc`、Dijkstra 最短路径（`0→2→1→3→5=11ms`）、20 轮 PageRank、DFS 环路检测与跨模块 `photon::aa_line` 拓扑图 | `tests/isolated/test_lattice.z` |
+| **`CIPHER`** | `apps/cipher/` | `module cipher` 大素数防溢出模幂 Diffie-Hellman 公开信道密钥协商、HKDF-SHA256、前向保密棘轮（`K0→K1`）与 Eve/旧密钥拦截（`-41/-42`） | `tests/isolated/test_cipher.z` |
 
 ### B. 存储、通信、脚本与计算引擎
 | 子系统 | 源码目录 / SDK | 关键实现架构 | CLI 验证 |
