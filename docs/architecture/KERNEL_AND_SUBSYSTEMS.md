@@ -106,3 +106,11 @@ flowchart LR
 
 - **真实物理边界正式化**：`k_mm.z` 正式声明 `KERNEL_CEILING = 0x00080000`（`512 KB` / `524,288 B`），`k_auth_ecall.z` `/proc/meminfo` 透出 `KernelCeiling: 512 KB (0x00080000)`，左侧 Dock 更新为 `Code IDE / ZLang 12.5`。
 - **`ZLang 12.5` 实编体积缩减**：零功能削减下，内核 ROM 从 `248,633 B` 降至 **`242,685 B`**（**`-5,948 B / -2.39%`**，末地址 `0x0003B3FD < 0x00080000`，仅占 `512 KB` 上限 **`46.29%`**，剩余 **`275.0 KB`** 余量），通过 30 帧 `[A/B PASS]` 晋升；同步重编 `strata2.app`（`-3.98%`）与 `symphony.app`（`-3.95%`）。
+
+
+---
+
+## 十二、内核 `SIGSTOP`/`SIGCONT` 与 System Monitor 2.0（Release 82 · `243,869 B`）
+
+- **内核挂起/恢复信号**：`k_auth_ecall.z` `SYS_KILL` / `SYS_KILL_SIG` 支持 `SIGSTOP (19)`（置 `PROC_STOPPED` 并摘除活跃核，SMP 调度器自动跳过）与 `SIGCONT (18)`（恢复 `PROC_READY`），严格保护 `PID 0 (desktop)` 与调用者自身；`sdk/os_api.z` 补充 `SIGCONT`/`SIGSTOP` 常量；内核由 `ZLang 13.0` 重编为 `243,869 B`（`46.51%` of `512 KB`），`[A/B PASS]`。
+- **`System Monitor 2.0`（`apps/procmon/main.z` → `/bin/wprocmon.app`，`20,211 B`）**：实时每进程 `CPU%` 增量采样，支持点击/滚轮选中目标进程，底部提供 `PAUSE`、`RESUME`、`KILL`、`COPY` 交互控制栏。
