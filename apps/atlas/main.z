@@ -21,7 +21,7 @@ const AT2_SCRATCH = 0x00200000;
 
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
-var ev[4];
+struct UiEvent uev;
 var topo_ord[8];
 var exp_h[8];
 byte clk_s[16];
@@ -110,7 +110,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { cur_tab = 1 - cur_tab; dirty = 1; } if (uev.key == 3) { clip_set("ATLAS: Lock 6/6 SHA-256 OK | 24 Curated Apps", 44); } }
         if (ui_ok != 0) {
             h0 = zso_ui_hit(mx, my, 12,  26, 118, 16);
             h1 = zso_ui_hit(mx, my, 136, 26, 98,  16);

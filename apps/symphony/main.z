@@ -6,7 +6,7 @@
 
 var ui_ok = 0;
 byte ui_info[16];
-var ev[4];
+struct UiEvent uev;
 byte clk_s[12];
 byte clip_s[48];
 var step_idx = 0;
@@ -47,7 +47,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { if (uev.wheel > 0) { step_idx = (step_idx + 1) & 3; } else { step_idx = (step_idx + 3) & 3; } } if (uev.key == 3) { clip_set("SYMPHONY:Am7-Fmaj7-Cmaj7-G6", 27); } }
         if (ui_ok != 0) { hov_next = libui_hit(mx, my, 10, 22, 86, 16); }
         else            { hov_next = (mx >= 10 && mx < 96 && my >= 22 && my < 38); }
         if (clk != 0 && hov_next != 0) { step_idx = (step_idx + 1) & 3; }

@@ -8,7 +8,7 @@ const ORA_SRC_BUF = 0x00220000; // Demand-paged 32 KB source buffer
 
 var ui_ok = 0;
 byte ui_info[16];
-var ev[4];
+struct UiEvent uev;
 byte clk_s[12];
 byte stat_s[80];
 byte clip_s[64];
@@ -118,7 +118,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { ora_analyze_live(1 - src_id); } if (uev.key == 3) { clip_set(stat_s, strlen(stat_s)); } }
 
         if (ui_ok != 0) {
             h0 = libui_hit(mx, my, 10, 22, 74, 16);

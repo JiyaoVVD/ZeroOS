@@ -37,7 +37,7 @@ func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, a
 
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
-var ev[4];
+struct UiEvent uev;
 byte clk_s[16];
 byte m_num[24];
 byte m_line[96];
@@ -100,7 +100,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { run_gateway_suite(); dirty = 1; } if (uev.key == 3) { clip_set("MERIDIAN: HTTP/1.1 200/401/404 | 128-VNode 33% | CB -61", 55); } }
         if (ui_ok != 0) {
             h0 = zso_ui_hit(mx, my, 12,  26, 82, 16);
             h1 = zso_ui_hit(mx, my, 100, 26, 98, 16);

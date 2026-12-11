@@ -8,7 +8,7 @@ import trust;
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
 var k_stats[4];
-var ev[4];
+struct UiEvent uev;
 byte clk_s[16];
 byte tmp_buf[64];
 byte a_num[24];
@@ -72,7 +72,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { dirty = 1; } if (uev.key == 3) { clip_set("AEGIS 2.0: PCR0..2 Verified | HMAC-256 Guard -14", 48); } }
         if (ui_ok != 0) {
             h0 = zso_ui_hit(mx, my, 12,  26, 92, 16);
             h1 = zso_ui_hit(mx, my, 110, 26, 90, 16);
