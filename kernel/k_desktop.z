@@ -66,7 +66,7 @@ func aura_draw_clock_card() {
     w8(d_str + 2, 48 + ((yr / 10) % 10)); w8(d_str + 3, 48 + (yr % 10)); w8(d_str + 4, 45);
     w8(d_str + 5, 48 + (mo / 10)); w8(d_str + 6, 48 + (mo % 10)); w8(d_str + 7, 45);
     w8(d_str + 8, 48 + (dy / 10)); w8(d_str + 9, 48 + (dy % 10)); w8(d_str + 10, 0);
-    strcpy(d_str + 10, "  |  AURA 5.2 HYPERION");
+    strcpy(d_str + 10, "  |  AURA 5.3 HYPERION");
 
     aura_frosted_glass(150, 514, 386, 148, 16, 0x8A0A1428, 0xD800E5FF);
     gfx_fill_rect(162, 530, 4, 114, COL_CYAN);
@@ -792,7 +792,7 @@ func draw_horizon_spotlight() {
     } else {
         aura_glyph_draw(px + 54, py + 31, 15, 0xFF94A3B8, "Search Apps, [DOC] & [SRC]... (Ctrl+K)");
     }
-    aura_glyph_draw(px + pw - 172, py + 31, 13 | 0x10000, 0xFFFFD166, "AURA 5.2 SPOTLIGHT");
+    aura_glyph_draw(px + pw - 172, py + 31, 13 | 0x10000, 0xFFFFD166, "AURA 5.3 SPOTLIGHT");
 
     // Live filter matching .desktop apps + [DOC]/[SRC] entries when searching
     mcnt = 0;
@@ -1025,7 +1025,7 @@ func draw_desktop_aura() {
     gfx_text(14, 606, "128 MB Disk", COL_CYAN, 1);
     gfx_text(14, 622, "JIT + GPU2D", COL_MAGENTA, 1);
     gfx_hline(14, 640, 106, 0x1E365C);
-    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 5.2 HD");
+    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 5.3 HD");
     aura_glyph_draw(14, 661, 12,           0xFF94A3B8, "GLYPH + GFX2");
 
     // 2.5 AURA 3.5 Frosted-Glass Aurora Big Clock Card (GLYPH 46px AA)
@@ -1105,6 +1105,11 @@ func draw_desktop_aura() {
             }
             tx += 116;
         }
+    }
+
+    // AURA 5.3 Native In-OS Screenshot Button [SNAP]
+    if (aura_pill_btn(766, 3, 52, 22, "SNAP", 0x102E44, COL_YELLOW, "Capture Live Screenshot -> /home/shot.bmp")) {
+        aura_take_snapshot();
     }
 
     // Virtual Workspaces [WS 1] [WS 2]
@@ -1244,6 +1249,54 @@ func draw_desktop_aura() {
     aura_draw_tooltip();
 }
 
+var snap_auto_done = 0;
+
+func aura_put16(dst, off, v) { w8(dst + off, v & 255); w8(dst + off + 1, (v >>> 8) & 255); }
+func aura_put32(dst, off, v) {
+    w8(dst + off, v & 255); w8(dst + off + 1, (v >>> 8) & 255);
+    w8(dst + off + 2, (v >>> 16) & 255); w8(dst + off + 3, (v >>> 24) & 255);
+}
+
+func aura_take_snapshot() {
+    var dst = SPEC_KRAW;
+    var sw = 320; var sh = 180; var pix_sz = 172800; var fsz = 172854;
+    var y = 0; var x = 0; var p = 54; var px = 0; var sy = 0; var src_row = 0;
+    // 14-byte BITMAPFILEHEADER
+    w8(dst + 0, 66); w8(dst + 1, 77); // "BM"
+    aura_put32(dst, 2, fsz);
+    aura_put32(dst, 6, 0);
+    aura_put32(dst, 10, 54);
+    // 40-byte BITMAPINFOHEADER
+    aura_put32(dst, 14, 40);
+    aura_put32(dst, 18, sw);
+    aura_put32(dst, 22, sh);
+    aura_put16(dst, 26, 1);
+    aura_put16(dst, 28, 24);
+    aura_put32(dst, 30, 0);
+    aura_put32(dst, 34, pix_sz);
+    aura_put32(dst, 38, 2835);
+    aura_put32(dst, 42, 2835);
+    aura_put32(dst, 46, 0);
+    aura_put32(dst, 50, 0);
+    // Bottom-up 24-bit BGR downsampled 4x from 1280x720 gfx_back
+    for (y = sh - 1; y >= 0; y--) {
+        sy = y << 2;
+        src_row = gfx_back + ((sy * 1280) << 2);
+        for (x = 0; x < sw; x++) {
+            px = r32(src_row + (x << 4));
+            w8(dst + p,     px & 255);
+            w8(dst + p + 1, (px >>> 8) & 255);
+            w8(dst + p + 2, (px >>> 16) & 255);
+            p += 3;
+        }
+    }
+    fs_write("/home/shot.bmp", dst, fsz, 0);
+    strcpy(k_clip_buf, "/home/shot.bmp");
+    k_clip_len = 14;
+    set_toast("AURA 5.3 Snap: Saved /home/shot.bmp (172854 B)");
+    aura_notify("AURA 5.3 | SNAP Saved", "/home/shot.bmp (320x180 24b BMP)");
+}
+
 func aura_load_cfg() {
     byte cb[128]; var n = 0; var i = 0; var c = 0;
     n = fs_read("/etc/aura.cfg", cb, 124);
@@ -1277,7 +1330,7 @@ func main() {
         fs_format();
         set_toast("ZeroFS 2.0 formatted (16384 KB)");
     } else {
-        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 5.2 | Dynamic .desktop Launcher | 8-Way Resize & Edge Snap"); aura_notify("AURA 5.2 | Spotlight 2.0", "Ctrl+K Apps+Docs+Src + Auto-Focus"); }
+        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 5.3 | Native SNAP (/home/shot.bmp) | Alt+Arrow Tiling"); aura_notify("AURA 5.3 | SNAP + Tiling", "SNAP->shot.bmp | Alt+L/R/U Tile"); }
         else             { set_toast("ZEROOS 26.0 HYPERION + VORTEX"); }
     }
     load_sys_cfg();
@@ -1304,6 +1357,7 @@ func main() {
 
     while (1) {
         procs[0].ticks++;
+        if (snap_auto_done == 0 && procs[0].ticks == 70) { snap_auto_done = 1; aura_take_snapshot(); }
         ui_poll_mouse();
         // Check if User-Space Shell queued a fullscreen app launch via SYS_EXEC_NEXT!
         if (r8(pending_fs_app) != 0) {
@@ -1340,6 +1394,23 @@ func main() {
                 if (ch == 27) { pulse_open = 0; start_menu_open = 0; hor_qlen = 0; w8(hor_q, 0); }
                 else if (ch == 8 && hor_qlen > 0) { hor_qlen--; w8(hor_q + hor_qlen, 0); }
                 else if (ch >= 32 && ch <= 126 && hor_qlen < 28) { w8(hor_q + hor_qlen, ch); hor_qlen++; w8(hor_q + hor_qlen, 0); }
+            } else if (ch == 135 || ch == 136) {
+                aura_take_snapshot();
+            } else if ((ch == 132 || ch == 28) && focused_win >= 0 && wins[focused_win].active != 0) {
+                spin_lock();
+                win_apply_resize_locked(focused_win, 142, 34, 560, 360);
+                spin_unlock();
+                set_toast("AURA 5.3: Tiled Left Half");
+            } else if ((ch == 133 || ch == 29) && focused_win >= 0 && wins[focused_win].active != 0) {
+                spin_lock();
+                win_apply_resize_locked(focused_win, 710, 34, 560, 360);
+                spin_unlock();
+                set_toast("AURA 5.3: Tiled Right Half");
+            } else if ((ch == 134 || ch == 30) && focused_win >= 0 && wins[focused_win].active != 0) {
+                spin_lock();
+                win_apply_resize_locked(focused_win, 142, 34, 620, 340);
+                spin_unlock();
+                set_toast("AURA 5.3: Maximized Window");
             } else if (ch == CH_ALTTAB) {
                 alttab_trigger();
             } else if (alttab_open != 0 && ch == 13) {

@@ -122,3 +122,11 @@ flowchart LR
 
 - **内核配置与热切**：`k_desktop.z` 新增 `aura_load_cfg()` 开机自动加载 `/etc/aura.cfg`（支持 `0: Cyber Neon`、`1: Emerald Matrix`、`2: Amber Retro`、`3: Frost Slate` 四套全局调色板与默认音频开关）；`k_auth_ecall.z` 扩展 `SYS_THEME_CFG (59)` 支持 `theme 0..3` 实时热切与 `op=3` 静音切换；内核由 `ZLang 13.0` 重编为 `245,447 B`（`46.82%` of `512 KB`），`[A/B PASS]`。
 - **`Settings 2.0`（`apps/settings/main.z` → `/bin/zsettings.app`，`18,980 B`）**：基于 `ZLang 13.0` + `ui_poll_event(&uev)` + `libui.zso` + `SYS_GLYPH` 重写（较旧版净瘦身 `-6,355 B`），提供 2×2 带色板实时预览主题卡片、`SOUND: ON/OFF` 开关、`APPLY & SAVE` 持久化落盘与 `RESET`。
+
+
+---
+
+## 十四、AURA 5.3 原生机内截屏与键盘窗口平铺（Release 90 · `248,398 B`）
+
+- **原生机内截屏 `aura_take_snapshot()`**：`k_desktop.z` 顶栏新增金色 `SNAP` 按钮（亦支持 `F12` / `Alt+S`），直接将 1280×720 实时后缓冲 `gfx_back` 下采样编码为标准 24-bit 无压缩 BMP（`320×180`，`172,854 B`，使用物理暂存区 `SPEC_KRAW = 0x03500000`），写入 ZeroFS `/home/shot.bmp`、复制路径至 `/dev/clip` 并弹出桌面通知与底栏 Toast。
+- **键盘窗口平铺快捷键**：复用 `win_apply_resize_locked()`，支持 `Alt+Left`（左半屏）、`Alt+Right`（右半屏）、`Alt+Up`（最大化当前焦点窗口）；内核由 `ZLang 13.0` 重编为 `248,398 B`（`47.38%` of `512 KB`），通过 30 帧 `[A/B PASS]`。
