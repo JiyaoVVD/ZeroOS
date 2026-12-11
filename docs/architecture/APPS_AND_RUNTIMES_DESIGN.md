@@ -117,3 +117,11 @@
 
 - 完成剩余 13 款核心应用（`bridge`、`canvas`、`cortex`、`cronos`、`helios`、`kinetic`、`lumen`、`prism`、`procmon`、`relic`、`settings`、`titan`、`valence`）的强类型 `ui_poll_event(&uev)` + 硬件滚轮 + `Ctrl+C` `/dev/clip` 迁移并使用 `ZLang 12.5` 重编。
 - 全系统审计：**`ui_poll_event = 24/24`**、**`/dev/clip = 24/24`**、**`raw_os_win_poll_left = 0`**，彻底清零输入层技术债。
+
+
+---
+
+## 十一、TITAN 3D 2.0 交互式 3D 引擎工作台（Release 83）
+
+- **源码路径**：`apps/titan/mod_scene.z`（`ZLang 13.0` `#define` + `module scene`）+ `apps/titan/main.z` → `/bin/titan.app`（`50,989 B`）。
+- **核心能力**：基于 `HCR-008` 硬件 32-bit Z-Buffer 提供 4 套程序化 3D 网格（`TORUS` 576T、`CUBE` 48T、`PYRAMID` 8T、`TERRAIN` 128T）、3 种实时着色模式（`GOURAUD` / `FLAT` / `WIRE`）与动态方向光旋转；支持视口鼠标按住拖拽轨道旋转（`Drag-to-Orbit`）、硬件滚轮缩放、`WASD` / `AUTO` 切换，以及通过 Ring3 `os_fs_write` 导出真实 Wavefront `/home/scene.obj`（`1,663 B`，含 `v` 与 `f` 记录）并同步至 `/dev/clip`。

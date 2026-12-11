@@ -1,0 +1,270 @@
+// =============================================================================
+// /src/apps/titan/mod_scene.z - TITAN 3D 2.0 Procedural Scene & OBJ Engine
+// ZLang 13.0 (#define + module scene) for HCR-008 GPU3D Hardware Rasterizer
+// =============================================================================
+
+#define MESH_TORUS   0
+#define MESH_CUBE    1
+#define MESH_PYRAMID 2
+#define MESH_TERRAIN 3
+
+#define SHADE_GOURAUD 0
+#define SHADE_FLAT    1
+#define SHADE_WIRE    2
+
+module scene {
+    var vx[300];
+    var vy[300];
+    var vz[300];
+    var vc[300];
+    var wx[300];
+    var wy[300];
+    var wz[300];
+    var last_verts = 0;
+    var last_tris  = 0;
+
+    func clamp255(v) {
+        if (v < 0) { return 0; }
+        if (v > 255) { return 255; }
+        return v;
+    }
+
+    func pack_xy(x, y) { return ((y & 0xFFFF) << 16) | (x & 0xFFFF); }
+
+    func shade_pt(nx, ny, nz, hue_ph, light_ang) {
+        var lx = (t3d_c(light_ang) * 700) / 1024;
+        var ly = 560;
+        var lz = (t3d_s(light_ang) * 700) / 1024;
+        var diff = (nx * lx + ny * ly + nz * lz) / 1024;
+        var spec = 0;
+        var br = 0; var bg = 0; var bb = 0;
+        var r = 0; var g = 0; var b = 0;
+        var ph = hue_ph & 255;
+        if (diff < 0) { diff = 0; }
+        if (diff > 1024) { diff = 1024; }
+        if (diff > 640) {
+            spec = ((diff - 640) * (diff - 640)) / 900;
+            if (spec > 210) { spec = 210; }
+        }
+        if (ph < 85) {
+            br = (ph * 180) / 85; bg = 230 - (ph * 140) / 85; bb = 255;
+        } else if (ph < 170) {
+            ph -= 85; br = 180 + (ph * 75) / 85; bg = 90 + (ph * 125) / 85; bb = 255 - (ph * 170) / 85;
+        } else {
+            ph -= 170; br = 255 - (ph * 255) / 86; bg = 215 + (ph * 15) / 86; bb = 85 + (ph * 170) / 86;
+        }
+        r = clamp255(((br * (250 + ((diff * 774) / 1024))) / 1024) + spec);
+        g = clamp255(((bg * (250 + ((diff * 774) / 1024))) / 1024) + spec);
+        b = clamp255(((bb * (250 + ((diff * 774) / 1024))) / 1024) + spec);
+        return (r << 16) | (g << 8) | b;
+    }
+
+    func emit_tri(vbuf, tri_idx, i0, i1, i2, shade_mode) {
+        var p = vbuf + tri_idx * 36;
+        var c0 = vc[i0]; var c1 = vc[i1]; var c2 = vc[i2];
+        if (shade_mode == SHADE_FLAT) { c1 = c0; c2 = c0; }
+        else if (shade_mode == SHADE_WIRE) { c0 = 0x38BDF8; c1 = 0x4ADE80; c2 = 0x38BDF8; }
+        w32(p + 0,  pack_xy(vx[i0], vy[i0])); w32(p + 4,  vz[i0]); w32(p + 8,  c0);
+        w32(p + 12, pack_xy(vx[i1], vy[i1])); w32(p + 16, vz[i1]); w32(p + 20, c1);
+        w32(p + 24, pack_xy(vx[i2], vy[i2])); w32(p + 28, vz[i2]); w32(p + 32, c2);
+        return tri_idx + 1;
+    }
+
+    func project_vert(idx, x, y, z, nx, ny, nz, hue, vp_w, vp_h, ax, ay, cam_z, light_ang) {
+        var sx = t3d_s(ax); var cx = t3d_c(ax);
+        var sy = t3d_s(ay); var cy = t3d_c(ay);
+        var x1 = (x * cy + z * sy) / 1024;
+        var z1 = (-x * sy + z * cy) / 1024;
+        var y2 = (y * cx - z1 * sx) / 1024;
+        var z2 = (y * sx + z1 * cx) / 1024;
+        var nx1 = (nx * cy + nz * sy) / 1024;
+        var nz1 = (-nx * sy + nz * cy) / 1024;
+        var ny2 = (ny * cx - nz1 * sx) / 1024;
+        var nz2 = (ny * sx + nz1 * cx) / 1024;
+        var denom = z2 + cam_z;
+        if (denom < 70) { denom = 70; }
+        wx[idx] = x; wy[idx] = y; wz[idx] = z;
+        vx[idx] = (vp_w >> 1) + ((x1 * 290) / denom);
+        vy[idx] = (vp_h >> 1) - ((y2 * 290) / denom);
+        vz[idx] = (z2 + 600) << 4;
+        vc[idx] = shade_pt(nx1, ny2, nz2, hue, light_ang);
+    }
+
+    func build_torus(vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode) {
+        var nu = 24; var nv = 12; var u = 0; var v = 0; var idx = 0;
+        var ua = 0; var va = 0; var su = 0; var cu = 0; var sv = 0; var cv = 0;
+        var rad = 0; var tri = 0; var u1 = 0; var v1 = 0;
+        var i0 = 0; var i1 = 0; var i2 = 0; var i3 = 0;
+        for (u = 0; u < nu; u++) {
+            ua = (u * 256) / nu; su = t3d_s(ua); cu = t3d_c(ua);
+            for (v = 0; v < nv; v++) {
+                va = (v * 256) / nv; sv = t3d_s(va); cv = t3d_c(va);
+                rad = 104 + ((42 * cv) / 1024);
+                idx = u * nv + v;
+                project_vert(idx, (rad * cu) / 1024, (42 * sv) / 1024, (rad * su) / 1024,
+                             (cv * cu) / 1024, sv, (cv * su) / 1024, ua, vp_w, vp_h, ax, ay, cam_z, light_ang);
+            }
+        }
+        last_verts = nu * nv;
+        for (u = 0; u < nu; u++) {
+            u1 = u + 1; if (u1 >= nu) { u1 = 0; }
+            for (v = 0; v < nv; v++) {
+                v1 = v + 1; if (v1 >= nv) { v1 = 0; }
+                i0 = u * nv + v; i1 = u1 * nv + v; i2 = u1 * nv + v1; i3 = u * nv + v1;
+                tri = emit_tri(vbuf, tri, i0, i1, i2, shade_mode);
+                tri = emit_tri(vbuf, tri, i0, i2, i3, shade_mode);
+            }
+        }
+        last_tris = tri;
+        return tri;
+    }
+
+    func build_cube(vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode) {
+        var f = 0; var r = 0; var c = 0; var base = 0; var idx = 0; var tri = 0;
+        var a = 0; var b = 0; var x = 0; var y = 0; var z = 0;
+        var nx = 0; var ny = 0; var nz = 0; var hue = 0;
+        var i0 = 0; var i1 = 0; var i2 = 0; var i3 = 0;
+        // 6 faces, each 3x3 grid = 4 quads = 8 tris -> 48 tris total!
+        for (f = 0; f < 6; f++) {
+            base = f * 9; hue = f * 42;
+            for (r = 0; r < 3; r++) {
+                a = -78 + r * 78;
+                for (c = 0; c < 3; c++) {
+                    b = -78 + c * 78;
+                    if (f == 0)      { x = b;   y = a;   z = 78;  nx = 0;     ny = 0;     nz = 1024; }
+                    else if (f == 1) { x = -b;  y = a;   z = -78; nx = 0;     ny = 0;     nz = -1024; }
+                    else if (f == 2) { x = 78;  y = a;   z = -b;  nx = 1024;  ny = 0;     nz = 0; }
+                    else if (f == 3) { x = -78; y = a;   z = b;   nx = -1024; ny = 0;     nz = 0; }
+                    else if (f == 4) { x = b;   y = 78;  z = -a;  nx = 0;     ny = 1024;  nz = 0; }
+                    else             { x = b;   y = -78; z = a;   nx = 0;     ny = -1024; nz = 0; }
+                    idx = base + r * 3 + c;
+                    project_vert(idx, x, y, z, nx, ny, nz, hue, vp_w, vp_h, ax, ay, cam_z, light_ang);
+                }
+            }
+            for (r = 0; r < 2; r++) {
+                for (c = 0; c < 2; c++) {
+                    i0 = base + r * 3 + c; i1 = i0 + 1; i2 = i0 + 4; i3 = i0 + 3;
+                    tri = emit_tri(vbuf, tri, i0, i1, i2, shade_mode);
+                    tri = emit_tri(vbuf, tri, i0, i2, i3, shade_mode);
+                }
+            }
+        }
+        last_verts = 54; last_tris = tri;
+        return tri;
+    }
+
+    func build_pyramid(vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode) {
+        var tri = 0;
+        // 6 vertices of Crystal Octahedron (8 triangular faces)
+        project_vert(0,   0,  112,   0,    0, 1024,    0,  20, vp_w, vp_h, ax, ay, cam_z, light_ang);
+        project_vert(1,   0, -112,   0,    0,-1024,    0, 180, vp_w, vp_h, ax, ay, cam_z, light_ang);
+        project_vert(2,  96,    0,   0, 1024,    0,    0,  60, vp_w, vp_h, ax, ay, cam_z, light_ang);
+        project_vert(3,   0,    0,  96,    0,    0, 1024, 110, vp_w, vp_h, ax, ay, cam_z, light_ang);
+        project_vert(4, -96,    0,   0,-1024,    0,    0, 150, vp_w, vp_h, ax, ay, cam_z, light_ang);
+        project_vert(5,   0,    0, -96,    0,    0,-1024, 210, vp_w, vp_h, ax, ay, cam_z, light_ang);
+        tri = emit_tri(vbuf, tri, 0, 2, 3, shade_mode);
+        tri = emit_tri(vbuf, tri, 0, 3, 4, shade_mode);
+        tri = emit_tri(vbuf, tri, 0, 4, 5, shade_mode);
+        tri = emit_tri(vbuf, tri, 0, 5, 2, shade_mode);
+        tri = emit_tri(vbuf, tri, 1, 3, 2, shade_mode);
+        tri = emit_tri(vbuf, tri, 1, 4, 3, shade_mode);
+        tri = emit_tri(vbuf, tri, 1, 5, 4, shade_mode);
+        tri = emit_tri(vbuf, tri, 1, 2, 5, shade_mode);
+        last_verts = 6; last_tris = tri;
+        return tri;
+    }
+
+    func build_terrain(vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode) {
+        var r = 0; var c = 0; var idx = 0; var tri = 0;
+        var x = 0; var z = 0; var y = 0; var hue = 0;
+        var i0 = 0; var i1 = 0; var i2 = 0; var i3 = 0;
+        // 9x9 vertices = 8x8 quads = 128 triangles heightfield wave!
+        for (r = 0; r < 9; r++) {
+            z = -112 + r * 28;
+            for (c = 0; c < 9; c++) {
+                x = -112 + c * 28;
+                y = ((t3d_s((r * 36 + c * 22) & 255) + t3d_c((c * 40 - r * 18) & 255)) * 28) / 1024;
+                hue = (y + 64) * 2;
+                idx = r * 9 + c;
+                project_vert(idx, x, y, z, (t3d_c((c * 40) & 255)) >> 1, 880, (t3d_s((r * 36) & 255)) >> 1,
+                             hue, vp_w, vp_h, ax, ay, cam_z, light_ang);
+            }
+        }
+        last_verts = 81;
+        for (r = 0; r < 8; r++) {
+            for (c = 0; c < 8; c++) {
+                i0 = r * 9 + c; i1 = i0 + 1; i2 = i0 + 10; i3 = i0 + 9;
+                tri = emit_tri(vbuf, tri, i0, i1, i2, shade_mode);
+                tri = emit_tri(vbuf, tri, i0, i2, i3, shade_mode);
+            }
+        }
+        last_tris = tri;
+        return tri;
+    }
+
+    func build(mesh_id, vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode) {
+        if (mesh_id == MESH_CUBE)    { return build_cube(vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode); }
+        if (mesh_id == MESH_PYRAMID) { return build_pyramid(vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode); }
+        if (mesh_id == MESH_TERRAIN) { return build_terrain(vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode); }
+        return build_torus(vbuf, vp_w, vp_h, ax, ay, cam_z, light_ang, shade_mode);
+    }
+
+    func o_cat(dst, pos, cap, s) {
+        var i = 0; var c = 0;
+        while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func o_cat_i(dst, pos, cap, n) {
+        byte nb[16]; var i = 0;
+        if (n < 0) { pos = o_cat(dst, pos, cap, "-"); n = 0 - n; }
+        if (n == 0) { return o_cat(dst, pos, cap, "0"); }
+        while (n > 0) { nb[i] = 48 + (n % 10); n /= 10; i += 1; }
+        while (i > 0 && pos + 1 < cap) { i -= 1; w8(dst + pos, nb[i]); pos += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    // Export active mesh vertices & faces as real Wavefront .obj text
+    func export_obj(mesh_id, dst, cap) {
+        var p = 0; var i = 0; var nv = last_verts; var r = 0; var c = 0; var f = 0; var b = 0;
+        var i0 = 0; var i1 = 0; var i2 = 0; var i3 = 0;
+        p = o_cat(dst, p, cap, "# TITAN 3D 2.0 Wavefront OBJ\n");
+        if (nv > 96) { nv = 96; }
+        for (i = 0; i < nv; i++) {
+            p = o_cat(dst, p, cap, "v ");
+            p = o_cat_i(dst, p, cap, wx[i]); p = o_cat(dst, p, cap, " ");
+            p = o_cat_i(dst, p, cap, wy[i]); p = o_cat(dst, p, cap, " ");
+            p = o_cat_i(dst, p, cap, wz[i]); p = o_cat(dst, p, cap, "\n");
+        }
+        if (mesh_id == MESH_PYRAMID) {
+            p = o_cat(dst, p, cap, "f 1 3 4\nf 1 4 5\nf 1 5 6\nf 1 6 3\nf 2 4 3\nf 2 5 4\nf 2 6 5\nf 2 3 6\n");
+        } else if (mesh_id == MESH_CUBE) {
+            for (f = 0; f < 6; f++) {
+                b = f * 9 + 1;
+                for (r = 0; r < 2; r++) {
+                    for (c = 0; c < 2; c++) {
+                        i0 = b + r * 3 + c; i1 = i0 + 1; i2 = i0 + 4; i3 = i0 + 3;
+                        p = o_cat(dst, p, cap, "f "); p = o_cat_i(dst, p, cap, i0); p = o_cat(dst, p, cap, " ");
+                        p = o_cat_i(dst, p, cap, i1); p = o_cat(dst, p, cap, " "); p = o_cat_i(dst, p, cap, i2); p = o_cat(dst, p, cap, "\n");
+                        p = o_cat(dst, p, cap, "f "); p = o_cat_i(dst, p, cap, i0); p = o_cat(dst, p, cap, " ");
+                        p = o_cat_i(dst, p, cap, i2); p = o_cat(dst, p, cap, " "); p = o_cat_i(dst, p, cap, i3); p = o_cat(dst, p, cap, "\n");
+                    }
+                }
+            }
+        } else {
+            for (r = 0; r < 7; r++) {
+                for (c = 0; c < 7; c++) {
+                    i0 = r * 9 + c + 1; i1 = i0 + 1; i2 = i0 + 10; i3 = i0 + 9;
+                    p = o_cat(dst, p, cap, "f "); p = o_cat_i(dst, p, cap, i0); p = o_cat(dst, p, cap, " ");
+                    p = o_cat_i(dst, p, cap, i1); p = o_cat(dst, p, cap, " "); p = o_cat_i(dst, p, cap, i2); p = o_cat(dst, p, cap, "\n");
+                }
+            }
+        }
+        return p;
+    }
+
+    func get_verts() { return last_verts; }
+    func get_tris()  { return last_tris; }
+}
