@@ -133,3 +133,11 @@
 
 - **源码路径**：`apps/meridian/mod_lb.z` + `apps/meridian/mod_api.z` + `apps/meridian/main.z` → `/bin/meridian.app`（`40,802 B`，`ZLang 13.0` 编译）。
 - **核心能力**：双 Tab 架构——Tab 0 `HTTP CLIENT` 提供 `GET`/`POST` 切换、可编辑 URL 地址栏（键盘输入 / `Backspace` / `Enter` 发送 / `Ctrl+V` 粘贴 `/dev/clip`）、3 快捷预设（`local/sys`、`local/lb`、`example.com` 真实 TCP 客户端 + 离线安全降级）、滚轮翻阅响应正文及 `SAVE`（`/tmp/http_resp.txt`）/`COPY`（`/dev/clip`）；Tab 1 完整保留 128-VNode 一致性哈希负载均衡与三态熔断器看板。
+
+
+---
+
+## 十三、SYMPHONY 2.0 16 步交互式多轨电子编曲机（Release 86）
+
+- **源码路径**：`apps/symphony/mod_seq.z`（`ZLang 13.0` `#define` + `module seq`）+ `apps/symphony/main.z` → `/bin/symphony.app`（`21,985 B`）。
+- **核心能力**：4 轨（`LEAD`/`BASS`/`PAD`/`DRUM`）× 16 步可点击音序矩阵 + 实时播放头驱动 `HCR-004` 8 声道 FM/DSP 合成 + 16 段硬件频谱柱；支持 `PLAY/STOP`（`Space`）、3 套曲目预设（`Synthwave`/`Cyber Arp`/`Ambient`）、鼠标滚轮调 BPM（`80..180`）及 `/home/track.sym`（`73 B`）保存/加载与 `/dev/clip` 联动。
