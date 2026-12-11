@@ -138,7 +138,8 @@ var out_mode    = 0;
 var line_no     = 1;
 var loop_sp     = 0;
 var had_err     = 0;
-var expr_type   = 0; // struct_id of last evaluated primary/expr (0 if plain int)
+var expr_type   = 0;
+var last_was_ret = 0; // struct_id of last evaluated primary/expr (0 if plain int)
 var field_next_sid = 0; // target struct_id for chained p->next->val / s.inner.x
 
 byte tok_str[512];
@@ -526,6 +527,35 @@ func peep_try_pair(a, b) {
             }
         }
     }
+    // ZLang 12.5 Peephole Optimizer 3.0:
+    // (a) Jump-to-next-label: "  JMP _Lx" / "_Lx:" -> "_Lx:"
+    if (z_startswith(a, "  JMP _L") && z_startswith(b, "_L")) {
+        v1 = 0;
+        while (r8(a + 6 + v1) != 0 && r8(a + 6 + v1) == r8(b + v1)) { v1 += 1; }
+        if (r8(a + 6 + v1) == 0 && r8(b + v1) == ':' && r8(b + v1 + 1) == 0) {
+            z_strcpy(a, b);
+            return 1;
+        }
+    }
+    // (b) Store-then-reload same stack slot: "  STW R1, FP, <off>" / "  LDW R1, FP, <off>" -> keep STW
+    if (z_startswith(a, "  STW R1, FP, ") && z_startswith(b, "  LDW R1, FP, ") && z_streq(a + 14, b + 14)) {
+        return 1;
+    }
+    // (c) Move-then-reload same reg: "  MOV Rk, R1" / "  MOV R1, Rk" -> keep first MOV
+    if (z_startswith(a, "  MOV ") && z_startswith(b, "  MOV R1, ") && peep_is_calleesaved_reg(b + 10)) {
+        z_strcpy(peep_tmp, "  MOV ");
+        z_strcat(peep_tmp, b + 10);
+        z_strcat(peep_tmp, ", R1");
+        if (z_streq(a, peep_tmp)) { return 1; }
+    }
+    // (d) Dead MOV R1, R0 immediately overwritten by pure R1 load
+    if (z_streq(a, "  MOV R1, R0") &&
+        (z_streq(b, "  MOV R1, R0") || z_startswith(b, "  ADDI R1, R0, ") ||
+         z_startswith(b, "  LDW R1, FP, ") || z_startswith(b, "  LA R1, ") ||
+         (z_startswith(b, "  MOV R1, ") && peep_is_calleesaved_reg(b + 10)))) {
+        z_strcpy(a, b);
+        return 1;
+    }
     if (peep_try_brz_pair(a, b)) { return 1; }
     if (peep_try_reg_dest_pair(a, b)) { return 1; }
     return 0;
@@ -674,6 +704,15 @@ func peep_reduce() {
             }
         }
 
+        // ZLang 12.5: Back-to-back PUSH R1 / POP R1 -> eliminate both!
+        if (peep_n >= 2 && z_streq(l0, "  PUSH R1") && z_streq(l1, "  POP R1")) {
+            peep_drop_at(1); peep_drop_at(0);
+            peep_saved += 2; changed = 1; continue;
+        }
+        if (peep_n >= 3 && z_streq(l1, "  PUSH R1") && z_streq(l2, "  POP R1")) {
+            peep_drop_at(2); peep_drop_at(1);
+            peep_saved += 2; changed = 1; continue;
+        }
         // 2-line rules on adjacent pairs (newest first)
         if (peep_n == 4 && peep_try_pair(l2, l3)) {
             peep_n = 3;
@@ -705,6 +744,10 @@ func emit_ch(c) {
     if (out_mode == 0) {
         if (c == 10) {
             w8(peep_cur + peep_len, 0);
+            if (z_streq(peep_cur, "  MOV R1, R1") || z_streq(peep_cur, "  ADDI R1, R1, 0") ||
+                z_streq(peep_cur, "  SHLI R1, R1, 0") || z_streq(peep_cur, "  SARI R1, R1, 0")) {
+                peep_len = 0; peep_saved += 1; return;
+            }
             if (peep_n == 4) { peep_flush_one(); }
             z_strcpy(peep_q + (peep_n << 7), peep_cur);
             peep_n += 1;
@@ -2500,6 +2543,7 @@ func parse_stmt() {
     var l3 = 0;
     var l4 = 0;
     var dp = 0;
+    last_was_ret = 0;
 
     if (cur_tok == TK_DEFER) {
         if (defer_n < 16) {
@@ -2537,6 +2581,7 @@ func parse_stmt() {
         emit_s("  BNE R1, R0, "); emit_lbl(l1); emit_nl();
         emit_lbl_def(l3);
         loop_sp -= 1;
+        last_was_ret = 0;
         return;
     }
 
@@ -2552,6 +2597,7 @@ func parse_stmt() {
         } else {
             emit_lbl_def(l1);
         }
+        last_was_ret = 0;
         return;
     }
 
@@ -2565,6 +2611,7 @@ func parse_stmt() {
         emit_s("  JMP "); emit_lbl(l1); emit_nl();
         emit_lbl_def(l2);
         loop_sp -= 1;
+        last_was_ret = 0;
         return;
     }
 
@@ -2589,11 +2636,13 @@ func parse_stmt() {
         emit_s("  JMP "); emit_lbl(l2); emit_nl();
         emit_lbl_def(l4);
         loop_sp -= 1;
+        last_was_ret = 0;
         return;
     }
 
     if (cur_tok == TK_SWITCH) {
         parse_switch_stmt();
+        last_was_ret = 0;
         return;
     }
 
@@ -2610,6 +2659,7 @@ func parse_stmt() {
             emit_epilogue();
             expect(';');
         }
+        last_was_ret = 1;
         return;
     }
 
@@ -2893,10 +2943,13 @@ func parse_program() {
             for (i = 0; i < fn_reg_n; i += 1) {
                 emit_s("  PUSH "); emit_reg(6 + i); emit_nl();
             }
+            last_was_ret = 0;
             parse_block();
-            emit_s("  MOV R1, R0\n");
-            emit_defers();
-            emit_epilogue();
+            if (last_was_ret == 0) {
+                emit_s("  MOV R1, R0\n");
+                emit_defers();
+                emit_epilogue();
+            }
             defer_n = 0;
             emit_s(";@ENDFUNC\n");
         } else {
@@ -2935,7 +2988,7 @@ func main() {
         c = (c ^ (r8(i) & 255)) * 16777619;
         i += 1;
     }
-    emit_s("; Generated by ZeroStack ZLang 12.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
+    emit_s("; Generated by ZeroStack ZLang 12.5 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
     i = 28;
     while (i >= 0) {
         p = (c >>> i) & 15;

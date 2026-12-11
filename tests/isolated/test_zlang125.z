@@ -1,0 +1,72 @@
+// ============================================================================
+// test_zlang125.z - Release 77: ZLang 12.5 Optimizer 3.0 & Codegen E2E Test
+// Tests: Strength Reduction (x * 2^k, negative x * 8), Identity Folds,
+//        Store-Reload Elimination, Move-Reload, Jump-to-Next-Label, Push/Pop
+// ============================================================================
+
+func tz_putc(c) { w32(0x003F0024, c); }
+func tz_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } tz_putc(c); i += 1; } }
+func tz_puti(n) {
+    byte b[16]; var i = 0; var neg = 0; var d = 0;
+    if (n == 0) { tz_putc(48); return; }
+    if (n < 0) { neg = 1; n = 0 - n; }
+    while (n > 0) { d = n % 10; w8(b + i, 48 + d); n /= 10; i += 1; }
+    if (neg) { tz_putc(45); }
+    while (i > 0) { i -= 1; tz_putc(r8(b + i)); }
+}
+
+func test_strength(x, nx) {
+    var a = x * 2;
+    var b = x * 4;
+    var c = x * 8;
+    var d = x * 16;
+    var e = x * 64;
+    var f = nx * 8;   // negative * power-of-2!
+    var g = (x + 0) - 0;
+    var h = (x * 1) / 1;
+    var z = (x * 0) + (x & 0);
+    var m = ((x | 0) ^ 0) << 0;
+    var s = m >> 0;
+    // x=7, nx=-5 -> 14+28+56+112+448 + (-40) + 7 + 7 + 0 + 7 = 639
+    return a + b + c + d + e + f + g + h + z + s;
+}
+
+func test_peephole(v) {
+    // Exercises store-reload, move-reload, jump-to-next-label in switch
+    var s1 = v;
+    var s2 = s1 + 10;
+    var s3 = s2 * 2;
+    var s4 = s3 - 5;
+    var s5 = s4 + 1;
+    var s6 = s5 + s1; // forces stack slot store+reload (>5 register locals)
+    var out = 0;
+    switch (v) {
+        case 1: out = 11; break;
+        case 2: out = 22; break;
+        case 3: out = s6; break;
+        default: out = -1; break;
+    }
+    return out;
+}
+
+func main() {
+    var r1 = 0; var r2 = 0; var ok1 = 0; var ok2 = 0;
+
+    tz_puts("=== Release 77: ZLang 12.5 Optimizer 3.0 E2E Test ===\n");
+    r1 = test_strength(7, -5);
+    ok1 = (r1 == 639);
+    tz_puts("[Stage 1] Strength Reduction & Identity Folds: r1=");
+    tz_puti(r1); tz_puts(" (expect 639) ok="); tz_puti(ok1); tz_puts("\n");
+
+    r2 = test_peephole(3); // s1=3, s2=13, s3=26, s4=21, s5=22, s6=25
+    ok2 = (r2 == 25);
+    tz_puts("[Stage 2] Peephole 3.0 (Store-Reload/Switch-Jmp): r2=");
+    tz_puti(r2); tz_puts(" (expect 25) ok="); tz_puti(ok2); tz_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0) {
+        tz_puts("ZLANG 12.5 OPTIMIZER 3.0 E2E PASS!\n");
+    } else {
+        tz_puts("ZLANG 12.5 E2E FAIL!\n");
+    }
+    return 0;
+}

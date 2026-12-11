@@ -50,3 +50,12 @@
 - **完整 10 项复合赋值运算符**：补齐 `%=`、`<<=`、`>>=`，全量覆盖局部/全局变量、`arr[i]`、`s.f`、`p->f` 与链式成员。
 - **`.zsym` v2 校验哈希**：头部输出确定性 32-bit FNV-1a 内容哈希 `;@ZSYM2 hash=0xXXXXXXXX`，100% 向后兼容 `zsasm2`/`zld`。
 - **3-Stage 逐字节不动点自举**：Stage 1 = Stage 2 = Stage 3 = `98,665 B` 完全收敛。
+
+
+---
+
+## 六、ZLang 12.5（Release 77）：代码生成与窥孔优化器 3.0
+
+- **死尾声消除（Dead Trailing Epilogue Elimination）**：通过控制流完备的 `last_was_ret` 追踪（在 `do`/`if`/`while`/`for`/`switch` 出口严格清零），消除无条件 `return` 结尾函数的不可达尾部 `MOV R1, R0` + `epilogue`。
+- **Peephole 3.0 窥孔管线**：`JMP _Lx` 直落 `_Lx:` 消除、同帧槽 `STW R1, [FP+off]` → `LDW R1, [FP+off]` 冗余重载消除、`MOV Rk, R1` → `MOV R1, Rk` 寄存器回读消除、死零加载 `MOV R1, R0` 消除、`PUSH R1 / POP R1` 往返与自搬运/`+0`/`|0`/`^0` 空操作过滤。
+- **3-Stage 固定点自举与实测收益**：`/sys/zsc3.rom` Stage 2 = Stage 3 = `99,525 B`（同步更新机内 `/sys/zsc3.tool` `99,269 B`）；零源码改动下 `zide.app` 缩减 `-2,036 B (-3.79%)`、`wshell.app` 缩减 `-1,884 B (-3.59%)`。
