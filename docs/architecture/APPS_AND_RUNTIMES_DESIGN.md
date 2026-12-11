@@ -94,3 +94,11 @@
 - **源码路径**：`apps/files/mod_files.z` + `apps/files/main.z` → `/bin/zfiles.app`（`29,627 B`），同步升级 `apps/ide/mod_codex.z` & `apps/ide/main.z` → `/bin/zide.app`（`51,841 B`）。
 - **核心能力**：全面接入 `AURA 5.1` `ui_poll_event(&uev)` 与滚轮滚动，提供 `NEW`（创建 `ZLang 12.0` 模板 `/home/note_N.z`）、`DEL`（内置 `/sys/` & `/bin/` 路径保护）、`COPY`（复制完整路径至 `/dev/clip`）、`OPEN`（按扩展名分发：`.z/.md/.txt/.sh/.desktop` 写 `/tmp/open_file.txt` + `/dev/clip` 并拉起 `CODEX IDE 3.0`，`.app` 直接 `os_spawn`，`.bmp` 联动 `PRISM`）及 6 枚快捷目录胶囊与右侧多行预览。
 - **端到端闭环**：`CODEX IDE 3.0` 启动时自动读取并清空 `/tmp/open_file.txt`，完整打通 `Ctrl+K` Spotlight 2.0 与 `Files 2.0` → `CODEX IDE 3.0` 跨应用打开；E2E 回归 `tests/isolated/test_files2.z` 4/4 PASS。
+
+
+---
+
+## 八、CODEX IDE 3.5 真·机内自举编译与运行闭环（Release 76）
+
+- **内核与工具链闭环**（`kernel/k_auth_ecall.z`，内核 `248,633 B`，余量 `13.2 KB`）：激活 `SYS_BUILD = 7` 的 `kernel_build_z(src_name, out_path)`（复用 `MMIO_PIPE_*` 通道，零新增系统调用）——`BUILD` 模式调度机内 `ZLang 12.0` `/sys/zsc3.tool`（`98,409 B`）+ `/sys/zsasm2.tool` 产出可执行二进制 `/tmp/codex_out.rom` & `/var/codex_out.rom`；`RUN` 模式加载至 `TOOL_LOAD_ADDR` 原生执行并捕获 `MMIO_SER_OUT` 标准输出至 `/tmp/codex_run.log`。
+- **IDE 升级**（`apps/ide/main.z` → `/bin/zide.app`，`53,783 B`）：侧边栏新增 `RUN (Ctrl+R)`，底部升级为 2 行 **Build & Run Output Console**，实时绿显编译产物字节数、青显 `RUN>` 运行输出；通过修改 `/home/hello.z` 常量 `30 → 50` 重编运行（`sum=104` / `sum=84`）验证 100% 真实自举闭环。

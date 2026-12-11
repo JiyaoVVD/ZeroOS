@@ -609,4 +609,4 @@ func spawn_by_alias_locked(arg, custom_title) {
     if (r8(custom_title) != 0) { return spawn_user_app_locked(arg, 298, 20, 480, 280, COL_CYAN, custom_title, custom_title); }
     return spawn_user_app_locked(arg, 298, 20, 480, 280, COL_CYAN, arg, arg);
 }
-func kernel_build_z(src_name, out_app) { return -1; }
+// kernel_build_z implemented in k_auth_ecall.z (Release 76)

@@ -351,6 +351,75 @@ func vfs_write_hook(p, src, len) {
     return -99;
 }
 
+func k_read_any(path, dst, maxl) {
+    var n = vfs_read_hook(path, dst, maxl);
+    if (n != -99) { return n; }
+    return fs_read(path, dst, maxl);
+}
+
+func k_write_any(path, src, len) {
+    var n = vfs_write_hook(path, src, len);
+    if (n != -99) { return n; }
+    return fs_write(path, src, len, FS_FLAG_FILE);
+}
+
+func k_run_pipe(in_adr, in_len, out_adr, out_cap) {
+    var fn = TOOL_LOAD_ADDR;
+    var rc = 0;
+    w32(MMIO_PIPE_IN_ADDR, in_adr);
+    w32(MMIO_PIPE_IN_LEN,  in_len);
+    w32(MMIO_PIPE_IN_POS,  0);
+    w32(MMIO_PIPE_OUT_ADR, out_adr);
+    w32(MMIO_PIPE_OUT_CAP, out_cap);
+    w32(MMIO_PIPE_OUT_LEN, 0);
+    w32(MMIO_PIPE_MODE,    3);
+    rc = fn();
+    w32(MMIO_PIPE_MODE,    0);
+    return rc;
+}
+
+// Release 76: Real Self-Hosted ZLang 12.0 BUILD (.z -> .rom) & RUN (.rom -> .log)
+func kernel_build_z(src_name, out_path) {
+    var slen = 0; var crt_len = 0; var asm_len = 0; var bin_len = 0; var rc = 0;
+    var ol = strlen(out_path);
+
+    // Mode A: RUN compiled binary (out_path ends with ".log")
+    if (ol >= 4 && r8(out_path+ol-4)=='.' && r8(out_path+ol-3)=='l' && r8(out_path+ol-2)=='o' && r8(out_path+ol-1)=='g') {
+        bin_len = fs_read("/var/codex_out.rom", TOOL_LOAD_ADDR, 65536); if (bin_len <= 0) { bin_len = k_read_any(src_name, TOOL_LOAD_ADDR, 65536); }
+        if (bin_len <= 0) { return -1; }
+        k_run_pipe(PIPE_B_ADDR, 0, PIPE_A_ADDR, 3800);
+        asm_len = r32(MMIO_PIPE_OUT_LEN);
+        if (asm_len > 3800) { asm_len = 3800; }
+        w8(PIPE_A_ADDR + asm_len, 0);
+        k_write_any(out_path, PIPE_A_ADDR, asm_len);
+        return asm_len;
+    }
+
+    // Mode B: BUILD .z source with real ZLang 12.0 /sys/zsc3.tool + /sys/zsasm2.tool
+    slen = k_read_any(src_name, PIPE_A_ADDR, 65536);
+    if (slen <= 0) { return -1; }
+    crt_len = fs_read("/src/crt/tool_crt0.s", PIPE_B_ADDR, 4096);
+    if (crt_len <= 0) { return -3; }
+    w8(PIPE_B_ADDR + crt_len, 10); crt_len++;
+
+    if (fs_read("/sys/zsc3.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -2; }
+    rc = k_run_pipe(PIPE_A_ADDR, slen, PIPE_B_ADDR + crt_len, PIPE_CAP - crt_len - 16);
+    asm_len = r32(MMIO_PIPE_OUT_LEN);
+    if (rc != 0 || asm_len <= 0) {
+        if (asm_len > 256) { asm_len = 256; }
+        k_write_any("/tmp/codex_build.log", PIPE_B_ADDR + crt_len, asm_len);
+        return -2;
+    }
+
+    if (fs_read("/sys/zsasm2.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -3; }
+    rc = k_run_pipe(PIPE_B_ADDR, crt_len + asm_len, PIPE_A_ADDR, PIPE_CAP);
+    bin_len = r32(MMIO_PIPE_OUT_LEN);
+    if (rc != 0 || bin_len <= 0) { return -3; }
+
+    fs_write("/var/codex_out.rom", PIPE_A_ADDR, bin_len, FS_FLAG_FILE); if (k_write_any(out_path, PIPE_A_ADDR, bin_len) < 0) { return -4; }
+    return bin_len;
+}
+
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
     var caller = 0;
     var slot = 0;
