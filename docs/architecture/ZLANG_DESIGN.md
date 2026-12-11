@@ -59,3 +59,12 @@
 - **死尾声消除（Dead Trailing Epilogue Elimination）**：通过控制流完备的 `last_was_ret` 追踪（在 `do`/`if`/`while`/`for`/`switch` 出口严格清零），消除无条件 `return` 结尾函数的不可达尾部 `MOV R1, R0` + `epilogue`。
 - **Peephole 3.0 窥孔管线**：`JMP _Lx` 直落 `_Lx:` 消除、同帧槽 `STW R1, [FP+off]` → `LDW R1, [FP+off]` 冗余重载消除、`MOV Rk, R1` → `MOV R1, Rk` 寄存器回读消除、死零加载 `MOV R1, R0` 消除、`PUSH R1 / POP R1` 往返与自搬运/`+0`/`|0`/`^0` 空操作过滤。
 - **3-Stage 固定点自举与实测收益**：`/sys/zsc3.rom` Stage 2 = Stage 3 = `99,525 B`（同步更新机内 `/sys/zsc3.tool` `99,269 B`）；零源码改动下 `zide.app` 缩减 `-2,036 B (-3.79%)`、`wshell.app` 缩减 `-1,884 B (-3.59%)`。
+
+
+---
+
+## 七、ZLang 13.0（Release 81）：词法级预处理器与精准行号诊断
+
+- **单遍词法级预处理器**：支持全局或函数体内 `#define NAME`、`#define NAME <int|0xhex|-neg|ident_alias>`、`#undef NAME` 以及最多 16 层嵌套的 `#ifdef` / `#ifndef` / `#else` / `#endif`（跳过分支安全丢弃非法语法与注释），并自动预定义内置版本宏 `__ZLANG__ = 130`。
+- **精准行号与符号诊断**：`expect(tk)` 与错误路径输出 `[zsc3] ERR L<line>: <msg> near '<tok>'`（例如 `[zsc3] ERR L3: expected ';' near 'return'`），直通 `CODEX IDE 3.5` 与 `POLARIS Shell 3.5`。
+- **3-Stage 固定点自举**：Stage 1 = Stage 2 = Stage 3 = `101,211 B` 逐字节收敛，同步安装 `/sys/zsc3.rom` 与机内 `/sys/zsc3.tool`（`100,955 B`）。
