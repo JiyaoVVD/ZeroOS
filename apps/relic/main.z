@@ -83,6 +83,7 @@ func run_relic_probe() {
     else { r_rb_ok = 0; }
 }
 
+struct UiEvent uev;
 func main() {
     var spin = 0; var mx = 0; var my = 0; var clk = 0;
     var h0 = 0; var h1 = 0; var h2 = 0;
@@ -96,7 +97,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { run_relic_probe(); dirty = 1; } if (uev.key == 3) { clip_set("RELIC Vault: CoW Snapshots + LZSS + Keystream OK"); } }
         if (ui_ok != 0) {
             h0 = zso_ui_hit(mx, my, 12,  26, 94, 16);
             h1 = zso_ui_hit(mx, my, 112, 26, 56, 16);

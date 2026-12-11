@@ -49,6 +49,7 @@ func blit_bmp_to_canvas(ox, oy) {
     }
 }
 
+struct UiEvent uev;
 func main() {
     var spin = 0;
     wg_init();
@@ -56,7 +57,7 @@ func main() {
     load_prism_bmp();
 
     while (1) {
-        os_win_poll(ev);
+        if (ui_poll_event(&uev) != 0 && uev.key == 3) { clip_set("PRISM Ray3D: HCR-003 SSE2 1.53x (/home/prism.bmp)"); }
         wg_clear(0x07101E);
         if (ui_ok != 0) {
             libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 24, 0x0C1A32, 0x2A5490, 0x00E5CC);

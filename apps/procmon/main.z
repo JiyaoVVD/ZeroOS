@@ -49,6 +49,7 @@ func core_color(cid) {
     return COL_MAGENTA;
 }
 
+struct UiEvent uev;
 func main() {
     var i = 0;
     var k = 0;
@@ -68,6 +69,7 @@ func main() {
     for (i = 0; i < 10; i++) { c1_hist[i] = 6; c2_hist[i] = 5; c3_hist[i] = 4; }
 
     while (1) {
+        if (ui_poll_event(&uev) != 0 && uev.key == 3) { clip_set("PROCMON: 16C MT+JIT 512MB RAM F:0"); }
         os_sys_stats(stats);
         os_smp_info(smp_st);
         os_pmm_info(pmm_st, 0);

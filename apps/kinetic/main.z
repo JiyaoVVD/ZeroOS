@@ -93,6 +93,7 @@ func kin_try_move(dx, dy) {
     if (kin_cell(pl_x / 1024, ny / 1024) == 0) { pl_y = ny; }
 }
 
+struct UiEvent uev;
 func main() {
     var spin = 0; var mx = 0; var my = 0; var clk = 0; var ch = 0;
     var h0 = 0; var h1 = 0; var p = 0;
@@ -104,7 +105,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; ch = ev[3]; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; ch = uev.key; if (uev.wheel != 0) { pl_yaw = (pl_yaw + uev.wheel * 8) & 255; } if (uev.key == 3) { clip_set("KINETIC 3D Maze: GPU3D Patrol Active"); } }
         if (ui_ok != 0) {
             h0 = libui_hit(mx, my, 12, 26, 92, 16);
             h1 = libui_hit(mx, my, 110, 26, 74, 16);

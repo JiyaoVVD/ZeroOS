@@ -80,6 +80,7 @@ func poll_live_vfs() {
     if (sz > 0) { w8(dev_rtc + sz, 0); }
 }
 
+struct UiEvent uev;
 func main() {
     var spin = 0; var mx = 0; var my = 0; var clk = 0;
     var h0 = 0; var h1 = 0; var h2 = 0;
@@ -92,7 +93,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { poll_live_vfs(); dirty = 1; } if (uev.key == 3) { clip_set("BRIDGE VFS: /proc /tmp /dev 4 mounts OK"); } }
         if (ui_ok != 0) {
             h0 = zso_ui_hit(mx, my, 12,  26, 94, 16);
             h1 = zso_ui_hit(mx, my, 112, 26, 84, 16);

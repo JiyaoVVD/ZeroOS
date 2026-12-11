@@ -217,6 +217,7 @@ func canvas_render_glyphs() {
     return 0;
 }
 
+struct UiEvent uev;
 func main() {
     var spin = 0; var mx = 0; var my = 0; var clk = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
@@ -231,7 +232,7 @@ func main() {
 
     while (1) {
         clk = 0;
-        if (os_win_poll(ev) == 0) { mx = ev[0]; my = ev[1]; clk = ev[2] & 2; }
+        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { if (cur_main_theme == 0) { cur_main_theme = 1; } else { cur_main_theme = 0; } build_declarative_tree(); dirty = 1; } if (uev.key == 3) { clip_set("CANVAS UI: FlexBox + Dirty-Rect + Dual Theme"); } }
         if (clk != 0) {
             if (c_hit_node(id_btn_theme, mx, my) != 0) {
                 if (cur_main_theme == 0) { cur_main_theme = 1; } else { cur_main_theme = 0; }
