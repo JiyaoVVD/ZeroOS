@@ -35,6 +35,7 @@ module polaris {
     // POLARIS 3.0: Stateful CWD, 16-entry Command History & Clear Flag
     byte cwd_buf[64];
     byte path_res[96];
+    byte path_out[96];
     byte hist_buf[1280]; // 16 * 80B
     var  hist_cnt = 0;
     var  hist_nav = 0;
@@ -278,12 +279,14 @@ module polaris {
         if (sp < 0) {
             // Complete command builtin
             pfx = buf; st = 0;
+            r = try_comp(buf, st, pfx, "build");   if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "cat");     if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "cd");      if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "clear");   if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "clip");    if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "echo");    if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "env");     if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "exec");    if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "export");  if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "grep");    if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "head");    if (r >= 0) { return r; }
@@ -314,6 +317,7 @@ module polaris {
         r = try_comp(buf, st, pfx, "/proc/meminfo");       if (r >= 0) { return r; }
         r = try_comp(buf, st, pfx, "/proc/procs");         if (r >= 0) { return r; }
         r = try_comp(buf, st, pfx, "/proc/trace");         if (r >= 0) { return r; }
+        r = try_comp(buf, st, pfx, "/var/codex_out.rom");  if (r >= 0) { return r; }
         r = try_comp(buf, st, pfx, "/tmp/");               if (r >= 0) { return r; }
         r = try_comp(buf, st, pfx, "/bin/");               if (r >= 0) { return r; }
         r = try_comp(buf, st, pfx, "/etc/apps/");          if (r >= 0) { return r; }
@@ -501,12 +505,46 @@ module polaris {
             o = sapp_i(out_buf, o, n, 1024);
             return sapp(out_buf, o, "\n", 1024);
         }
+        if (steq(tok_a, "build")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            if (r8(tok_b) == 0) { return sapp(out_buf, 0, "usage: build <src.z> [out.rom]\n", 1024); }
+            res_p(tok_b, path_res);
+            p = next_word(cmd_str, p, tok_c, 64);
+            if (r8(tok_c) != 0) { res_p(tok_c, path_out); }
+            else { scopy(path_out, "/tmp/codex_out.rom", 96); }
+            n = pol_io_build(path_res, path_out);
+            if (n > 0) {
+                o = sapp(out_buf, 0, "BUILD OK: ", 1024);
+                o = sapp(out_buf, o, path_out, 1024);
+                o = sapp(out_buf, o, " (", 1024);
+                o = sapp_i(out_buf, o, n, 1024);
+                return sapp(out_buf, o, " B)\n", 1024);
+            }
+            o = sapp(out_buf, 0, "BUILD FAIL: ", 1024);
+            n = pol_io_read("/tmp/codex_build.log", tmp_rd, 512);
+            if (n > 0) { w8(tmp_rd + n, 0); o = sapp(out_buf, o, tmp_rd, 1020); }
+            else { o = sapp(out_buf, o, "compiler error", 1020); }
+            if (o > 0 && r8(out_buf + o - 1) != 10) { o = sapp(out_buf, o, "\n", 1024); }
+            return o;
+        }
+        if (steq(tok_a, "exec")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            if (r8(tok_b) != 0) { res_p(tok_b, path_res); }
+            else { scopy(path_res, "/var/codex_out.rom", 96); }
+            n = pol_io_build(path_res, "/tmp/codex_run.log");
+            if (n < 0) { return sapp(out_buf, 0, "exec: failed to run rom\n", 1024); }
+            n = pol_io_read("/tmp/codex_run.log", out_buf, 1020);
+            if (n <= 0) { return sapp(out_buf, 0, "(no output)\n", 1024); }
+            w8(out_buf + n, 0);
+            if (r8(out_buf + n - 1) != 10) { n = sapp(out_buf, n, "\n", 1024); }
+            return n;
+        }
         if (steq(tok_a, "clear")) {
             want_clr = 1;
             return 0;
         }
         if (steq(tok_a, "help")) {
-            return sapp(out_buf, 0, "Builtins: cd pwd ls cat echo grep wc head ps trace env export\n          history clip run sh clear help | Pipes: | > >>\n", 1024);
+            return sapp(out_buf, 0, "Builtins: cd pwd ls cat echo grep wc head ps trace env export\n          build exec history clip run sh clear help | Pipes: | > >>\n", 1024);
         }
         o = sapp(out_buf, 0, "polaris: unknown cmd '", 1024);
         o = sapp(out_buf, o, tok_a, 1024);
