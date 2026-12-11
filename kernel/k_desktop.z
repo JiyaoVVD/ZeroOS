@@ -66,7 +66,7 @@ func aura_draw_clock_card() {
     w8(d_str + 2, 48 + ((yr / 10) % 10)); w8(d_str + 3, 48 + (yr % 10)); w8(d_str + 4, 45);
     w8(d_str + 5, 48 + (mo / 10)); w8(d_str + 6, 48 + (mo % 10)); w8(d_str + 7, 45);
     w8(d_str + 8, 48 + (dy / 10)); w8(d_str + 9, 48 + (dy % 10)); w8(d_str + 10, 0);
-    strcpy(d_str + 10, "  |  AURA 5.0 HYPERION");
+    strcpy(d_str + 10, "  |  AURA 5.2 HYPERION");
 
     aura_frosted_glass(150, 514, 386, 148, 16, 0x8A0A1428, 0xD800E5FF);
     gfx_fill_rect(162, 530, 4, 114, COL_CYAN);
@@ -227,6 +227,17 @@ var resize_ox   = 0;
 var resize_oy   = 0;
 var snap_zone   = 0; // 0=none, 1=left, 2=right, 3=top-max
 
+func focus_top_visible_win() {
+    var i = 0; var best = -1; var bz = -1;
+    for (i = 0; i < MAX_WINS; i++) {
+        if (wins[i].active != 0 && wins[i].minimized == 0 && wins[i].ws == cur_ws) {
+            if (wins[i].z > bz) { bz = wins[i].z; best = i; }
+        }
+    }
+    focused_win = best;
+    return best;
+}
+
 func handle_window_mouse() {
     var i = 0;
     var hit = -1;
@@ -350,11 +361,12 @@ func handle_window_mouse() {
     wx = wins[hit].x; wy = wins[hit].y; ww = wins[hit].w; wh = wins[hit].h;
     if (ui_mx >= wx + ww - 10 && ui_mx < wx + ww + 1 && ui_my >= wy && ui_my < wy + win_bar_h) {
         kill_pid(wins[hit].pid);
+        focus_top_visible_win();
         return 1;
     }
     if (ui_mx >= wx + ww - 22 && ui_mx < wx + ww - 11 && ui_my >= wy && ui_my < wy + win_bar_h) {
         wins[hit].minimized = 1;
-        if (focused_win == hit) { focused_win = -1; }
+        if (focused_win == hit) { focus_top_visible_win(); }
         return 1;
     }
     if (ui_mx >= wx + ww - 34 && ui_mx < wx + ww - 23 && ui_my >= wy && ui_my < wy + win_bar_h) {
@@ -712,7 +724,54 @@ func hor_append_i(dst, pos, v) {
     return hor_append_s(dst, pos, nb);
 }
 
-// AURA 5.0 HORIZON Hardware Frosted-Glass Dynamic .desktop Spotlight Launcher
+func sp_file_title(k) {
+    if (k == 0) { return "[SRC] hello.z"; }
+    if (k == 1) { return "[DOC] README.md"; }
+    if (k == 2) { return "[DOC] SYSTEM_GUIDE.md"; }
+    if (k == 3) { return "[DOC] ZLANG_GUIDE.md"; }
+    if (k == 4) { return "[DOC] APPS_MANUAL.md"; }
+    return "[SRC] polaris_demo.sh";
+}
+
+func sp_file_path(k) {
+    if (k == 0) { return "/home/hello.z"; }
+    if (k == 1) { return "/docs/README.md"; }
+    if (k == 2) { return "/docs/SYSTEM_GUIDE.md"; }
+    if (k == 3) { return "/docs/ZLANG_GUIDE.md"; }
+    if (k == 4) { return "/docs/APPS_MANUAL.md"; }
+    return "/etc/polaris_demo.sh";
+}
+
+func sp_file_col(k) {
+    if (k == 0) { return 0xFF4ADE80; }
+    if (k == 3) { return 0xFF38BDF8; }
+    if (k == 5) { return 0xFFC084FC; }
+    return 0xFFFFD166;
+}
+
+func sp_open_file(path) {
+    var n = 0;
+    while (r8(path + n) != 0 && n < 120) { w8(k_clip_buf + n, r8(path + n)); n++; }
+    w8(k_clip_buf + n, 0);
+    k_clip_len = n;
+    vfs_write_hook("/tmp/open_file.txt", path, n);
+    pulse_open = 0; start_menu_open = 0; hor_qlen = 0; w8(hor_q, 0);
+    spawn_alias_safe("ide");
+}
+
+func sp_file_card(x, y, w, h, title, path, acc_argb) {
+    var hov = ui_in_rect(x, y, w, h);
+    var bg = 0x101C34; var bd = 0x264470;
+    if (hov != 0) { bg = 0x1A3458; bd = COL_CYAN; }
+    gfx_fill_rect(x, y, w, h, bg);
+    gfx_rect(x, y, w, h, bd);
+    gfx_fill_rect(x, y, 4, h, acc_argb & 0xFFFFFF);
+    aura_glyph_draw(x + 12, y + 6,  14 | 0x10000, acc_argb, title);
+    aura_glyph_draw(x + 12, y + 25, 11 | 0x20000, 0xFF94A3B8, path);
+    if (hov != 0 && ui_mclick != 0) { sp_open_file(path); }
+}
+
+// AURA 5.2 HORIZON Hardware Frosted-Glass Spotlight 2.0 (Apps + Docs + Source)
 func draw_horizon_spotlight() {
     var px = 310; var py = 96; var pw = 660; var ph = 396;
     var cw = 198; var ch = 46; var gx = px + 20; var gy = py + 82;
@@ -730,18 +789,26 @@ func draw_horizon_spotlight() {
     if (hor_qlen > 0) {
         aura_glyph_draw(px + 54, py + 29, 18 | 0x10000, 0xFFF8FAFC, hor_q);
     } else {
-        aura_glyph_draw(px + 54, py + 31, 15, 0xFF94A3B8, "Search /etc/apps/*.desktop dynamically... (Ctrl+K)");
+        aura_glyph_draw(px + 54, py + 31, 15, 0xFF94A3B8, "Search Apps, [DOC] & [SRC]... (Ctrl+K)");
     }
-    aura_glyph_draw(px + pw - 166, py + 31, 13 | 0x10000, 0xFFFFD166, "AURA 5.0 HORIZON");
+    aura_glyph_draw(px + pw - 172, py + 31, 13 | 0x10000, 0xFFFFD166, "AURA 5.2 SPOTLIGHT");
 
-    // Live filter matching .desktop entries by alias, title, or exec
+    // Live filter matching .desktop apps + [DOC]/[SRC] entries when searching
     mcnt = 0;
-    for (i = 0; i < hor_cnt; i++) {
+    for (i = 0; i < hor_cnt && mcnt < 32; i++) {
         if (hor_match(hor_titles + (i * 24)) != 0
          || hor_match(hor_aliases + (i << 4)) != 0
          || hor_match(hor_subs + (i * 24)) != 0) {
             hor_filt_idx[mcnt] = i;
             mcnt++;
+        }
+    }
+    if (hor_qlen > 0) {
+        for (i = 0; i < 6 && mcnt < 32; i++) {
+            if (hor_match(sp_file_title(i)) != 0 || hor_match(sp_file_path(i)) != 0) {
+                hor_filt_idx[mcnt] = 100 + i;
+                mcnt++;
+            }
         }
     }
     pages = (mcnt + 11) / 12;
@@ -756,11 +823,18 @@ func draw_horizon_spotlight() {
         idx = hor_filt_idx[start_i + slot];
         col = slot % 3;
         row = slot / 3;
-        hor_card(
-            gx + col * 210, gy + row * 56, cw, ch,
-            hor_titles + (idx * 24), hor_subs + (idx * 24),
-            hor_accs[idx], hor_aliases + (idx << 4)
-        );
+        if (idx >= 100) {
+            sp_file_card(
+                gx + col * 210, gy + row * 56, cw, ch,
+                sp_file_title(idx - 100), sp_file_path(idx - 100), sp_file_col(idx - 100)
+            );
+        } else {
+            hor_card(
+                gx + col * 210, gy + row * 56, cw, ch,
+                hor_titles + (idx * 24), hor_subs + (idx * 24),
+                hor_accs[idx], hor_aliases + (idx << 4)
+            );
+        }
     }
 
     // Bottom Pagination + Quick Actions + Dynamic Count Strip
@@ -790,7 +864,7 @@ func draw_horizon_spotlight() {
     p = hor_append_i(hor_stat_s, p, hor_cnt);
     p = hor_append_s(hor_stat_s, p, " .desktop Apps (Dynamic) | Showing: ");
     p = hor_append_i(hor_stat_s, p, mcnt);
-    p = hor_append_s(hor_stat_s, p, " | 8-Way Resize + Edge Snap");
+    p = hor_append_s(hor_stat_s, p, " | +6 [DOC]/[SRC] Indexed");
     aura_glyph_draw(px + 22, py + 362, 12 | 0x20000, 0xFF4ADE80, hor_stat_s);
 }
 func aura_load_wallpaper(path) {
@@ -939,13 +1013,16 @@ func draw_desktop_aura() {
     gfx_text(14, 606, "128 MB Disk", COL_CYAN, 1);
     gfx_text(14, 622, "JIT + GPU2D", COL_MAGENTA, 1);
     gfx_hline(14, 640, 106, 0x1E365C);
-    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 5.0 HD");
+    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 5.2 HD");
     aura_glyph_draw(14, 661, 12,           0xFF94A3B8, "GLYPH + GFX2");
 
     // 2.5 AURA 3.5 Frosted-Glass Aurora Big Clock Card (GLYPH 46px AA)
     aura_draw_clock_card();
 
     // 3. Painter's Algorithm Window Compositing
+    if (focused_win >= 0 && (wins[focused_win].active == 0 || wins[focused_win].minimized != 0 || wins[focused_win].ws != cur_ws)) {
+        focus_top_visible_win();
+    }
     for (i = 0; i < MAX_WINS; i++) {
         if (wins[i].active != 0 && wins[i].minimized == 0 && wins[i].ws == cur_ws) { win_order[cnt] = i; cnt++; }
     }
@@ -998,7 +1075,7 @@ func draw_desktop_aura() {
                     if (wins[i].minimized != 0) {
                         wins[i].minimized = 0; top_z++; wins[i].z = top_z; focused_win = i;
                     } else if (focused_win == i) {
-                        wins[i].minimized = 1; focused_win = -1;
+                        wins[i].minimized = 1; focus_top_visible_win();
                     } else {
                         top_z++; wins[i].z = top_z; focused_win = i;
                     }
@@ -1021,9 +1098,9 @@ func draw_desktop_aura() {
     // Virtual Workspaces [WS 1] [WS 2]
     if (cur_ws == 0) {
         if (aura_pill_btn(824, 3, 52, 22, "WS 1", 0x16486E, COL_CYAN,  "Active: Virtual Workspace 1")) { cur_ws = 0; }
-        if (aura_pill_btn(880, 3, 52, 22, "WS 2", 0x0E182C, COL_GRAY,  "Switch to Virtual Workspace 2")) { cur_ws = 1; drag_win = -1; resize_win = -1; focused_win = -1; }
+        if (aura_pill_btn(880, 3, 52, 22, "WS 2", 0x0E182C, COL_GRAY,  "Switch to Virtual Workspace 2")) { cur_ws = 1; drag_win = -1; resize_win = -1; focus_top_visible_win(); }
     } else {
-        if (aura_pill_btn(824, 3, 52, 22, "WS 1", 0x0E182C, COL_GRAY,  "Switch to Virtual Workspace 1")) { cur_ws = 0; drag_win = -1; resize_win = -1; focused_win = -1; }
+        if (aura_pill_btn(824, 3, 52, 22, "WS 1", 0x0E182C, COL_GRAY,  "Switch to Virtual Workspace 1")) { cur_ws = 0; drag_win = -1; resize_win = -1; focus_top_visible_win(); }
         if (aura_pill_btn(880, 3, 52, 22, "WS 2", 0x144838, COL_GREEN, "Active: Virtual Workspace 2")) { cur_ws = 1; }
     }
 
@@ -1170,7 +1247,7 @@ func main() {
         fs_format();
         set_toast("ZeroFS 2.0 formatted (16384 KB)");
     } else {
-        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 5.0 | Dynamic .desktop Launcher | 8-Way Resize & Edge Snap"); aura_notify("AURA 5.0 | HORIZON Dynamic", "Ctrl+K Spotlight + Retina AA Ready"); }
+        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 5.2 | Dynamic .desktop Launcher | 8-Way Resize & Edge Snap"); aura_notify("AURA 5.2 | Spotlight 2.0", "Ctrl+K Apps+Docs+Src + Auto-Focus"); }
         else             { set_toast("ZEROOS 26.0 HYPERION + VORTEX"); }
     }
     load_sys_cfg();

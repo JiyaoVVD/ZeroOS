@@ -90,3 +90,11 @@ flowchart LR
 - **统一 1024 B 系统剪贴板 `/dev/clip`**：`k_mm.z` `k_clip_buf` 扩容至 `1024 B`，并在 `k_auth_ecall.z` `vfs_read_hook` / `vfs_write_hook` 映射为 `/dev/clip`，与 `SYS_CLIP_SET`/`SYS_CLIP_GET` 共享同一内核缓冲区，实现 GUI 应用与 Shell 管道互通。
 - **硬件滚轮事件转发与 `Ctrl+C` 路由**：`k_desktop.z` `sys_mouse_wheel()` 写入 `win_ev_wheel[12]`，`SYS_WIN_POLL` 打包至 `ev[2]` bit 8..15（读后自动清零，向后兼容 bit 0..5）；`Ctrl+C` 在 `wshell` 触发 `SIGINT`，在其余 GUI 应用中透传至键盘队列。
 - **强类型 `ZLang 12.0` 输入 SDK（`sdk/os_api.z`）**：提供 `struct UiEvent`（`32 B`）、`ui_poll_event(struct UiEvent* ev)`（成功返回 `1`）与 `clip_set`/`clip_get`，已率先接入 `CODEX IDE 3.0`（`Ctrl+C` / `Ctrl+V` / 滚轮滚动）。
+
+
+---
+
+## 十、AURA 5.2 窗口焦点自愈与 Spotlight 2.0（Release 73 · `245,785 B`，余量 `16.0 KB`）
+
+- **窗口焦点自动交接与任务栏切换**：`k_desktop.z` 新增 `focus_top_visible_win()`，在标题栏关闭、最小化、任务栏胶囊切换最小化/恢复、工作区切换（`WS 1`/`WS 2`）及合成器守卫中自动将键盘焦点移交给当前工作区最顶层可见窗口，杜绝焦点悬空。
+- **`Ctrl+K` Spotlight 2.0**：保持默认 24 应用清爽 2 页浏览，输入搜索词时联合检索 6 个核心系统文档与源码（`[DOC]`/`[SRC]`），点击后自动将路径写入 `/tmp/open_file.txt` 与 `/dev/clip` 并拉起 `CODEX IDE 3.0`。
