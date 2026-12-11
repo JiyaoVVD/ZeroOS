@@ -13,6 +13,8 @@
 //   - ZeroFS 2.0 Hierarchical Inode Filesystem (/bin, /sys, /src, /assets, /home)
 // =============================================================================
 
+// Verified Memory Map: 0x00000000..0x0007FFFF Kernel (512 KB ceiling) | 0x00080000 USER_LOAD_ADDR | 512 MB RAM
+const KERNEL_CEILING  = 0x00080000; // 512 KB (524,288 B)
 const USER_LOAD_ADDR  = 0x00080000;
 const MMIO_RTC_DATE   = 0x003F0200; // HCR-001: [31:16]=year, [15:8]=month, [7:0]=day
 const MMIO_RTC_TIME   = 0x003F0204; // HCR-001: [27:24]=wday, [23:16]=hour, [15:8]=min, [7:0]=sec
@@ -950,4 +952,3 @@ func copy_str_from_user(dst_pa, src_va, max_len) {
     w8(dst_pa + max_len - 1, 0);
     return i;
 }
-

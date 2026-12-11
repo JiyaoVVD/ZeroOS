@@ -251,7 +251,7 @@ func vfs_read_hook(p, dst, max_len) {
             n = vfs_cat_int(dst, n, pmm_used);
             n = vfs_cat(dst, n, "\nPagesFree: ");
             n = vfs_cat_int(dst, n, 114688 - pmm_used);
-            n = vfs_cat(dst, n, "\n");
+            n = vfs_cat(dst, n, "\nKernelCeiling: 512 KB (0x00080000)\n");
             return n;
         }
         if (str_eq(p, "/proc/uptime")) {
@@ -1085,4 +1085,3 @@ func kernel_syscall(num, a1, a2, a3, a4) {
     spin_unlock();
     return rc;
 }
-
