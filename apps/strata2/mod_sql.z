@@ -1,0 +1,197 @@
+// =============================================================================
+// /src/apps/strata2/mod_sql.z - STRATA 3.0 Interactive SQL & CSV Export Engine
+// Supports: SELECT * [WHERE val>=N | val<=N] [ORDER DESC|ASC], INSERT name val, COMPACT
+// =============================================================================
+
+#define SQL_MAX_ROWS 16
+#define SQL_NAME_W   16
+
+module sqldb {
+    var  row_id[16];
+    byte row_name[256]; // 16 * 16 B
+    var  row_val[16];
+    var  row_tx[16];
+    var  row_cnt  = 0;
+    var  next_id  = 108;
+    var  next_tx  = 5;
+
+    var  res_idx[16];
+    var  res_n    = 0;
+    var  r_sum    = 0;
+    var  r_avg    = 0;
+    var  r_min    = 0;
+    var  r_max    = 0;
+
+    var  last_op  = 0; // 0=SELECT, 1=INSERT, 2=COMPACT
+    var  flt_mode = 1; // 0=ALL, 1=GE, 2=LE
+    var  flt_val  = 50;
+    var  ord_desc = 1;
+
+    func lower(c) { if (c >= 65 && c <= 90) { return c + 32; } return c; }
+
+    func s_copy(dst, src, maxl) {
+        var i = 0; var c = 0;
+        while (i + 1 < maxl) { c = r8(src + i); if (c == 0) { break; } w8(dst + i, c); i += 1; }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func s_app(dst, pos, cap, src) {
+        var i = 0; var c = 0;
+        while (pos + 1 < cap) { c = r8(src + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func s_app_i(dst, pos, cap, n) {
+        byte nb[16]; var i = 0;
+        if (n < 0) { pos = s_app(dst, pos, cap, "-"); n = 0 - n; }
+        if (n == 0) { return s_app(dst, pos, cap, "0"); }
+        while (n > 0) { nb[i] = 48 + (n % 10); n /= 10; i += 1; }
+        while (i > 0 && pos + 1 < cap) { i -= 1; w8(dst + pos, nb[i]); pos += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func ci_find(hay, ndl) {
+        var i = 0; var j = 0; var c = 0;
+        while (r8(hay + i) != 0) {
+            j = 0;
+            while (1) {
+                c = r8(ndl + j);
+                if (c == 0) { return i; }
+                if (lower(r8(hay + i + j)) != lower(c)) { break; }
+                j += 1;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    func parse_int_at(s, pos) {
+        var v = 0; var c = 0;
+        while (r8(s + pos) == 32) { pos += 1; }
+        while (1) {
+            c = r8(s + pos);
+            if (c < 48 || c > 57) { break; }
+            v = v * 10 + (c - 48);
+            pos += 1;
+        }
+        return v;
+    }
+
+    func add_row(id, name, val, tx) {
+        if (row_cnt >= SQL_MAX_ROWS) { return -1; }
+        row_id[row_cnt] = id;
+        s_copy(row_name + row_cnt * SQL_NAME_W, name, SQL_NAME_W);
+        row_val[row_cnt] = val;
+        row_tx[row_cnt]  = tx;
+        row_cnt += 1;
+        return row_cnt - 1;
+    }
+
+    func run_select() {
+        var i = 0; var j = 0; var ok = 0; var tmp = 0; var v = 0;
+        res_n = 0; r_sum = 0; r_min = 9999; r_max = 0;
+        for (i = 0; i < row_cnt; i++) {
+            v = row_val[i]; ok = 1;
+            if (flt_mode == 1 && v < flt_val) { ok = 0; }
+            if (flt_mode == 2 && v > flt_val) { ok = 0; }
+            if (ok != 0) {
+                res_idx[res_n] = i; res_n += 1;
+                r_sum += v;
+                if (v < r_min) { r_min = v; }
+                if (v > r_max) { r_max = v; }
+            }
+        }
+        if (res_n == 0) { r_min = 0; r_avg = 0; }
+        else { r_avg = r_sum / res_n; }
+        // Sort results
+        for (i = 0; i < res_n; i++) {
+            for (j = i + 1; j < res_n; j++) {
+                if ((ord_desc != 0 && row_val[res_idx[j]] > row_val[res_idx[i]]) ||
+                    (ord_desc == 0 && row_val[res_idx[j]] < row_val[res_idx[i]])) {
+                    tmp = res_idx[i]; res_idx[i] = res_idx[j]; res_idx[j] = tmp;
+                }
+            }
+        }
+        return res_n;
+    }
+
+    func init() {
+        row_cnt = 0; next_id = 108; next_tx = 5;
+        add_row(104, "aegis_sec",  91, 1);
+        add_row(106, "cronos_svc", 88, 3);
+        add_row(101, "core_mm",    82, 1);
+        add_row(105, "valence_vm", 73, 1);
+        add_row(102, "nexus_bus",  64, 2);
+        add_row(103, "idle_bg",    28, 2);
+        flt_mode = 1; flt_val = 50; ord_desc = 1;
+        return run_select();
+    }
+
+    func exec(cmd) {
+        var pos = 0; var i = 0; var c = 0; var val = 0;
+        byte nm[16];
+        if (ci_find(cmd, "compact") >= 0) {
+            last_op = 2;
+            return run_select();
+        }
+        pos = ci_find(cmd, "insert");
+        if (pos >= 0) {
+            pos += 6;
+            while (r8(cmd + pos) == 32) { pos += 1; }
+            i = 0;
+            while (i < 14) {
+                c = r8(cmd + pos);
+                if (c == 0 || c == 32) { break; }
+                w8(nm + i, c); i += 1; pos += 1;
+            }
+            w8(nm + i, 0);
+            if (i == 0) { s_copy(nm, "new_svc", 16); }
+            val = parse_int_at(cmd, pos);
+            if (val <= 0) { val = 75; }
+            if (val > 100) { val = 100; }
+            add_row(next_id, nm, val, next_tx);
+            next_id += 1; next_tx += 1;
+            last_op = 1;
+            return run_select();
+        }
+        // SELECT parser
+        last_op = 0;
+        flt_mode = 0; flt_val = 0; ord_desc = 1;
+        pos = ci_find(cmd, ">=");
+        if (pos >= 0) { flt_mode = 1; flt_val = parse_int_at(cmd, pos + 2); }
+        else {
+            pos = ci_find(cmd, "<=");
+            if (pos >= 0) { flt_mode = 2; flt_val = parse_int_at(cmd, pos + 2); }
+        }
+        if (ci_find(cmd, "asc") >= 0) { ord_desc = 0; }
+        return run_select();
+    }
+
+    func export_csv(dst, cap) {
+        var p = 0; var i = 0; var k = 0;
+        p = s_app(dst, p, cap, "id,service,metric,txid\n");
+        for (i = 0; i < res_n; i++) {
+            k = res_idx[i];
+            p = s_app_i(dst, p, cap, row_id[k]); p = s_app(dst, p, cap, ",");
+            p = s_app(dst, p, cap, row_name + k * SQL_NAME_W); p = s_app(dst, p, cap, ",");
+            p = s_app_i(dst, p, cap, row_val[k]); p = s_app(dst, p, cap, ",");
+            p = s_app_i(dst, p, cap, row_tx[k]); p = s_app(dst, p, cap, "\n");
+        }
+        return p;
+    }
+
+    func res_cnt()    { return res_n; }
+    func res_sum()    { return r_sum; }
+    func res_avg()    { return r_avg; }
+    func res_min()    { return r_min; }
+    func res_max()    { return r_max; }
+    func total_rows() { return row_cnt; }
+    func get_op()     { return last_op; }
+    func res_id(i)    { return row_id[res_idx[i]]; }
+    func res_name(i)  { return row_name + res_idx[i] * SQL_NAME_W; }
+    func res_val(i)   { return row_val[res_idx[i]]; }
+    func res_tx(i)    { return row_tx[res_idx[i]]; }
+}

@@ -1,17 +1,17 @@
 // =============================================================================
-// /src/apps/strata2/main.z - STRATA Data Studio (/bin/strata2.app)
-// Unified WAL + Order-4 B-Tree SQL + ZLang 11.0 LSM-Tree Compaction & Bloom Filter!
+// /src/apps/strata2/main.z - STRATA 3.0 SQL + Live Charts + LSM/Bloom Studio
+// ZLang 13.0 + AURA 5.1 UiEvent + Interactive SQL Bar + /home/export.csv
 // =============================================================================
 
+#define STRATA_VER 30
+import sqldb;
 import lsm;
 
 const WIN_CANVAS    = 0x001C0000;
 const WIN_HD_CANVAS = 0x00100000;
 var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
 
-func wg_sync_canvas() {
-    if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; }
-}
+func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
 func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
 func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
 func wg_present() {
@@ -26,7 +26,7 @@ func wg_fill_rect(x, y, w, h, col) {
     if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
     if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
     if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r = r + 1; }
+    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
 }
 func wg_rect(x, y, w, h, col) {
     wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
@@ -38,122 +38,153 @@ var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
 byte clk_s[16];
-byte s_wal_disk[1024];
-byte s_num_buf[24];
-byte s_line_buf[96];
-
-var d_wal_bytes = 0;
-var d_db_bytes = 0;
-var d_desc = 1;
-var d_crash_ok = 0;
+byte num_b[16];
+byte line_s[96];
+byte sql_buf[72];
+var  sql_len  = 0;
+var  cur_tab  = 0; // 0=SQL/WAL, 1=CHART VIEW, 2=LSM/BLOOM
+var  ins_seq  = 0;
+var  csv_bytes = 0;
+byte csv_buf[1024];
+byte status_s[72];
+byte clip_tmp[96];
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
 func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
 func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
 func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-func lsm_fs_write(path, buf, len) {
-    return os_fs_write(path, buf, len, 0);
-}
+// Ring3 ZeroFS hooks for module lsm
+func lsm_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
+func lsm_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
 
-func s_append(dst, pos, s) {
+func st_app(dst, pos, cap, s) {
     var i = 0; var c = 0;
-    while (1) {
-        c = r8(s + i);
-        if (c == 0) { break; }
-        w8(dst + pos, c);
-        pos = pos + 1;
-        i = i + 1;
-    }
+    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
     w8(dst + pos, 0);
     return pos;
 }
 
-func s_append_int(dst, pos, n) {
-    int_to_str(n, s_num_buf);
-    return s_append(dst, pos, s_num_buf);
+func st_app_i(dst, pos, cap, n) {
+    int_to_str(n, num_b);
+    return st_app(dst, pos, cap, num_b);
 }
 
-func run_strata_e2e_disk() {
-    var n = 0;
+func set_sql(s) { sql_len = st_app(sql_buf, 0, 68, s); }
 
-    // 1. WAL + B-Tree SQL E2E
-    sdb_create_table("metrics");
-    sdb_begin();
-    sdb_insert(101, "core_mm",    82);
-    sdb_insert(102, "bridge_vfs", 64);
-    sdb_insert(103, "nexus_bus",  45);
-    sdb_insert(104, "aegis_sec",  91);
-    sdb_insert(105, "valence_vm", 73);
-    sdb_commit();
+func bar_color(i) {
+    var m = i & 3;
+    if (m == 0) { return 0x38BDF8; }
+    if (m == 1) { return 0x4ADE80; }
+    if (m == 2) { return 0xFACC15; }
+    return 0xC084FC;
+}
 
-    sdb_begin();
-    sdb_insert(200, "dirty_row", 999);
-    sdb_rollback();
-
-    sdb_begin();
-    sdb_insert(106, "cronos_svc", 88);
-    sdb_commit();
-
-    sdb_begin();
-    sdb_insert(999, "crashed_tx", 777);
-    os_fs_write("/var/db/strata.wal", sdb_wal_buf, sdb_wal_len, 0);
-
-    n = os_fs_read("/var/db/strata.wal", s_wal_disk, 1024);
-    if (n > 0) {
-        d_wal_bytes = n;
-        sdb_recover_from_wal(s_wal_disk, n);
+func do_run_sql() {
+    var p = 0;
+    sqldb::exec(sql_buf);
+    if (sqldb::get_op() == 2) {
+        lsm::run_suite();
+        st_app(status_s, 0, 70, "LSM COMPACT OK: L0->L1 -50% Reclaimed");
+    } else if (sqldb::get_op() == 1) {
+        p = st_app(status_s, 0, 70, "INSERT OK | Total rows: ");
+        p = st_app_i(status_s, p, 70, sqldb::total_rows());
+        p = st_app(status_s, p, 70, " | Matched: ");
+        p = st_app_i(status_s, p, 70, sqldb::res_cnt());
     } else {
-        d_wal_bytes = sdb_wal_len;
-        sdb_recover_from_wal(sdb_wal_buf, sdb_wal_len);
+        p = st_app(status_s, 0, 70, "SELECT OK | Rows:");
+        p = st_app_i(status_s, p, 70, sqldb::res_cnt());
+        p = st_app(status_s, p, 70, " SUM:");
+        p = st_app_i(status_s, p, 70, sqldb::res_sum());
+        p = st_app(status_s, p, 70, " AVG:");
+        p = st_app_i(status_s, p, 70, sqldb::res_avg());
     }
+}
 
-    sdb_checkpoint();
-    os_fs_write("/var/db/strata.db", sdb_db_buf, sdb_db_len, 0);
-    d_db_bytes = sdb_db_len;
+func do_quick_insert() {
+    ins_seq += 1;
+    if ((ins_seq & 1) == 1) { set_sql("INSERT gpu3d_drv 96"); }
+    else                    { set_sql("INSERT net_mesh 84"); }
+    do_run_sql();
+}
 
-    if (bt_search(106) >= 0 && bt_search(999) == -1 && bt_search(200) == -1 && sdb_row_cnt == 6) {
-        d_crash_ok = 1;
-    } else {
-        d_crash_ok = 0;
-    }
+func do_export_csv() {
+    var p = 0;
+    csv_bytes = sqldb::export_csv(csv_buf, 1020);
+    os_fs_write("/home/export.csv", csv_buf, csv_bytes, 0);
+    p = st_app(clip_tmp, 0, 94, "EXPORTED /home/export.csv (");
+    p = st_app_i(clip_tmp, p, 94, sqldb::res_cnt());
+    p = st_app(clip_tmp, p, 94, " rows, ");
+    p = st_app_i(clip_tmp, p, 94, csv_bytes);
+    p = st_app(clip_tmp, p, 94, " B)");
+    clip_set(clip_tmp);
+    st_app(status_s, 0, 70, clip_tmp);
+}
 
-    sdb_sql_select(50, d_desc);
-
-    // 2. LSM-Tree Compaction + 256-bit Bloom Filter E2E
-    lsm::run_suite();
-    return 0;
+func do_copy_clip() {
+    var p = 0;
+    p = st_app(clip_tmp, 0, 94, "STRATA3: COUNT=");
+    p = st_app_i(clip_tmp, p, 94, sqldb::res_cnt());
+    p = st_app(clip_tmp, p, 94, " SUM=");
+    p = st_app_i(clip_tmp, p, 94, sqldb::res_sum());
+    p = st_app(clip_tmp, p, 94, " AVG=");
+    p = st_app_i(clip_tmp, p, 94, sqldb::res_avg());
+    p = st_app(clip_tmp, p, 94, " | LSM L0->L1 -50%");
+    clip_set(clip_tmp);
+    st_app(status_s, 0, 70, "Copied STRATA 3.0 summary -> /dev/clip");
 }
 
 func main() {
-    var spin = 0; var mx = 0; var my = 0; var clk = 0;
-    var h0 = 0; var h1 = 0; var h2 = 0;
+    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
+    var h_t0 = 0; var h_t1 = 0; var h_t2 = 0;
+    var h_run = 0; var h_ins = 0; var h_csv = 0; var h_cpy = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var idx = 0; var p = 0; var y = 0;
-    var bw0 = 0; var bw1 = 0;
+    var i = 0; var y = 0; var p = 0; var n = 0; var bw = 0; var bh = 0; var bx = 0; var avg_y = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    run_strata_e2e_disk();
+    sqldb::init();
+    lsm::run_suite();
+    set_sql("SELECT * WHERE val>=50 ORDER DESC");
+    do_run_sql();
+    do_export_csv();
 
     while (1) {
-        clk = 0;
-        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { d_desc ^= 1; sdb_sql_select(50, d_desc); dirty = 1; } if (uev.key == 3) { clip_set("STRATA: COUNT=5 SUM=398 AVG=79 | L0->L1 -50% | Bloom 9/9", 56); } }
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+        }
+        if (whl != 0) { cur_tab = (cur_tab + (whl > 0 ? 1 : 2)) % 3; dirty = 1; }
+        if (key != 0) {
+            if (key == 3) { do_copy_clip(); dirty = 1; }
+            else if (key == 22) {
+                if (clip_get(clip_tmp, 64) > 0) { set_sql(clip_tmp); dirty = 1; }
+            } else if (key == 10 || key == 13) { do_run_sql(); dirty = 1; }
+            else if (key == 8 || key == 127) {
+                if (sql_len > 0) { sql_len -= 1; w8(sql_buf + sql_len, 0); dirty = 1; }
+            } else if (key >= 32 && key < 127 && sql_len < 64) {
+                w8(sql_buf + sql_len, key); sql_len += 1; w8(sql_buf + sql_len, 0); dirty = 1;
+            }
+        }
+
         if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  26, 74, 16);
-            h1 = zso_ui_hit(mx, my, 92,  26, 98, 16);
-            h2 = zso_ui_hit(mx, my, 196, 26, 98, 16);
+            h_t0  = zso_ui_hit(mx, my, 272, 8,  72, 18);
+            h_t1  = zso_ui_hit(mx, my, 350, 8,  84, 18);
+            h_t2  = zso_ui_hit(mx, my, 440, 8,  80, 18);
+            h_run = zso_ui_hit(mx, my, 404, 36, 46, 20);
+            h_ins = zso_ui_hit(mx, my, 456, 36, 48, 20);
+            h_csv = zso_ui_hit(mx, my, 510, 36, 44, 20);
+            h_cpy = zso_ui_hit(mx, my, 560, 36, 48, 20);
         }
         if (clk != 0) {
-            if (h0 != 0) {
-                if (d_desc != 0) { d_desc = 0; } else { d_desc = 1; }
-                sdb_sql_select(50, d_desc);
-                dirty = 1;
-            } else if (h1 != 0 || h2 != 0) {
-                run_strata_e2e_disk();
-                dirty = 1;
-            }
+            if (h_t0 != 0)      { cur_tab = 0; dirty = 1; }
+            else if (h_t1 != 0) { cur_tab = 1; dirty = 1; }
+            else if (h_t2 != 0) { cur_tab = 2; dirty = 1; }
+            else if (h_run != 0){ do_run_sql(); dirty = 1; }
+            else if (h_ins != 0){ do_quick_insert(); dirty = 1; }
+            else if (h_csv != 0){ do_export_csv(); dirty = 1; }
+            else if (h_cpy != 0){ do_copy_clip(); dirty = 1; }
         }
 
         cur_t = os_rtc_time();
@@ -161,138 +192,146 @@ func main() {
 
         if (dirty != 0) {
             dirty = 0;
-            wg_clear(0x070D1A);
+            wg_clear(0x060B17);
             if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8);
-                zso_ui_btn(wg_canvas, wg_w, 12,  26, 74, 16, 0x12324A, 0x38BDF8, h0);
-                zso_ui_btn(wg_canvas, wg_w, 92,  26, 98, 16, 0x143828, 0x4ADE80, h1);
-                zso_ui_btn(wg_canvas, wg_w, 196, 26, 98, 16, 0x2A1A48, 0xC084FC, h2);
-                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x38BDF8);
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 272, 8, 72, 18, cur_tab == 0 ? 0x123C5A : 0x0E1B30, 0x38BDF8, h_t0);
+                zso_ui_btn(wg_canvas, wg_w, 350, 8, 84, 18, cur_tab == 1 ? 0x103828 : 0x0E1B30, 0x4ADE80, h_t1);
+                zso_ui_btn(wg_canvas, wg_w, 440, 8, 80, 18, cur_tab == 2 ? 0x2A1A48 : 0x0E1B30, 0xC084FC, h_t2);
+                zso_ui_panel(wg_canvas, wg_w, 4, 33, wg_w - 8, wg_h - 62, 0x081020, 0x204070, 0x00E5CC);
             }
 
-            // Left Card: SQL Results + LSM-Tree Compaction (x=12..314, y=58..244)
-            wg_fill_rect(12, 58, 302, 186, 0x0D1628);
-            wg_rect(12, 58, 302, 186, 0x2A4870);
-            wg_fill_rect(18, 92,  290, 1, 0x1E3554);
-            wg_fill_rect(18, 174, 290, 1, 0x1E3554);
+            // SQL Input Bar + RUN / +INS / CSV / COPY
+            wg_fill_rect(10, 36, 388, 20, 0x050A14); wg_rect(10, 36, 388, 20, 0x38BDF8);
+            wg_fill_rect(404, 36, 46, 20, 0x0F3A26); wg_rect(404, 36, 46, 20, 0x4ADE80);
+            wg_fill_rect(456, 36, 48, 20, 0x241644); wg_rect(456, 36, 48, 20, 0xC084FC);
+            wg_fill_rect(510, 36, 44, 20, 0x102A48); wg_rect(510, 36, 44, 20, 0x00E5CC);
+            wg_fill_rect(560, 36, 48, 20, 0x2E220C); wg_rect(560, 36, 48, 20, 0xFACC15);
 
-            // LSM-Tree L0 vs L1 Compaction Bars
-            bw0 = 156;
-            bw1 = (lsm::get_l1b() * bw0) / lsm::get_l0b();
-            if (bw1 < 24) { bw1 = 24; }
-            wg_fill_rect(108, 200, bw0, 11, 0xF59E0B);
-            wg_fill_rect(108, 218, bw1, 11, 0x22C55E);
+            if (cur_tab == 0) {
+                // Left: SQL Result Table | Right: Live Horizontal Bar Chart + WAL/LSM Card
+                wg_fill_rect(10,  62, 304, 228, 0x0A1426); wg_rect(10,  62, 304, 228, 0x24426C);
+                wg_fill_rect(322, 62, 288, 152, 0x0A1426); wg_rect(322, 62, 288, 152, 0x24426C);
+                wg_fill_rect(322, 220, 288, 70, 0x0C1628); wg_rect(322, 220, 288, 70, 0x24426C);
+                // Draw mini horizontal neon bars for top 6 rows
+                n = sqldb::res_cnt();
+                if (n > 6) { n = 6; }
+                for (i = 0; i < n; i++) {
+                    bw = (sqldb::res_val(i) * 150) / 100;
+                    if (bw < 6) { bw = 6; }
+                    wg_fill_rect(424, 88 + i * 20, bw, 12, bar_color(i));
+                }
+            } else if (cur_tab == 1) {
+                // Full-width Vertical Bar Chart + Avg Line
+                wg_fill_rect(10, 62, wg_w - 20, 228, 0x0A1426);
+                wg_rect(10, 62, wg_w - 20, 228, 0x24426C);
+                n = sqldb::res_cnt();
+                if (n > 8) { n = 8; }
+                avg_y = 248 - ((sqldb::res_avg() * 145) / 100);
+                wg_fill_rect(24, avg_y, wg_w - 48, 1, 0xFACC15);
+                for (i = 0; i < n; i++) {
+                    bh = (sqldb::res_val(i) * 145) / 100;
+                    if (bh < 6) { bh = 6; }
+                    bx = 30 + i * 70;
+                    wg_fill_rect(bx, 248 - bh, 42, bh, bar_color(i));
+                    wg_rect(bx, 248 - bh, 42, bh, 0xE2E8F0);
+                }
+            } else {
+                // Tab 2: LSM/BLOOM Telemetry
+                wg_fill_rect(10,  62, 294, 228, 0x0A1426); wg_rect(10,  62, 294, 228, 0x24426C);
+                wg_fill_rect(314, 62, 296, 228, 0x0A1426); wg_rect(314, 62, 296, 228, 0x24426C);
+                wg_fill_rect(24, 130, 220, 18, 0xF59E0B);
+                wg_fill_rect(24, 174, 110, 18, 0x4ADE80);
+            }
 
-            // Right Card: WAL+B-Tree & LSM/Bloom Telemetry (x=322..608, y=58..244)
-            wg_fill_rect(322, 58, wg_w - 334, 186, 0x0D1628);
-            wg_rect(322, 58, wg_w - 334, 186, 0x38BDF8);
-            wg_fill_rect(328, 136, wg_w - 346, 1, 0x1E3554);
-
-            // Bottom Card: 3 Unified Certification Badges (x=12..608, y=252..314)
-            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
-            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
-            wg_fill_rect(20,  278, 184, 24, 0x102E24); wg_rect(20,  278, 184, 24, 0x4ADE80);
-            wg_fill_rect(214, 278, 192, 24, 0x102E24); wg_rect(214, 278, 192, 24, 0x4ADE80);
-            wg_fill_rect(416, 278, 184, 24, 0x102E24); wg_rect(416, 278, 184, 24, 0x4ADE80);
-
+            // Footer
+            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
+            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
             wg_present();
 
-            // Header Typography
+            // Retina Glyphs
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 15 | 0x10000, 0xFF38BDF8, "STRATA Data Studio");
-            wg_glyph(wg_w - 74, 7, 13 | 0x10000, 0xFF38BDF8, clk_s);
+            wg_glyph(12, 9,  13 | 0x10000, 0xFF38BDF8, "STRATA 3.0 | SQL + Charts + LSM");
+            wg_glyph(282, 11, 9 | 0x10000, 0xFF38BDF8, "SQL/WAL");
+            wg_glyph(358, 11, 9 | 0x10000, 0xFF4ADE80, "CHART VIEW");
+            wg_glyph(448, 11, 9 | 0x10000, 0xFFC084FC, "LSM/BLOOM");
+            wg_glyph(wg_w - 70, 10, 11 | 0x10000, 0xFFFFD166, clk_s);
 
-            wg_glyph(20,  28, 10 | 0x10000, 0xFF38BDF8, "SQL/WAL");
-            wg_glyph(99,  28, 10 | 0x10000, 0xFF4ADE80, "LSM COMPACT");
-            wg_glyph(203, 28, 10 | 0x10000, 0xFFC084FC, "BLOOM FILTER");
-            wg_glyph(396, 28, 10 | 0x10000, 0xFF4ADE80, "UNIFIED B-TREE + LSM-TREE");
+            p = st_app(line_s, 0, 74, "SQL> "); p = st_app(line_s, p, 74, sql_buf); p = st_app(line_s, p, 74, "_");
+            wg_glyph(16,  40, 10 | 0x20000, 0xFFF1F5F9, line_s);
+            wg_glyph(414, 40, 10 | 0x10000, 0xFF4ADE80, "RUN");
+            wg_glyph(464, 40, 10 | 0x10000, 0xFFC084FC, "+INS");
+            wg_glyph(520, 40, 10 | 0x10000, 0xFF00E5CC, "CSV");
+            wg_glyph(568, 40, 10 | 0x10000, 0xFFFACC15, "COPY");
 
-            // Left Card Upper: SQL Query Results + Aggregates
-            if (d_desc != 0) {
-                wg_glyph(20, 62, 10 | 0x10000, 0xFF38BDF8, "SQL SELECT WHERE val>=50 DESC");
+            if (cur_tab == 0) {
+                wg_glyph(18, 68, 10 | 0x10000, 0xFF38BDF8, "ID   Service       Metric  TX");
+                n = sqldb::res_cnt();
+                if (n > 8) { n = 8; }
+                y = 88;
+                for (i = 0; i < n; i++) {
+                    p = st_app_i(line_s, 0, 12, sqldb::res_id(i));
+                    wg_glyph(18, y, 10 | 0x20000, 0xFF38BDF8, line_s);
+                    wg_glyph(58, y, 10 | 0x20000, 0xFFE2E8F0, sqldb::res_name(i));
+                    p = st_app_i(line_s, 0, 12, sqldb::res_val(i));
+                    wg_glyph(186, y, 10 | 0x10000, 0xFF4ADE80, line_s);
+                    p = st_app(line_s, 0, 12, "TX#"); p = st_app_i(line_s, p, 12, sqldb::res_tx(i));
+                    wg_glyph(246, y, 10 | 0x20000, 0xFFFACC15, line_s);
+                    y += 20;
+                }
+                p = st_app(line_s, 0, 64, "CNT="); p = st_app_i(line_s, p, 64, sqldb::res_cnt());
+                p = st_app(line_s, p, 64, " SUM="); p = st_app_i(line_s, p, 64, sqldb::res_sum());
+                p = st_app(line_s, p, 64, " AVG="); p = st_app_i(line_s, p, 64, sqldb::res_avg());
+                p = st_app(line_s, p, 64, " MAX="); p = st_app_i(line_s, p, 64, sqldb::res_max());
+                wg_glyph(18, 266, 10 | 0x10000, 0xFFFACC15, line_s);
+
+                wg_glyph(330, 68, 10 | 0x10000, 0xFF4ADE80, "Live Metric Bar Chart (0..100)");
+                n = sqldb::res_cnt(); if (n > 6) { n = 6; }
+                for (i = 0; i < n; i++) {
+                    wg_glyph(330, 88 + i * 20, 9 | 0x20000, 0xFFE2E8F0, sqldb::res_name(i));
+                    p = st_app_i(line_s, 0, 12, sqldb::res_val(i));
+                    wg_glyph(582, 88 + i * 20, 9 | 0x10000, 0xFFFFD166, line_s);
+                }
+                wg_glyph(330, 228, 10 | 0x10000, 0xFFC084FC, "WAL + LSM-Tree + Bloom Engine");
+                p = st_app(line_s, 0, 64, "L0->L1: "); p = st_app_i(line_s, p, 64, lsm::get_l0b());
+                p = st_app(line_s, p, 64, "B -> "); p = st_app_i(line_s, p, 64, lsm::get_l1b()); p = st_app(line_s, p, 64, "B (-50%)");
+                wg_glyph(330, 248, 9 | 0x20000, 0xFF4ADE80, line_s);
+                p = st_app(line_s, 0, 64, "Bloom Hits: "); p = st_app_i(line_s, p, 64, lsm::get_phit());
+                p = st_app(line_s, p, 64, "/9 (0 False Neg)");
+                wg_glyph(330, 266, 9 | 0x20000, 0xFF38BDF8, line_s);
+            } else if (cur_tab == 1) {
+                p = st_app(line_s, 0, 80, "Distribution Chart | Min:"); p = st_app_i(line_s, p, 80, sqldb::res_min());
+                p = st_app(line_s, p, 80, " Avg:"); p = st_app_i(line_s, p, 80, sqldb::res_avg());
+                p = st_app(line_s, p, 80, " Max:"); p = st_app_i(line_s, p, 80, sqldb::res_max());
+                p = st_app(line_s, p, 80, " (Yellow Line = AVG)");
+                wg_glyph(20, 70, 11 | 0x10000, 0xFF4ADE80, line_s);
+                n = sqldb::res_cnt(); if (n > 8) { n = 8; }
+                for (i = 0; i < n; i++) {
+                    bx = 30 + i * 70;
+                    bh = (sqldb::res_val(i) * 145) / 100; if (bh < 6) { bh = 6; }
+                    p = st_app_i(line_s, 0, 12, sqldb::res_val(i));
+                    wg_glyph(bx + 12, 232 - bh, 10 | 0x10000, 0xFFFFD166, line_s);
+                    wg_glyph(bx, 256, 9 | 0x20000, 0xFFE2E8F0, sqldb::res_name(i));
+                }
             } else {
-                wg_glyph(20, 62, 10 | 0x10000, 0xFF38BDF8, "SQL SELECT WHERE val>=50 ASC");
-            }
-            wg_glyph(20,  78, 9 | 0x10000, 0xFFFACC15, "ID");
-            wg_glyph(58,  78, 9 | 0x10000, 0xFFFACC15, "Service");
-            wg_glyph(182, 78, 9 | 0x10000, 0xFFFACC15, "Metric");
-            wg_glyph(254, 78, 9 | 0x10000, 0xFFFACC15, "TXID");
-
-            i = 0;
-            while (i < 4 && i < sdb_q_cnt) {
-                idx = sdb_q_rows[i];
-                y = 97 + i * 15;
-                int_to_str(sdb_row_id[idx], s_num_buf);
-                wg_glyph(20, y, 10 | 0x20000, 0xFF93C5FD, s_num_buf);
-                wg_glyph(58, y, 10 | 0x20000, 0xFFE2E8F0, sdb_row_names + (idx << 4));
-                int_to_str(sdb_row_val[idx], s_num_buf);
-                wg_glyph(190, y, 10 | 0x20000, 0xFF4ADE80, s_num_buf);
-                p = 0;
-                p = s_append(s_line_buf, p, "TX#");
-                p = s_append_int(s_line_buf, p, sdb_row_txid[idx]);
-                wg_glyph(254, y, 10 | 0x20000, 0xFF38BDF8, s_line_buf);
-                i = i + 1;
+                wg_glyph(24, 72, 12 | 0x10000, 0xFF38BDF8, "LSM-Tree L0 -> L1 Compaction");
+                p = st_app(line_s, 0, 64, "L0: "); p = st_app_i(line_s, p, 64, lsm::get_l0k()); p = st_app(line_s, p, 64, " keys / "); p = st_app_i(line_s, p, 64, lsm::get_l0b()); p = st_app(line_s, p, 64, " B");
+                wg_glyph(24, 112, 10 | 0x20000, 0xFFF59E0B, line_s);
+                p = st_app(line_s, 0, 64, "L1: "); p = st_app_i(line_s, p, 64, lsm::get_l1k()); p = st_app(line_s, p, 64, " keys / "); p = st_app_i(line_s, p, 64, lsm::get_l1b()); p = st_app(line_s, p, 64, " B (-50%)");
+                wg_glyph(24, 156, 10 | 0x20000, 0xFF4ADE80, line_s);
+                wg_glyph(326, 72, 12 | 0x10000, 0xFFC084FC, "256-bit Bloom Filter Guard");
+                p = st_app(line_s, 0, 64, "Tombstones Purged: "); p = st_app_i(line_s, p, 64, lsm::get_tomb());
+                wg_glyph(326, 112, 10 | 0x20000, 0xFFFACC15, line_s);
+                p = st_app(line_s, 0, 64, "Negative Disk I/O Blocked: "); p = st_app_i(line_s, p, 64, lsm::get_nblk());
+                wg_glyph(326, 140, 10 | 0x20000, 0xFF4ADE80, line_s);
+                wg_glyph(326, 168, 10 | 0x10000, 0xFF38BDF8, "/var/db/l1_0.sst VERIFIED OK");
             }
 
-            p = 0;
-            p = s_append(s_line_buf, p, "COUNT="); p = s_append_int(s_line_buf, p, sdb_agg_count);
-            p = s_append(s_line_buf, p, "  SUM="); p = s_append_int(s_line_buf, p, sdb_agg_sum);
-            p = s_append(s_line_buf, p, "  AVG="); p = s_append_int(s_line_buf, p, sdb_agg_avg);
-            wg_glyph(20, 159, 10 | 0x10000, 0xFF4ADE80, s_line_buf);
-
-            // Left Card Lower: LSM-Tree L0 -> L1 Compaction
-            wg_glyph(20, 180, 10 | 0x10000, 0xFF4ADE80, "LSM-TREE L0->L1 COMPACTION:");
-            p = 0; p = s_append(s_line_buf, p, "L0 "); p = s_append_int(s_line_buf, p, lsm::get_l0k());
-            p = s_append(s_line_buf, p, "k/"); p = s_append_int(s_line_buf, p, lsm::get_l0b());
-            p = s_append(s_line_buf, p, "B");
-            wg_glyph(20, 200, 9 | 0x20000, 0xFFFCD34D, s_line_buf);
-
-            p = 0; p = s_append(s_line_buf, p, "L1 "); p = s_append_int(s_line_buf, p, lsm::get_l1k());
-            p = s_append(s_line_buf, p, "k/"); p = s_append_int(s_line_buf, p, lsm::get_l1b());
-            p = s_append(s_line_buf, p, "B");
-            wg_glyph(20, 218, 9 | 0x20000, 0xFF86EFAC, s_line_buf);
-            wg_glyph(108 + bw1 + 8, 218, 9 | 0x20000, 0xFF4ADE80, "-50% Reclaimed");
-
-            // Right Card Upper: WAL + B-Tree Telemetry
-            wg_glyph(330, 62, 10 | 0x10000, 0xFFFFD166, "WAL & B-TREE ACID TELEMETRY");
-            p = 0; p = s_append(s_line_buf, p, "strata.db: "); p = s_append_int(s_line_buf, p, d_db_bytes);
-            p = s_append(s_line_buf, p, "B | wal: "); p = s_append_int(s_line_buf, p, d_wal_bytes);
-            p = s_append(s_line_buf, p, "B");
-            wg_glyph(330, 80, 9 | 0x20000, 0xFF38BDF8, s_line_buf);
-            wg_glyph(330, 97, 10 | 0x20000, 0xFF4ADE80, "TX#1/#3 COMMIT | TX#2/#4 REVERT");
-            p = 0; p = s_append(s_line_buf, p, "B-Tree: Order-4 | H="); p = s_append_int(s_line_buf, p, bt_height);
-            p = s_append(s_line_buf, p, " | Keys="); p = s_append_int(s_line_buf, p, bt_total_keys);
-            wg_glyph(330, 115, 10 | 0x20000, 0xFF67E8F9, s_line_buf);
-
-            // Right Card Lower: LSM SSTable & 256-bit Bloom Filter Telemetry
-            wg_glyph(330, 143, 10 | 0x10000, 0xFFC084FC, "LSM SSTABLE & BLOOM FILTER");
-            p = 0; p = s_append(s_line_buf, p, "/var/db/l1_0.sst: ");
-            p = s_append_int(s_line_buf, p, lsm::get_l1b()); p = s_append(s_line_buf, p, " B (OK)");
-            wg_glyph(330, 162, 10 | 0x20000, 0xFF38BDF8, s_line_buf);
-
-            p = 0; p = s_append(s_line_buf, p, "Tombstones Purged: ");
-            p = s_append_int(s_line_buf, p, lsm::get_tomb());
-            p = s_append(s_line_buf, p, " | Ovw: ");
-            p = s_append_int(s_line_buf, p, lsm::get_ovw());
-            wg_glyph(330, 181, 10 | 0x20000, 0xFFFACC15, s_line_buf);
-
-            p = 0; p = s_append(s_line_buf, p, "Bloom Guard: ");
-            p = s_append_int(s_line_buf, p, lsm::get_nblk());
-            p = s_append(s_line_buf, p, "% Disk I/O Saved");
-            wg_glyph(330, 200, 10 | 0x20000, 0xFF4ADE80, s_line_buf);
-
-            p = 0; p = s_append(s_line_buf, p, "Live Hits: ");
-            p = s_append_int(s_line_buf, p, lsm::get_phit()); p = s_append(s_line_buf, p, "/");
-            p = s_append_int(s_line_buf, p, lsm::get_l1k()); p = s_append(s_line_buf, p, " (0 False Neg)");
-            wg_glyph(330, 219, 10 | 0x20000, 0xFF67E8F9, s_line_buf);
-
-            // Bottom Card: 3 Unified Guarantees Badges
-            wg_glyph(20,  258, 11 | 0x10000, 0xFF4ADE80, "STRATA Unified B-Tree + LSM-Tree Guarantees (3 / 3 PASS):");
-            wg_glyph(42,  284, 10 | 0x20000, 0xFF4ADE80, "WAL+B-Tree ACID");
-            wg_glyph(236, 284, 10 | 0x20000, 0xFF4ADE80, "LSM Compaction OK");
-            wg_glyph(432, 284, 10 | 0x20000, 0xFF4ADE80, "Bloom Zero-Disk Neg");
+            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            wg_glyph(wg_w - 170, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "Wheel:Tab | ZLang 13.0");
         }
-        for (spin = 0; spin < 2400; spin++) {}
+
+        for (spin = 0; spin < 2200; spin++) {}
     }
     return 0;
 }

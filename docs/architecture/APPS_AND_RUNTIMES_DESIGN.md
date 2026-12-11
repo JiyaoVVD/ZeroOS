@@ -149,3 +149,11 @@
 
 - **源码路径**：`apps/oracle/mod_rag.z`（`ZLang 13.0` `#define` + `module rag`）+ `apps/oracle/main.z` → `/bin/oracle.app`（`46,488 B`）。
 - **核心能力**：实时经 Ring3 `os_fs_read` 索引真实 ZeroFS 文档（`/docs/ZLANG_GUIDE.md`、`/docs/SYSTEM_GUIDE.md`、`/docs/APPS_MANUAL.md`、`/docs/README.md`、`/proc/meminfo`、`/etc/aura.cfg`，`6 docs / 13 KB`），大小写无关多词相关性打分返回带文件名与行号的 Top-K 片段；提供可编辑提问栏、`1: ZLang13` / `2: Kernel` / `3: Gen Code` 快捷预设、滚轮翻阅与 `-> IDE` 一键写 `/home/hello.z` 并拉起 `CODEX IDE 3.5`（生成代码经 `ZLang 13.0` 实编实跑输出 `total=99 PASS`）。
+
+
+---
+
+## 十五、STRATA 3.0 交互式 SQL + 实时图表数据工作台（Release 88）
+
+- **源码路径**：`apps/strata2/mod_sql.z`（`ZLang 13.0` `#define` + `module sqldb`）+ `apps/strata2/main.z`（配合 `mod_lsm.z`）→ `/bin/strata2.app`（`43,157 B`，较旧版净瘦身 `-12,941 B`）。
+- **核心能力**：交互式 `SQL>` 查询栏实时执行 `SELECT * [WHERE val>=N|val<=N] [ORDER DESC|ASC]`、`INSERT <name> <val>` 与 `COMPACT`；3 标签页工作台（`SQL/WAL` 表格+右侧实时水平霓虹柱状图、`CHART VIEW` 全宽垂直柱状图+均值线、`LSM/BLOOM` 压缩与布隆看板，滚轮无缝切换）；`+INS` 一键插行、`CSV` 导出真实 `/home/export.csv`（`118 B`）与 `/dev/clip` 联动。
