@@ -48,6 +48,8 @@ module codex {
     var  d_errs   = 0;
     var  d_eline  = 0;
     byte d_emsg[48];
+    byte tab0_path[96];
+    var  tab0_cust = 0;
     byte w_tmp[24];
 
     func is_alpha(c) {
@@ -107,7 +109,7 @@ module codex {
     }
 
     func tab_path(idx) {
-        if (idx == 0) { return "/home/hello.z"; }
+        if (idx == 0) { if (tab0_cust != 0) { return tab0_path; } return "/home/hello.z"; }
         if (idx == 1) { return "/src/apps/borealis/mod_tsdb.z"; }
         if (idx == 2) { return "/src/apps/photon/mod_motion.z"; }
         return "/docs/ZLANG_GUIDE.md";
@@ -259,6 +261,14 @@ module codex {
             d_errs = 1; d_eline = ln; set_emsg("Unbalanced '[]'");
         }
         return d_errs;
+    }
+
+    func open_path(p) {
+        var i = 0; var c = 0;
+        while (i < 94) { c = r8(p + i); if (c == 0 || c == 10 || c == 13) { break; } w8(tab0_path + i, c); i += 1; }
+        w8(tab0_path + i, 0);
+        if (i > 0) { tab0_cust = 1; }
+        return codex::open_tab(0);
     }
 
     func open_tab(idx) {

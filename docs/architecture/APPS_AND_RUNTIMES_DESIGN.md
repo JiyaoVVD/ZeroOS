@@ -85,3 +85,12 @@
 - **交互与桌面融合**：全面接入 `AURA 5.1` `ui_poll_event(&uev)`（零手写位掩码）与 `/dev/clip`，提供 32 行回滚缓冲与 `uev.wheel` 滚轮翻阅，顶部集成 `HIST^`/`HISTv`/`TAB`/`PASTE`/`CLR` 交互按钮及 `Ctrl+P/N`、`Tab`、`Ctrl+V`、`Ctrl+L` 快捷键。
 - **Shell 核心能力**：有状态 `cd`/`pwd`（同步 `$PWD` 并解析相对路径，动态提示符 `zero@zeroos:<cwd>$`）、16 条命令历史环与 `history`、19 项命令与路径前缀 `Tab` 自动补全、`run <app>` 进程启动、`clip`/`help`/`clear` 内建命令。
 - **E2E 验证**：`tests/isolated/test_polaris3.z`（4/4 PASS）及 720p 实机跨进程 `/dev/clip` 联动 `SYMPHONY DAW` 验证。
+
+
+---
+
+## 七、Files 2.0 文件管理器与跨应用打开闭环（Release 74）
+
+- **源码路径**：`apps/files/mod_files.z` + `apps/files/main.z` → `/bin/zfiles.app`（`29,627 B`），同步升级 `apps/ide/mod_codex.z` & `apps/ide/main.z` → `/bin/zide.app`（`51,841 B`）。
+- **核心能力**：全面接入 `AURA 5.1` `ui_poll_event(&uev)` 与滚轮滚动，提供 `NEW`（创建 `ZLang 12.0` 模板 `/home/note_N.z`）、`DEL`（内置 `/sys/` & `/bin/` 路径保护）、`COPY`（复制完整路径至 `/dev/clip`）、`OPEN`（按扩展名分发：`.z/.md/.txt/.sh/.desktop` 写 `/tmp/open_file.txt` + `/dev/clip` 并拉起 `CODEX IDE 3.0`，`.app` 直接 `os_spawn`，`.bmp` 联动 `PRISM`）及 6 枚快捷目录胶囊与右侧多行预览。
+- **端到端闭环**：`CODEX IDE 3.0` 启动时自动读取并清空 `/tmp/open_file.txt`，完整打通 `Ctrl+K` Spotlight 2.0 与 `Files 2.0` → `CODEX IDE 3.0` 跨应用打开；E2E 回归 `tests/isolated/test_files2.z` 4/4 PASS。

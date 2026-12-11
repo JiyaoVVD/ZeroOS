@@ -78,7 +78,14 @@ func main() {
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
 
     // Default Tab 0: Editable ZLang 12.0 scratchpad /home/hello.z
-    codex::open_tab(0);
+    cn = os_fs_read("/tmp/open_file.txt", clip_tmp, 94);
+    if (cn > 0) {
+        w8(clip_tmp + cn, 0);
+        os_fs_write("/tmp/open_file.txt", "", 0, 0);
+        codex::open_path(clip_tmp);
+    } else {
+        codex::open_tab(0);
+    }
     codex::set_cursor(5, 0);
     scroll_y = 0;
 

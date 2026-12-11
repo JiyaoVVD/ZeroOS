@@ -1,8 +1,8 @@
 exec=/bin/zfiles.app
-x=160
-y=56
-w=520
-h=320
+x=626
+y=236
+w=620
+h=326
 accent=cyan
-title=File Explorer
+title=Files 2.0
 name=Files

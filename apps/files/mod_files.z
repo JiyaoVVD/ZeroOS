@@ -1,0 +1,147 @@
+// =============================================================================
+// /src/apps/files/mod_files.z - Files 2.0 File Actions, Assoc & Protection Engine
+// ZLang 12.0 Namespaced Module (`module files` -> __mod_files__*)
+// =============================================================================
+
+module files {
+    const KIND_OTHER = 0;
+    const KIND_CODE  = 1; // .z .md .txt .sh .desktop -> CODEX IDE 3.0
+    const KIND_APP   = 2; // .app -> os_spawn direct
+    const KIND_BMP   = 3; // .bmp -> PRISM / clip
+
+    static_assert((KIND_CODE == 1) && (KIND_APP == 2) && (KIND_BMP == 3));
+
+    var  note_seq = 1;
+    byte tmp_p[96];
+    byte stat_s[80];
+
+    func slen(s) {
+        var i = 0;
+        while (r8(s + i) != 0) { i += 1; }
+        return i;
+    }
+
+    func scpy(dst, src, mx) {
+        var i = 0; var c = 0;
+        while (i < mx - 1) {
+            c = r8(src + i); w8(dst + i, c);
+            if (c == 0) { break; }
+            i += 1;
+        }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func sapp(dst, pos, src, mx) {
+        var i = 0; var c = 0;
+        while (pos < mx - 1) {
+            c = r8(src + i); if (c == 0) { break; }
+            w8(dst + pos, c); pos += 1; i += 1;
+        }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func ends_w(s, suf) {
+        var ls = slen(s); var lf = slen(suf); var i = 0;
+        if (ls < lf) { return 0; }
+        while (i < lf) {
+            if (r8(s + ls - lf + i) != r8(suf + i)) { return 0; }
+            i += 1;
+        }
+        return 1;
+    }
+
+    func starts_w(s, pfx) {
+        var i = 0; var c = 0;
+        while (1) {
+            c = r8(pfx + i); if (c == 0) { return 1; }
+            if (r8(s + i) != c) { return 0; }
+            i += 1;
+        }
+        return 1;
+    }
+
+    func ext_kind(path) {
+        if (ends_w(path, ".z") != 0 || ends_w(path, ".md") != 0
+         || ends_w(path, ".txt") != 0 || ends_w(path, ".sh") != 0
+         || ends_w(path, ".desktop") != 0) { return KIND_CODE; }
+        if (ends_w(path, ".app") != 0)     { return KIND_APP; }
+        if (ends_w(path, ".bmp") != 0)     { return KIND_BMP; }
+        return KIND_OTHER;
+    }
+
+    func is_prot(path) {
+        if (starts_w(path, "/sys/") != 0 || starts_w(path, "/bin/") != 0) { return 1; }
+        return 0;
+    }
+
+    func new_file(dir_p, out_path) {
+        var p = 0; var n = 0; var body = "// New ZLang 12.0 file created by Files 2.0\nfunc main() { return 0; }\n";
+        p = scpy(out_path, dir_p, 80);
+        if (p > 1 && r8(out_path + p - 1) != 47) { p = sapp(out_path, p, "/", 80); }
+        p = sapp(out_path, p, "note_", 80);
+        w8(out_path + p, 48 + (note_seq % 10)); p += 1; w8(out_path + p, 0);
+        p = sapp(out_path, p, ".z", 80);
+        note_seq += 1;
+
+        n = slen(body);
+        fm_fs_write(out_path, body, n);
+        p = sapp(stat_s, 0, "CREATED ", 78);
+        sapp(stat_s, p, out_path, 78);
+        return n;
+    }
+
+    func del_safe(path) {
+        var p = 0;
+        if (is_prot(path) != 0) {
+            p = sapp(stat_s, 0, "PROTECTED: ", 78);
+            sapp(stat_s, p, path, 78);
+            return -1;
+        }
+        fm_fs_del(path);
+        p = sapp(stat_s, 0, "DELETED ", 78);
+        sapp(stat_s, p, path, 78);
+        return 0;
+    }
+
+    func copy_clip(path) {
+        var n = slen(path); var p = 0;
+        fm_clip_set(path, n);
+        p = sapp(stat_s, 0, "COPIED ", 78);
+        p = sapp(stat_s, p, path, 78);
+        sapp(stat_s, p, " -> /dev/clip", 78);
+        return n;
+    }
+
+    func open_assoc(path) {
+        var k = ext_kind(path); var n = slen(path); var p = 0;
+        if (k == KIND_CODE) {
+            fm_fs_write("/tmp/open_file.txt", path, n);
+            fm_clip_set(path, n);
+            fm_spawn("ide");
+            p = sapp(stat_s, 0, "OPENED in CODEX IDE 3.0: ", 78);
+            sapp(stat_s, p, path, 78);
+            return KIND_CODE;
+        }
+        if (k == KIND_APP) {
+            fm_spawn(path);
+            p = sapp(stat_s, 0, "LAUNCHED APP: ", 78);
+            sapp(stat_s, p, path, 78);
+            return KIND_APP;
+        }
+        if (k == KIND_BMP) {
+            fm_clip_set(path, n);
+            fm_spawn("prism");
+            p = sapp(stat_s, 0, "OPENED BMP -> /dev/clip: ", 78);
+            sapp(stat_s, p, path, 78);
+            return KIND_BMP;
+        }
+        fm_clip_set(path, n);
+        p = sapp(stat_s, 0, "COPIED PATH: ", 78);
+        sapp(stat_s, p, path, 78);
+        return KIND_OTHER;
+    }
+
+    func get_stat() { return stat_s; }
+}
