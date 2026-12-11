@@ -778,8 +778,12 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     }
     // --- Desktop Theme & Wallpaper Config Syscall (ZeroOS 18.0) ---
     if (num == SYS_THEME_CFG) {
+        if (a1 == 3) {
+            if (a2 == 0) { sys_audio_mute = 1; } else { sys_audio_mute = 0; }
+            return sys_audio_mute;
+        }
         if (a1 == 1 || a1 == 2) {
-            if (a2 >= 0 && a2 <= 2) { cfg_theme = a2; }
+            if (a2 >= 0 && a2 <= 3) { cfg_theme = a2; }
             if (a3 >= 0 && a3 <= 2) { cfg_grid  = a3; }
             if (a4 >= 0 && a4 <= 1) { cfg_boot_ws = a4; }
             if (a1 == 2) { save_sys_cfg_locked(); }

@@ -130,13 +130,14 @@ func blit_window(struct Win* win, is_focused) {
     if (fh <= 0) { fh = wh; }
 
     if (cfg_theme == 1) {
-        bar_col = 0x0B2C18;
-        bd_col  = 0x24643C;
-        if (is_focused) { bar_col = 0x124A28; bd_col = win->accent; }
+        bar_col = 0x0B2C18; bd_col = 0x24643C;
+        if (is_focused) { bar_col = 0x124A28; bd_col = 0x4ADE80; }
     } else if (cfg_theme == 2) {
-        bar_col = 0x2C103C;
-        bd_col  = 0x6A2880;
-        if (is_focused) { bar_col = 0x4C1864; bd_col = win->accent; }
+        bar_col = 0x2A1A08; bd_col = 0x8A5218;
+        if (is_focused) { bar_col = 0x42280C; bd_col = 0xFACC15; }
+    } else if (cfg_theme == 3) {
+        bar_col = 0x18263C; bd_col = 0x4A6B8C;
+        if (is_focused) { bar_col = 0x243B58; bd_col = 0x7DD3FC; }
     } else {
         if (is_focused) { bar_col = 0x1C3258; bd_col = win->accent; }
     }
@@ -968,8 +969,19 @@ func draw_desktop_aura() {
 
     if (wp_loaded == 0) { gfx_grid_2d(desk_left, desk_top, gfx_w - desk_left, work_h, grid_col, 48); }
 
-    // 2. Left AURA 3.0 Hardware Frosted-Glass Sidebar Dock (x=0..134)
-    aura_frosted_glass(0, desk_top, desk_left, work_h, 6, 0x8C081224, 0x70264878);
+    // 2. Left AURA 3.0 Hardware Frosted-Glass Sidebar Dock (x=0..134, Theme-Aware!)
+    if (cfg_theme == 1) {
+        bar_bg = 0x06160C; bar_line = 0x28D068; menu_bg = 0x0A2414;
+        aura_frosted_glass(0, desk_top, desk_left, work_h, 6, 0x9206180E, 0x7024884C);
+    } else if (cfg_theme == 2) {
+        bar_bg = 0x1A1006; bar_line = 0xFACC15; menu_bg = 0x241608;
+        aura_frosted_glass(0, desk_top, desk_left, work_h, 6, 0x921C1006, 0x70B06A1E);
+    } else if (cfg_theme == 3) {
+        bar_bg = 0x101A2C; bar_line = 0x7DD3FC; menu_bg = 0x18263C;
+        aura_frosted_glass(0, desk_top, desk_left, work_h, 6, 0x92142238, 0x7068A8D8);
+    } else {
+        aura_frosted_glass(0, desk_top, desk_left, work_h, 6, 0x8C081224, 0x70264878);
+    }
 
     if (aura_dock_item(36,  ICO_TERM,  "Terminal",   "Shell+VCS",  COL_GREEN,   "Open Terminal Shell")) {
         spawn_alias_safe("shell");
@@ -1232,6 +1244,24 @@ func draw_desktop_aura() {
     aura_draw_tooltip();
 }
 
+func aura_load_cfg() {
+    byte cb[128]; var n = 0; var i = 0; var c = 0;
+    n = fs_read("/etc/aura.cfg", cb, 124);
+    if (n <= 0) { return; }
+    w8(cb + n, 0);
+    while (i < n) {
+        if (i + 6 < n && r8(cb + i) == 116 && r8(cb + i + 1) == 104 && r8(cb + i + 2) == 101 && r8(cb + i + 3) == 109 && r8(cb + i + 4) == 101 && r8(cb + i + 5) == 61) {
+            c = r8(cb + i + 6) - 48;
+            if (c >= 0 && c <= 3) { cfg_theme = c; }
+        }
+        if (i + 6 < n && r8(cb + i) == 115 && r8(cb + i + 1) == 111 && r8(cb + i + 2) == 117 && r8(cb + i + 3) == 110 && r8(cb + i + 4) == 100 && r8(cb + i + 5) == 61) {
+            c = r8(cb + i + 6) - 48;
+            if (c == 0) { sys_audio_mute = 1; } else if (c == 1) { sys_audio_mute = 0; }
+        }
+        i += 1;
+    }
+}
+
 func draw_desktop_and_composite() { draw_desktop_aura(); }
 
 func main() {
@@ -1266,6 +1296,7 @@ func main() {
         spawn_user_app("/bin/wprocmon.app", 52, 20, 232, 132, COL_YELLOW, "PROCMON [USR]", "wprocmon");
         spawn_user_app("/bin/wbounce.app", 464, 20, 158, 120, COL_ORANGE, "BOUNCE [USR]", "wbounce");
     }
+    aura_load_cfg();
     cur_ws = cfg_boot_ws;
 
     // Cold-Boot Core 1 (AP) to run Preemptive User-Space MMU Processes in parallel!

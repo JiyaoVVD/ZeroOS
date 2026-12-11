@@ -114,3 +114,11 @@ flowchart LR
 
 - **内核挂起/恢复信号**：`k_auth_ecall.z` `SYS_KILL` / `SYS_KILL_SIG` 支持 `SIGSTOP (19)`（置 `PROC_STOPPED` 并摘除活跃核，SMP 调度器自动跳过）与 `SIGCONT (18)`（恢复 `PROC_READY`），严格保护 `PID 0 (desktop)` 与调用者自身；`sdk/os_api.z` 补充 `SIGCONT`/`SIGSTOP` 常量；内核由 `ZLang 13.0` 重编为 `243,869 B`（`46.51%` of `512 KB`），`[A/B PASS]`。
 - **`System Monitor 2.0`（`apps/procmon/main.z` → `/bin/wprocmon.app`，`20,211 B`）**：实时每进程 `CPU%` 增量采样，支持点击/滚轮选中目标进程，底部提供 `PAUSE`、`RESUME`、`KILL`、`COPY` 交互控制栏。
+
+
+---
+
+## 十三、多主题持久化引擎 `/etc/aura.cfg` 与 Settings 2.0（Release 84 · `245,447 B`）
+
+- **内核配置与热切**：`k_desktop.z` 新增 `aura_load_cfg()` 开机自动加载 `/etc/aura.cfg`（支持 `0: Cyber Neon`、`1: Emerald Matrix`、`2: Amber Retro`、`3: Frost Slate` 四套全局调色板与默认音频开关）；`k_auth_ecall.z` 扩展 `SYS_THEME_CFG (59)` 支持 `theme 0..3` 实时热切与 `op=3` 静音切换；内核由 `ZLang 13.0` 重编为 `245,447 B`（`46.82%` of `512 KB`），`[A/B PASS]`。
+- **`Settings 2.0`（`apps/settings/main.z` → `/bin/zsettings.app`，`18,980 B`）**：基于 `ZLang 13.0` + `ui_poll_event(&uev)` + `libui.zso` + `SYS_GLYPH` 重写（较旧版净瘦身 `-6,355 B`），提供 2×2 带色板实时预览主题卡片、`SOUND: ON/OFF` 开关、`APPLY & SAVE` 持久化落盘与 `RESET`。

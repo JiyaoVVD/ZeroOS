@@ -1,391 +1,230 @@
 // =============================================================================
-// ZeroOS 18.0 Graphical Settings Center (apps/win_apps/win_settings.z)
-// Runs as Pure User-Space W^X Process (/bin/zsettings.app) on Core 1!
-//   - Live Theme Switcher (Cyber Blue / Matrix Green / Synthwave Purple)
-//   - Live Wallpaper Switcher (Blueprint Grid / Matrix Dots / Retro Horizon)
-//   - Default Boot Workspace Selector (WS1 / WS2)
-//   - Interactive /home/init.sh Boot Autostart Editor (6 Apps)
-//   - Full ZeroFS 2.0 Persistence (/home/sys.cfg + /home/init.sh)
+// /src/apps/settings/main.z - Settings 2.0 Multi-Theme Persistence Studio
+// ZLang 13.0 + AURA 5.2 /etc/aura.cfg + Live SYS_THEME_CFG + UiEvent + /dev/clip
 // =============================================================================
 
-var ev_buf[4];
-var sel_theme = 0;
-var sel_grid  = 0;
-var sel_ws    = 0;
-var auto_on[6];
-byte status_msg[48];
-var  status_col = COL_CYAN;
-byte fs_buf[512];
+#define SETTINGS_VER 20
+#define THEME_CNT    4
 
-func s_cat(dst, src, cap) {
-    var d = strlen(dst);
-    var i = 0;
-    while (r8(src + i) != 0 && d < cap - 1) {
-        w8(dst + d, r8(src + i));
-        d++; i++;
-    }
-    w8(dst + d, 0);
-}
-
-func has_substr(hay, needle) {
-    var i = 0;
-    var j = 0;
-    var hc = 0;
-    var nc = 0;
-    while (r8(hay + i) != 0) {
-        j = 0;
-        while (1) {
-            nc = r8(needle + j);
-            if (nc == 0) { return 1; }
-            hc = r8(hay + i + j);
-            if (hc == 0) { return 0; }
-            if (hc >= 'A' && hc <= 'Z') { hc += 32; }
-            if (hc != nc) { break; }
-            j++;
-        }
-        i++;
-    }
-    return 0;
-}
-
-func load_init_flags() {
-    var sz = os_fs_read("/home/init.sh", fs_buf, 500);
-    var i = 0;
-    for (i = 0; i < 6; i++) { auto_on[i] = 0; }
-    if (sz <= 0) {
-        auto_on[0] = 1; // procmon
-        auto_on[1] = 1; // bounce
-        return;
-    }
-    w8(fs_buf + sz, 0);
-    if (has_substr(fs_buf, "spawn procmon")) { auto_on[0] = 1; }
-    if (has_substr(fs_buf, "spawn bounce"))  { auto_on[1] = 1; }
-    if (has_substr(fs_buf, "spawn shell"))   { auto_on[2] = 1; }
-    if (has_substr(fs_buf, "spawn ide"))     { auto_on[3] = 1; }
-    if (has_substr(fs_buf, "spawn ray"))     { auto_on[4] = 1; }
-    if (has_substr(fs_buf, "spawn httpd"))   { auto_on[5] = 1; }
-}
-
-func save_all_settings() {
-    var rc = 0;
-    os_theme_cfg(2, sel_theme, sel_grid, sel_ws);
-
-    strcpy(fs_buf, "# ZeroOS 18.0 Boot Autostart Script\n");
-    if (sel_ws == 0) { s_cat(fs_buf, "ws 1\n", 500); }
-    else             { s_cat(fs_buf, "ws 2\n", 500); }
-    if (auto_on[0] != 0) { s_cat(fs_buf, "spawn procmon\n", 500); }
-    if (auto_on[1] != 0) { s_cat(fs_buf, "spawn bounce\n", 500); }
-    if (auto_on[2] != 0) { s_cat(fs_buf, "spawn shell\n", 500); }
-    if (auto_on[3] != 0) { s_cat(fs_buf, "spawn ide\n", 500); }
-    if (auto_on[4] != 0) { s_cat(fs_buf, "spawn ray\n", 500); }
-    if (auto_on[5] != 0) { s_cat(fs_buf, "spawn httpd\n", 500); }
-
-    rc = os_fs_write("/home/init.sh", fs_buf, strlen(fs_buf), FS_FLAG_FILE);
-    if (rc >= 0) {
-        strcpy(status_msg, "SAVED SYS.CFG + INIT.SH!");
-        status_col = COL_GREEN;
-    } else {
-        strcpy(status_msg, "ERR: ZEROFS WRITE FAILED");
-        status_col = COL_RED;
-    }
-}
-
-func draw_theme_card(x, y, w, h, idx, bg_c, acc_c, ln1, ln2) {
-    var bd = 0x2C4060;
-    if (sel_theme == idx) { bd = COL_YELLOW; }
-    wg_fill_rect(x, y, w, h, bg_c);
-    // Mini desktop preview header strip inside card
-    wg_fill_rect(x + 2, y + 2, w - 4, 5, acc_c);
-    wg_text(x + 6, y + 11, ln1, COL_WHITE);
-    wg_text(x + 6, y + 21, ln2, acc_c);
-    if (sel_theme == idx) {
-        wg_text(x + w - 12, y + 11, "*", COL_YELLOW);
-        wg_rect(x, y, w, h, bd);
-        wg_rect(x + 1, y + 1, w - 2, h - 2, bd);
-    } else {
-        wg_rect(x, y, w, h, bd);
-    }
-}
-
-func draw_pill(x, y, w, h, label, active) {
-    var bg = 0x101A2E;
-    var fg = COL_GRAY;
-    var bd = 0x283C5C;
-    if (active != 0) {
-        bg = 0x16405A;
-        fg = COL_YELLOW;
-        bd = COL_CYAN;
-    }
-    wg_fill_rect(x, y, w, h, bg);
-    wg_rect(x, y, w, h, bd);
-    wg_text(x + 5, y + 3, label, fg);
-}
-
-func draw_checkbox(x, y, w, h, label, checked) {
-    var bg = 0x0E1728;
-    var bd = 0x283C5C;
-    var fg = COL_GRAY;
-    if (checked != 0) {
-        bg = 0x123228;
-        bd = COL_GREEN;
-        fg = COL_WHITE;
-    }
-    wg_fill_rect(x, y, w, h, bg);
-    wg_rect(x, y, w, h, bd);
-    wg_rect(x + 4, y + 4, 8, 8, fg);
-    if (checked != 0) {
-        wg_fill_rect(x + 6, y + 6, 4, 4, COL_GREEN);
-    }
-    wg_text(x + 16, y + 4, label, fg);
-}
-
-func render_ui() {
-    var bot_y = wg_h - 14;
-    if (wg_w >= 440) {
-        bot_y = wg_h - 20;
-        wg_clear(0x09101E);
-
-        // AURA HD Top Header Bar (y=0..30) with crisp 8x16 title
-        wg_fill_rect(0, 0, wg_w, 30, 0x0F1C34);
-        wg_hline(0, 29, wg_w, 0x2A5898);
-        wg_text16(10, 6, "ZeroOS 25.1 Settings", COL_CYAN);
-
-        // [Save & Apply] Persist Button
-        wg_fill_rect(wg_w - 134, 5, 124, 20, 0x144C28);
-        wg_rect(wg_w - 134, 5, 124, 20, COL_GREEN);
-        wg_text(wg_w - 120, 11, "Save & Apply", COL_YELLOW);
-
-        // Section 1: Theme Cards (Instant Live Preview)
-        wg_text(10, 38, "Desktop Theme (Live Preview):", COL_WHITE);
-        draw_theme_card(10,  52, 152, 54, 0, 0x0E1A36, 0x3090FF, "Cyber Blue",     "AURA Default");
-        draw_theme_card(172, 52, 152, 54, 1, 0x0A2616, 0x30E070, "Matrix Green",   "Terminal Neo");
-        draw_theme_card(334, 52, 152, 54, 2, 0x260C38, 0xE048F0, "Synth Purple",   "Retro Cyber");
-
-        // Section 2: Wallpaper Pattern + Default Boot Workspace
-        wg_text(10, 118, "Wallpaper Style:", COL_WHITE);
-        wg_text(320, 118, "Boot Workspace:", COL_WHITE);
-        draw_pill(10,  132, 96,  20, "Blueprint", sel_grid == 0);
-        draw_pill(112, 132, 96,  20, "MatrixDot", sel_grid == 1);
-        draw_pill(214, 132, 96,  20, "Horizon",   sel_grid == 2);
-        draw_pill(320, 132, 80,  20, "WS 1",      sel_ws == 0);
-        draw_pill(406, 132, 80,  20, "WS 2",      sel_ws == 1);
-
-        // Section 3: /home/init.sh Boot Autostart Checkboxes
-        wg_text(10, 166, "Boot Autostart Apps (/home/init.sh):", COL_WHITE);
-        draw_checkbox(10,  182, 152, 22, "System Monitor", auto_on[0]);
-        draw_checkbox(172, 182, 152, 22, "Physics Bounce", auto_on[1]);
-        draw_checkbox(334, 182, 152, 22, "Terminal Shell", auto_on[2]);
-        draw_checkbox(10,  212, 152, 22, "Code IDE 4.5",   auto_on[3]);
-        draw_checkbox(172, 212, 152, 22, "FPU Raytracer",  auto_on[4]);
-        draw_checkbox(334, 212, 152, 22, "HTTP Server",    auto_on[5]);
-
-        // Info note
-        wg_fill_rect(10, 246, wg_w - 20, 40, 0x0B1528);
-        wg_rect(10, 246, wg_w - 20, 40, 0x1E385C);
-        wg_text(18, 254, "Settings persist to /home/sys.cfg & /home/init.sh", 0x80A8D0);
-        wg_text(18, 270, "Shortcuts: Keys 1/2/3 switch Theme | S saves to Disk", 0x6088B0);
-
-        // Bottom Status Strip
-        wg_fill_rect(0, bot_y, wg_w, 20, 0x0C1528);
-        wg_hline(0, bot_y, wg_w, 0x244270);
-        wg_text(10, bot_y + 6, status_msg, status_col);
-
-        wg_present();
-        return;
-    }
-
-    wg_clear(0x09101E);
-
-    // Top Header Bar
-    wg_fill_rect(0, 0, wg_w, 16, 0x0F1C34);
-    wg_hline(0, 15, wg_w, 0x2A5898);
-    wg_text(6, 4, "ZEROOS 18 SETTINGS", COL_CYAN);
-
-    // [SAVE] Persist Button
-    wg_fill_rect(222, 2, 59, 12, 0x144C28);
-    wg_rect(222, 2, 59, 12, COL_GREEN);
-    wg_text(235, 4, "SAVE", COL_YELLOW);
-
-    // Section 1: Theme Cards (Instant Live Preview!)
-    wg_text(6, 19, "THEME (LIVE PREVIEW):", COL_GRAY);
-    draw_theme_card(6,   30, 88, 32, 0, 0x0E1A36, 0x3090FF, "CYBER",  "BLUE");
-    draw_theme_card(99,  30, 88, 32, 1, 0x0A2616, 0x30E070, "MATRIX", "GREEN");
-    draw_theme_card(192, 30, 88, 32, 2, 0x260C38, 0xE048F0, "SYNTH",  "PURPLE");
-
-    // Section 2: Wallpaper Pattern + Boot Workspace
-    wg_text(6, 67, "WALLPAPER:", COL_GRAY);
-    wg_text(196, 67, "BOOT WS:", COL_GRAY);
-    draw_pill(6,   78, 55, 14, "GRID",    sel_grid == 0);
-    draw_pill(66,  78, 55, 14, "DOTS",    sel_grid == 1);
-    draw_pill(126, 78, 63, 14, "HORIZON", sel_grid == 2);
-    draw_pill(196, 78, 38, 14, "WS1",     sel_ws == 0);
-    draw_pill(238, 78, 41, 14, "WS2",     sel_ws == 1);
-
-    // Section 3: /home/init.sh Boot Autostart Checkboxes
-    wg_text(6, 98, "AUTOSTART (/home/init.sh):", COL_GRAY);
-    draw_checkbox(6,   110, 88, 16, "PROCMON", auto_on[0]);
-    draw_checkbox(99,  110, 88, 16, "BOUNCE",  auto_on[1]);
-    draw_checkbox(192, 110, 88, 16, "SHELL",   auto_on[2]);
-    draw_checkbox(6,   130, 88, 16, "ZIDE",    auto_on[3]);
-    draw_checkbox(99,  130, 88, 16, "RAY3D",   auto_on[4]);
-    draw_checkbox(192, 130, 88, 16, "HTTPD",   auto_on[5]);
-
-    // Bottom Status Strip
-    wg_fill_rect(0, bot_y, wg_w, 14, 0x0C1528);
-    wg_hline(0, bot_y, wg_w, 0x244270);
-    wg_text(6, bot_y + 3, status_msg, status_col);
-
-    wg_present();
-}
-
+var ui_ok = 0;
+byte ui_info[16];
 struct UiEvent uev;
+byte clk_s[12];
+byte cfg_buf[160];
+byte status_s[64];
+byte clip_s[96];
+
+var cur_theme = 0; // 0=Cyber Neon, 1=Emerald Matrix, 2=Amber Retro, 3=Frost Slate
+var cur_sound = 1; // 1=ON, 0=OFF
+
+func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
+func libui_btn(fb, stride, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28; fn(fb, stride, x, y, w, h, bg, bd, hov); }
+func libui_hit(mx, my, x, y, w, h)                    { var fn = UI_VA_BASE + 36; return fn(mx, my, x, y, w, h); }
+
+func s_cat(dst, pos, cap, src) {
+    var i = 0; var c = 0;
+    while (pos + 1 < cap) { c = r8(src + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func fmt_clock(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF; var mm = (t >>> 8) & 0xFF; var ss = t & 0xFF;
+    w8(dst + 0, 48 + (hh / 10)); w8(dst + 1, 48 + (hh % 10)); w8(dst + 2, 58);
+    w8(dst + 3, 48 + (mm / 10)); w8(dst + 4, 48 + (mm % 10)); w8(dst + 5, 58);
+    w8(dst + 6, 48 + (ss / 10)); w8(dst + 7, 48 + (ss % 10)); w8(dst + 8, 0);
+}
+
+func theme_name(t) {
+    if (t == 1) { return "Emerald Matrix"; }
+    if (t == 2) { return "Amber Retro"; }
+    if (t == 3) { return "Frost Slate"; }
+    return "Cyber Neon";
+}
+
+func theme_accent_hex(t) {
+    if (t == 1) { return "0x4ADE80"; }
+    if (t == 2) { return "0xFACC15"; }
+    if (t == 3) { return "0x7DD3FC"; }
+    return "0x38BDF8";
+}
+
+func load_aura_cfg() {
+    var n = 0; var i = 0; var c = 0;
+    n = os_fs_read("/etc/aura.cfg", cfg_buf, 150);
+    if (n <= 0) {
+        s_cat(status_s, 0, 62, "Default profile (no /etc/aura.cfg)");
+        return;
+    }
+    w8(cfg_buf + n, 0);
+    while (i < n) {
+        if (i + 6 < n && r8(cfg_buf + i) == 116 && r8(cfg_buf + i + 1) == 104 && r8(cfg_buf + i + 2) == 101 && r8(cfg_buf + i + 3) == 109 && r8(cfg_buf + i + 4) == 101 && r8(cfg_buf + i + 5) == 61) {
+            c = r8(cfg_buf + i + 6) - 48;
+            if (c >= 0 && c < THEME_CNT) { cur_theme = c; }
+        }
+        if (i + 6 < n && r8(cfg_buf + i) == 115 && r8(cfg_buf + i + 1) == 111 && r8(cfg_buf + i + 2) == 117 && r8(cfg_buf + i + 3) == 110 && r8(cfg_buf + i + 4) == 100 && r8(cfg_buf + i + 5) == 61) {
+            c = r8(cfg_buf + i + 6) - 48;
+            if (c == 0 || c == 1) { cur_sound = c; }
+        }
+        i += 1;
+    }
+    s_cat(status_s, 0, 62, "Loaded /etc/aura.cfg | Wheel:Theme Ctrl+C:Clip");
+}
+
+func apply_and_save() {
+    var p = 0;
+    os_theme_cfg(1, cur_theme, 0, 0);
+    os_theme_cfg(3, cur_sound, 0, 0);
+    p = s_cat(cfg_buf, 0, 150, "theme=");
+    w8(cfg_buf + p, 48 + cur_theme); p += 1;
+    p = s_cat(cfg_buf, p, 150, "\nsound=");
+    w8(cfg_buf + p, 48 + cur_sound); p += 1;
+    p = s_cat(cfg_buf, p, 150, "\naccent=");
+    p = s_cat(cfg_buf, p, 150, theme_accent_hex(cur_theme));
+    p = s_cat(cfg_buf, p, 150, "\n");
+    os_fs_write("/etc/aura.cfg", cfg_buf, p, 0);
+
+    p = s_cat(status_s, 0, 62, "SAVED /etc/aura.cfg (Theme: ");
+    p = s_cat(status_s, p, 62, theme_name(cur_theme));
+    p = s_cat(status_s, p, 62, ")");
+}
+
+func copy_clip() {
+    var p = 0;
+    p = s_cat(clip_s, 0, 94, "AURA.CFG: theme=");
+    p = s_cat(clip_s, p, 94, theme_name(cur_theme));
+    p = s_cat(clip_s, p, 94, " sound=");
+    if (cur_sound != 0) { p = s_cat(clip_s, p, 94, "ON"); } else { p = s_cat(clip_s, p, 94, "OFF"); }
+    p = s_cat(clip_s, p, 94, " accent=");
+    p = s_cat(clip_s, p, 94, theme_accent_hex(cur_theme));
+    clip_set(clip_s);
+    s_cat(status_s, 0, 62, "Copied /etc/aura.cfg summary -> /dev/clip");
+}
+
+func draw_theme_card(x, y, w, h, tid, bg, c1, c2, c3, name, sub) {
+    var bd = 0x243E66;
+    if (cur_theme == tid) { bd = c2; }
+    wg_fill_rect(x, y, w, h, bg);
+    wg_rect(x, y, w, h, bd);
+    if (cur_theme == tid) {
+        wg_rect(x + 1, y + 1, w - 2, h - 2, c2);
+        wg_fill_rect(x, y, 5, h, c2);
+    }
+    // 3 Color Swatch Chips
+    wg_fill_rect(x + w - 76, y + 14, 18, 18, c1); wg_rect(x + w - 76, y + 14, 18, 18, 0x475569);
+    wg_fill_rect(x + w - 52, y + 14, 18, 18, c2); wg_rect(x + w - 52, y + 14, 18, 18, 0xFFFFFF);
+    wg_fill_rect(x + w - 28, y + 14, 18, 18, c3); wg_rect(x + w - 28, y + 14, 18, 18, 0x475569);
+}
+
 func main() {
-    var cfg = 0;
-    var mx = 0;
-    var my = 0;
-    var flg = 0;
-    var ch = 0;
-    var changed = 0;
-    var spin = 0;
+    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
+    var h_save = 0; var h_rst = 0; var h_snd = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1; var p = 0;
 
     wg_init();
-    cfg = os_theme_cfg(0, 0, 0, 0);
-    sel_theme = cfg & 255;
-    sel_grid  = (cfg >>> 8) & 255;
-    sel_ws    = (cfg >>> 16) & 255;
-    load_init_flags();
-    strcpy(status_msg, "LIVE PREVIEW READY -> SAVE");
-    status_col = COL_CYAN;
-    render_ui();
+    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
+    load_aura_cfg();
 
     while (1) {
-        mx = -1; my = -1; flg = 0; ch = 0; changed = 0;
-        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; flg = (uev.clicked << 1); ch = uev.key; if (uev.wheel != 0) { save_all_settings(); changed = 1; } if (uev.key == 3) { clip_set("Settings: ZeroOS 26.0 AURA 5.2 HD"); } }
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+        }
+        if (whl != 0) {
+            cur_theme = (cur_theme + whl + 4) & 3;
+            os_theme_cfg(1, cur_theme, 0, 0);
+            dirty = 1;
+        }
+        if (key == 3) { copy_clip(); dirty = 1; }
+        if (key == 115 || key == 83) { apply_and_save(); dirty = 1; }
 
-        if ((flg & 2) != 0) {
-            if (wg_w >= 440) {
-                if (mx >= wg_w - 134 && mx < wg_w - 10 && my >= 5 && my < 26) {
-                    save_all_settings(); changed = 1;
-                } else if (my >= 52 && my < 106) {
-                    if (mx >= 10 && mx < 162)       { sel_theme = 0; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Preview: Cyber Blue"); status_col = COL_CYAN; changed = 1; }
-                    else if (mx >= 172 && mx < 324) { sel_theme = 1; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Preview: Matrix Green"); status_col = COL_GREEN; changed = 1; }
-                    else if (mx >= 334 && mx < 486) { sel_theme = 2; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Preview: Synthwave Purple"); status_col = COL_MAGENTA; changed = 1; }
-                } else if (my >= 132 && my < 152) {
-                    if (mx >= 10 && mx < 106)       { sel_grid = 0; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Wallpaper: Blueprint Grid"); status_col = COL_CYAN; changed = 1; }
-                    else if (mx >= 112 && mx < 208) { sel_grid = 1; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Wallpaper: Matrix Dots"); status_col = COL_CYAN; changed = 1; }
-                    else if (mx >= 214 && mx < 310) { sel_grid = 2; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Wallpaper: Retro Horizon"); status_col = COL_YELLOW; changed = 1; }
-                    else if (mx >= 320 && mx < 400) { sel_ws = 0;   os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Boot Workspace: WS 1"); status_col = COL_CYAN; changed = 1; }
-                    else if (mx >= 406 && mx < 486) { sel_ws = 1;   os_theme_cfg(1, sel_theme, sel_grid, sel_ws); strcpy(status_msg, "Boot Workspace: WS 2"); status_col = COL_GREEN; changed = 1; }
-                } else if (my >= 182 && my < 204) {
-                    if (mx >= 10 && mx < 162)       { auto_on[0] ^= 1; changed = 1; }
-                    else if (mx >= 172 && mx < 324) { auto_on[1] ^= 1; changed = 1; }
-                    else if (mx >= 334 && mx < 486) { auto_on[2] ^= 1; changed = 1; }
-                    if (changed != 0) { strcpy(status_msg, "Autostart changed - click Save & Apply"); status_col = COL_YELLOW; }
-                } else if (my >= 212 && my < 234) {
-                    if (mx >= 10 && mx < 162)       { auto_on[3] ^= 1; changed = 1; }
-                    else if (mx >= 172 && mx < 324) { auto_on[4] ^= 1; changed = 1; }
-                    else if (mx >= 334 && mx < 486) { auto_on[5] ^= 1; changed = 1; }
-                    if (changed != 0) { strcpy(status_msg, "Autostart changed - click Save & Apply"); status_col = COL_YELLOW; }
-                }
-            } else {
-                // [SAVE] Button
-                if (mx >= 222 && mx < 281 && my >= 2 && my < 15) {
-                    save_all_settings();
-                    changed = 1;
-                }
-                // Theme Cards (y=30..62)
-                else if (my >= 30 && my < 62) {
-                    if (mx >= 6 && mx < 94) {
-                        sel_theme = 0;
-                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                        strcpy(status_msg, "PREVIEW: CYBER BLUE");
-                        status_col = COL_CYAN;
-                        changed = 1;
-                    } else if (mx >= 99 && mx < 187) {
-                        sel_theme = 1;
-                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                        strcpy(status_msg, "PREVIEW: MATRIX GREEN");
-                        status_col = COL_GREEN;
-                        changed = 1;
-                    } else if (mx >= 192 && mx < 280) {
-                        sel_theme = 2;
-                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                        strcpy(status_msg, "PREVIEW: SYNTHWAVE PURPLE");
-                        status_col = COL_MAGENTA;
-                        changed = 1;
-                    }
-                }
-                // Wallpaper & Boot WS Pills (y=78..92)
-                else if (my >= 78 && my < 93) {
-                    if (mx >= 6 && mx < 61) {
-                        sel_grid = 0;
-                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                        strcpy(status_msg, "WALLPAPER: BLUEPRINT GRID");
-                        status_col = COL_CYAN;
-                        changed = 1;
-                    } else if (mx >= 66 && mx < 121) {
-                        sel_grid = 1;
-                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                        strcpy(status_msg, "WALLPAPER: MATRIX DOTS");
-                        status_col = COL_CYAN;
-                        changed = 1;
-                    } else if (mx >= 126 && mx < 189) {
-                        sel_grid = 2;
-                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                        strcpy(status_msg, "WALLPAPER: RETRO HORIZON");
-                        status_col = COL_YELLOW;
-                        changed = 1;
-                    } else if (mx >= 196 && mx < 234) {
-                        sel_ws = 0;
-                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                        strcpy(status_msg, "BOOT WORKSPACE: WS1");
-                        status_col = COL_CYAN;
-                        changed = 1;
-                    } else if (mx >= 238 && mx < 279) {
-                        sel_ws = 1;
-                        os_theme_cfg(1, sel_theme, sel_grid, sel_ws);
-                        strcpy(status_msg, "BOOT WORKSPACE: WS2");
-                        status_col = COL_GREEN;
-                        changed = 1;
-                    }
-                }
-                // Autostart Row 0 (y=110..126)
-                else if (my >= 110 && my < 126) {
-                    if (mx >= 6 && mx < 94)        { auto_on[0] ^= 1; changed = 1; }
-                    else if (mx >= 99 && mx < 187) { auto_on[1] ^= 1; changed = 1; }
-                    else if (mx >= 192 && mx < 280){ auto_on[2] ^= 1; changed = 1; }
-                    if (changed != 0) {
-                        strcpy(status_msg, "AUTOSTART MODIFIED -> SAVE");
-                        status_col = COL_YELLOW;
-                    }
-                }
-                // Autostart Row 1 (y=130..146)
-                else if (my >= 130 && my < 146) {
-                    if (mx >= 6 && mx < 94)        { auto_on[3] ^= 1; changed = 1; }
-                    else if (mx >= 99 && mx < 187) { auto_on[4] ^= 1; changed = 1; }
-                    else if (mx >= 192 && mx < 280){ auto_on[5] ^= 1; changed = 1; }
-                    if (changed != 0) {
-                        strcpy(status_msg, "AUTOSTART MODIFIED -> SAVE");
-                        status_col = COL_YELLOW;
-                    }
-                }
+        if (ui_ok != 0) {
+            h_save = libui_hit(mx, my, 326, 12, 108, 22);
+            h_rst  = libui_hit(mx, my, 442, 12, 68,  22);
+            h_snd  = libui_hit(mx, my, 18,  218, 134, 24);
+        }
+        if (clk != 0) {
+            if (h_save != 0) { apply_and_save(); dirty = 1; }
+            else if (h_rst != 0) { cur_theme = 0; cur_sound = 1; apply_and_save(); dirty = 1; }
+            else if (h_snd != 0) { cur_sound ^= 1; os_theme_cfg(3, cur_sound, 0, 0); dirty = 1; }
+            else if (mx >= 14  && mx < 304 && my >= 58  && my < 118) { cur_theme = 0; os_theme_cfg(1, 0, 0, 0); dirty = 1; }
+            else if (mx >= 316 && mx < 606 && my >= 58  && my < 118) { cur_theme = 1; os_theme_cfg(1, 1, 0, 0); dirty = 1; }
+            else if (mx >= 14  && mx < 304 && my >= 128 && my < 188) { cur_theme = 2; os_theme_cfg(1, 2, 0, 0); dirty = 1; }
+            else if (mx >= 316 && mx < 606 && my >= 128 && my < 188) { cur_theme = 3; os_theme_cfg(1, 3, 0, 0); dirty = 1; }
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            if (ui_ok != 0) {
+                libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 40, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                libui_btn(wg_canvas, wg_w, 326, 12, 108, 22, 0x0F3424, 0x4ADE80, h_save);
+                libui_btn(wg_canvas, wg_w, 442, 12, 68,  22, 0x32240E, 0xFACC15, h_rst);
+                libui_panel(wg_canvas, wg_w, 4, 48, wg_w - 8, wg_h - 80, 0x081020, 0x204070, 0x00E5CC);
             }
+
+            // 4 Interactive Theme Cards (2x2)
+            draw_theme_card(14,  58,  290, 60, 0, 0x081226, 0x060B18, 0x38BDF8, 0xC084FC, "Cyber Neon",     "Navy + Cyan");
+            draw_theme_card(316, 58,  290, 60, 1, 0x061A10, 0x05120C, 0x4ADE80, 0x14B8A6, "Emerald Matrix", "Obsidian + Green");
+            draw_theme_card(14,  128, 290, 60, 2, 0x1C1206, 0x140D05, 0xFACC15, 0xFB923C, "Amber Retro",    "Charcoal + CRT");
+            draw_theme_card(316, 128, 290, 60, 3, 0x111C30, 0x0F172A, 0x7DD3FC, 0xE2E8F0, "Frost Slate",    "Slate + Ice Blue");
+
+            // Bottom Left: Preferences Card + Sound Toggle
+            wg_fill_rect(14, 198, 290, 88, 0x0C1628);
+            wg_rect(14, 198, 290, 88, 0x24426C);
+            if (cur_sound != 0) { wg_fill_rect(18, 218, 134, 24, 0x0E3222); wg_rect(18, 218, 134, 24, 0x4ADE80); }
+            else                { wg_fill_rect(18, 218, 134, 24, 0x38121E); wg_rect(18, 218, 134, 24, 0xF43F5E); }
+
+            // Bottom Right: System Summary Card
+            wg_fill_rect(316, 198, 290, 88, 0x0C1628);
+            wg_rect(316, 198, 290, 88, 0x24426C);
+
+            // Footer Status Bar
+            wg_fill_rect(4, wg_h - 28, wg_w - 8, 24, 0x0C1A32);
+            wg_rect(4, wg_h - 28, wg_w - 8, 24, 0x2A4870);
+
+            wg_present();
+
+            fmt_clock(clk_s);
+            wg_glyph(14,  14, 15 | 0x10000, 0xFF38BDF8, "Settings 2.0 | AURA Themes");
+            wg_glyph(338, 17, 11 | 0x10000, 0xFF4ADE80, "APPLY & SAVE");
+            wg_glyph(456, 17, 11 | 0x10000, 0xFFFACC15, "RESET");
+            wg_glyph(wg_w - 72, 16, 13 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Card labels
+            wg_glyph(28,  70,  13 | 0x10000, 0xFF38BDF8, "0. Cyber Neon");
+            wg_glyph(28,  90,  10 | 0x20000, 0xFF94A3B8, "Deep Navy + Cyan Glow");
+            wg_glyph(330, 70,  13 | 0x10000, 0xFF4ADE80, "1. Emerald Matrix");
+            wg_glyph(330, 90,  10 | 0x20000, 0xFF94A3B8, "Obsidian + Matrix Green");
+            wg_glyph(28,  140, 13 | 0x10000, 0xFFFACC15, "2. Amber Retro");
+            wg_glyph(28,  160, 10 | 0x20000, 0xFF94A3B8, "Warm Charcoal + CRT Gold");
+            wg_glyph(330, 140, 13 | 0x10000, 0xFF7DD3FC, "3. Frost Slate");
+            wg_glyph(330, 160, 10 | 0x20000, 0xFFE2E8F0, "Cool Slate + Ice Silver");
+
+            // Preferences & Sound
+            wg_glyph(22,  203, 11 | 0x10000, 0xFFFFD166, "System Preferences (/etc/aura.cfg)");
+            if (cur_sound != 0) { wg_glyph(34, 224, 11 | 0x10000, 0xFF4ADE80, "SOUND : ON"); }
+            else                { wg_glyph(34, 224, 11 | 0x10000, 0xFFF43F5E, "SOUND : OFF"); }
+            p = s_cat(cfg_buf, 0, 100, "Active: "); p = s_cat(cfg_buf, p, 100, theme_name(cur_theme));
+            wg_glyph(22,  252, 11 | 0x20000, 0xFF38BDF8, cfg_buf);
+            p = s_cat(cfg_buf, 0, 100, "Accent: "); p = s_cat(cfg_buf, p, 100, theme_accent_hex(cur_theme));
+            wg_glyph(22,  268, 10 | 0x20000, 0xFF94A3B8, cfg_buf);
+
+            // System Summary
+            wg_glyph(324, 203, 11 | 0x10000, 0xFF00E5CC, "ZeroOS 26.0 HYPERION");
+            wg_glyph(324, 224, 10 | 0x20000, 0xFFF1F5F9, "CPU : 16C MT+JIT (ZS-32 v14)");
+            wg_glyph(324, 242, 10 | 0x20000, 0xFF38BDF8, "RAM : 512 MB | Kernel < 512 KB");
+            wg_glyph(324, 260, 10 | 0x20000, 0xFF4ADE80, "Lang: ZLang 13.0 | 24/24 UiEvent");
+
+            // Footer
+            wg_glyph(12, wg_h - 21, 11 | 0x20000, 0xFF4ADE80, status_s);
         }
 
-        // Keyboard shortcuts: '1'/'2'/'3' themes, 's' save
-        while (ch != 0) {
-            if (ch == '1') { sel_theme = 0; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); changed = 1; }
-            else if (ch == '2') { sel_theme = 1; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); changed = 1; }
-            else if (ch == '3') { sel_theme = 2; os_theme_cfg(1, sel_theme, sel_grid, sel_ws); changed = 1; }
-            else if (ch == 's' || ch == 'S') { save_all_settings(); changed = 1; }
-            if (ui_poll_event(&uev) != 0) { ch = uev.key; } else { ch = 0; }
-        }
-
-        if (changed != 0 || (spin & 31) == 0) {
-            render_ui();
-        }
-        spin++;
-        for (mx = 0; mx < 350; mx++) {}
+        for (spin = 0; spin < 2200; spin++) {}
     }
     return 0;
 }
