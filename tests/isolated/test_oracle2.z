@@ -1,0 +1,53 @@
+// Release 87: ORACLE AI 2.0 Local RAG & ZLang 13.0 Code-Gen E2E Test
+#define ORACLE_VER 20
+import rag;
+
+byte gen_out[1024];
+
+func rag_io_read(path, dst, maxl) {
+    var s = ""; var i = 0;
+    if (str_eq(path, "/docs/ZLANG_GUIDE.md")) {
+        s = "# ZLang 13.0 Guide\nstatic_assert(sizeof(Node) == 8);\n#define MAX_N 64\n";
+    } else if (str_eq(path, "/docs/SYSTEM_GUIDE.md")) {
+        s = "# System Guide\nSIGSTOP = 19 freezes process; SIGCONT = 18 resumes.\nKernelCeiling: 512 KB\n";
+    } else if (str_eq(path, "/etc/aura.cfg")) {
+        s = "theme=0\nsound=1\n";
+    } else { return 0; }
+    while (i < maxl && r8(s + i) != 0) { w8(dst + i, r8(s + i)); i += 1; }
+    w8(dst + i, 0);
+    return i;
+}
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func main() {
+    var nd = 0; var h1 = 0; var h2 = 0; var gl = 0;
+    var ok1 = 0; var ok2 = 0; var ok3 = 0;
+    p_puts("=== Release 87: ORACLE AI 2.0 Local RAG & Copilot E2E Test ===\n");
+
+    nd = rag::index_all();
+    h1 = rag::search("sizeof");
+    h2 = rag::search("SIGSTOP");
+    if (nd >= 3 && rag::get_bytes() > 100 && h1 >= 1 && h2 >= 1) { ok1 = 1; }
+    p_puts("[Stage 1] RAG index ("); p_puti(nd); p_puts(" docs, "); p_puti(rag::get_bytes()); p_puts(" B) hits(sizeof/SIGSTOP)=");
+    p_puti(h1); p_puts("/"); p_puti(h2); p_puts(" ok="); p_puti(ok1); p_puts("\n");
+
+    gl = rag::gen_code(gen_out, 1020);
+    if (gl > 300 && rag::is_gen() == 1 && rag::get_hcnt() >= 8) { ok2 = 1; }
+    p_puts("[Stage 2] ZLang 13.0 Copilot gen_code ("); p_puti(gl); p_puts(" B): ok="); p_puti(ok2); p_puts("\n");
+
+    if (rag::get_hcnt() > 0 && r8(rag::get_hit(0)) != 0) { ok3 = 1; }
+    p_puts("[Stage 3] Top hit clip-ready: "); p_puts(rag::get_hit(0)); p_puts(" | ok="); p_puti(ok3); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) { p_puts("ORACLE AI 2.0 LOCAL RAG & COPILOT E2E PASS!\n"); }
+    else { p_puts("ORACLE AI 2.0 E2E FAIL!\n"); }
+    return 0;
+}

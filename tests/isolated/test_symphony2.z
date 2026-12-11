@@ -1,0 +1,52 @@
+// Release 86: SYMPHONY 2.0 4x16 Sequencer & /home/track.sym Persistence E2E Test
+#define SEQ_CELLS 64
+import seq;
+
+byte sym_b[96];
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func main() {
+    var n0 = 0; var n1 = 0; var p0 = 0; var p1 = 0; var p2 = 0; var sz = 0;
+    var ok1 = 0; var ok2 = 0; var ok3 = 0;
+    p_puts("=== Release 86: SYMPHONY 2.0 4x16 Sequencer E2E Test ===\n");
+
+    // Stage 1: Toggle cells & note count
+    seq::load_preset(0);
+    n0 = seq::count_notes();
+    seq::toggle(0, 1); // off -> on (+1)
+    seq::toggle(1, 0); // on -> off (-1)
+    seq::toggle(2, 2); // off -> on (+1)
+    n1 = seq::count_notes();
+    if (n0 == 24 && n1 == 25 && seq::get_cell(0, 1) == 1 && seq::get_cell(1, 0) == 0) { ok1 = 1; }
+    p_puts("[Stage 1] Cell toggle & note count ("); p_puti(n0); p_puts("->"); p_puti(n1); p_puts("): ok="); p_puti(ok1); p_puts("\n");
+
+    // Stage 2: 3 distinct presets & BPMs
+    seq::load_preset(0); p0 = seq::count_notes();
+    seq::load_preset(1); p1 = seq::count_notes();
+    seq::load_preset(2); p2 = seq::count_notes();
+    if (p0 == 24 && p1 == 22 && p2 == 11 && seq::get_bpm() == 96) { ok2 = 1; }
+    p_puts("[Stage 2] 3 Presets (Synthwave/CyberArp/Ambient): "); p_puti(p0); p_puts("/"); p_puti(p1); p_puts("/"); p_puti(p2); p_puts(" ok="); p_puti(ok2); p_puts("\n");
+
+    // Stage 3: Serialize & deserialize /home/track.sym byte-for-byte
+    seq::load_preset(1);
+    seq::set_bpm(144);
+    seq::toggle(3, 15);
+    sz = seq::serialize(sym_b);
+    seq::clear();
+    seq::set_bpm(80);
+    if (sz == 73 && seq::deserialize(sym_b, sz) == 0 && seq::get_bpm() == 144 && seq::get_cell(3, 15) == 1 && seq::count_notes() == 23) { ok3 = 1; }
+    p_puts("[Stage 3] /home/track.sym serialize/deserialize ("); p_puti(sz); p_puts(" B, 144 BPM): ok="); p_puti(ok3); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) { p_puts("SYMPHONY 2.0 4x16 SEQUENCER E2E PASS!\n"); }
+    else { p_puts("SYMPHONY 2.0 E2E FAIL!\n"); }
+    return 0;
+}

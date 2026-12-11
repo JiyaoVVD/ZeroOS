@@ -165,3 +165,11 @@
 
 - **源码路径**：`apps/kinetic/mod_maze.z`（`ZLang 13.0` `#define` + `module maze`）+ `apps/kinetic/main.z` → `/bin/kinetic.app`（`28,473 B`）。
 - **核心能力**：3 套 12×12 霓虹迷宫关卡（`LV1: Neon Grid` 4 宝石、`LV2: Cyber Vault` 5 宝石、`LV3: Core Labyrinth` 6 宝石）、轴分离滑动碰撞物理、深度缓冲 3D 宝石/传送门信标、右侧实时 12×12 2D 小地图与玩家视线锥；支持 `WASD`/方向键移动、滚轮转向、`AUTO:ON`/`NEXT LV`/`RESET`/`COPY` 工具栏及 `HCR-004` 拾取（`+100`）与通关（`+500`）音效。
+
+
+---
+
+## 十七、VALENCE 2.0 交互式字节码单步调试器（Release 91）
+
+- **源码路径**：`apps/valence/mod_vm.z`（`ZLang 13.0` `#define` + `module bvm`）+ `apps/valence/main.z` → `/bin/valence.app`（`26,170 B`，较旧版净瘦身 `-12,368 B`）。
+- **核心能力**：14 指令栈式字节码 ISA + 可读反汇编器 + 真单步执行 `bvm::step()`，内置 3 套程序（`Fibonacci(10) -> 55`、`Factorial(7) -> 5040`、`SumSq(1..8) -> 204`）；左侧高亮当前 `-> PC` 指令并支持滚轮滚动，右侧实时展示 `PC/SP/Cyc`、操作数栈 `Stack`、局部变量 `L0..L5` 与 `PRINT` 输出控制台；工具栏提供 `STEP`/`RUN`/`RESET`/`PROG`/`COPY`（`/dev/clip`）。

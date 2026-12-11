@@ -1,0 +1,40 @@
+// Release 88: STRATA 3.0 Interactive SQL, INSERT & CSV Export E2E Test
+#define STRATA_VER 30
+import sqldb;
+
+byte csv_out[1024];
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func main() {
+    var ok1 = 0; var ok2 = 0; var ok3 = 0; var n = 0; var clen = 0;
+    p_puts("=== Release 88: STRATA 3.0 SQL + Charts + CSV E2E Test ===\n");
+    sqldb::init();
+
+    // Stage 1: SELECT * WHERE val>=80 ORDER DESC (expects 3 rows: 91, 88, 82 -> sum=261, avg=87)
+    n = sqldb::exec("SELECT * WHERE val>=80 ORDER DESC");
+    if (n == 3 && sqldb::res_sum() == 261 && sqldb::res_avg() == 87 && sqldb::res_val(0) == 91) { ok1 = 1; }
+    p_puts("[Stage 1] SELECT val>=80 DESC (cnt="); p_puti(n); p_puts(" sum="); p_puti(sqldb::res_sum()); p_puts(" avg="); p_puti(sqldb::res_avg()); p_puts("): ok="); p_puti(ok1); p_puts("\n");
+
+    // Stage 2: INSERT gpu3d_drv 97 -> new row appears, MAX updates to 97, cnt=4
+    n = sqldb::exec("INSERT gpu3d_drv 97");
+    if (n == 4 && sqldb::res_max() == 97 && sqldb::res_val(0) == 97 && sqldb::total_rows() == 7) { ok2 = 1; }
+    p_puts("[Stage 2] INSERT gpu3d_drv 97 (cnt="); p_puti(n); p_puts(" max="); p_puti(sqldb::res_max()); p_puts("): ok="); p_puti(ok2); p_puts("\n");
+
+    // Stage 3: Export CSV header + rows
+    clen = sqldb::export_csv(csv_out, 1020);
+    if (clen > 60 && r8(csv_out) == 105 && r8(csv_out + 1) == 100 && r8(csv_out + 2) == 44) { ok3 = 1; }
+    p_puts("[Stage 3] CSV export ("); p_puti(clen); p_puts(" B, header id,service...): ok="); p_puti(ok3); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) { p_puts("STRATA 3.0 SQL + CHARTS + CSV E2E PASS!\n"); }
+    else { p_puts("STRATA 3.0 E2E FAIL!\n"); }
+    return 0;
+}

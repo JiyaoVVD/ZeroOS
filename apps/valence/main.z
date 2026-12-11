@@ -1,138 +1,141 @@
 // =============================================================================
-// win_valence.z - VALENCE Script Studio (/bin/valence.app)
-// Pure User-Space W^X App powered by ZSO 2.0, SYS_GLYPH Retina & VALENCE VM!
+// /src/apps/valence/main.z - VALENCE 2.0 Interactive Bytecode VM Debugger
+// ZLang 13.0 + AURA 5.1 UiEvent + Single-Step Disassembly + Stack/Locals Inspector
 // =============================================================================
+
+#define VALENCE_VER 20
+import bvm;
+
+const WIN_CANVAS    = 0x001C0000;
+const WIN_HD_CANVAS = 0x00100000;
+var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
+
+func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
+func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
+func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
+func wg_present() {
+    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
+    if (sz > 0) {
+        nw = (sz >>> 16) & 65535; nh = sz & 65535;
+        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
+    }
+}
+func wg_fill_rect(x, y, w, h, col) {
+    var r = 0;
+    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
+    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
+    if (w <= 0 || h <= 0) { return; }
+    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
+}
+func wg_rect(x, y, w, h, col) {
+    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
+    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
+}
+func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
 
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
-var ev[4];
+struct UiEvent uev;
 byte clk_s[16];
-byte v_src_buf[1024];
-byte v_dos_buf[512];
-byte v_dis_buf[64];
-byte v_num_buf[24];
-byte v_line_buf[96];
-
-// Live telemetry captured from real VALENCE VM execution
-var t_v1_res = 0;
-var t_v1_gas = 0;
-var t_v1_ins = 0;
-var t_v1_log = 0;
-var t_v1_nex = 0;
-var t_v2_res = 0;
-var t_v2_gas = 0;
-var t_reloads = 0;
-var t_dos_rc = 0;
-var t_dos_gas = 0;
-var t_mode = 0; // 0 = math v2, 1 = dos
+byte num_b[16];
+byte line_s[96];
+byte dis_b[48];
+byte out_s[96];
+byte status_s[72];
+byte clip_s[96];
+var  scr_off = 0;
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
 func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
 func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
 func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-func v_strlen(s) {
-    var i = 0;
-    while (r8(s + i) != 0) { i = i + 1; }
-    return i;
-}
-
-func v_str_copy(dst, src) {
+func v_app(dst, pos, cap, s) {
     var i = 0; var c = 0;
-    while (1) {
-        c = r8(src + i);
-        w8(dst + i, c);
-        if (c == 0) { break; }
-        i = i + 1;
-    }
-    return i;
-}
-
-func v_append(dst, pos, s) {
-    var i = 0; var c = 0;
-    while (1) {
-        c = r8(s + i);
-        if (c == 0) { break; }
-        w8(dst + pos, c);
-        pos = pos + 1;
-        i = i + 1;
-    }
+    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
     w8(dst + pos, 0);
     return pos;
 }
 
-func v_append_int(dst, pos, n) {
-    int_to_str(n, v_num_buf);
-    return v_append(dst, pos, v_num_buf);
+func v_app_i(dst, pos, cap, n) {
+    int_to_str(n, num_b);
+    return v_app(dst, pos, cap, num_b);
 }
 
-func run_valence_probe() {
-    var n = 0;
-    var v1_fb = "// VALENCE Plugin: Math v1\nlet i = 1;\nlet sum = 0;\nwhile (i < 11) {\n    sum = sum + i * i;\n    i = i + 1;\n}\nhost_log(sum);\nlet res = sum * 2;\nhost_nexus_pub(res);\nreturn res;\n";
-    var v2_src = "// VALENCE Plugin: Math v2\nlet i = 1;\nlet sum = 0;\nwhile (i < 13) {\n    sum = sum + i * i;\n    i = i + 1;\n}\nhost_log(sum);\nlet res = sum * 3;\nhost_nexus_pub(res);\nreturn res;\n";
-    var dos_fb = "// VALENCE Plugin: DoS Loop\nlet x = 0;\nwhile (1) {\n    x = x + 1;\n}\nreturn x;\n";
-
-    val_hot_reset();
-
-    // 1. Load & run real /etc/valence/plugin_math.val (v1)
-    n = os_fs_read("/etc/valence/plugin_math.val", v_src_buf, 1020);
-    if (n <= 0) { n = v_str_copy(v_src_buf, v1_fb); }
-    w8(v_src_buf + n, 0);
-    val_hot_load(v_src_buf, n);
-    val_exec(2000);
-    t_v1_res = val_ret_val;
-    t_v1_gas = val_gas_used;
-    t_v1_ins = val_code_len;
-    t_v1_log = val_host_log_last;
-    t_v1_nex = val_host_nexus_last;
-
-    // 2. Runtime Hot-Reload v1 -> v2 (FNV-1a hash diff)
-    val_hot_load(v2_src, v_strlen(v2_src));
-    val_exec(2000);
-    t_v2_res = val_ret_val;
-    t_v2_gas = val_gas_used;
-    t_reloads = val_reload_cnt;
-
-    // 3. Load & run real /etc/valence/plugin_dos.val (500 Gas Breaker)
-    n = os_fs_read("/etc/valence/plugin_dos.val", v_dos_buf, 500);
-    if (n <= 0) { n = v_str_copy(v_dos_buf, dos_fb); }
-    w8(v_dos_buf + n, 0);
-    val_hot_load(v_dos_buf, n);
-    t_dos_rc = val_exec(500);
-    t_dos_gas = val_gas_used;
-
-    // Keep active bytecode matching t_mode for live disassembly display
-    if (t_mode == 0) {
-        val_compile(v2_src, v_strlen(v2_src));
-    } else {
-        val_compile(v_dos_buf, n);
-    }
-    return 0;
+func prog_name(id) {
+    if (id == 1) { return "Factorial(7)"; }
+    if (id == 2) { return "SumSq(1..8)"; }
+    return "Fibonacci(10)";
 }
 
-struct UiEvent uev;
+func sync_scroll() {
+    var pc = bvm::get_pc();
+    if (pc < scr_off) { scr_off = pc; }
+    if (pc >= scr_off + 12) { scr_off = pc - 11; }
+    if (scr_off < 0) { scr_off = 0; }
+}
+
+func do_copy_clip() {
+    var p = 0;
+    p = v_app(clip_s, 0, 94, "VALENCE2: ");
+    p = v_app(clip_s, p, 94, prog_name(bvm::get_prog()));
+    p = v_app(clip_s, p, 94, " | PC="); p = v_app_i(clip_s, p, 94, bvm::get_pc());
+    p = v_app(clip_s, p, 94, " SP="); p = v_app_i(clip_s, p, 94, bvm::get_sp());
+    p = v_app(clip_s, p, 94, " Cyc="); p = v_app_i(clip_s, p, 94, bvm::get_cyc());
+    p = v_app(clip_s, p, 94, " Out="); p = v_app_i(clip_s, p, 94, bvm::get_last());
+    clip_set(clip_s);
+    v_app(status_s, 0, 70, "Copied VM state -> /dev/clip");
+}
+
 func main() {
-    var spin = 0; var mx = 0; var my = 0; var clk = 0;
-    var h0 = 0; var h1 = 0; var h2 = 0;
+    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
+    var h_step = 0; var h_run = 0; var h_rst = 0; var h_prg = 0; var h_cpy = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var p = 0; var bw = 0;
+    var i = 0; var y = 0; var p = 0; var n = 0; var pc = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    run_valence_probe();
+    bvm::load_prog(0);
+    // Step 42 cycles so boot view immediately shows live mid-execution PC, Stack, Locals & OUT!
+    for (i = 0; i < 42; i++) { bvm::step(); }
+    sync_scroll();
+    v_app(status_s, 0, 70, "Paused mid-run | Space:Step R:Run X:Reset 1-3:Prog");
 
     while (1) {
-        clk = 0;
-        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { t_mode = 1 - t_mode; run_valence_probe(); dirty = 1; } if (uev.key == 3) { clip_set("VALENCE VM: Gas-Metered Sandbox Bytecode OK"); } }
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+        }
+        if (whl != 0) {
+            scr_off += whl;
+            if (scr_off < 0) { scr_off = 0; }
+            if (bvm::get_len() > 12 && scr_off > bvm::get_len() - 12) { scr_off = bvm::get_len() - 12; }
+            dirty = 1;
+        }
+        if (key != 0) {
+            if (key == 32 || key == 115 || key == 83) { bvm::step(); sync_scroll(); v_app(status_s, 0, 70, "Single-stepped 1 instruction"); dirty = 1; }
+            else if (key == 114 || key == 82) { bvm::run_to_halt(); sync_scroll(); v_app(status_s, 0, 70, "Ran to HALT"); dirty = 1; }
+            else if (key == 120 || key == 88) { bvm::reset(); scr_off = 0; v_app(status_s, 0, 70, "VM Reset (PC=0 SP=0)"); dirty = 1; }
+            else if (key == 49) { bvm::load_prog(0); scr_off = 0; dirty = 1; }
+            else if (key == 50) { bvm::load_prog(1); scr_off = 0; dirty = 1; }
+            else if (key == 51) { bvm::load_prog(2); scr_off = 0; dirty = 1; }
+            else if (key == 3)  { do_copy_clip(); dirty = 1; }
+        }
+
         if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  26, 86, 16);
-            h1 = zso_ui_hit(mx, my, 104, 26, 90, 16);
-            h2 = zso_ui_hit(mx, my, 200, 26, 104, 16);
+            h_step = zso_ui_hit(mx, my, 240, 9, 52, 18);
+            h_run  = zso_ui_hit(mx, my, 298, 9, 46, 18);
+            h_rst  = zso_ui_hit(mx, my, 350, 9, 54, 18);
+            h_prg  = zso_ui_hit(mx, my, 410, 9, 52, 18);
+            h_cpy  = zso_ui_hit(mx, my, 468, 9, 52, 18);
         }
         if (clk != 0) {
-            if (h0 != 0 || h1 != 0) { t_mode = 0; run_valence_probe(); dirty = 1; }
-            else if (h2 != 0)       { t_mode = 1; run_valence_probe(); dirty = 1; }
+            if (h_step != 0)     { bvm::step(); sync_scroll(); v_app(status_s, 0, 70, "Stepped 1 bytecode op"); dirty = 1; }
+            else if (h_run != 0) { bvm::run_to_halt(); sync_scroll(); v_app(status_s, 0, 70, "Execution reached HALT"); dirty = 1; }
+            else if (h_rst != 0) { bvm::reset(); scr_off = 0; v_app(status_s, 0, 70, "VM Reset (PC=0 SP=0)"); dirty = 1; }
+            else if (h_prg != 0) { bvm::load_prog(bvm::get_prog() + 1); scr_off = 0; v_app(status_s, 0, 70, "Switched bytecode program"); dirty = 1; }
+            else if (h_cpy != 0) { do_copy_clip(); dirty = 1; }
         }
 
         cur_t = os_rtc_time();
@@ -140,137 +143,105 @@ func main() {
 
         if (dirty != 0) {
             dirty = 0;
-            wg_clear(0x070D1A);
+            wg_clear(0x060B17);
             if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8);
-                zso_ui_btn(wg_canvas, wg_w, 12,  26, 86, 16, 0x12324A, 0x38BDF8, h0);
-                zso_ui_btn(wg_canvas, wg_w, 104, 26, 90, 16, 0x143828, 0x4ADE80, h1);
-                zso_ui_btn(wg_canvas, wg_w, 200, 26, 104, 16, 0x3A1624, 0xF43F5E, h2);
-                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x38BDF8);
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 240, 9, 52, 18, 0x0F3A26, 0x4ADE80, h_step);
+                zso_ui_btn(wg_canvas, wg_w, 298, 9, 46, 18, 0x102A48, 0x38BDF8, h_run);
+                zso_ui_btn(wg_canvas, wg_w, 350, 9, 54, 18, 0x32220C, 0xFACC15, h_rst);
+                zso_ui_btn(wg_canvas, wg_w, 410, 9, 52, 18, 0x241644, 0xC084FC, h_prg);
+                zso_ui_btn(wg_canvas, wg_w, 468, 9, 52, 18, 0x102640, 0x00E5CC, h_cpy);
+                zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 66, 0x081020, 0x204070, 0x4ADE80);
             }
 
-            // Left Card: .val Source Summary + Bytecode Disasm (x=12..306, y=58..244)
-            wg_fill_rect(12, 58, 294, 186, 0x0D1628);
-            wg_rect(12, 58, 294, 186, 0x2A4870);
-            wg_fill_rect(18, 124, 282, 1, 0x1E3554);
+            // Left: Disassembly Panel | Right: Stack, Locals, Output Panels
+            wg_fill_rect(10,  42, 296, 250, 0x050914); wg_rect(10,  42, 296, 250, 0x24426C);
+            wg_fill_rect(314, 42, 296, 72,  0x0A1426); wg_rect(314, 42, 296, 72,  0x24426C);
+            wg_fill_rect(314, 120, 296, 82, 0x0A1426); wg_rect(314, 120, 296, 82, 0x24426C);
+            wg_fill_rect(314, 208, 296, 84, 0x0A1426); wg_rect(314, 208, 296, 84, 0x24426C);
 
-            // Right Card: Sandbox VM Live Telemetry (x=314..608, y=58..244)
-            wg_fill_rect(314, 58, wg_w - 326, 186, 0x0D1628);
-            wg_rect(314, 58, wg_w - 326, 186, 0x38BDF8);
+            // Highlight active PC row in disassembly
+            pc = bvm::get_pc();
+            if (pc >= scr_off && pc < scr_off + 12) {
+                y = 68 + (pc - scr_off) * 18;
+                wg_fill_rect(12, y - 2, 292, 16, 0x12382C);
+                wg_fill_rect(12, y - 2, 4, 16, 0x4ADE80);
+            }
 
-            // Normal Gas Meter bar (math v2: 198 / 2000)
-            wg_fill_rect(324, 122, 272, 12, 0x152238);
-            bw = (t_v2_gas * 272) / 2000;
-            if (bw < 18) { bw = 18; }
-            if (bw > 272) { bw = 272; }
-            wg_fill_rect(324, 122, bw, 12, 0x4ADE80);
-
-            // DoS Loop Breaker bar (500 / 500 KILLED)
-            wg_fill_rect(324, 168, 272, 12, 0x2A1420);
-            wg_fill_rect(324, 168, 272, 12, 0xF43F5E);
-
-            // Bottom Card: Sandbox Isolation Summary (x=12..608, y=252..314)
-            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
-            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
-            wg_fill_rect(20,  278, 184, 24, 0x102E24);
-            wg_rect(20,       278, 184, 24, 0x4ADE80);
-            wg_fill_rect(214, 278, 192, 24, 0x102E24);
-            wg_rect(214,      278, 192, 24, 0x4ADE80);
-            wg_fill_rect(416, 278, 184, 24, 0x102E24);
-            wg_rect(416,      278, 184, 24, 0x4ADE80);
-
+            // Footer
+            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
+            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
             wg_present();
 
-            // AURA 4.5 SYS_GLYPH Retina Overlay
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 16 | 0x10000, 0xFF38BDF8, "VALENCE Script Studio");
-            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFF38BDF8, clk_s);
+            wg_glyph(12, 10, 13 | 0x10000, 0xFF4ADE80, "VALENCE 2.0 | VM Debugger");
+            wg_glyph(250, 12, 10 | 0x10000, 0xFF4ADE80, "STEP");
+            wg_glyph(308, 12, 10 | 0x10000, 0xFF38BDF8, "RUN");
+            wg_glyph(358, 12, 10 | 0x10000, 0xFFFACC15, "RESET");
+            wg_glyph(420, 12, 10 | 0x10000, 0xFFC084FC, "PROG");
+            wg_glyph(478, 12, 10 | 0x10000, 0xFF00E5CC, "COPY");
+            wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFFFFD166, clk_s);
 
-            wg_glyph(20,  27, 12 | 0x10000, 0xFF38BDF8, "RUN SCRIPT");
-            wg_glyph(112, 27, 12 | 0x10000, 0xFF4ADE80, "HOT-RELOAD");
-            wg_glyph(208, 27, 12 | 0x10000, 0xFFF43F5E, "TEST DOS GAS");
-            wg_glyph(476, 27, 12 | 0x10000, 0xFF4ADE80, "SANDBOX VM v1.0");
-
-            // Left Card: Source & Live Bytecode Disassembly
-            wg_glyph(20, 62, 12 | 0x10000, 0xFF38BDF8, "Plugin Source (.val) & Disasm");
-            if (t_mode == 0) {
-                wg_glyph(20,  78, 10 | 0x20000, 0xFFA6E22E, "let i=1; let sum=0; // math v2");
-                wg_glyph(20,  90, 10 | 0x20000, 0xFFE2E8F0, "while(i<13){sum=sum+i*i;i=i+1;}");
-                wg_glyph(20, 102, 10 | 0x20000, 0xFFFACC15, "host_log(sum); res=sum*3;");
-                wg_glyph(20, 113, 10 | 0x20000, 0xFF38BDF8, "host_nexus_pub(res); return res;");
-            } else {
-                wg_glyph(20,  78, 10 | 0x20000, 0xFFF43F5E, "// /etc/valence/plugin_dos.val");
-                wg_glyph(20,  90, 10 | 0x20000, 0xFFA6E22E, "let x = 0;");
-                wg_glyph(20, 102, 10 | 0x20000, 0xFFF43F5E, "while (1) { x = x + 1; }");
-                wg_glyph(20, 113, 10 | 0x20000, 0xFFFACC15, "return x; // Killed @ 500 Gas");
-            }
-
-            p = 0;
-            p = v_append(v_line_buf, p, "Bytecode (");
-            p = v_append_int(v_line_buf, p, val_code_len);
-            p = v_append(v_line_buf, p, " instrs):");
-            wg_glyph(20, 129, 11 | 0x10000, 0xFFFACC15, v_line_buf);
-
-            i = 0;
-            while (i < 16 && i < val_code_len) {
-                val_disasm_line(i, v_dis_buf);
-                if (i < 8) {
-                    wg_glyph(20,  144 + i * 12, 10 | 0x20000, 0xFF93C5FD, v_dis_buf);
+            // Disassembly listing
+            p = v_app(line_s, 0, 64, "Bytecode: "); p = v_app(line_s, p, 64, prog_name(bvm::get_prog()));
+            wg_glyph(18, 48, 11 | 0x10000, 0xFF38BDF8, line_s);
+            n = bvm::get_len();
+            for (i = 0; i < 12 && scr_off + i < n; i++) {
+                y = 68 + i * 18;
+                bvm::disasm(scr_off + i, dis_b);
+                if (scr_off + i == pc) {
+                    p = v_app(line_s, 0, 60, "-> "); p = v_app(line_s, p, 60, dis_b);
+                    wg_glyph(18, y, 10 | 0x10000, 0xFF4ADE80, line_s);
                 } else {
-                    wg_glyph(164, 144 + (i - 8) * 12, 10 | 0x20000, 0xFF67E8F9, v_dis_buf);
+                    p = v_app(line_s, 0, 60, "   "); p = v_app(line_s, p, 60, dis_b);
+                    wg_glyph(18, y, 10 | 0x20000, 0xFFE2E8F0, line_s);
                 }
-                i = i + 1;
             }
 
-            // Right Card: Live VM Telemetry
-            wg_glyph(324, 62, 12 | 0x10000, 0xFFFFD166, "Sandbox VM Live Telemetry:");
+            // Right Top: VM Status + Operand Stack
+            p = v_app(line_s, 0, 64, "PC="); p = v_app_i(line_s, p, 64, pc);
+            p = v_app(line_s, p, 64, "  SP="); p = v_app_i(line_s, p, 64, bvm::get_sp());
+            p = v_app(line_s, p, 64, "  Cyc="); p = v_app_i(line_s, p, 64, bvm::get_cyc());
+            if (bvm::is_halted() != 0) { p = v_app(line_s, p, 64, " [HALT]"); }
+            else                       { p = v_app(line_s, p, 64, " [RUN]"); }
+            wg_glyph(324, 50, 10 | 0x10000, 0xFFFFD166, line_s);
 
-            p = 0;
-            p = v_append(v_line_buf, p, "plugin_math v1->v2: ");
-            p = v_append_int(v_line_buf, p, t_v1_res);
-            p = v_append(v_line_buf, p, " -> ");
-            p = v_append_int(v_line_buf, p, t_v2_res);
-            wg_glyph(324, 80, 11 | 0x20000, 0xFF4ADE80, v_line_buf);
+            p = v_app(line_s, 0, 72, "Stack: [");
+            n = bvm::get_sp();
+            for (i = 0; i < n && i < 6; i++) {
+                if (i > 0) { p = v_app(line_s, p, 72, ", "); }
+                p = v_app_i(line_s, p, 72, bvm::get_stk(i));
+            }
+            p = v_app(line_s, p, 72, "]");
+            wg_glyph(324, 76, 10 | 0x20000, 0xFF38BDF8, line_s);
 
-            p = 0;
-            p = v_append(v_line_buf, p, "Hot-Reloads: ");
-            p = v_append_int(v_line_buf, p, t_reloads);
-            p = v_append(v_line_buf, p, " (FNV-1a Zero-Restart)");
-            wg_glyph(324, 94, 10 | 0x20000, 0xFF94A3B8, v_line_buf);
+            // Right Middle: Local Variables L0..L5
+            wg_glyph(324, 128, 11 | 0x10000, 0xFFC084FC, "Local Variables (L0..L5)");
+            p = v_app(line_s, 0, 72, "L0="); p = v_app_i(line_s, p, 72, bvm::get_loc(0));
+            p = v_app(line_s, p, 72, "   L1="); p = v_app_i(line_s, p, 72, bvm::get_loc(1));
+            p = v_app(line_s, p, 72, "   L2="); p = v_app_i(line_s, p, 72, bvm::get_loc(2));
+            wg_glyph(324, 152, 10 | 0x20000, 0xFFE2E8F0, line_s);
+            p = v_app(line_s, 0, 72, "L3="); p = v_app_i(line_s, p, 72, bvm::get_loc(3));
+            p = v_app(line_s, p, 72, "   L4="); p = v_app_i(line_s, p, 72, bvm::get_loc(4));
+            p = v_app(line_s, p, 72, "   L5="); p = v_app_i(line_s, p, 72, bvm::get_loc(5));
+            wg_glyph(324, 174, 10 | 0x20000, 0xFF94A3B8, line_s);
 
-            p = 0;
-            p = v_append(v_line_buf, p, "Gas Meter (math v2): ");
-            p = v_append_int(v_line_buf, p, t_v2_gas);
-            p = v_append(v_line_buf, p, " / 2000");
-            wg_glyph(324, 109, 10 | 0x20000, 0xFFE2E8F0, v_line_buf);
+            // Right Bottom: Output Console
+            wg_glyph(324, 216, 11 | 0x10000, 0xFF4ADE80, "PRINT Output Console");
+            p = v_app(out_s, 0, 88, "OUT: ");
+            n = bvm::get_on();
+            for (i = 0; i < n && i < 10; i++) {
+                if (i > 0) { p = v_app(out_s, p, 88, ", "); }
+                p = v_app_i(out_s, p, 88, bvm::get_ov(i));
+            }
+            wg_glyph(324, 240, 10 | 0x10000, 0xFFFACC15, out_s);
+            wg_glyph(324, 266, 9  | 0x20000, 0xFF94A3B8, "1:Fib(10)  2:Fact(7)  3:SumSq(8)");
 
-            p = 0;
-            p = v_append(v_line_buf, p, "DoS Loop: KILLED @ ");
-            p = v_append_int(v_line_buf, p, t_dos_gas);
-            p = v_append(v_line_buf, p, "/500 GAS (");
-            p = v_append_int(v_line_buf, p, t_dos_rc);
-            p = v_append(v_line_buf, p, ")");
-            wg_glyph(324, 152, 11 | 0x20000, 0xFFF43F5E, v_line_buf);
-
-            p = 0;
-            p = v_append(v_line_buf, p, "Host Callbacks: LOG(");
-            p = v_append_int(v_line_buf, p, t_v1_log);
-            p = v_append(v_line_buf, p, ") NEXUS(");
-            p = v_append_int(v_line_buf, p, t_v1_nex);
-            p = v_append(v_line_buf, p, ")");
-            wg_glyph(324, 192, 11 | 0x20000, 0xFF38BDF8, v_line_buf);
-
-            wg_glyph(324, 208, 11 | 0x20000, 0xFF4ADE80, "Host Callbacks: NEXUS + LOG OK");
-            wg_glyph(324, 224, 10 | 0x20000, 0xFFC084FC, "Host Process: ALIVE (Zero Hang)");
-
-            // Bottom Card: Sandbox Isolation Guarantees
-            wg_glyph(20, 258, 12 | 0x10000, 0xFF4ADE80, "VALENCE Sandbox Isolation Summary (3 / 3 ACTIVE):");
-            wg_glyph(30,  284, 11 | 0x20000, 0xFF4ADE80, "Memory-Safe Stack VM");
-            wg_glyph(224, 284, 11 | 0x20000, 0xFF4ADE80, "Deterministic Gas Meter");
-            wg_glyph(426, 284, 11 | 0x20000, 0xFF4ADE80, "Zero-Restart Hot-Reload");
+            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            wg_glyph(wg_w - 170, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "Wheel:Scroll | ZLang 13.0");
         }
 
-        for (spin = 0; spin < 2400; spin++) {}
+        for (spin = 0; spin < 2200; spin++) {}
     }
     return 0;
 }

@@ -1,0 +1,42 @@
+// Release 91: VALENCE 2.0 Bytecode VM Single-Step Debugger E2E Test
+#define VALENCE_VER 20
+import bvm;
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func main() {
+    var ok1 = 0; var ok2 = 0; var ok3 = 0;
+    var r_fib = 0; var r_fac = 0; var r_sum = 0;
+    p_puts("=== Release 91: VALENCE 2.0 Bytecode VM Debugger E2E Test ===\n");
+
+    // Stage 1: Single-step advances PC & cycles 1 op at a time
+    bvm::load_prog(0);
+    bvm::step(); // PC=1, SP=1 (PUSH 0)
+    bvm::step(); // PC=2, SP=0 (STORE L0)
+    if (bvm::get_pc() == 2 && bvm::get_cyc() == 2 && bvm::get_sp() == 0) { ok1 = 1; }
+    p_puts("[Stage 1] Single-step (pc="); p_puti(bvm::get_pc()); p_puts(" cyc="); p_puti(bvm::get_cyc()); p_puts("): ok="); p_puti(ok1); p_puts("\n");
+
+    // Stage 2: All 3 programs halt cleanly with exact outputs (55 / 5040 / 204)
+    bvm::run_to_halt(); r_fib = bvm::get_last();
+    bvm::load_prog(1); bvm::run_to_halt(); r_fac = bvm::get_last();
+    bvm::load_prog(2); bvm::run_to_halt(); r_sum = bvm::get_last();
+    if (r_fib == 55 && r_fac == 5040 && r_sum == 204 && bvm::is_halted() == 1) { ok2 = 1; }
+    p_puts("[Stage 2] 3 Programs (Fib10="); p_puti(r_fib); p_puts(" Fact7="); p_puti(r_fac); p_puts(" SumSq8="); p_puti(r_sum); p_puts("): ok="); p_puti(ok2); p_puts("\n");
+
+    // Stage 3: reset() cleanly zeroes PC, SP, cycles & output
+    bvm::reset();
+    if (bvm::get_pc() == 0 && bvm::get_sp() == 0 && bvm::get_cyc() == 0 && bvm::get_on() == 0) { ok3 = 1; }
+    p_puts("[Stage 3] VM reset (pc/sp/cyc/out == 0): ok="); p_puti(ok3); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) { p_puts("VALENCE 2.0 BYTECODE VM DEBUGGER E2E PASS!\n"); }
+    else { p_puts("VALENCE 2.0 E2E FAIL!\n"); }
+    return 0;
+}

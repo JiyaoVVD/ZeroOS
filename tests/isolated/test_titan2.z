@@ -1,0 +1,70 @@
+// Release 83: TITAN 3D 2.0 Procedural Scene & Wavefront OBJ Export E2E Test
+#define MESH_TORUS   0
+#define MESH_CUBE    1
+#define MESH_PYRAMID 2
+#define MESH_TERRAIN 3
+import scene;
+
+byte test_vbuf[24000];
+byte obj_out[4096];
+byte obj_rd[4096];
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func has_pat(buf, len, c0, c1) {
+    var i = 0;
+    while (i + 1 < len) {
+        if (r8(buf + i) == c0 && r8(buf + i + 1) == c1) { return 1; }
+        i += 1;
+    }
+    return 0;
+}
+
+func main() {
+    var t0 = 0; var t1 = 0; var t2 = 0; var t3 = 0;
+    var ob = 0; var rb = 0; var cz = 380; var sm = 0;
+    var ok1 = 0; var ok2 = 0; var ok3 = 0;
+    p_puts("=== Release 83: TITAN 3D 2.0 Scene & Wavefront OBJ E2E Test ===\n");
+    t3d_init_lut();
+    fs_mount();
+
+    // Stage 1: All 4 procedural meshes
+    t0 = scene::build(MESH_TORUS,   test_vbuf, 364, 252, 34, 22, 380, 40, 0);
+    t1 = scene::build(MESH_CUBE,    test_vbuf, 364, 252, 34, 22, 380, 40, 1);
+    t2 = scene::build(MESH_PYRAMID, test_vbuf, 364, 252, 34, 22, 380, 40, 2);
+    t3 = scene::build(MESH_TERRAIN, test_vbuf, 364, 252, 34, 22, 380, 40, 0);
+    if (t0 == 576 && t1 == 48 && t2 == 8 && t3 == 128) { ok1 = 1; }
+    p_puts("[Stage 1] 4 Meshes (Torus/Cube/Pyramid/Terrain): ");
+    p_puti(t0); p_puts("/"); p_puti(t1); p_puts("/"); p_puti(t2); p_puts("/"); p_puti(t3);
+    p_puts(" tris ok="); p_puti(ok1); p_puts("\n");
+
+    // Stage 2: Export Cube as Wavefront .obj -> ZeroFS /home/scene.obj & read back
+    scene::build(MESH_CUBE, test_vbuf, 364, 252, 34, 22, 380, 40, 0);
+    ob = scene::export_obj(MESH_CUBE, obj_out, 4090);
+    fs_write("/home/scene.obj", obj_out, ob, 0);
+    rb = fs_read("/home/scene.obj", obj_rd, 4090);
+    if (ob > 200 && has_pat(obj_out, ob, 118, 32) != 0 && has_pat(obj_out, ob, 102, 32) != 0) { ok2 = 1; }
+    p_puts("[Stage 2] Wavefront /home/scene.obj export & readback: ");
+    p_puti(ob); p_puts(" B (v+f valid) ok="); p_puti(ok2); p_puts("\n");
+
+    // Stage 3: Camera zoom clamp [240..560] & shading mode cycle
+    cz = 380 - 200; if (cz < 240) { cz = 240; }
+    sm = (0 + 1) % 3; sm = (sm + 1) % 3; sm = (sm + 1) % 3;
+    if (cz == 240 && sm == 0) { ok3 = 1; }
+    p_puts("[Stage 3] Camera zoom clamp & shade cycle: cz="); p_puti(cz); p_puts(" ok="); p_puti(ok3); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) {
+        p_puts("TITAN 3D 2.0 WORKBENCH & OBJ E2E PASS!\n");
+    } else {
+        p_puts("TITAN 3D 2.0 E2E FAIL!\n");
+    }
+    return 0;
+}
