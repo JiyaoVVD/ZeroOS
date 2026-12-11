@@ -157,3 +157,11 @@
 
 - **源码路径**：`apps/strata2/mod_sql.z`（`ZLang 13.0` `#define` + `module sqldb`）+ `apps/strata2/main.z`（配合 `mod_lsm.z`）→ `/bin/strata2.app`（`43,157 B`，较旧版净瘦身 `-12,941 B`）。
 - **核心能力**：交互式 `SQL>` 查询栏实时执行 `SELECT * [WHERE val>=N|val<=N] [ORDER DESC|ASC]`、`INSERT <name> <val>` 与 `COMPACT`；3 标签页工作台（`SQL/WAL` 表格+右侧实时水平霓虹柱状图、`CHART VIEW` 全宽垂直柱状图+均值线、`LSM/BLOOM` 压缩与布隆看板，滚轮无缝切换）；`+INS` 一键插行、`CSV` 导出真实 `/home/export.csv`（`118 B`）与 `/dev/clip` 联动。
+
+
+---
+
+## 十六、KINETIC 2.0 可玩 3D 第一人称迷宫探险游戏（Release 89）
+
+- **源码路径**：`apps/kinetic/mod_maze.z`（`ZLang 13.0` `#define` + `module maze`）+ `apps/kinetic/main.z` → `/bin/kinetic.app`（`28,473 B`）。
+- **核心能力**：3 套 12×12 霓虹迷宫关卡（`LV1: Neon Grid` 4 宝石、`LV2: Cyber Vault` 5 宝石、`LV3: Core Labyrinth` 6 宝石）、轴分离滑动碰撞物理、深度缓冲 3D 宝石/传送门信标、右侧实时 12×12 2D 小地图与玩家视线锥；支持 `WASD`/方向键移动、滚轮转向、`AUTO:ON`/`NEXT LV`/`RESET`/`COPY` 工具栏及 `HCR-004` 拾取（`+100`）与通关（`+500`）音效。

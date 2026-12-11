@@ -1,0 +1,277 @@
+// =============================================================================
+// /src/apps/kinetic/mod_maze.z - KINETIC 2.0 3D Maze Engine (3 Levels, DDA, Gems)
+// ZLang 13.0 (#define + module maze): 12x12 Maps, Sliding Collision, 3D Sprites
+// =============================================================================
+
+#define MAZE_W    12
+#define MAZE_H    12
+#define MAZE_SZ   144
+#define TILE_UNIT 256
+#define PL_RAD    56
+
+module maze {
+    byte grid[144];
+    var  sin_t[256];
+    var  cos_t[256];
+    var  col_z[100]; // depth buffer for 99 rays (4px wide each = 396px viewport)
+
+    var  level      = 0;
+    var  px         = 384;
+    var  py         = 384;
+    var  yaw        = 0;
+    var  gems_got   = 0;
+    var  gems_tot   = 0;
+    var  score      = 0;
+    var  lv_cleared = 0;
+
+    func init_lut() {
+        // Fast parabolic-refined quarter-wave sine LUT (scale 256)
+        var i = 0; var q = 0; var x = 0; var s = 0;
+        for (i = 0; i < 256; i++) {
+            q = i & 63;
+            if ((i & 64) != 0) { q = 64 - q; }
+            // smooth approximation: s = 256 * sin(q * pi/128)
+            // Using (q * (128 - q) * 256) / 4096 -> exact at 0 (0) and 64 (256)!
+            s = (q * (128 - q)) >> 4;
+            if (s > 256) { s = 256; }
+            if (i >= 128) { s = 0 - s; }
+            sin_t[i] = s;
+        }
+        for (i = 0; i < 256; i++) {
+            cos_t[i] = sin_t[(i + 64) & 255];
+        }
+    }
+
+    func s_val(a) { return sin_t[a & 255]; }
+    func c_val(a) { return cos_t[a & 255]; }
+
+    func set_row(r, s) {
+        var c = 0; var ch = 0; var v = 0;
+        for (c = 0; c < MAZE_W; c++) {
+            ch = r8(s + c);
+            if (ch == 49)      { v = 1; } // 1 = cyan wall
+            else if (ch == 50) { v = 2; } // 2 = violet wall
+            else if (ch == 51) { v = 3; } // 3 = amber wall
+            else if (ch == 71) { v = 4; gems_tot += 1; } // G = Gem
+            else if (ch == 69) { v = 5; } // E = Exit Portal
+            else               { v = 0; }
+            w8(grid + r * MAZE_W + c, v);
+        }
+    }
+
+    func load_level(lv) {
+        level = lv % 3;
+        gems_got = 0; gems_tot = 0; lv_cleared = 0;
+        if (level == 0) {
+            // LV1: Neon Grid (4 Gems + Exit)
+            set_row(0,  "111111111111");
+            set_row(1,  "1..G..2....1");
+            set_row(2,  "1.22..2.11.1");
+            set_row(3,  "1.....G....1");
+            set_row(4,  "1.111.222..1");
+            set_row(5,  "1...1...2.G1");
+            set_row(6,  "1.3.1.3....1");
+            set_row(7,  "1.3...3.22.1");
+            set_row(8,  "1.333...2..1");
+            set_row(9,  "1..G..1.2.E1");
+            set_row(10, "1.....1....1");
+            set_row(11, "111111111111");
+            px = 384; py = 384; yaw = 10;
+        } else if (level == 1) {
+            // LV2: Cyber Vault (5 Gems + Exit)
+            set_row(0,  "222222222222");
+            set_row(1,  "2...3.G....2");
+            set_row(2,  "2.1.3.333..2");
+            set_row(3,  "2.1.G...3.G2");
+            set_row(4,  "2.1111..3..2");
+            set_row(5,  "2.......1..2");
+            set_row(6,  "2.33.22.1.G2");
+            set_row(7,  "2..3..2.1..2");
+            set_row(8,  "2G.3..2....2");
+            set_row(9,  "2..33322.1.2");
+            set_row(10, "2........1E2");
+            set_row(11, "222222222222");
+            px = 384; py = 384; yaw = 60;
+        } else {
+            // LV3: Core Labyrinth (6 Gems + Exit)
+            set_row(0,  "333333333333");
+            set_row(1,  "3..G..1...G3");
+            set_row(2,  "3.111.1.22.3");
+            set_row(3,  "3.1...G..2.3");
+            set_row(4,  "3.1.2222.2.3");
+            set_row(5,  "3...2..G...3");
+            set_row(6,  "3.332.1111.3");
+            set_row(7,  "3.G...1....3");
+            set_row(8,  "3.333.1.22.3");
+            set_row(9,  "3...3.G..2E3");
+            set_row(10, "3...3....2.3");
+            set_row(11, "333333333333");
+            px = 384; py = 384; yaw = 8;
+        }
+        return gems_tot;
+    }
+
+    func tile_at(tx, ty) {
+        if (tx < 0 || tx >= MAZE_W || ty < 0 || ty >= MAZE_H) { return 1; }
+        return r8(grid + ty * MAZE_W + tx);
+    }
+
+    func is_wall_pos(x, y) {
+        var t0 = tile_at((x - PL_RAD) >> 8, (y - PL_RAD) >> 8);
+        var t1 = tile_at((x + PL_RAD) >> 8, (y - PL_RAD) >> 8);
+        var t2 = tile_at((x - PL_RAD) >> 8, (y + PL_RAD) >> 8);
+        var t3 = tile_at((x + PL_RAD) >> 8, (y + PL_RAD) >> 8);
+        if ((t0 >= 1 && t0 <= 3) || (t1 >= 1 && t1 <= 3) || (t2 >= 1 && t2 <= 3) || (t3 >= 1 && t3 <= 3)) { return 1; }
+        return 0;
+    }
+
+    // Axis-separated sliding collision movement; returns 1 if moved, 0 if fully blocked
+    func try_move(dx, dy) {
+        var moved = 0;
+        if (dx != 0 && is_wall_pos(px + dx, py) == 0) { px += dx; moved = 1; }
+        if (dy != 0 && is_wall_pos(px, py + dy) == 0) { py += dy; moved = 1; }
+        return moved;
+    }
+
+    func move_dir(spd) {
+        return try_move((c_val(yaw) * spd) >> 8, (s_val(yaw) * spd) >> 8);
+    }
+
+    // Returns 1 on gem pickup, 2 on exit reached, 0 otherwise
+    func check_pickups() {
+        var tx = px >> 8; var ty = py >> 8;
+        var t = tile_at(tx, ty);
+        if (t == 4) {
+            w8(grid + ty * MAZE_W + tx, 0);
+            gems_got += 1;
+            score += 100;
+            return 1;
+        }
+        if (t == 5 && lv_cleared == 0) {
+            lv_cleared = 1;
+            score += 500;
+            return 2;
+        }
+        return 0;
+    }
+
+    // Auto-patrol AI: advances smoothly, turns when approaching a wall
+    func auto_step() {
+        var fx = px + ((c_val(yaw) * 140) >> 8);
+        var fy = py + ((s_val(yaw) * 140) >> 8);
+        if (is_wall_pos(fx, fy) != 0) {
+            yaw = (yaw + 5) & 255;
+        } else {
+            move_dir(14);
+            if (((px + py) & 63) == 0) { yaw = (yaw + 1) & 255; }
+        }
+        return check_pickups();
+    }
+
+    func shade_col(base, dist, side) {
+        var r = (base >>> 16) & 255;
+        var g = (base >>> 8) & 255;
+        var b = base & 255;
+        var f = 256 - (dist >> 3);
+        if (f < 52) { f = 52; }
+        if (f > 256) { f = 256; }
+        if (side != 0) { f = (f * 3) >> 2; }
+        r = (r * f) >> 8; g = (g * f) >> 8; b = (b * f) >> 8;
+        return (r << 16) | (g << 8) | b;
+    }
+
+    func wall_base(t) {
+        if (t == 1) { return 0x28C8F0; } // Neon Cyan
+        if (t == 2) { return 0xB858F8; } // Cyber Violet
+        return 0xF5A820;                 // Core Amber
+    }
+
+    // Fast 99-column raycaster (4px wide slices = 396x250 viewport)
+    func render_3d(fb, fb_w, vx, vy, vp_w, vp_h) {
+        var i = 0; var r = 0; var ang = 0; var dx = 0; var dy = 0;
+        var rx = 0; var ry = 0; var dist = 0; var t = 0; var side = 0;
+        var wh = 0; var y0 = 0; var y1 = 0; var col = 0; var sx = 0;
+        var half_h = vp_h >> 1;
+        var gx = 0; var gy = 0; var tx = 0; var ty = 0;
+        var ddx = 0; var ddy = 0; var fwd = 0; var rgt = 0; var scx = 0; var ssz = 0; var srow = 0;
+
+        // 1. Ceiling & Floor gradient background
+        for (r = 0; r < half_h; r++) {
+            col = 0x050916 + (((r * 10) / half_h) << 8) + ((r * 22) / half_h);
+            fast_memset32(fb + (((vy + r) * fb_w + vx) << 2), col, vp_w);
+        }
+        for (r = half_h; r < vp_h; r++) {
+            col = 0x080D1C + ((((r - half_h) * 18) / half_h) << 16) + ((((r - half_h) * 14) / half_h) << 8);
+            fast_memset32(fb + (((vy + r) * fb_w + vx) << 2), col, vp_w);
+        }
+
+        // 2. Cast 99 rays across ~64-degree FOV
+        for (i = 0; i < 99; i++) {
+            ang = (yaw - 24 + (i >> 1)) & 255;
+            dx = c_val(ang) >> 3; // step ~32 units
+            dy = s_val(ang) >> 3;
+            rx = px; ry = py; dist = 16; t = 0; side = 0;
+            while (dist < 1800) {
+                rx += dx; ry += dy; dist += 32;
+                t = tile_at(rx >> 8, ry >> 8);
+                if (t >= 1 && t <= 3) {
+                    if (((rx & 255) < 36) || ((rx & 255) > 220)) { side = 1; }
+                    break;
+                }
+            }
+            col_z[i] = dist;
+            if (dist < 48) { dist = 48; }
+            wh = (24000) / dist;
+            if (wh > vp_h) { wh = vp_h; }
+            y0 = half_h - (wh >> 1);
+            y1 = y0 + wh;
+            col = shade_col(wall_base(t), dist, side);
+            sx = vx + (i << 2);
+            for (r = y0; r < y1; r++) {
+                fast_memset32(fb + (((vy + r) * fb_w + sx) << 2), col, 4);
+            }
+            // Crisp neon top/bottom trim on walls
+            if (y0 >= 0 && y0 < vp_h) { fast_memset32(fb + (((vy + y0) * fb_w + sx) << 2), 0x7DD3FC, 4); }
+        }
+
+        // 3. Project 3D Gems (gold) & Exit Portal (emerald) sprites with depth test!
+        for (ty = 0; ty < MAZE_H; ty++) {
+            for (tx = 0; tx < MAZE_W; tx++) {
+                t = tile_at(tx, ty);
+                if (t != 4 && t != 5) { continue; }
+                ddx = (tx << 8) + 128 - px;
+                ddy = (ty << 8) + 128 - py;
+                fwd = (ddx * c_val(yaw) + ddy * s_val(yaw)) >> 8;
+                rgt = (-ddx * s_val(yaw) + ddy * c_val(yaw)) >> 8;
+                if (fwd < 64 || fwd > 1600) { continue; }
+                scx = (vp_w >> 1) + ((rgt * 180) / fwd);
+                ssz = (t == 5 ? 9500 : 6200) / fwd;
+                if (ssz < 6) { ssz = 6; }
+                if (ssz > 64) { ssz = 64; }
+                i = scx >> 2;
+                if (i >= 1 && i < 98 && fwd < col_z[i]) {
+                    col = (t == 5 ? 0x22C55E : 0xFACC15);
+                    y0 = half_h - (ssz >> 1);
+                    if (y0 < 2) { y0 = 2; }
+                    for (srow = 0; srow < ssz && y0 + srow < vp_h - 2; srow++) {
+                        gx = vx + scx - (ssz >> 2);
+                        if (gx >= vx && gx + (ssz >> 1) < vx + vp_w) {
+                            fast_memset32(fb + (((vy + y0 + srow) * fb_w + gx) << 2), col, ssz >> 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func get_level()   { return level; }
+    func get_px()      { return px; }
+    func get_py()      { return py; }
+    func get_yaw()     { return yaw; }
+    func set_yaw(a)    { yaw = a & 255; }
+    func get_gems()    { return gems_got; }
+    func get_gtot()    { return gems_tot; }
+    func get_score()   { return score; }
+    func is_cleared()  { return lv_cleared; }
+    func reset_score() { score = 0; }
+}
