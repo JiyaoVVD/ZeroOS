@@ -125,3 +125,11 @@
 
 - **源码路径**：`apps/titan/mod_scene.z`（`ZLang 13.0` `#define` + `module scene`）+ `apps/titan/main.z` → `/bin/titan.app`（`50,989 B`）。
 - **核心能力**：基于 `HCR-008` 硬件 32-bit Z-Buffer 提供 4 套程序化 3D 网格（`TORUS` 576T、`CUBE` 48T、`PYRAMID` 8T、`TERRAIN` 128T）、3 种实时着色模式（`GOURAUD` / `FLAT` / `WIRE`）与动态方向光旋转；支持视口鼠标按住拖拽轨道旋转（`Drag-to-Orbit`）、硬件滚轮缩放、`WASD` / `AUTO` 切换，以及通过 Ring3 `os_fs_write` 导出真实 Wavefront `/home/scene.obj`（`1,663 B`，含 `v` 与 `f` 记录）并同步至 `/dev/clip`。
+
+
+---
+
+## 十二、MERIDIAN 3.0 交互式 HTTP API 调试工作台（Release 85）
+
+- **源码路径**：`apps/meridian/mod_lb.z` + `apps/meridian/mod_api.z` + `apps/meridian/main.z` → `/bin/meridian.app`（`40,802 B`，`ZLang 13.0` 编译）。
+- **核心能力**：双 Tab 架构——Tab 0 `HTTP CLIENT` 提供 `GET`/`POST` 切换、可编辑 URL 地址栏（键盘输入 / `Backspace` / `Enter` 发送 / `Ctrl+V` 粘贴 `/dev/clip`）、3 快捷预设（`local/sys`、`local/lb`、`example.com` 真实 TCP 客户端 + 离线安全降级）、滚轮翻阅响应正文及 `SAVE`（`/tmp/http_resp.txt`）/`COPY`（`/dev/clip`）；Tab 1 完整保留 128-VNode 一致性哈希负载均衡与三态熔断器看板。
