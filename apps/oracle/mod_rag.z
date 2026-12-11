@@ -1,0 +1,215 @@
+// =============================================================================
+// /src/apps/oracle/mod_rag.z - ORACLE AI 2.0 Local RAG & ZLang 13.0 Copilot
+// Scans real /docs/*.md, /proc/meminfo, /etc/aura.cfg via Ring3 BRIDGE VFS!
+// =============================================================================
+
+#define RAG_MAX_DOCS  6
+#define RAG_DOC_CAP   3600
+#define RAG_MAX_HITS  12
+#define RAG_LINE_W    72
+
+module rag {
+    byte doc_buf[21600]; // 6 * 3600 B
+    var  doc_len[6];
+    var  docs_ok   = 0;
+    var  total_b   = 0;
+
+    byte hit_lines[864]; // 12 * 72 B
+    var  hit_score[12];
+    var  hit_cnt   = 0;
+    var  mode_gen  = 0;
+
+    byte terms[128];     // 4 * 32 B
+    var  term_n    = 0;
+    byte cur_line[96];
+
+    func lower(c) {
+        if (c >= 65 && c <= 90) { return c + 32; }
+        return c;
+    }
+
+    func r_app(dst, pos, cap, s) {
+        var i = 0; var c = 0;
+        while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func r_app_i(dst, pos, cap, n) {
+        byte nb[16]; var i = 0;
+        if (n == 0) { return r_app(dst, pos, cap, "0"); }
+        while (n > 0) { nb[i] = 48 + (n % 10); n /= 10; i += 1; }
+        while (i > 0 && pos + 1 < cap) { i -= 1; w8(dst + pos, nb[i]); pos += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func doc_path(id) {
+        if (id == 0) { return "/docs/ZLANG_GUIDE.md"; }
+        if (id == 1) { return "/docs/SYSTEM_GUIDE.md"; }
+        if (id == 2) { return "/docs/APPS_MANUAL.md"; }
+        if (id == 3) { return "/docs/README.md"; }
+        if (id == 4) { return "/proc/meminfo"; }
+        return "/etc/aura.cfg";
+    }
+
+    func doc_tag(id) {
+        if (id == 0) { return "ZLANG"; }
+        if (id == 1) { return "SYS"; }
+        if (id == 2) { return "APPS"; }
+        if (id == 3) { return "README"; }
+        if (id == 4) { return "MEM"; }
+        return "CFG";
+    }
+
+    func index_all() {
+        var d = 0; var n = 0; var base = 0;
+        docs_ok = 0; total_b = 0;
+        for (d = 0; d < RAG_MAX_DOCS; d++) {
+            base = doc_buf + d * RAG_DOC_CAP;
+            n = rag_io_read(doc_path(d), base, RAG_DOC_CAP - 4);
+            if (n > 0) {
+                w8(base + n, 0);
+                doc_len[d] = n;
+                docs_ok += 1;
+                total_b += n;
+            } else {
+                doc_len[d] = 0;
+                w8(base, 0);
+            }
+        }
+        return docs_ok;
+    }
+
+    func parse_terms(q) {
+        var i = 0; var c = 0; var t = 0; var l = 0; var base = 0;
+        term_n = 0;
+        while (term_n < 4) {
+            while (r8(q + i) == 32 || r8(q + i) == 9) { i += 1; }
+            if (r8(q + i) == 0) { break; }
+            base = terms + term_n * 32; l = 0;
+            while (1) {
+                c = r8(q + i);
+                if (c == 0 || c == 32 || c == 9) { break; }
+                if (l < 30) { w8(base + l, lower(c)); l += 1; }
+                i += 1;
+            }
+            w8(base + l, 0);
+            if (l >= 2) { term_n += 1; }
+        }
+        return term_n;
+    }
+
+    func ci_has(hay, ndl) {
+        var i = 0; var j = 0; var c = 0;
+        while (r8(hay + i) != 0) {
+            j = 0;
+            while (1) {
+                c = r8(ndl + j);
+                if (c == 0) { return 1; }
+                if (lower(r8(hay + i + j)) != c) { break; }
+                j += 1;
+            }
+            i += 1;
+        }
+        return 0;
+    }
+
+    func insert_hit(sc, tag, lno, txt) {
+        var pos = 0; var i = 0; var dst = 0; var p = 0;
+        if (hit_cnt >= RAG_MAX_HITS && sc <= hit_score[RAG_MAX_HITS - 1]) { return; }
+        pos = hit_cnt;
+        if (pos >= RAG_MAX_HITS) { pos = RAG_MAX_HITS - 1; }
+        else { hit_cnt += 1; }
+        while (pos > 0 && sc > hit_score[pos - 1]) {
+            hit_score[pos] = hit_score[pos - 1];
+            for (i = 0; i < RAG_LINE_W; i++) {
+                w8(hit_lines + pos * RAG_LINE_W + i, r8(hit_lines + (pos - 1) * RAG_LINE_W + i));
+            }
+            pos -= 1;
+        }
+        hit_score[pos] = sc;
+        dst = hit_lines + pos * RAG_LINE_W;
+        p = r_app(dst, 0, RAG_LINE_W, "[");
+        p = r_app(dst, p, RAG_LINE_W, tag);
+        p = r_app(dst, p, RAG_LINE_W, ":L");
+        p = r_app_i(dst, p, RAG_LINE_W, lno);
+        p = r_app(dst, p, RAG_LINE_W, "] ");
+        r_app(dst, p, RAG_LINE_W, txt);
+    }
+
+    func search(query) {
+        var d = 0; var i = 0; var len = 0; var base = 0; var lno = 0;
+        var col = 0; var c = 0; var t = 0; var sc = 0;
+        mode_gen = 0; hit_cnt = 0;
+        if (parse_terms(query) == 0) { return 0; }
+        for (d = 0; d < RAG_MAX_DOCS; d++) {
+            len = doc_len[d];
+            if (len <= 0) { continue; }
+            base = doc_buf + d * RAG_DOC_CAP;
+            i = 0; lno = 1;
+            while (i < len) {
+                col = 0;
+                while (i < len) {
+                    c = r8(base + i); i += 1;
+                    if (c == 13) { continue; }
+                    if (c == 10) { break; }
+                    if (col < 92) { w8(cur_line + col, c); col += 1; }
+                }
+                w8(cur_line + col, 0);
+                if (col >= 4) {
+                    sc = 0;
+                    for (t = 0; t < term_n; t++) {
+                        if (ci_has(cur_line, terms + t * 32) != 0) { sc += 10; }
+                    }
+                    if (sc > 0) {
+                        if (r8(cur_line) == 35) { sc += 3; } // boost markdown headings
+                        insert_hit(sc, doc_tag(d), lno, cur_line);
+                    }
+                }
+                lno += 1;
+            }
+        }
+        return hit_cnt;
+    }
+
+    func gen_code(dst, cap) {
+        var p = 0; var i = 0; var row = 0; var col = 0; var c = 0; var line_p = 0;
+        p = r_app(dst, p, cap, "// Generated by ORACLE AI 2.0 Copilot (ZLang 13.0)\n");
+        p = r_app(dst, p, cap, "#define BASE_VAL 33\n");
+        p = r_app(dst, p, cap, "#define MULT_K   3\n");
+        p = r_app(dst, p, cap, "struct Vec2 { var x; var y; };\n");
+        p = r_app(dst, p, cap, "static_assert(sizeof(Vec2) == 8);\n");
+        p = r_app(dst, p, cap, "func o_putc(c) { w32(0x003F0024, c); }\n");
+        p = r_app(dst, p, cap, "func o_puts(s) { var i = 0; while (r8(s+i) != 0) { o_putc(r8(s+i)); i += 1; } }\n");
+        p = r_app(dst, p, cap, "func o_puti(n) { byte b[16]; var i = 0; while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; } while (i > 0) { i -= 1; o_putc(b[i]); } }\n");
+        p = r_app(dst, p, cap, "struct Vec2 g_v;\n");
+        p = r_app(dst, p, cap, "func sum_v(struct Vec2* p) { return p->x + p->y; }\n");
+        p = r_app(dst, p, cap, "func main() {\n");
+        p = r_app(dst, p, cap, "    g_v.x = BASE_VAL; g_v.y = BASE_VAL * 2;\n");
+        p = r_app(dst, p, cap, "    o_puts(\"ORACLE AI 2.0 Copilot (ZLang 13.0) total=\");\n");
+        p = r_app(dst, p, cap, "    o_puti(sum_v(&g_v)); o_puts(\" PASS\\n\");\n");
+        p = r_app(dst, p, cap, "    return 0;\n}\n");
+
+        // Populate hit_lines with generated code preview
+        mode_gen = 1; hit_cnt = 0; i = 0; row = 0;
+        while (row < RAG_MAX_HITS && i < p) {
+            line_p = hit_lines + row * RAG_LINE_W; col = 0;
+            while (i < p) {
+                c = r8(dst + i); i += 1;
+                if (c == 10) { break; }
+                if (col < RAG_LINE_W - 2) { w8(line_p + col, c); col += 1; }
+            }
+            w8(line_p + col, 0);
+            row += 1;
+        }
+        hit_cnt = row;
+        return p;
+    }
+
+    func get_docs()  { return docs_ok; }
+    func get_bytes() { return total_b; }
+    func get_hcnt()  { return hit_cnt; }
+    func get_hit(i)  { return hit_lines + i * RAG_LINE_W; }
+    func is_gen()    { return mode_gen; }
+}

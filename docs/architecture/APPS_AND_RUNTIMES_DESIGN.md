@@ -141,3 +141,11 @@
 
 - **源码路径**：`apps/symphony/mod_seq.z`（`ZLang 13.0` `#define` + `module seq`）+ `apps/symphony/main.z` → `/bin/symphony.app`（`21,985 B`）。
 - **核心能力**：4 轨（`LEAD`/`BASS`/`PAD`/`DRUM`）× 16 步可点击音序矩阵 + 实时播放头驱动 `HCR-004` 8 声道 FM/DSP 合成 + 16 段硬件频谱柱；支持 `PLAY/STOP`（`Space`）、3 套曲目预设（`Synthwave`/`Cyber Arp`/`Ambient`）、鼠标滚轮调 BPM（`80..180`）及 `/home/track.sym`（`73 B`）保存/加载与 `/dev/clip` 联动。
+
+
+---
+
+## 十四、ORACLE AI 2.0 机内本地 RAG 与编程副驾驶（Release 87）
+
+- **源码路径**：`apps/oracle/mod_rag.z`（`ZLang 13.0` `#define` + `module rag`）+ `apps/oracle/main.z` → `/bin/oracle.app`（`46,488 B`）。
+- **核心能力**：实时经 Ring3 `os_fs_read` 索引真实 ZeroFS 文档（`/docs/ZLANG_GUIDE.md`、`/docs/SYSTEM_GUIDE.md`、`/docs/APPS_MANUAL.md`、`/docs/README.md`、`/proc/meminfo`、`/etc/aura.cfg`，`6 docs / 13 KB`），大小写无关多词相关性打分返回带文件名与行号的 Top-K 片段；提供可编辑提问栏、`1: ZLang13` / `2: Kernel` / `3: Gen Code` 快捷预设、滚轮翻阅与 `-> IDE` 一键写 `/home/hello.z` 并拉起 `CODEX IDE 3.5`（生成代码经 `ZLang 13.0` 实编实跑输出 `total=99 PASS`）。
