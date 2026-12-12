@@ -9,9 +9,9 @@ const SER_IN      = 0x003F0020;
 const SER_OUT     = 0x003F0024;
 const DBG_OUT     = 0x003F0028;
 
-const A2_SRC_BUF  = 0x001C0000;
-const A2_SRC_MAX  = 983040;
-const A2_SYMTAB   = 0x002C0000;
+const A2_SRC_BUF  = 0x00A00000;
+const A2_SRC_MAX  = 1966080;
+const A2_SYMTAB   = 0x00C00000;
 
 var a_src_p  = 0;
 var a_pc     = 0;

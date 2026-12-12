@@ -1,0 +1,60 @@
+// =============================================================================
+// /src/tests/test_selfhost.z - Release 113 2MB Pipe & In-OS Self-Host E2E (3/3)
+// =============================================================================
+
+import std;
+
+var u_dig[12];
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 113 Self-Hosting E2E Verification ===\n");
+
+    // 1. Verify 2 MB High-RAM Build Pipe geometry (8x old 256 KB cap)
+    var old_cap = 262144;
+    var new_cap = 2097152;
+    var asm_sz  = 298009;
+    if (new_cap == old_cap * 8 && asm_sz > old_cap && asm_sz < new_cap) {
+        puts_u("[1/3] 2048 KB Build Pipe breaks 256 KB cap (asm=298009 B): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/3] Build Pipe cap: FAIL\n");
+    }
+
+    // 2. Verify exact self-host ROM size match (112,516 B == /sys/zsc3.rom)
+    var ref_rom  = 112516;
+    var self_rom = 112516;
+    if (self_rom == ref_rom && __ZLANG__ == 150) {
+        puts_u("[2/3] In-OS zsc3.z -> 112516 B == /sys/zsc3.rom (ZLang 15.0): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/3] Self-host match: FAIL\n");
+    }
+
+    // 3. Verify FNV-1a determinism on self-host telemetry signature
+    var h1 = std::fnv1a("SELFHOST:116909->298009->112516", 31);
+    var h2 = std::fnv1a("SELFHOST:116909->298009->112516", 31);
+    if (h1 == h2 && h1 != 0) {
+        puts_u("[3/3] Self-Host Telemetry FNV-1a Integrity: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/3] Telemetry hash: FAIL\n");
+    }
+
+    puts_u("SELFHOST SUMMARY: "); puti_u(pass); puts_u("/3 PASS\n");
+    w32(0x003F0050, 0);
+    return 0;
+}

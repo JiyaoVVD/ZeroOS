@@ -226,3 +226,5 @@ flowchart LR
 | **自托管工程工作站 2.0** | Release 111 | 内核 `/proc/last_fault` 结构化崩溃诊断 + `SYS_BUILD` 原地 `#include "path"` 展开（`262,144 B` `50.00%` `[A/B PASS]`）+ 声明式构建器 `zbuild` + 批量回归 `ztest2`（`7/7 PASS`）+ `POLARIS Shell 4.5`（`fsck`/`zbuild`/`faults`）+ `CODEX IDE 5.0` 多文件 `#include` 实时编译运行（`RUN> ZLang 15.0 Multi-File OK: mag2=100 sum=42`） |
 
 | **可编程 Web App 平台** | Release 112 | 共享 24-bit 图像解码 SDK **`sdk/img_codec.z`** + 嵌入式 `VALENCE` 页面脚本引擎 **`mod_script.z`**（`MAX_GAS=256` 死循环安全熔断 + DOM 桥接指令）+ **`VORTEX 2.0`**（`/bin/vortex.app` `109,709 B`：内联真彩 `<img src="/home/prism.bmp">` + 交互式 `<input>`/`<button>` 表单 + `http://zeroos.local/webapp` 实时 DOM 输出 `VALENCE: 5! = 120 | Gas: 79/256`，`4/4 E2E PASS`） |
+
+| **真·机内 2MB 管道自举圣杯** | Release 113 | 内核开辟高位 `2 MB` 编译管道 `BUILD_PIPE_A/B`（`0x03A00000`/`0x03C00000`，`2048 KB` = 旧上限 8×）+ `/proc/buildinfo` + 根治大源码自编译 AP 栈冲突（`zsc3`/`zsasm2` 缓冲迁至 `0x00800000..0x00C00000`）；`POLARIS Shell 5.0` `selfhost` 实机在运行中桌面内直接编译 `zsc3.z`（`116,909 B` → **`298,009 B` 汇编突破原 256 KB 上限** → **`112,516 B` 与 `/sys/zsc3.rom` 逐字节大小一致**，`IN-OS SELF-HOST VERIFIED!`） |

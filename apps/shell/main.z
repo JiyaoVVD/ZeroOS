@@ -1,5 +1,5 @@
 // =============================================================================
-// /src/apps/shell/main.z - POLARIS Shell 4.5 Interactive Retina Terminal
+// /src/apps/shell/main.z - POLARIS Shell 5.0 Interactive Retina Terminal
 // (/bin/wshell.app) | ZLang 12.5 + AURA 5.1 UiEvent + /dev/clip + History + Tab!
 // =============================================================================
 
@@ -130,10 +130,8 @@ func paste_clip() {
 
 func run_boot_demo() {
     polaris::init();
-    run_cmd_interactive("cd /home ; free ; theme 0");
-    run_cmd_interactive("build codex_demo.z");
-    run_cmd_interactive("exec /var/codex_out.rom | grep 14.0");
-    run_cmd_interactive("echo POLARIS4.0-OK > /dev/clip");
+    run_cmd_interactive("free");
+    run_cmd_interactive("selfhost");
 }
 
 func main() {
@@ -224,13 +222,13 @@ func main() {
 
             // Header & Interactive Toolbar
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12,  10, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 4.5");
+            wg_glyph(12,  10, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 5.0");
             wg_glyph(216, 12, 9  | 0x10000, 0xFF38BDF8, "HIST^");
             wg_glyph(268, 12, 9  | 0x10000, 0xFF38BDF8, "HISTv");
             wg_glyph(322, 12, 9  | 0x10000, 0xFF4ADE80, "TAB");
             wg_glyph(364, 12, 9  | 0x10000, 0xFFC084FC, "PASTE");
             wg_glyph(419, 12, 9  | 0x10000, 0xFFF43F5E, "CLR");
-            wg_glyph(462, 12, 9  | 0x10000, 0xFF4ADE80, "ZLang 14.5");
+            wg_glyph(462, 12, 9  | 0x10000, 0xFF4ADE80, "ZLang 15.0");
             wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFF38BDF8, clk_s);
 
             // Render visible window of 32-line scrollback (12 rows max)

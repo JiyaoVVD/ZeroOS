@@ -7,8 +7,8 @@
 //   'L'              : List entire ZeroFS 2.0 directory tree to MMIO_SER_OUT
 // =============================================================================
 
-const IMPORT_BUF = 0x001C0000;
-const MAX_IMPORT = 262144;
+const IMPORT_BUF = 0x00800000;
+const MAX_IMPORT = 1048576;
 
 byte fname_buf[64];
 byte num_tmp[20];

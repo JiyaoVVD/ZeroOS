@@ -29,13 +29,13 @@ const SER_IN       = 0x003F0020;
 const SER_OUT      = 0x003F0024;
 const DBG_OUT      = 0x003F0028;
 
-const Z3_SRC_BUF   = 0x00600000;
+const Z3_SRC_BUF   = 0x00800000;
 const Z3_SRC_MAX   = 524280;
-const Z3_GSYM      = 0x00680000;
+const Z3_GSYM      = 0x00880000;
 const Z3_LSYM      = 0x00212000;
 const Z3_STAB      = 0x00216000;
 const Z3_FTAB      = 0x00217000;
-const Z3_DATA_BUF  = 0x00700000;
+const Z3_DATA_BUF  = 0x00900000;
 
 // GSYM / LSYM entry layout (44 bytes):
 //   [0..31]  name (NUL-terminated)

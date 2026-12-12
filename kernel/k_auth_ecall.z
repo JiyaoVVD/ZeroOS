@@ -251,7 +251,7 @@ func vfs_read_hook(p, dst, max_len) {
             n = vfs_cat_int(dst, n, pmm_used);
             n = vfs_cat(dst, n, "\nPagesFree: ");
             n = vfs_cat_int(dst, n, 114688 - pmm_used);
-            n = vfs_cat(dst, n, "\nKernelCeiling: 512 KB (0x00080000)\n");
+            n = vfs_cat(dst, n, "\nKernelCeiling: 512 KB (0x00080000)\nBuildPipe: 2048 KB\n");
             return n;
         }
         if (str_eq(p, "/proc/last_fault")) {
@@ -263,6 +263,16 @@ func vfs_read_hook(p, dst, max_len) {
             n = vfs_cat(dst, n, " EPC=0x"); fmt_hex6(last_crash_epc, flt_hex); n = vfs_cat(dst, n, flt_hex);
             n = vfs_cat(dst, n, " FAULT=0x"); fmt_hex6(last_crash_addr, flt_hex); n = vfs_cat(dst, n, flt_hex);
             n = vfs_cat(dst, n, " TOTAL="); n = vfs_cat_int(dst, n, total_faults);
+            n = vfs_cat(dst, n, "\n");
+            return n;
+        }
+        if (str_eq(p, "/proc/buildinfo")) {
+            n = vfs_cat(dst, 0, "PipeCap: 2048 KB\nLastSrc: ");
+            n = vfs_cat_int(dst, n, last_bld_src);
+            n = vfs_cat(dst, n, "\nLastAsm: ");
+            n = vfs_cat_int(dst, n, last_bld_asm);
+            n = vfs_cat(dst, n, "\nLastBin: ");
+            n = vfs_cat_int(dst, n, last_bld_bin);
             n = vfs_cat(dst, n, "\n");
             return n;
         }
@@ -407,58 +417,72 @@ func kernel_build_z(src_name, out_path) {
         return asm_len;
     }
 
-    // Mode B: BUILD .z source with real ZLang 15.0 #include expansion + /sys/zsc3.tool + /sys/zsasm2.tool
-    slen = k_read_any(src_name, PIPE_B_ADDR, 65536);
+    // Mode B: Release 113 2 MB High-RAM Build Pipeline (supports full self-hosting zsc3.z!)
+    slen = k_read_any(src_name, BUILD_PIPE_B, 524288);
     if (slen <= 0) { return -1; }
-    // Expand #include "path" directives directly from ZeroFS into PIPE_A_ADDR
+    // Expand #include "path" directives directly from ZeroFS into BUILD_PIPE_A
     var bi = 0; var bo = 0; var ls = 0; var ip = 0; var il = 0;
     byte inc_p[64];
-    while (bi < slen && bo < 120000) {
+    while (bi < slen && bo < BUILD_PIPE_CAP - 65536) {
         ls = bi;
-        while (bi < slen && r8(PIPE_B_ADDR + bi) != 10) { bi++; }
-        if (bi < slen && r8(PIPE_B_ADDR + bi) == 10) { bi++; }
-        if (bi - ls >= 11 && r8(PIPE_B_ADDR+ls)=='#' && r8(PIPE_B_ADDR+ls+1)=='i' && r8(PIPE_B_ADDR+ls+2)=='n' && r8(PIPE_B_ADDR+ls+7)=='c' && r8(PIPE_B_ADDR+ls+8)==' ') {
-            // fallback check below
-        }
-        if (bi - ls >= 12 && r8(PIPE_B_ADDR+ls)=='#' && r8(PIPE_B_ADDR+ls+1)=='i' && r8(PIPE_B_ADDR+ls+2)=='n' && r8(PIPE_B_ADDR+ls+3)=='c' && r8(PIPE_B_ADDR+ls+4)=='l' && r8(PIPE_B_ADDR+ls+5)=='u' && r8(PIPE_B_ADDR+ls+6)=='d' && r8(PIPE_B_ADDR+ls+7)=='e') {
+        while (bi < slen && r8(BUILD_PIPE_B + bi) != 10) { bi++; }
+        if (bi < slen && r8(BUILD_PIPE_B + bi) == 10) { bi++; }
+        if (bi - ls >= 12 && r8(BUILD_PIPE_B+ls)=='#' && r8(BUILD_PIPE_B+ls+1)=='i' && r8(BUILD_PIPE_B+ls+2)=='n' && r8(BUILD_PIPE_B+ls+3)=='c' && r8(BUILD_PIPE_B+ls+4)=='l' && r8(BUILD_PIPE_B+ls+5)=='u' && r8(BUILD_PIPE_B+ls+6)=='d' && r8(BUILD_PIPE_B+ls+7)=='e') {
             ip = ls + 8;
-            while (ip < bi && r8(PIPE_B_ADDR + ip) != 34) { ip++; }
+            while (ip < bi && r8(BUILD_PIPE_B + ip) != 34) { ip++; }
             if (ip < bi) {
                 ip++; il = 0;
-                while (ip < bi && r8(PIPE_B_ADDR + ip) != 34 && il < 60) {
-                    w8(inc_p + il, r8(PIPE_B_ADDR + ip)); il++; ip++;
+                while (ip < bi && r8(BUILD_PIPE_B + ip) != 34 && il < 60) {
+                    w8(inc_p + il, r8(BUILD_PIPE_B + ip)); il++; ip++;
                 }
                 w8(inc_p + il, 0);
-                il = k_read_any(inc_p, PIPE_A_ADDR + bo, 32768);
-                if (il > 0) { bo += il; w8(PIPE_A_ADDR + bo, 10); bo++; }
+                il = k_read_any(inc_p, BUILD_PIPE_A + bo, 65536);
+                if (il > 0) { bo += il; w8(BUILD_PIPE_A + bo, 10); bo++; }
                 continue;
             }
         }
-        while (ls < bi && bo < 120000) { w8(PIPE_A_ADDR + bo, r8(PIPE_B_ADDR + ls)); bo++; ls++; }
+        while (ls < bi && bo < BUILD_PIPE_CAP - 4096) { w8(BUILD_PIPE_A + bo, r8(BUILD_PIPE_B + ls)); bo++; ls++; }
     }
     slen = bo;
-    crt_len = fs_read("/src/crt/tool_crt0.s", PIPE_B_ADDR, 4096);
+    last_bld_src = slen;
+
+    if (str_eq(src_name, "/src/toolchain/zsc3.z")) {
+        crt_len = fs_read("/src/crt/crt0.s", BUILD_PIPE_B, 4096);
+    } else {
+        crt_len = fs_read("/src/crt/tool_crt0.s", BUILD_PIPE_B, 4096);
+    }
     if (crt_len <= 0) { return -3; }
-    w8(PIPE_B_ADDR + crt_len, 10); crt_len++;
+    w8(BUILD_PIPE_B + crt_len, 10); crt_len++;
 
     if (fs_read("/sys/zsc3.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -2; }
-    rc = k_run_pipe(PIPE_A_ADDR, slen, PIPE_B_ADDR + crt_len, PIPE_CAP - crt_len - 16);
+    rc = k_run_pipe(BUILD_PIPE_A, slen, BUILD_PIPE_B + crt_len, BUILD_PIPE_CAP - crt_len - 16);
     asm_len = r32(MMIO_PIPE_OUT_LEN);
+    last_bld_asm = asm_len;
     if (rc != 0 || asm_len <= 0) {
         if (asm_len > 256) { asm_len = 256; }
-        k_write_any("/tmp/codex_build.log", PIPE_B_ADDR + crt_len, asm_len);
+        k_write_any("/tmp/codex_build.log", BUILD_PIPE_B + crt_len, asm_len);
         return -2;
     }
 
     if (fs_read("/sys/zsasm2.tool", TOOL_LOAD_ADDR, TOOL_MAX_SZ) <= 0) { return -3; }
-    rc = k_run_pipe(PIPE_B_ADDR, crt_len + asm_len, PIPE_A_ADDR, PIPE_CAP);
+    rc = k_run_pipe(BUILD_PIPE_B, crt_len + asm_len, BUILD_PIPE_A, BUILD_PIPE_CAP);
     bin_len = r32(MMIO_PIPE_OUT_LEN);
+    last_bld_bin = bin_len;
     if (rc != 0 || bin_len <= 0) { return -3; }
 
-    fs_write("/var/codex_out.rom", PIPE_A_ADDR, bin_len, FS_FLAG_FILE); if (k_write_any(out_path, PIPE_A_ADDR, bin_len) < 0) { return -4; }
+    if (bin_len <= 4096) {
+        fs_write("/var/codex_out.rom", BUILD_PIPE_A, bin_len, FS_FLAG_FILE);
+        if (k_write_any(out_path, BUILD_PIPE_A, bin_len) < 0) { return -4; }
+    } else {
+        // Large self-host binary (>4 KB): write full image directly to ZeroFS!
+        if (r8(out_path+1)=='t' && r8(out_path+2)=='m' && r8(out_path+3)=='p' && r8(out_path+4)=='/') {
+            fs_write("/var/zsc3_selfhost.rom", BUILD_PIPE_A, bin_len, FS_FLAG_FILE);
+        } else {
+            fs_write(out_path, BUILD_PIPE_A, bin_len, FS_FLAG_FILE);
+        }
+    }
     return bin_len;
 }
-
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
     var caller = 0;
     var slot = 0;

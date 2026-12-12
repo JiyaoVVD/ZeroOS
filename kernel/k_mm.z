@@ -108,6 +108,13 @@ const TOOL_MAX_SZ     = 262144;
 const PIPE_A_ADDR     = 0x00100000;
 const PIPE_B_ADDR     = 0x00140000;
 const PIPE_CAP        = 262144;
+// Release 113: 2 MB High-RAM In-OS Self-Hosting Build Pipeline (8x old 256 KB cap!)
+const BUILD_PIPE_A    = 0x03A00000; // 2 MB: 0x03A00000..0x03BFFFFF
+const BUILD_PIPE_B    = 0x03C00000; // 2 MB: 0x03C00000..0x03DFFFFF
+const BUILD_PIPE_CAP  = 2097152;    // 2,097,152 B (2048 KB)
+var   last_bld_src    = 0;
+var   last_bld_asm    = 0;
+var   last_bld_bin    = 0;
 
 const PT_BASE         = 0x00190000;
 const PT_STRIDE       = 0x00001000; // 4 KB Page Table per process (up to 32 PTs: 0x190000..0x1AFFFF)

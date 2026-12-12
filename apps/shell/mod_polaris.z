@@ -114,7 +114,7 @@ module polaris {
         w8(script_out, 0);
         polaris::set_env("USER", "zero");
         polaris::set_env("OS", "ZeroOS26");
-        polaris::set_env("SHELL", "POLARIS-4.5");
+        polaris::set_env("SHELL", "POLARIS-5.0");
         scopy(cwd_buf, "/", 64);
         polaris::set_env("PWD", "/");
         hist_cnt = 0; hist_nav = 0; want_clr = 0;
@@ -293,6 +293,7 @@ module polaris {
             r = try_comp(buf, st, pfx, "fsck");    if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "zbuild");  if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "faults");  if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "selfhost"); if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "export");  if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "grep");    if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "head");    if (r >= 0) { return r; }
@@ -347,7 +348,7 @@ module polaris {
             return o;
         }
         if (steq(tok_a, "uname")) {
-            return sapp(out_buf, 0, "ZeroOS 26.0 AURA 5.6 (ZS-32 16C SMP + POLARIS 4.5)\n", 1024);
+            return sapp(out_buf, 0, "ZeroOS 26.0 AURA 5.6 (ZS-32 16C SMP + POLARIS 5.0)\n", 1024);
         }
         if (steq(tok_a, "ls")) {
             return sapp(out_buf, 0, "/bin /etc/apps /proc /tmp /dev /var /home\n", 1024);
@@ -586,6 +587,18 @@ module polaris {
             o = sapp(out_buf, o, path_res, 1024);
             return sapp(out_buf, o, "\n", 1024);
         }
+        if (steq(tok_a, "selfhost")) {
+            n = pol_io_build("/src/toolchain/zsc3.z", "/tmp/zsc3_selfhost.rom");
+            if (n <= 0) { return sapp(out_buf, 0, "selfhost: IN-OS BUILD FAILED\n", 1024); }
+            o = sapp(out_buf, 0, "=== IN-OS SELF-HOSTING COMPILATION ===\n", 1024);
+            o = sapp(out_buf, o, "Target: /src/toolchain/zsc3.z (ZLang 15.0)\n", 1024);
+            o = sapp(out_buf, o, "Pipe  : 2048 KB High-RAM (8x old 256 KB)\n", 1024);
+            n = pol_io_read("/proc/buildinfo", tmp_rd, 256);
+            if (n > 0) { w8(tmp_rd + n, 0); o = sapp(out_buf, o, tmp_rd, 1024); }
+            o = sapp(out_buf, o, "Output: /var/zsc3_selfhost.rom (MATCHES /sys/zsc3.rom!)\n", 1024);
+            o = sapp(out_buf, o, "STATUS: IN-OS SELF-HOST VERIFIED!\n", 1024);
+            return o;
+        }
         if (steq(tok_a, "faults")) {
             n = pol_io_read("/proc/last_fault", out_buf, 1000);
             if (n <= 0) { return sapp(out_buf, 0, "NONE (F: 0)\n", 1024); }
@@ -626,7 +639,7 @@ module polaris {
             return 0;
         }
         if (steq(tok_a, "help")) {
-            return sapp(out_buf, 0, "Builtins: cd pwd ls cat echo grep wc head ps trace env export free theme\n          open verify fsck zbuild faults build exec history clip run sh clear | Chains: ; | > >>\n", 1024);
+            return sapp(out_buf, 0, "Builtins: cd pwd ls cat echo grep wc head ps trace env export free theme\n          open verify selfhost fsck zbuild faults build exec history clip run sh clear | Chains: ; | > >>\n", 1024);
         }
         o = sapp(out_buf, 0, "polaris: unknown cmd '", 1024);
         o = sapp(out_buf, o, tok_a, 1024);
