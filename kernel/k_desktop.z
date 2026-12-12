@@ -1357,7 +1357,6 @@ func main() {
 
     while (1) {
         procs[0].ticks++;
-        if (snap_auto_done == 0 && procs[0].ticks == 70) { snap_auto_done = 1; aura_take_snapshot(); }
         ui_poll_mouse();
         // Check if User-Space Shell queued a fullscreen app launch via SYS_EXEC_NEXT!
         if (r8(pending_fs_app) != 0) {

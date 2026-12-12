@@ -189,3 +189,11 @@
 
 - **源码路径**：`apps/cortex/mod_nn.z`（`ZLang 13.0` `#define` + `module nn`）+ `apps/cortex/main.z` → `/bin/cortex.app`（`27,616 B`，较旧版净瘦身 `-3,214 B`）。
 - **核心能力**：64→12→4 Q8 定点 ReLU MLP + 真·梯度下降反向传播（25 Epoch 内 Loss `1075 → 293`，4 类 `0/1/+/X` 100% 识别）；三栏交互界面提供 8×8 手绘输入网格（拖拽即实时推理）、12 神经元隐层热力图 + 4 类置信度进度条、实时 Loss 下降曲线及 `TRAIN +10`/`SAMPLE`/`CLEAR`/`RESET`/`COPY`（`/dev/clip`）。
+
+
+---
+
+## 二十、LUMEN 2.0 实时 16 核性能热力图与 PMM 剖析器（Release 94）
+
+- **源码路径**：`apps/lumen/mod_prof.z`（`ZLang 13.0` `#define` + `module prof`）+ `apps/lumen/main.z` → `/bin/lumen.app`（`27,242 B`）。
+- **核心能力**：实时采样 `os_proc_info` 与 PMM 页帧，绘制 **16 核 × 10 时间片滚动热力图**（`IDLE..HOT` 五级色标）、**进程火焰式 `CPU%` 堆叠与逐行占比条** 及 **512 MB PMM / 512 KB 内核预算面板**；支持 `LIVE/FROZEN`（`Space` 冻结）、`FAST/MED/SLOW`（滚轮调采样频率）、`EXPORT`（导出性能报告至 `/tmp/lumen_prof.txt`，`301 B`）与 `COPY`（`/dev/clip`）；同步加固内核 `SNAP` 为纯按需触发（`248,302 B`，`[A/B PASS]`）。

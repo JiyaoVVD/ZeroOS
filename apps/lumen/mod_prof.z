@@ -1,0 +1,147 @@
+// =============================================================================
+// /src/apps/lumen/mod_prof.z - LUMEN 2.0 16-Core Heatmap & Process Flame Engine
+// ZLang 13.0 (#define + module prof): 16C x 10-Slice History, CPU% Flame, Export
+// =============================================================================
+
+#define PROF_CORES  16
+#define PROF_SLICES 10
+#define PROF_PROCS  8
+
+module prof {
+    var  heat[160];     // 16 cores * 10 time slices (0..100)
+    var  p_pid[8];
+    byte p_name[128];   // 8 * 16 B
+    var  p_ticks[8];
+    var  p_prev[8];
+    var  p_pct[8];
+    var  deltas[8];
+    var  p_cnt     = 0;
+    var  top_idx   = 0;
+
+    var  pmm_used  = 0;
+    var  pmm_tot   = 114688;
+    var  pmm_dp    = 0;
+    var  frozen    = 0;
+    var  rate_mode = 0; // 0=FAST, 1=MED, 2=SLOW
+    var  samples   = 0;
+    var  peak_load = 0;
+
+    func r_copy(dst, src, maxl) {
+        var i = 0; var c = 0;
+        while (i + 1 < maxl) { c = r8(src + i); if (c == 0) { break; } w8(dst + i, c); i += 1; }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func r_app(dst, pos, cap, s) {
+        var i = 0; var c = 0;
+        while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func r_app_i(dst, pos, cap, n) {
+        byte nb[16]; var i = 0;
+        if (n < 0) { pos = r_app(dst, pos, cap, "-"); n = 0 - n; }
+        if (n == 0) { return r_app(dst, pos, cap, "0"); }
+        while (n > 0 && i < 15) { w8(nb + i, 48 + (n % 10)); n /= 10; i += 1; }
+        while (i > 0 && pos + 1 < cap) { i -= 1; w8(dst + pos, r8(nb + i)); pos += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func reset() {
+        var i = 0;
+        for (i = 0; i < 160; i++) { heat[i] = 0; }
+        for (i = 0; i < 8; i++) { p_pid[i] = 0; p_ticks[i] = 0; p_prev[i] = 0; p_pct[i] = 0; }
+        p_cnt = 0; top_idx = 0; samples = 0; peak_load = 0; frozen = 0;
+    }
+
+    func push_cores(vals16) {
+        var c = 0; var s = 0; var v = 0;
+        if (frozen != 0) { return 0; }
+        for (c = 0; c < PROF_CORES; c++) {
+            for (s = 0; s < PROF_SLICES - 1; s++) {
+                heat[c * PROF_SLICES + s] = heat[c * PROF_SLICES + s + 1];
+            }
+            v = vals16[c];
+            if (v < 0) { v = 0; }
+            if (v > 100) { v = 100; }
+            heat[c * PROF_SLICES + (PROF_SLICES - 1)] = v;
+            if (v > peak_load) { peak_load = v; }
+        }
+        samples += 1;
+        return 1;
+    }
+
+    func begin_procs() {
+        if (frozen != 0) { return 0; }
+        p_cnt = 0;
+        return 1;
+    }
+
+    func add_proc(pid, name, ticks) {
+        if (frozen != 0 || p_cnt >= PROF_PROCS) { return; }
+        p_pid[p_cnt] = pid;
+        r_copy(p_name + p_cnt * 16, name, 16);
+        p_ticks[p_cnt] = ticks;
+        p_cnt += 1;
+    }
+
+    func finish_procs() {
+        var i = 0; var d = 0; var sum_d = 0; var best = -1;
+        if (frozen != 0) { return; }
+        for (i = 0; i < p_cnt; i++) {
+            d = p_ticks[i] - p_prev[i];
+            if (d <= 0) { d = p_ticks[i] > 0 ? 1 : 0; }
+            p_prev[i] = p_ticks[i];
+            deltas[i] = d;
+            sum_d += d;
+        }
+        top_idx = 0;
+        for (i = 0; i < p_cnt; i++) {
+            if (sum_d > 0) { p_pct[i] = (deltas[i] * 100) / sum_d; }
+            else           { p_pct[i] = 0; }
+            if (p_pct[i] > best) { best = p_pct[i]; top_idx = i; }
+        }
+    }
+
+    func set_pmm(used, tot, dp) {
+        if (frozen != 0) { return; }
+        pmm_used = used; pmm_tot = tot; pmm_dp = dp;
+    }
+
+    func build_report(dst, cap) {
+        var p = 0; var i = 0;
+        p = r_app(dst, p, cap, "# LUMEN 2.0 Real-Time Performance Profile\n");
+        p = r_app(dst, p, cap, "Arch: 16C MT+JIT | Samples: "); p = r_app_i(dst, p, cap, samples);
+        p = r_app(dst, p, cap, " | PeakCore: "); p = r_app_i(dst, p, cap, peak_load); p = r_app(dst, p, cap, "%\n");
+        p = r_app(dst, p, cap, "PMM: "); p = r_app_i(dst, p, cap, pmm_used); p = r_app(dst, p, cap, " / ");
+        p = r_app_i(dst, p, cap, pmm_tot); p = r_app(dst, p, cap, " pages (512 MB) | KernelCeiling: 512 KB\n");
+        p = r_app(dst, p, cap, "Processes:\n");
+        for (i = 0; i < p_cnt; i++) {
+            p = r_app(dst, p, cap, "  PID "); p = r_app_i(dst, p, cap, p_pid[i]);
+            p = r_app(dst, p, cap, " "); p = r_app(dst, p, cap, p_name + i * 16);
+            p = r_app(dst, p, cap, " "); p = r_app_i(dst, p, cap, p_pct[i]);
+            p = r_app(dst, p, cap, "% (ticks="); p = r_app_i(dst, p, cap, p_ticks[i]); p = r_app(dst, p, cap, ")\n");
+        }
+        return p;
+    }
+
+    func get_heat(c, s) { return heat[c * PROF_SLICES + s]; }
+    func get_pcnt()     { return p_cnt; }
+    func get_ppid(i)    { return p_pid[i]; }
+    func get_pname(i)   { return p_name + i * 16; }
+    func get_ppct(i)    { return p_pct[i]; }
+    func get_pticks(i)  { return p_ticks[i]; }
+    func get_top()      { return top_idx; }
+    func get_used()     { return pmm_used; }
+    func get_tot()      { return pmm_tot; }
+    func get_dp()       { return pmm_dp; }
+    func get_samples()  { return samples; }
+    func get_peak()     { return peak_load; }
+    func is_frozen()    { return frozen; }
+    func toggle_freeze(){ frozen ^= 1; return frozen; }
+    func get_rate()     { return rate_mode; }
+    func step_rate(d)   { rate_mode = (rate_mode + (d > 0 ? 1 : 2)) % 3; return rate_mode; }
+}

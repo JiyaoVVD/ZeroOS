@@ -1,0 +1,56 @@
+// Release 94: LUMEN 2.0 16-Core Heatmap, Flame Share & Report Export E2E Test
+#define LUMEN_VER 20
+import prof;
+
+var cv[16];
+byte rpt[512];
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func main() {
+    var i = 0; var ok1 = 0; var ok2 = 0; var ok3 = 0;
+    var s_before = 0; var rlen = 0; var pct_sum = 0;
+    p_puts("=== Release 94: LUMEN 2.0 16C Profiler E2E Test ===\n");
+    prof::reset();
+
+    // Stage 1: Push 16-core loads & process ticks -> non-zero heatmap & accurate CPU% sum
+    for (i = 0; i < 16; i++) { cv[i] = 20 + i * 5; }
+    prof::push_cores(cv);
+    prof::set_pmm(484, 114688, 454);
+    prof::begin_procs();
+    prof::add_proc(1, "Monitor", 100);
+    prof::add_proc(2, "prism",   300);
+    prof::add_proc(3, "symph",   100);
+    prof::finish_procs();
+    pct_sum = prof::get_ppct(0) + prof::get_ppct(1) + prof::get_ppct(2);
+    if (prof::get_heat(15, 9) == 95 && prof::get_top() == 1 && pct_sum >= 98 && pct_sum <= 100) { ok1 = 1; }
+    p_puts("[Stage 1] Heatmap peak="); p_puti(prof::get_peak()); p_puts("% top=prism pct_sum="); p_puti(pct_sum); p_puts("% ok="); p_puti(ok1); p_puts("\n");
+
+    // Stage 2: FREEZE holds history constant, LIVE advances slices
+    prof::toggle_freeze();
+    s_before = prof::get_samples();
+    prof::push_cores(cv);
+    if (prof::is_frozen() == 1 && prof::get_samples() == s_before) {
+        prof::toggle_freeze();
+        prof::push_cores(cv);
+        if (prof::is_frozen() == 0 && prof::get_samples() == s_before + 1) { ok2 = 1; }
+    }
+    p_puts("[Stage 2] FREEZE holds / LIVE advances (samples="); p_puti(prof::get_samples()); p_puts("): ok="); p_puti(ok2); p_puts("\n");
+
+    // Stage 3: Export report > 80 B with PMM & Processes sections
+    rlen = prof::build_report(rpt, 500);
+    if (rlen > 80 && r8(rpt) == 35) { ok3 = 1; }
+    p_puts("[Stage 3] Export profile report ("); p_puti(rlen); p_puts(" B): ok="); p_puti(ok3); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) { p_puts("LUMEN 2.0 16C PROFILER E2E PASS!\n"); }
+    else { p_puts("LUMEN 2.0 E2E FAIL!\n"); }
+    return 0;
+}

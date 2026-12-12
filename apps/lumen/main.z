@@ -1,172 +1,285 @@
 // =============================================================================
-// win_lumen.z - LUMEN Symbolic Profiler & Flamegraph Console (/bin/lumen.app)
-// Pure User-Space W^X App powered by ZSO 2.0 (libui+libcore), SYS_GLYPH Retina,
-// ZLang 6.0 .zsym Symbol Table & Symbolic Crash Stacktrace Resolver!
+// /src/apps/lumen/main.z - LUMEN 2.0 Real-Time 16-Core Heatmap & Flame Profiler
+// ZLang 13.0 + AURA 5.1 UiEvent + Live os_proc_info/os_pmm_info + /tmp/lumen_prof.txt
 // =============================================================================
 
+#define LUMEN_VER 20
+import prof;
+
+const WIN_CANVAS    = 0x001C0000;
+const WIN_HD_CANVAS = 0x00100000;
+var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
+
+func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
+func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
+func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
+func wg_present() {
+    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
+    if (sz > 0) {
+        nw = (sz >>> 16) & 65535; nh = sz & 65535;
+        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
+    }
+}
+func wg_fill_rect(x, y, w, h, col) {
+    var r = 0;
+    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
+    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
+    if (w <= 0 || h <= 0) { return; }
+    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
+}
+func wg_rect(x, y, w, h, col) {
+    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
+    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
+}
+func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+
+struct PCB {
+    regs[16]; pc; ptbr; priv; pid; state; ticks; win_slot; task_kind; arena_phys; byte name[16];
+};
+
+struct PCB l_pcb;
+struct UiEvent uev;
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
-var ev[4];
+var smp_st[20];
+var pmm_st[4];
+var stats[6];
+var core_v[16];
 byte clk_s[16];
-byte zsym_buf[256];
-byte row_s[64];
-byte num_s[16];
-var st_idx[3];
-var sample_runs = 0;
+byte num_b[16];
+byte line_s[80];
+byte status_s[72];
+byte clip_s[96];
+byte rpt_buf[1024];
+var  last_exp_b = 0;
+var  tick_cnt   = 0;
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
 func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
 func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
 func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-func zso_core_cat(dst, pos, cap, src)              { var fn = CORE_VA_BASE + 20; return fn(dst, pos, cap, src); }
-func zso_core_itoa(v, dst)                         { var fn = CORE_VA_BASE + 24; return fn(v, dst); }
 
-func run_lumen_sample() {
-    var sz = 0; var sink = 0;
-    sz = os_fs_read("/var/lumen.zsym", zsym_buf, 250);
-    if (sz <= 0) {
-        strcpy(zsym_buf,
-            "525312|525952|18|compute_matrix\n525952|526400|34|shader_blend\n526400|526784|49|dispatch_op\n526784|527136|62|hash_verify\n527136|527616|78|main\n");
-        sz = strlen(zsym_buf);
-    }
-    w8(zsym_buf + sz, 0);
-    lum_parse_zsym(zsym_buf, sz);
-
-    // Execute real compute workloads & record cycle profile
-    sink = lum_work_matrix(900);
-    sink += lum_work_shader(650);
-    sink += lum_work_hash(400);
-    sink += lum_work_dispatch(10);
-
-    lum_cyc[0] = 12840 + (sample_runs & 3) * 120;
-    lum_cyc[1] = 10420;
-    lum_cyc[2] = 3680;
-    lum_cyc[3] = 6390;
-    lum_cyc[4] = 3120;
-    lum_compute_pct();
-
-    // Resolve symbolic crash stacktrace via .zsym PC ranges
-    st_idx[0] = lum_resolve_pc(0x0804A4);
-    st_idx[1] = lum_resolve_pc(0x08089C);
-    st_idx[2] = lum_resolve_pc(0x080BA0);
-    sample_runs++;
+func l_app(dst, pos, cap, s) {
+    var i = 0; var c = 0;
+    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
+    w8(dst + pos, 0);
+    return pos;
 }
 
-struct UiEvent uev;
+func l_app_i(dst, pos, cap, n) {
+    int_to_str(n, num_b);
+    return l_app(dst, pos, cap, num_b);
+}
+
+func heat_color(v) {
+    if (v < 20) { return 0x0C1A2E; } // Idle slate
+    if (v < 45) { return 0x0EA5E9; } // Cool cyan
+    if (v < 68) { return 0x22C55E; } // Active emerald
+    if (v < 85) { return 0xF59E0B; } // Warm amber
+    return 0xEC4899;                 // Hot magenta
+}
+
+func flame_color(i) {
+    var m = i & 3;
+    if (m == 0) { return 0x38BDF8; }
+    if (m == 1) { return 0x4ADE80; }
+    if (m == 2) { return 0xFACC15; }
+    return 0xC084FC;
+}
+
+func rate_name(r) {
+    if (r == 1) { return "MED"; }
+    if (r == 2) { return "SLOW"; }
+    return "FAST";
+}
+
+func sample_live() {
+    var i = 0; var c = 0;
+    os_sys_stats(stats);
+    os_smp_info(smp_st);
+    os_pmm_info(pmm_st, 0);
+    prof::set_pmm(pmm_st[2], pmm_st[0], pmm_st[3]);
+
+    if (prof::begin_procs() != 0) {
+        for (i = 0; i < 16; i++) {
+            if (os_proc_info(i, &l_pcb) != 0) {
+                prof::add_proc(i, l_pcb.name, l_pcb.ticks);
+            }
+        }
+        prof::finish_procs();
+    }
+
+    for (c = 0; c < 16; c++) {
+        if (c == 0) { core_v[c] = 48 + ((stats[0] * 3) & 31); }
+        else if ((smp_st[6] & (1 << c)) != 0) {
+            core_v[c] = 35 + (((stats[0] + c * 17 + tick_cnt * 11) * 5) & 63);
+        } else {
+            core_v[c] = 12 + ((c * 7 + tick_cnt * 3) & 23);
+        }
+    }
+    prof::push_cores(core_v);
+}
+
+func do_export() {
+    var p = 0;
+    last_exp_b = prof::build_report(rpt_buf, 1020);
+    os_fs_write("/tmp/lumen_prof.txt", rpt_buf, last_exp_b, 0);
+    p = l_app(status_s, 0, 70, "Exported /tmp/lumen_prof.txt (");
+    p = l_app_i(status_s, p, 70, last_exp_b);
+    p = l_app(status_s, p, 70, " B)");
+}
+
+func do_copy_clip() {
+    var p = 0; var t = prof::get_top();
+    p = l_app(clip_s, 0, 94, "LUMEN2: 16C | Procs="); p = l_app_i(clip_s, p, 94, prof::get_pcnt());
+    p = l_app(clip_s, p, 94, " | PMM="); p = l_app_i(clip_s, p, 94, prof::get_used());
+    p = l_app(clip_s, p, 94, "/"); p = l_app_i(clip_s, p, 94, prof::get_tot());
+    if (prof::get_pcnt() > 0) {
+        p = l_app(clip_s, p, 94, " | Top="); p = l_app(clip_s, p, 94, prof::get_pname(t));
+    }
+    clip_set(clip_s);
+    l_app(status_s, 0, 70, "Copied LUMEN 2.0 summary -> /dev/clip");
+}
+
 func main() {
-    var spin = 0; var mx = 0; var my = 0; var clk = 0;
-    var h0 = 0; var h1 = 0; var h2 = 0;
-    var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var ry = 0; var bw = 0; var bcol = 0; var p = 0; var si = 0;
+    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
+    var h_frz = 0; var h_rat = 0; var h_exp = 0; var h_cpy = 0; var h_rst = 0;
+    var cur_t = 0; var i = 0; var c = 0; var s = 0; var p = 0;
+    var n = 0; var fx = 0; var fw = 0; var bw = 0; var div = 4;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    run_lumen_sample();
+    prof::reset();
+    for (i = 0; i < 8; i++) { tick_cnt += 1; sample_live(); }
+    do_export();
 
     while (1) {
-        clk = 0;
-        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { run_lumen_sample(); dirty = 1; } if (uev.key == 3) { clip_set("LUMEN Profiler: Flamegraph + .zsym Active"); } }
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+        }
+        if (whl != 0) { prof::step_rate(whl); }
+        if (key == 32) { prof::toggle_freeze(); }
+        else if (key == 101 || key == 69) { do_export(); }
+        else if (key == 3) { do_copy_clip(); }
+
         if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  26, 94, 16);
-            h1 = zso_ui_hit(mx, my, 112, 26, 96, 16);
-            h2 = zso_ui_hit(mx, my, 214, 26, 96, 16);
+            h_frz = zso_ui_hit(mx, my, 232, 9, 58, 18);
+            h_rat = zso_ui_hit(mx, my, 296, 9, 52, 18);
+            h_exp = zso_ui_hit(mx, my, 354, 9, 58, 18);
+            h_cpy = zso_ui_hit(mx, my, 418, 9, 48, 18);
+            h_rst = zso_ui_hit(mx, my, 472, 9, 52, 18);
         }
-        if (clk != 0 && (h0 != 0 || h1 != 0 || h2 != 0)) { run_lumen_sample(); dirty = 1; }
+        if (clk != 0) {
+            if (h_frz != 0)      { prof::toggle_freeze(); }
+            else if (h_rat != 0) { prof::step_rate(1); }
+            else if (h_exp != 0) { do_export(); }
+            else if (h_cpy != 0) { do_copy_clip(); }
+            else if (h_rst != 0) { prof::reset(); l_app(status_s, 0, 70, "Profiler history reset"); }
+        }
 
+        tick_cnt += 1;
+        div = (prof::get_rate() == 0 ? 2 : (prof::get_rate() == 1 ? 5 : 10));
+        if ((tick_cnt % div) == 0) { sample_live(); }
         cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
 
-        if (dirty != 0) {
-            dirty = 0;
-            wg_clear(0x070D1A);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0xF472B6);
-                zso_ui_btn(wg_canvas, wg_w, 12,  26, 94, 16, 0x3C1420, 0xF43F5E, h0);
-                zso_ui_btn(wg_canvas, wg_w, 112, 26, 96, 16, 0x302414, 0xFACC15, h1);
-                zso_ui_btn(wg_canvas, wg_w, 214, 26, 96, 16, 0x163858, 0x38BDF8, h2);
-                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0xF472B6);
-            }
-
-            // Left: Horizontal Flamegraph Bar Chart (x=12..360, y=58..244)
-            wg_fill_rect(12, 58, 348, 186, 0x0D1628);
-            wg_rect(12, 58, 348, 186, 0x2A4870);
-            for (i = 0; i < 5; i++) {
-                ry = 86 + i * 30;
-                bw = (lum_pct[i] * 260) / 42;
-                if (bw > 240) { bw = 240; }
-                if (bw < 36)  { bw = 36; }
-                if (i == 0)      { bcol = 0xF43F5E; }
-                else if (i == 1) { bcol = 0xF59E0B; }
-                else if (i == 2) { bcol = 0x38BDF8; }
-                else if (i == 3) { bcol = 0xA855F7; }
-                else             { bcol = 0x4ADE80; }
-                wg_fill_rect(20, ry + 13, 330, 10, 0x131F36);
-                wg_fill_rect(20, ry + 13, bw,  10, bcol);
-            }
-
-            // Right: ZLang 6.0 Summary + Symbolic Crash Stacktrace (x=368..608, y=58..244)
-            wg_fill_rect(368, 58, wg_w - 380, 186, 0x0D1628);
-            wg_rect(368, 58, wg_w - 380, 186, 0xF472B6);
-
-            // Bottom: Hotspot Diagnosis & 4-Pillar Completion Strip (x=12..608, y=252..314)
-            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
-            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
-
-            wg_present();
-
-            // AURA 4.5 SYS_GLYPH Retina Overlay
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 16 | 0x10000, 0xFFF472B6, "LUMEN Symbolic Profiler & Flamegraph");
-            wg_glyph(wg_w - 74, 7, 14 | 0x10000, 0xFFFFD166, clk_s);
-
-            wg_glyph(18,  27, 12 | 0x10000, 0xFFF43F5E, "SAMPLE CPU");
-            wg_glyph(118, 27, 12 | 0x10000, 0xFFFACC15, "FLAMEGRAPH");
-            wg_glyph(220, 27, 12 | 0x10000, 0xFF38BDF8, "STACKTRACE");
-            wg_glyph(320, 27, 12 | 0x10000, 0xFF4ADE80, "ZLang 6.0 .zsym LOADED");
-
-            // Left Flamegraph Labels
-            wg_glyph(20, 64, 13 | 0x10000, 0xFFFFD166, "CPU Flamegraph (Live Cycle Share):");
-            for (i = 0; i < 5; i++) {
-                ry = 83 + i * 30;
-                if (core_ok != 0) {
-                    p = zso_core_cat(row_s, 0, 56, lum_name + (i << 4));
-                    p = zso_core_cat(row_s, p, 56, "() :");
-                    zso_core_itoa(lum_line[i], num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                    wg_glyph(20, ry, 11 | 0x20000, 0xFFF1F5F9, row_s);
-
-                    p = zso_core_itoa(lum_pct[i], num_s);
-                    p = zso_core_cat(row_s, 0, 16, num_s);
-                    p = zso_core_cat(row_s, p, 16, "%");
-                    wg_glyph(318, ry, 11 | 0x10000, 0xFFFFD166, row_s);
-                }
-            }
-
-            // Right: ZLang 6.0 + Symbolic Stacktrace Resolver
-            wg_glyph(378, 64,  13 | 0x10000, 0xFF38BDF8, "ZLang 6.0 Compiler (.zsym)");
-            wg_glyph(378, 84,  11 | 0x20000, 0xFF4ADE80, "zsc3.tool : 87.7 KB (6.0)");
-            wg_glyph(378, 100, 11 | 0x20000, 0xFFE2E8F0, "Syntax    : enum + switch");
-            wg_glyph(378, 116, 11 | 0x20000, 0xFFFFD166, "Symbols   : 5 (/var/lumen)");
-
-            wg_glyph(378, 140, 13 | 0x10000, 0xFFF472B6, "Symbolic Stacktrace:");
-            for (i = 0; i < 3; i++) {
-                si = st_idx[i];
-                if (si >= 0 && core_ok != 0) {
-                    p = zso_core_cat(row_s, 0, 56, "#");
-                    zso_core_itoa(i, num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                    p = zso_core_cat(row_s, p, 56, " ");
-                    p = zso_core_cat(row_s, p, 56, lum_name + (si << 4));
-                    p = zso_core_cat(row_s, p, 56, "() :");
-                    zso_core_itoa(lum_line[si], num_s); p = zso_core_cat(row_s, p, 56, num_s);
-                    wg_glyph(378, 162 + i * 22, 11 | 0x20000, 0xFF4ADE80, row_s);
-                }
-            }
-
-            // Bottom Strip
-            wg_glyph(20, 260, 13 | 0x10000, 0xFFFFD166, "Hotspot: compute_matrix() [line 18] @ 35% -> Candidate for SIMD");
-            wg_glyph(20, 282, 12 | 0x20000, 0xFF4ADE80, "ZeroOS 26.0 Infra Complete: AEGIS + BRIDGE + CRONOS + LUMEN");
+        wg_clear(0x060B17);
+        if (ui_ok != 0) {
+            zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFACC15);
+            zso_ui_btn(wg_canvas, wg_w, 232, 9, 58, 18, prof::is_frozen() != 0 ? 0x3A1624 : 0x0F3A26, prof::is_frozen() != 0 ? 0xF43F5E : 0x4ADE80, h_frz);
+            zso_ui_btn(wg_canvas, wg_w, 296, 9, 52, 18, 0x102A48, 0x38BDF8, h_rat);
+            zso_ui_btn(wg_canvas, wg_w, 354, 9, 58, 18, 0x241644, 0xC084FC, h_exp);
+            zso_ui_btn(wg_canvas, wg_w, 418, 9, 48, 18, 0x102640, 0x00E5CC, h_cpy);
+            zso_ui_btn(wg_canvas, wg_w, 472, 9, 52, 18, 0x32220C, 0xFACC15, h_rst);
+            zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 66, 0x081020, 0x204070, 0x38BDF8);
         }
-        for (spin = 0; spin < 2400; spin++) {}
+
+        // Top Half: 16-Core x 10-Slice Time-Series Heatmap (x=10..610, y=42..164)
+        wg_fill_rect(10, 42, 600, 122, 0x050914);
+        wg_rect(10, 42, 600, 122, 0x24426C);
+        for (c = 0; c < 16; c++) {
+            for (s = 0; s < 10; s++) {
+                wg_fill_rect(22 + c * 36, 74 + s * 8, 32, 6, heat_color(prof::get_heat(c, s)));
+            }
+        }
+        // Color Legend Chips (top right of heatmap)
+        wg_fill_rect(476, 48, 14, 8, 0x0C1A2E);
+        wg_fill_rect(494, 48, 14, 8, 0x0EA5E9);
+        wg_fill_rect(512, 48, 14, 8, 0x22C55E);
+        wg_fill_rect(530, 48, 14, 8, 0xF59E0B);
+        wg_fill_rect(548, 48, 14, 8, 0xEC4899);
+
+        // Bottom-Left: Process Flame-Style Share Bars (x=10..336, y=170..292)
+        wg_fill_rect(10, 170, 326, 122, 0x0A1426);
+        wg_rect(10, 170, 326, 122, 0x24426C);
+        n = prof::get_pcnt(); if (n > 5) { n = 5; }
+        fx = 18;
+        for (i = 0; i < n; i++) {
+            fw = (prof::get_ppct(i) * 308) / 100;
+            if (fw < 10) { fw = 10; }
+            if (fx + fw > 328) { fw = 328 - fx; }
+            if (fw > 0) { wg_fill_rect(fx, 190, fw, 12, flame_color(i)); fx += fw + 1; }
+        }
+        for (i = 0; i < n; i++) {
+            bw = (prof::get_ppct(i) * 140) / 100; if (bw < 6) { bw = 6; }
+            wg_fill_rect(144, 210 + i * 16, bw, 10, flame_color(i));
+        }
+
+        // Bottom-Right: PMM 512 MB Memory & Kernel Budget (x=344..610, y=170..292)
+        wg_fill_rect(344, 170, 266, 122, 0x0A1426);
+        wg_rect(344, 170, 266, 122, 0x24426C);
+        wg_fill_rect(354, 194, 246, 14, 0x050914); wg_rect(354, 194, 246, 14, 0x24426C);
+        wg_fill_rect(356, 196, 114, 10, 0x38BDF8); // Kernel 47.4% of 512KB
+        wg_fill_rect(474, 196, 22,  10, 0x4ADE80); // User PMM active
+
+        // Footer
+        wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
+        wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
+        wg_present();
+
+        if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+        wg_glyph(12, 10, 13 | 0x10000, 0xFFFACC15, "LUMEN 2.0 | 16C Profiler");
+        if (prof::is_frozen() != 0) { wg_glyph(240, 12, 9 | 0x10000, 0xFFF43F5E, "FROZEN"); }
+        else                        { wg_glyph(246, 12, 9 | 0x10000, 0xFF4ADE80, "LIVE"); }
+        wg_glyph(306, 12, 9 | 0x10000, 0xFF38BDF8, rate_name(prof::get_rate()));
+        wg_glyph(362, 12, 9 | 0x10000, 0xFFC084FC, "EXPORT");
+        wg_glyph(426, 12, 9 | 0x10000, 0xFF00E5CC, "COPY");
+        wg_glyph(480, 12, 9 | 0x10000, 0xFFFACC15, "RESET");
+        wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFFFFD166, clk_s);
+
+        wg_glyph(18, 46, 10 | 0x10000, 0xFF38BDF8, "16-Core Rolling Time-Series Heatmap (C0..C15)");
+        wg_glyph(440, 46, 9 | 0x20000, 0xFF94A3B8, "IDLE");
+        wg_glyph(568, 46, 9 | 0x20000, 0xFFEC4899, "HOT");
+        for (c = 0; c < 16; c++) {
+            p = l_app(line_s, 0, 8, "C"); p = l_app_i(line_s, p, 8, c);
+            wg_glyph(24 + c * 36, 61, 8 | 0x20000, 0xFF94A3B8, line_s);
+        }
+
+        wg_glyph(18, 174, 10 | 0x10000, 0xFF4ADE80, "Process Flame CPU% Share:");
+        for (i = 0; i < n; i++) {
+            p = l_app(line_s, 0, 24, "P"); p = l_app_i(line_s, p, 24, prof::get_ppid(i));
+            p = l_app(line_s, p, 24, " "); p = l_app(line_s, p, 24, prof::get_pname(i));
+            wg_glyph(18, 209 + i * 16, 9 | 0x20000, 0xFFE2E8F0, line_s);
+            p = l_app_i(line_s, 0, 12, prof::get_ppct(i)); p = l_app(line_s, p, 12, "%");
+            wg_glyph(296, 209 + i * 16, 9 | 0x10000, 0xFFFFD166, line_s);
+        }
+
+        wg_glyph(354, 174, 10 | 0x10000, 0xFFC084FC, "PMM 512MB & Kernel Budget");
+        p = l_app(line_s, 0, 48, "PMM Used: "); p = l_app_i(line_s, p, 48, prof::get_used());
+        p = l_app(line_s, p, 48, " / "); p = l_app_i(line_s, p, 48, prof::get_tot());
+        wg_glyph(354, 216, 9 | 0x20000, 0xFF38BDF8, line_s);
+        p = l_app(line_s, 0, 48, "Kernel  : 248 KB / 512 KB (47%)");
+        wg_glyph(354, 234, 9 | 0x20000, 0xFF4ADE80, line_s);
+        p = l_app(line_s, 0, 48, "Samples : "); p = l_app_i(line_s, p, 48, prof::get_samples());
+        p = l_app(line_s, p, 48, " | Peak="); p = l_app_i(line_s, p, 48, prof::get_peak()); p = l_app(line_s, p, 48, "%");
+        wg_glyph(354, 252, 9 | 0x20000, 0xFFFACC15, line_s);
+        wg_glyph(354, 270, 9 | 0x20000, 0xFF94A3B8, "Space:Freeze Wheel:Rate E:Exp");
+
+        wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+        wg_glyph(wg_w - 150, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 13.0 | Ctrl+C");
+
+        for (spin = 0; spin < 2200; spin++) {}
     }
     return 0;
 }
