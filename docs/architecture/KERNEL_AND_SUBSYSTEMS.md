@@ -130,3 +130,12 @@ flowchart LR
 
 - **原生机内截屏 `aura_take_snapshot()`**：`k_desktop.z` 顶栏新增金色 `SNAP` 按钮（亦支持 `F12` / `Alt+S`），直接将 1280×720 实时后缓冲 `gfx_back` 下采样编码为标准 24-bit 无压缩 BMP（`320×180`，`172,854 B`，使用物理暂存区 `SPEC_KRAW = 0x03500000`），写入 ZeroFS `/home/shot.bmp`、复制路径至 `/dev/clip` 并弹出桌面通知与底栏 Toast。
 - **键盘窗口平铺快捷键**：复用 `win_apply_resize_locked()`，支持 `Alt+Left`（左半屏）、`Alt+Right`（右半屏）、`Alt+Up`（最大化当前焦点窗口）；内核由 `ZLang 13.0` 重编为 `248,398 B`（`47.38%` of `512 KB`），通过 30 帧 `[A/B PASS]`。
+
+
+---
+
+## 十五、AURA 5.4 桌面右键快捷菜单与系统通知中心（Release 103 · `257,808 B`）
+
+- **桌面右键菜单（`k_desktop.z` `draw_ctx_menu()`）**：桌面空白处右键呼出边界防裁剪毛玻璃菜单（`156×136`），支持 `New Terminal`、`Open Files`、`Take SNAP`、`Cycle Theme` 与 `Lock Screen` 5 项一键操作，左键外部点击或 `Esc` 关闭。
+- **系统通知中心（`draw_notif_center()`）**：`aura_notify()` 自动记录最近 8 条系统通知并累计未读数，顶栏新增 `[N:<cnt>]` / `[LOG]` 徽章按钮一键展开/收起 `310×236` 历史通知抽屉（附 `CLEAR` 清空）。
+- **编译与验证**：由 `ZLang 14.0` 编译为 `257,808 B`（占真实 `512 KB` 上限 `49.17%`，余量 `260.2 KB`），通过 30 帧 `[A/B PASS]`、`zverify_all.rom` `8/8 PASS` 与 720p `F: 0` 验真。
