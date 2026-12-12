@@ -58,6 +58,8 @@ func pol_io_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
 func pol_io_write(path, src, len) { return os_fs_write(path, src, len, 0); }
 func pol_io_spawn(app)            { return os_spawn(app, app); }
 func pol_io_build(src_p, out_p)   { return os_build(src_p, out_p); }
+func pol_io_theme(t)              { return os_theme_cfg(1, t, 0, 0); }
+func pol_io_pmm(out4)             { return os_pmm_info(out4, 0); }
 
 func sh_app(dst, pos, s, maxl) {
     var i = 0; var c = 0;
@@ -152,11 +154,10 @@ func paste_clip() {
 
 func run_boot_demo() {
     polaris::init();
-    run_cmd_interactive("cd /home");
-    run_cmd_interactive("build hello.z");
-    run_cmd_interactive("exec /var/codex_out.rom | grep PASS");
-    run_cmd_interactive("echo POLARIS3.5-OK > /dev/clip");
-    run_cmd_interactive("history");
+    run_cmd_interactive("cd /home ; free ; theme 0");
+    run_cmd_interactive("build codex_demo.z");
+    run_cmd_interactive("exec /var/codex_out.rom | grep 14.0");
+    run_cmd_interactive("echo POLARIS4.0-OK > /dev/clip");
 }
 
 func main() {
@@ -247,13 +248,13 @@ func main() {
 
             // Header & Interactive Toolbar
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12,  10, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 3.5");
+            wg_glyph(12,  10, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 4.0");
             wg_glyph(216, 12, 9  | 0x10000, 0xFF38BDF8, "HIST^");
             wg_glyph(268, 12, 9  | 0x10000, 0xFF38BDF8, "HISTv");
             wg_glyph(322, 12, 9  | 0x10000, 0xFF4ADE80, "TAB");
             wg_glyph(364, 12, 9  | 0x10000, 0xFFC084FC, "PASTE");
             wg_glyph(419, 12, 9  | 0x10000, 0xFFF43F5E, "CLR");
-            wg_glyph(462, 12, 9  | 0x10000, 0xFF4ADE80, "ZLang 12.5");
+            wg_glyph(462, 12, 9  | 0x10000, 0xFF4ADE80, "ZLang 14.5");
             wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFF38BDF8, clk_s);
 
             // Render visible window of 32-line scrollback (12 rows max)

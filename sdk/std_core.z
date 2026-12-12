@@ -277,4 +277,44 @@ module std {
         free(r32(sb + 0));
         return free(sb);
     }
+    // ZLang 14.5 Common Algorithms: fnv1a, sort_i32, str_find_ci
+    func fnv1a(buf, len) {
+        var h = 0x811C9DC5; var i = 0;
+        while (i < len) { h = (h ^ (r8(buf + i) & 255)) * 16777619; i += 1; }
+        return h;
+    }
+
+    func sort_i32(arr, n) {
+        var i = 1; var j = 0; var key = 0;
+        while (i < n) {
+            key = r32(arr + (i << 2));
+            j = i - 1;
+            while (j >= 0 && r32(arr + (j << 2)) > key) {
+                w32(arr + ((j + 1) << 2), r32(arr + (j << 2)));
+                j -= 1;
+            }
+            w32(arr + ((j + 1) << 2), key);
+            i += 1;
+        }
+        return n;
+    }
+
+    func str_find_ci(hay, needle) {
+        var hl = 0; var nl = 0; var i = 0; var j = 0; var a = 0; var b = 0; var ok = 0;
+        while (r8(hay + hl) != 0) { hl += 1; }
+        while (r8(needle + nl) != 0) { nl += 1; }
+        if (nl == 0) { return 0; }
+        if (hl < nl) { return -1; }
+        for (i = 0; i <= hl - nl; i += 1) {
+            ok = 1;
+            for (j = 0; j < nl; j += 1) {
+                a = r8(hay + i + j); b = r8(needle + j);
+                if (a >= 65 && a <= 90) { a += 32; }
+                if (b >= 65 && b <= 90) { b += 32; }
+                if (a != b) { ok = 0; break; }
+            }
+            if (ok != 0) { return i; }
+        }
+        return -1;
+    }
 }

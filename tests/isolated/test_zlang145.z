@@ -1,0 +1,77 @@
+// =============================================================================
+// /src/tests/test_zlang145.z - ZLang 14.5 Struct Init Lists + std_core E2E
+// =============================================================================
+
+import std;
+
+struct Vec3 { x; y; z; };
+struct Vec3 g_v = { 10, -20 };
+static_assert(sizeof(struct Vec3) == 12);
+
+var u_dig[12];
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb += 1; }
+    while (nb > 0) { nb -= 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func test_local_struct(k) {
+    struct Vec3 lv = { k + 1, k * 3 };
+    if (lv.x == 8 && lv.y == 21 && lv.z == 0) { return 1; }
+    return 0;
+}
+
+func main() {
+    var pass = 0; var zok = 0; var h1 = 0; var h2 = 0; var pos = 0;
+    var arr[5] = { 42, -5, 100, 7, 13 };
+
+    // 1. Global & local struct initializer lists + zero-padding
+    if (g_v.x == 10 && g_v.y == -20 && g_v.z == 0 && test_local_struct(7) != 0) {
+        pass += 1;
+        puts_u("[1/4] Global & Local struct init    ... PASS\n");
+    } else {
+        puts_u("[1/4] Global & Local struct init    ... FAIL\n");
+    }
+
+    // 2. Escapes (\n, \r, \t, \0, \\) + __ZLANG__ == 145
+#ifdef __ZLANG__
+    if (__ZLANG__ == 145 && '\n' == 10 && '\r' == 13 && '\t' == 9 && '\0' == 0 && '\\' == 92) { zok = 1; }
+#endif
+    if (zok != 0) {
+        pass += 1;
+        puts_u("[2/4] Escapes & __ZLANG__==145      ... PASS\n");
+    } else {
+        puts_u("[2/4] Escapes & __ZLANG__==145      ... FAIL\n");
+    }
+
+    // 3. std::sort_i32 + std::fnv1a
+    std::sort_i32(arr, 5);
+    h1 = std::fnv1a("ZeroOS", 6);
+    h2 = std::fnv1a("ZeroOS", 6);
+    if (arr[0] == -5 && arr[1] == 7 && arr[2] == 13 && arr[3] == 42 && arr[4] == 100 && h1 != 0 && h1 == h2) {
+        pass += 1;
+        puts_u("[3/4] std::sort_i32 & std::fnv1a    ... PASS\n");
+    } else {
+        puts_u("[3/4] std::sort_i32 & std::fnv1a    ... FAIL\n");
+    }
+
+    // 4. std::str_find_ci
+    pos = std::str_find_ci("ZeroOS 26.0 HYPERION", "hyper");
+    if (pos == 12 && std::str_find_ci("ZeroOS", "nope") == -1) {
+        pass += 1;
+        puts_u("[4/4] std::str_find_ci              ... PASS\n");
+    } else {
+        puts_u("[4/4] std::str_find_ci              ... FAIL\n");
+    }
+
+    puts_u("ZLANG 14.5 + STD_CORE E2E: "); puti_u(pass); puts_u("/4 PASS!\n");
+    return 0;
+}
