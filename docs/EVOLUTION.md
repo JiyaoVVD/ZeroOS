@@ -217,3 +217,6 @@ flowchart LR
 
 | **OS 底座与工具链大合集** | Release 106 | **`ZLang 14.5`**（全局/局部结构体初始化列表 `{...}`、`__ZLANG__=145`、3-Stage 固定点 `107,285 B`）+ `std_core` 公共算法（`fnv1a`/`sort_i32`/`str_find_ci`）+ **`AURA 5.5`**（`260,258 B` `49.64%` `[A/B PASS]`、`Alt+1/2` 与右键跨工作区迁移窗口 + 可选 PIN 增强锁屏）+ **`POLARIS Shell 4.0`**（`free`/`theme`/`open`/`verify` + 分号命令链） |
 | **全新生态：原生浏览器** | Release 107 | **`VORTEX Browser`**（`/bin/vortex.app` `55,265 B`，全旗舰矩阵迈入 **20/20**）：支持 `http://`（内置 HTML 门户 + `HCR-002` TCP 联网与离线降级）、`docs://` 与 `file://`、轻量 HTML/Markdown 渲染与可点击超链接跳转、16 级前进/后退历史、持久化书签栏 `/home/bookmarks.cfg`，`zverify_all.rom` `8/8 PASS` |
+
+| **全新生态：办公电子表格** | Release 108 | **`LEDGER Sheet`**（`/bin/ledger.app` `33,658 B`，全旗舰矩阵 **21/21**）：`A..F × 1..10` 可点击编辑网格 + `fx>` 公式栏 + 3 遍依赖重算引擎（`=SUM`/`=AVG`/`=MIN`/`=MAX` 及四则表达式），无缝 `IMPORT` `STRATA 3.0` `/home/export.csv` 与 `EXPORT` `/home/sheet_out.csv` |
+| **全新生态：街机游戏厅** | Release 109 | **`ARCADE Hall`**（`/bin/arcade.app` `33,755 B`，全旗舰矩阵 **22/22**）：3 合 1 完整可玩经典街机（俄罗斯方块 `10×18` + 霓虹贪吃蛇 `20×14` + 打砖块 `5×8` 砖墙）、`HCR-004` 8-bit 音效与持久化高分榜 `/home/scores.cfg`，`zverify_all.rom` `8/8 PASS` |

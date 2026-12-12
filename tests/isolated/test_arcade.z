@@ -1,0 +1,81 @@
+// =============================================================================
+// /src/tests/test_arcade.z - Release 109 ARCADE 3-in-1 Game Hall E2E Test
+// Verifies: TETRIS line clear (+100), SNAKE apple (+50), BREAKOUT brick (+25),
+//           and /home/scores.cfg persistence round-trip
+// =============================================================================
+
+import arc;
+
+var u_dig[12];
+byte sc_store[128];
+var  sc_len = 0;
+var  sfx_cnt = 0;
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb += 1; }
+    while (nb > 0) { nb -= 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func arc_fs_write(path, src, len) {
+    var i = 0;
+    for (i = 0; i < len && i < 127; i += 1) { w8(sc_store + i, r8(src + i)); }
+    w8(sc_store + i, 0);
+    sc_len = i;
+    return i;
+}
+func arc_fs_read(path, dst, maxl) {
+    var i = 0; var n = sc_len;
+    if (n > maxl) { n = maxl; }
+    for (i = 0; i < n; i += 1) { w8(dst + i, r8(sc_store + i)); }
+    return n;
+}
+func arc_sfx(freq, dur) { sfx_cnt += 1; return 0; }
+
+func main() {
+    var pass = 0; var i = 0; var rot_ok = 0; var t_sc = 0; var sn_sc = 0; var sn_l = 0; var br_sc = 0;
+
+    // 1. TETRIS: starter board has row 17 missing col 4; drop vertical I-piece at col 4 -> +100!
+    arc::select_game(0);
+    rot_ok = arc::t_rotate();
+    arc::t_hard_drop();
+    // Manually test I-piece (t_next=0 was seeded!) -> rotate to vertical & align col 4
+    arc::t_rotate(); // vertical I-piece has blocks at cx=2, cy=0..3 -> need px=2 so gx=4!
+    arc::t_move(-1, 0);
+    arc::t_hard_drop();
+    t_sc = arc::get_score();
+    puts_u("[ARCADE] tetris rot="); puti_u(rot_ok); puts_u(" score="); puti_u(t_sc); puts_u("\n");
+    if (rot_ok == 1 && t_sc >= 100) { pass += 1; }
+
+    // 2. SNAKE: head starts at (8,7), apple at (13,7) -> 5 steps right eats apple (+50, len 5->6)
+    arc::select_game(1);
+    for (i = 0; i < 6; i += 1) { arc::sn_step(); }
+    sn_sc = arc::get_score(); sn_l = arc::sn_get_len();
+    puts_u("[ARCADE] snake score="); puti_u(sn_sc); puts_u(" len="); puti_u(sn_l); puts_u("\n");
+    if (sn_sc == 50 && sn_l == 6) { pass += 1; }
+
+    // 3. BREAKOUT: step ball until it breaks at least 1 brick (+25)
+    arc::select_game(2);
+    for (i = 0; i < 60 && arc::get_score() == 0; i += 1) { arc::br_step(); }
+    br_sc = arc::get_score();
+    puts_u("[ARCADE] breakout score="); puti_u(br_sc); puts_u(" sfx="); puti_u(sfx_cnt); puts_u("\n");
+    if (br_sc >= 25 && sfx_cnt > 0) { pass += 1; }
+
+    // 4. /home/scores.cfg persistence round-trip
+    arc::save_scores();
+    arc::load_scores();
+    puts_u("[ARCADE] scores_cfg_bytes="); puti_u(sc_len);
+    puts_u(" best0="); puti_u(arc::get_best(0)); puts_u("\n");
+    if (sc_len > 20 && arc::get_best(0) >= 400) { pass += 1; }
+
+    puts_u("ARCADE E2E: "); puti_u(pass); puts_u("/4 PASS!\n");
+    return 0;
+}
