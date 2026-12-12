@@ -1,0 +1,190 @@
+// =============================================================================
+// /src/apps/quorum/mod_cluster.z - QUORUM 2.0 5-Node Raft & CRDT Cluster Engine
+// ZLang 13.0 (#define + module qraft): Elections, Partition 3|2, Catch-Up, CRDT
+// =============================================================================
+
+#define Q_NODES  5
+#define Q_QUORUM 3
+#define R_FLW    0
+#define R_CAND   1
+#define R_LDR    2
+
+module qraft {
+    var alive[5];
+    var role[5];
+    var term[5];
+    var log_len[5];
+    var commit_i[5];
+    var part_grp[5];
+
+    var gc[25];      // 5 nodes * 5-slot G-Counter CRDT vector
+    var crdt_sum  = 0;
+    var crdt_conv = 1;
+
+    var c_term    = 1;
+    var ldr_id    = 0;
+    var split     = 0; // 0=HEALED, 1=SPLIT {0,1,2}|{3,4}
+    var cmd_seq   = 100;
+    var elections = 1;
+
+    func can_talk(a, b) {
+        if (alive[a] == 0 || alive[b] == 0) { return 0; }
+        if (split != 0 && part_grp[a] != part_grp[b]) { return 0; }
+        return 1;
+    }
+
+    func count_reachable(src) {
+        var i = 0; var n = 0;
+        if (alive[src] == 0) { return 0; }
+        for (i = 0; i < Q_NODES; i++) {
+            if (can_talk(src, i) != 0) { n += 1; }
+        }
+        return n;
+    }
+
+    func count_alive() {
+        var i = 0; var n = 0;
+        for (i = 0; i < Q_NODES; i++) { if (alive[i] != 0) { n += 1; } }
+        return n;
+    }
+
+    func crdt_merge() {
+        var a = 0; var b = 0; var k = 0; var s = 0; var ref = -1; var ok = 1;
+        // Bump local slot on every alive node
+        for (a = 0; a < Q_NODES; a++) {
+            if (alive[a] != 0) { gc[a * 5 + a] += 1; }
+        }
+        // Pairwise max-merge across all reachable alive pairs (2 passes for transitivity)
+        for (a = 0; a < Q_NODES; a++) {
+            for (b = 0; b < Q_NODES; b++) {
+                if (can_talk(a, b) != 0) {
+                    for (k = 0; k < 5; k++) {
+                        if (gc[b * 5 + k] > gc[a * 5 + k]) { gc[a * 5 + k] = gc[b * 5 + k]; }
+                    }
+                }
+            }
+        }
+        // Compute sum on first alive node and check convergence across all alive nodes
+        crdt_sum = 0; crdt_conv = 1;
+        for (a = 0; a < Q_NODES; a++) {
+            if (alive[a] == 0) { continue; }
+            s = 0;
+            for (k = 0; k < 5; k++) { s += gc[a * 5 + k]; }
+            if (ref < 0) { ref = s; crdt_sum = s; }
+            else if (s != ref) { ok = 0; }
+        }
+        crdt_conv = ok;
+        return crdt_sum;
+    }
+
+    func reset() {
+        var i = 0;
+        c_term = 1; ldr_id = 0; split = 0; cmd_seq = 100; elections = 1;
+        for (i = 0; i < Q_NODES; i++) {
+            alive[i] = 1; role[i] = (i == 0 ? R_LDR : R_FLW);
+            term[i] = 1; log_len[i] = 0; commit_i[i] = 0;
+            part_grp[i] = (i < 3 ? 0 : 1);
+        }
+        for (i = 0; i < 25; i++) { gc[i] = 0; }
+        crdt_sum = 0; crdt_conv = 1;
+    }
+
+    func toggle_node(id) {
+        if (id < 0 || id >= Q_NODES) { return 0; }
+        alive[id] ^= 1;
+        if (alive[id] == 0) {
+            role[id] = R_FLW;
+            if (ldr_id == id) { ldr_id = -1; }
+        } else {
+            role[id] = R_FLW;
+        }
+        return alive[id];
+    }
+
+    func toggle_part() {
+        split ^= 1;
+        // If current leader is now in minority (<3 reachable), step it down
+        if (ldr_id >= 0 && count_reachable(ldr_id) < Q_QUORUM) {
+            role[ldr_id] = R_FLW;
+            ldr_id = -1;
+        }
+        return split;
+    }
+
+    // Advance 1 consensus tick: elect leader if needed, replicate/catch up followers
+    // Returns: 1=replicated/heartbeat, 2=new leader elected, -1=no quorum
+    func step() {
+        var i = 0; var best = -1; var best_l = -1; var rc = 0;
+        // Check if existing leader is still alive and has quorum
+        if (ldr_id >= 0 && (alive[ldr_id] == 0 || count_reachable(ldr_id) < Q_QUORUM)) {
+            role[ldr_id] = R_FLW;
+            ldr_id = -1;
+        }
+        if (ldr_id < 0) {
+            // Find an alive node with >= Q_QUORUM reachable peers (prefer highest log_len)
+            for (i = 0; i < Q_NODES; i++) {
+                if (alive[i] != 0 && count_reachable(i) >= Q_QUORUM) {
+                    if (log_len[i] > best_l) { best_l = log_len[i]; best = i; }
+                }
+            }
+            if (best < 0) { return -1; } // No quorum!
+            c_term += 1;
+            elections += 1;
+            ldr_id = best;
+            for (i = 0; i < Q_NODES; i++) {
+                if (can_talk(ldr_id, i) != 0) {
+                    role[i] = (i == ldr_id ? R_LDR : R_FLW);
+                    term[i] = c_term;
+                }
+            }
+            rc = 2;
+        } else {
+            rc = 1;
+        }
+        // Replicate / catch up all reachable alive followers to leader log & commit_idx
+        for (i = 0; i < Q_NODES; i++) {
+            if (i != ldr_id && can_talk(ldr_id, i) != 0) {
+                term[i]     = c_term;
+                log_len[i]  = log_len[ldr_id];
+                commit_i[i] = commit_i[ldr_id];
+                role[i]     = R_FLW;
+            }
+        }
+        return rc;
+    }
+
+    // Append new replicated command on Leader; returns new commit_idx or -1 if no quorum
+    func append_cmd() {
+        var i = 0; var acks = 0;
+        if (ldr_id < 0 || alive[ldr_id] == 0) {
+            if (step() < 0) { return -1; }
+        }
+        acks = count_reachable(ldr_id);
+        if (acks < Q_QUORUM) { return -1; }
+        cmd_seq += 1;
+        log_len[ldr_id] += 1;
+        commit_i[ldr_id] = log_len[ldr_id];
+        for (i = 0; i < Q_NODES; i++) {
+            if (i != ldr_id && can_talk(ldr_id, i) != 0) {
+                term[i]     = c_term;
+                log_len[i]  = log_len[ldr_id];
+                commit_i[i] = commit_i[ldr_id];
+            }
+        }
+        return commit_i[ldr_id];
+    }
+
+    func get_term()      { return c_term; }
+    func get_ldr()       { return ldr_id; }
+    func is_split()      { return split; }
+    func get_alive(i)    { return alive[i]; }
+    func get_role(i)     { return role[i]; }
+    func get_nterm(i)    { return term[i]; }
+    func get_nlog(i)     { return log_len[i]; }
+    func get_ncom(i)     { return commit_i[i]; }
+    func get_commit()    { if (ldr_id >= 0) { return commit_i[ldr_id]; } return commit_i[0]; }
+    func get_cmd_seq()   { return cmd_seq; }
+    func get_elec()      { return elections; }
+    func get_crdt_sum()  { return crdt_sum; }
+    func get_crdt_conv() { return crdt_conv; }
+}

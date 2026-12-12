@@ -197,3 +197,11 @@
 
 - **源码路径**：`apps/lumen/mod_prof.z`（`ZLang 13.0` `#define` + `module prof`）+ `apps/lumen/main.z` → `/bin/lumen.app`（`27,242 B`）。
 - **核心能力**：实时采样 `os_proc_info` 与 PMM 页帧，绘制 **16 核 × 10 时间片滚动热力图**（`IDLE..HOT` 五级色标）、**进程火焰式 `CPU%` 堆叠与逐行占比条** 及 **512 MB PMM / 512 KB 内核预算面板**；支持 `LIVE/FROZEN`（`Space` 冻结）、`FAST/MED/SLOW`（滚轮调采样频率）、`EXPORT`（导出性能报告至 `/tmp/lumen_prof.txt`，`301 B`）与 `COPY`（`/dev/clip`）；同步加固内核 `SNAP` 为纯按需触发（`248,302 B`，`[A/B PASS]`）。
+
+
+---
+
+## 二十一、QUORUM 2.0 交互式 5 节点 Raft 故障注入与 CRDT 沙盒（Release 95）
+
+- **源码路径**：`apps/quorum/mod_cluster.z`（`ZLang 13.0` `#define` + `module qraft`）+ `apps/quorum/main.z` → `/bin/quorum.app`（`27,147 B`）。
+- **核心能力**：5 节点可点击五边形集群拓扑（`N0..N4`），支持点击任意节点 `KILL / REVIVE` 模拟宕机与 Leader 重选（多数派 `< 3` 拒绝提交）、`PART` 切换 `{N0,N1,N2} | {N3,N4}` 红线网络分区与愈合后 `STEP` 自动追平日志、`CRDT` G-Counter 向量时钟汇聚（`100% CONVERGED`）及 `APPEND / PART / STEP / CRDT / RESET / COPY` 工具栏（`/dev/clip`）。

@@ -1,17 +1,16 @@
 // =============================================================================
-// /src/apps/quorum/main.z - QUORUM Distributed Suite (/bin/quorum.app)
-// Unified Raft-lite + HMAC-SHA256 RPC + ZLang 11.0 CRDT Strong Eventual Consistency!
+// /src/apps/quorum/main.z - QUORUM 2.0 Interactive 5-Node Raft & CRDT Sandbox
+// ZLang 13.0 + AURA 5.1 UiEvent + Clickable N0..N4 + Partition Split + CRDT
 // =============================================================================
 
-import crdt;
+#define QUORUM_VER 20
+import qraft;
 
 const WIN_CANVAS    = 0x001C0000;
 const WIN_HD_CANVAS = 0x00100000;
 var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
 
-func wg_sync_canvas() {
-    if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; }
-}
+func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
 func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
 func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
 func wg_present() {
@@ -26,11 +25,24 @@ func wg_fill_rect(x, y, w, h, col) {
     if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
     if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
     if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r = r + 1; }
+    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
 }
 func wg_rect(x, y, w, h, col) {
     wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
     wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
+}
+func wg_line(x0, y0, x1, y1, col) {
+    var dx = x1 - x0; var dy = y1 - y0;
+    var adx = dx < 0 ? 0 - dx : dx; var ady = dy < 0 ? 0 - dy : dy;
+    var steps = adx > ady ? adx : ady;
+    var i = 0; var x = 0; var y = 0;
+    if (steps <= 0) { return; }
+    for (i = 0; i <= steps; i++) {
+        x = x0 + (dx * i) / steps; y = y0 + (dy * i) / steps;
+        if (x >= 0 && x < wg_w && y >= 0 && y < wg_h) {
+            w32(wg_canvas + ((y * wg_w + x) << 2), col);
+        }
+    }
 }
 func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
 
@@ -38,65 +50,135 @@ var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
 byte clk_s[16];
-byte q_num_buf[24];
-byte q_line_buf[96];
+byte num_b[16];
+byte line_s[80];
+byte status_s[72];
+byte clip_s[96];
+
+// Pentagon node centers inside Left Pane (x=10..314, y=42..292)
+// N0, N1, N2 on left (majority group 0); N3, N4 on right (minority group 1)
+var nx[5];
+var ny[5];
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
 func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
 func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
 func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-func q_append(dst, pos, s) {
+func q_app(dst, pos, cap, s) {
     var i = 0; var c = 0;
-    while (1) {
-        c = r8(s + i); if (c == 0) { break; }
-        w8(dst + pos, c); pos = pos + 1; i = i + 1;
-    }
+    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
     w8(dst + pos, 0);
     return pos;
 }
 
-func q_append_int(dst, pos, n) {
-    int_to_str(n, q_num_buf);
-    return q_append(dst, pos, q_num_buf);
+func q_app_i(dst, pos, cap, n) {
+    int_to_str(n, num_b);
+    return q_app(dst, pos, cap, num_b);
 }
 
-func run_quorum_suite() {
-    qrm_cluster_init();
-    qrm_elect(1, 1);
-    qrm_append_entry(1, "cfg.ver=66");
-    qrm_append_entry(1, "mesh.tls=on");
-    qrm_append_entry(1, "crdt=active");
-    qrm_run_security_probe(1, 2);
-    qrm_kill_node(1);
-    qrm_elect(2, 2);
-    qrm_append_entry(2, "failover=ok");
-    crdt::run_suite();
-    return 0;
+func do_copy_clip() {
+    var p = 0;
+    p = q_app(clip_s, 0, 94, "QUORUM2: T"); p = q_app_i(clip_s, p, 94, qraft::get_term());
+    p = q_app(clip_s, p, 94, " L=N"); p = q_app_i(clip_s, p, 94, qraft::get_ldr());
+    p = q_app(clip_s, p, 94, " Alive="); p = q_app_i(clip_s, p, 94, qraft::count_alive());
+    p = q_app(clip_s, p, 94, "/5 Commit="); p = q_app_i(clip_s, p, 94, qraft::get_commit());
+    p = q_app(clip_s, p, 94, " Part="); p = q_app_i(clip_s, p, 94, qraft::is_split());
+    clip_set(clip_s);
+    q_app(status_s, 0, 70, "Copied QUORUM 2.0 state -> /dev/clip");
+}
+
+func do_append() {
+    var rc = qraft::append_cmd();
+    var p = 0;
+    if (rc < 0) {
+        q_app(status_s, 0, 70, "APPEND REJECTED: NO QUORUM (<3 reachable)");
+    } else {
+        p = q_app(status_s, 0, 70, "Committed Log #"); p = q_app_i(status_s, p, 70, rc);
+        p = q_app(status_s, p, 70, " (SET k="); p = q_app_i(status_s, p, 70, qraft::get_cmd_seq());
+        p = q_app(status_s, p, 70, ")");
+    }
+}
+
+func do_step() {
+    var rc = qraft::step();
+    var p = 0;
+    if (rc == 2) {
+        p = q_app(status_s, 0, 70, "Elected new Leader N"); p = q_app_i(status_s, p, 70, qraft::get_ldr());
+        p = q_app(status_s, p, 70, " (Term "); p = q_app_i(status_s, p, 70, qraft::get_term()); p = q_app(status_s, p, 70, ")");
+    } else if (rc == 1) {
+        q_app(status_s, 0, 70, "Heartbeat & log catch-up replicated");
+    } else {
+        q_app(status_s, 0, 70, "Election stalled: NO QUORUM (<3 alive)");
+    }
 }
 
 func main() {
-    var spin = 0; var mx = 0; var my = 0; var clk = 0;
-    var h0 = 0; var h1 = 0; var h2 = 0;
+    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0; var h4 = 0; var h5 = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
-    var p = 0;
+    var i = 0; var j = 0; var y = 0; var p = 0; var bg = 0; var bd = 0; var c = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    run_quorum_suite();
+
+    // 5-Node Topology Positions (Left group: N0,N1,N2 | Right group: N3,N4)
+    nx[0] = 112; ny[0] = 86;
+    nx[1] = 56;  ny[1] = 172;
+    nx[2] = 136; ny[2] = 240;
+    nx[3] = 256; ny[3] = 116;
+    nx[4] = 256; ny[4] = 220;
+
+    qraft::reset();
+    qraft::append_cmd();
+    qraft::append_cmd();
+    qraft::append_cmd();
+    qraft::crdt_merge();
+    q_app(status_s, 0, 70, "Healthy 5-Node Raft Cluster | Click N0..N4 to KILL");
 
     while (1) {
-        clk = 0;
-        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { run_quorum_suite(); dirty = 1; } if (uev.key == 3) { clip_set("QUORUM: Raft T2 Failover OK | CRDT 0xE3A2AF55 100%", 50); } }
-        if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  26, 112, 16);
-            h1 = zso_ui_hit(mx, my, 130, 26, 78,  16);
-            h2 = zso_ui_hit(mx, my, 214, 26, 82,  16);
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
         }
-        if (clk != 0 && (h0 != 0 || h1 != 0 || h2 != 0)) {
-            run_quorum_suite();
-            dirty = 1;
+        if (whl != 0) { do_step(); dirty = 1; }
+        if (key != 0) {
+            if (key == 97 || key == 65)      { do_append(); dirty = 1; }
+            else if (key == 112 || key == 80){ qraft::toggle_part(); q_app(status_s, 0, 70, qraft::is_split() != 0 ? "Network SPLIT {N0..2} | {N3,N4}" : "Network HEALED (click STEP to catch up)"); dirty = 1; }
+            else if (key == 32)              { do_step(); dirty = 1; }
+            else if (key == 109 || key == 77){ qraft::crdt_merge(); q_app(status_s, 0, 70, "CRDT G-Counter merged across reachable nodes"); dirty = 1; }
+            else if (key == 114 || key == 82){ qraft::reset(); qraft::append_cmd(); qraft::crdt_merge(); q_app(status_s, 0, 70, "Cluster reset (5/5 alive, Term 1)"); dirty = 1; }
+            else if (key == 3)               { do_copy_clip(); dirty = 1; }
+        }
+
+        if (ui_ok != 0) {
+            h0 = zso_ui_hit(mx, my, 210, 9, 54, 18); // APPEND
+            h1 = zso_ui_hit(mx, my, 270, 9, 46, 18); // PART
+            h2 = zso_ui_hit(mx, my, 322, 9, 46, 18); // STEP
+            h3 = zso_ui_hit(mx, my, 374, 9, 46, 18); // CRDT
+            h4 = zso_ui_hit(mx, my, 426, 9, 48, 18); // RESET
+            h5 = zso_ui_hit(mx, my, 480, 9, 46, 18); // COPY
+        }
+        if (clk != 0) {
+            if (h0 != 0)      { do_append(); dirty = 1; }
+            else if (h1 != 0) { qraft::toggle_part(); q_app(status_s, 0, 70, qraft::is_split() != 0 ? "Network SPLIT {N0..2} | {N3,N4}" : "Network HEALED (click STEP to catch up)"); dirty = 1; }
+            else if (h2 != 0) { do_step(); dirty = 1; }
+            else if (h3 != 0) { qraft::crdt_merge(); q_app(status_s, 0, 70, "CRDT G-Counter merged!"); dirty = 1; }
+            else if (h4 != 0) { qraft::reset(); qraft::append_cmd(); qraft::crdt_merge(); q_app(status_s, 0, 70, "Cluster reset (5/5 alive, Term 1)"); dirty = 1; }
+            else if (h5 != 0) { do_copy_clip(); dirty = 1; }
+            else {
+                // Click any Node N0..N4 box to KILL / REVIVE
+                for (i = 0; i < 5; i++) {
+                    if (mx >= nx[i] - 28 && mx < nx[i] + 28 && my >= ny[i] - 20 && my < ny[i] + 20) {
+                        c = qraft::toggle_node(i);
+                        p = q_app(status_s, 0, 70, c != 0 ? "Revived Node N" : "KILLED Node N");
+                        p = q_app_i(status_s, p, 70, i);
+                        if (c == 0 && qraft::get_ldr() < 0) { q_app(status_s, p, 70, " (Leader down! Click STEP)"); }
+                        dirty = 1;
+                    }
+                }
+            }
         }
 
         cur_t = os_rtc_time();
@@ -104,92 +186,110 @@ func main() {
 
         if (dirty != 0) {
             dirty = 0;
-            wg_clear(0x070D1A);
+            wg_clear(0x060B17);
             if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8);
-                zso_ui_btn(wg_canvas, wg_w, 12,  26, 112, 16, 0x12324A, 0x38BDF8, h0);
-                zso_ui_btn(wg_canvas, wg_w, 130, 26, 78,  16, 0x102E24, 0x4ADE80, h1);
-                zso_ui_btn(wg_canvas, wg_w, 214, 26, 82,  16, 0x3A1624, 0xF43F5E, h2);
-                zso_ui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x091122, 0x204070, 0x38BDF8);
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 210, 9, 54, 18, 0x0F3A26, 0x4ADE80, h0);
+                zso_ui_btn(wg_canvas, wg_w, 270, 9, 46, 18, qraft::is_split() != 0 ? 0x3A1624 : 0x32220C, qraft::is_split() != 0 ? 0xF43F5E : 0xFACC15, h1);
+                zso_ui_btn(wg_canvas, wg_w, 322, 9, 46, 18, 0x102A48, 0x38BDF8, h2);
+                zso_ui_btn(wg_canvas, wg_w, 374, 9, 46, 18, 0x241644, 0xC084FC, h3);
+                zso_ui_btn(wg_canvas, wg_w, 426, 9, 48, 18, 0x2E220C, 0xFACC15, h4);
+                zso_ui_btn(wg_canvas, wg_w, 480, 9, 46, 18, 0x102640, 0x00E5CC, h5);
+                zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 66, 0x081020, 0x204070, 0x4ADE80);
             }
 
-            // Left Card: Raft-lite Failover + CRDT 3-Replica Matrix (x=12..314, y=58..244)
-            wg_fill_rect(12, 58, 302, 186, 0x0D1628);
-            wg_rect(12, 58, 302, 186, 0x2A4870);
-            wg_fill_rect(18, 148, 290, 1, 0x1E3554);
-            wg_fill_rect(18, 214, 290, 22, 0x0E2E24);
-            wg_rect(18, 214, 290, 22, 0x22C55E);
+            // Left: 5-Node Topology | Right: Quorum, Log & CRDT
+            wg_fill_rect(10,  42, 304, 250, 0x050914); wg_rect(10,  42, 304, 250, 0x24426C);
+            wg_fill_rect(322, 42, 288, 98,  0x0A1426); wg_rect(322, 42, 288, 98,  0x24426C);
+            wg_fill_rect(322, 146, 288, 86, 0x0A1426); wg_rect(322, 146, 288, 86, 0x24426C);
+            wg_fill_rect(322, 238, 288, 54, 0x0A1426); wg_rect(322, 238, 288, 54, 0x24426C);
 
-            // Right Card: HMAC-SHA256 Guard + CRDT Algebraic Laws (x=322..608, y=58..244)
-            wg_fill_rect(322, 58, wg_w - 334, 186, 0x0D1628);
-            wg_rect(322, 58, wg_w - 334, 186, 0x38BDF8);
-            wg_fill_rect(328, 134, wg_w - 346, 1, 0x1E3554);
+            // Draw links between reachable alive pairs
+            for (i = 0; i < 5; i++) {
+                for (j = i + 1; j < 5; j++) {
+                    if (qraft::can_talk(i, j) != 0) {
+                        c = (i == qraft::get_ldr() || j == qraft::get_ldr()) ? 0x4ADE80 : 0x1E4E78;
+                        wg_line(nx[i], ny[i], nx[j], ny[j], c);
+                    }
+                }
+            }
+            // Dashed red partition wall if split
+            if (qraft::is_split() != 0) {
+                for (y = 58; y < 270; y += 12) { wg_fill_rect(198, y, 3, 7, 0xF43F5E); }
+            }
+            // Draw 5 clickable Node boxes
+            for (i = 0; i < 5; i++) {
+                if (qraft::get_alive(i) == 0)     { bg = 0x32101A; bd = 0xF43F5E; }
+                else if (i == qraft::get_ldr())   { bg = 0x0E3622; bd = 0x4ADE80; }
+                else                              { bg = 0x0E223C; bd = 0x38BDF8; }
+                wg_fill_rect(nx[i] - 28, ny[i] - 20, 56, 40, bg);
+                wg_rect(nx[i] - 28, ny[i] - 20, 56, 40, bd);
+            }
 
-            // Bottom Card: 3 Unified Certification Badges (x=12..608, y=252..314)
-            wg_fill_rect(12, 252, wg_w - 24, 62, 0x091224);
-            wg_rect(12, 252, wg_w - 24, 62, 0x4ADE80);
-            wg_fill_rect(20,  278, 184, 24, 0x102E24); wg_rect(20,  278, 184, 24, 0x4ADE80);
-            wg_fill_rect(214, 278, 192, 24, 0x102E24); wg_rect(214, 278, 192, 24, 0x4ADE80);
-            wg_fill_rect(416, 278, 184, 24, 0x102E24); wg_rect(416, 278, 184, 24, 0x4ADE80);
-
+            // Footer
+            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
+            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
             wg_present();
 
-            // Header Typography
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 15 | 0x10000, 0xFF38BDF8, "QUORUM Distributed Suite");
-            wg_glyph(wg_w - 74, 7, 13 | 0x10000, 0xFF38BDF8, clk_s);
+            wg_glyph(12, 10, 13 | 0x10000, 0xFF38BDF8, "QUORUM 2.0 | 5-Node Raft");
+            wg_glyph(216, 12, 9 | 0x10000, 0xFF4ADE80, "APPEND");
+            wg_glyph(278, 12, 9 | 0x10000, qraft::is_split() != 0 ? 0xFFF43F5E : 0xFFFACC15, "PART");
+            wg_glyph(330, 12, 9 | 0x10000, 0xFF38BDF8, "STEP");
+            wg_glyph(382, 12, 9 | 0x10000, 0xFFC084FC, "CRDT");
+            wg_glyph(432, 12, 9 | 0x10000, 0xFFFACC15, "RESET");
+            wg_glyph(488, 12, 9 | 0x10000, 0xFF00E5CC, "COPY");
+            wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFFFFD166, clk_s);
 
-            wg_glyph(18,  28, 10 | 0x10000, 0xFF38BDF8, "RAFT CONSENSUS");
-            wg_glyph(136, 28, 10 | 0x10000, 0xFF4ADE80, "CRDT SYNC");
-            wg_glyph(222, 28, 10 | 0x10000, 0xFFF43F5E, "SEC GUARD");
-            wg_glyph(362, 28, 10 | 0x10000, 0xFF4ADE80, "STRONG + EVENTUAL CONSISTENCY");
+            wg_glyph(18, 46, 10 | 0x10000, 0xFF38BDF8, "5-Node Pentagon (Click N0..N4)");
+            for (i = 0; i < 5; i++) {
+                p = q_app(line_s, 0, 20, "N"); p = q_app_i(line_s, p, 20, i);
+                if (qraft::get_alive(i) == 0)   { q_app(line_s, p, 20, " DEAD"); }
+                else if (i == qraft::get_ldr()) { q_app(line_s, p, 20, " LDR"); }
+                else                            { q_app(line_s, p, 20, " FLW"); }
+                wg_glyph(nx[i] - 24, ny[i] - 14, 9 | 0x10000, qraft::get_alive(i) == 0 ? 0xFFF43F5E : (i == qraft::get_ldr() ? 0xFF4ADE80 : 0xFF38BDF8), line_s);
+                p = q_app(line_s, 0, 20, "T"); p = q_app_i(line_s, p, 20, qraft::get_nterm(i));
+                p = q_app(line_s, p, 20, " L"); p = q_app_i(line_s, p, 20, qraft::get_nlog(i));
+                wg_glyph(nx[i] - 24, ny[i] + 2, 9 | 0x20000, 0xFFE2E8F0, line_s);
+            }
+            wg_glyph(18, 274, 9 | 0x20000, 0xFF94A3B8, "A:Append P:Part Space:Step M:CRDT");
 
-            // Left Card Upper: Raft-lite 3-Node Failover
-            wg_glyph(20, 62,  10 | 0x10000, 0xFF38BDF8, "RAFT-LITE 3-NODE FAILOVER (T2):");
-            wg_glyph(20, 80,  10 | 0x20000, 0xFFF43F5E, "Node-1  [DEAD/KILLED]  T1 C:3");
-            wg_glyph(20, 96,  10 | 0x20000, 0xFF4ADE80, "Node-2  [LEADER   T2]  C:4 OK");
-            wg_glyph(20, 112, 10 | 0x20000, 0xFF38BDF8, "Node-3  [FOLLOWER T2]  C:4 OK");
-            wg_glyph(20, 130, 10 | 0x10000, 0xFFFACC15, "Log: 4/4 COMMITTED (N2==N3 Sync)");
+            // Right Top: Cluster Quorum Status
+            wg_glyph(332, 48, 10 | 0x10000, 0xFF4ADE80, "Raft Consensus & Quorum");
+            p = q_app(line_s, 0, 48, "Term: "); p = q_app_i(line_s, p, 48, qraft::get_term());
+            p = q_app(line_s, p, 48, " | Leader: ");
+            if (qraft::get_ldr() >= 0) { p = q_app(line_s, p, 48, "N"); p = q_app_i(line_s, p, 48, qraft::get_ldr()); }
+            else                       { p = q_app(line_s, p, 48, "NONE"); }
+            wg_glyph(332, 68, 10 | 0x20000, 0xFFFFD166, line_s);
 
-            // Left Card Lower: CRDT 3-Replica Offline Merge Matrix
-            wg_glyph(20, 155, 10 | 0x10000, 0xFF4ADE80, "CRDT 3-REPLICA OFFLINE MERGE:");
-            wg_glyph(20, 173, 9  | 0x20000, 0xFF93C5FD, "Rep A(+5) | Rep B(+8) | Rep C(+3)");
-            p = 0; p = q_append(q_line_buf, p, "G-Counter: "); p = q_append_int(q_line_buf, p, crdt::get_gcsum());
-            p = q_append(q_line_buf, p, " | LWW-Set: "); p = q_append_int(q_line_buf, p, crdt::get_live());
-            p = q_append(q_line_buf, p, " Live | Reg: "); p = q_append_int(q_line_buf, p, crdt::get_reg());
-            wg_glyph(20, 191, 9 | 0x20000, 0xFF4ADE80, q_line_buf);
-            wg_glyph(26, 220, 9 | 0x20000, 0xFF4ADE80, "Path(A,B,C) == Path(C,A,B) == Dup OK");
+            p = q_app(line_s, 0, 48, "Alive: "); p = q_app_i(line_s, p, 48, qraft::count_alive());
+            p = q_app(line_s, p, 48, "/5 | Commit: #"); p = q_app_i(line_s, p, 48, qraft::get_commit());
+            wg_glyph(332, 88, 10 | 0x20000, 0xFF38BDF8, line_s);
 
-            // Right Card Upper: HMAC-SHA256 RPC Security Guard
-            wg_glyph(330, 62, 10 | 0x10000, 0xFFFFD166, "ENCRYPTED RPC & HMAC-SHA256");
-            p = 0; p = q_append(q_line_buf, p, "Verified RPC Frames: ");
-            p = q_append_int(q_line_buf, p, qrm_frames_ok); p = q_append(q_line_buf, p, " OK");
-            wg_glyph(330, 80, 10 | 0x20000, 0xFF4ADE80, q_line_buf);
+            wg_glyph(332, 108, 10 | 0x10000, qraft::is_split() != 0 ? 0xFFF43F5E : 0xFF4ADE80, qraft::is_split() != 0 ? "Net: PARTITION SPLIT (3 | 2)" : "Net: HEALED (All 5 Connected)");
 
-            p = 0; p = q_append(q_line_buf, p, "Tamper: BLOCKED (");
-            p = q_append_int(q_line_buf, p, qrm_sec_tamper_rc);
-            p = q_append(q_line_buf, p, ") | Replay: ");
-            p = q_append_int(q_line_buf, p, qrm_sec_replay_rc);
-            wg_glyph(330, 98, 9 | 0x20000, 0xFFF43F5E, q_line_buf);
-            wg_glyph(330, 115, 9 | 0x20000, 0xFF94A3B8, "Guard: Monotonic Nonce + 64b MAC");
+            // Right Middle: Replicated Log
+            wg_glyph(332, 152, 10 | 0x10000, 0xFF38BDF8, "Replicated Committed Log:");
+            c = qraft::get_commit();
+            for (i = 0; i < 3 && i < c; i++) {
+                p = q_app(line_s, 0, 48, "  [OK] #"); p = q_app_i(line_s, p, 48, c - i);
+                p = q_app(line_s, p, 48, " SET k="); p = q_app_i(line_s, p, 48, qraft::get_cmd_seq() - i);
+                p = q_app(line_s, p, 48, " (T"); p = q_app_i(line_s, p, 48, qraft::get_term()); p = q_app(line_s, p, 48, ")");
+                wg_glyph(332, 172 + i * 18, 9 | 0x20000, 0xFFE2E8F0, line_s);
+            }
 
-            // Right Card Lower: CRDT Algebraic Convergence Proof
-            wg_glyph(330, 142, 10 | 0x10000, 0xFFC084FC, "CRDT ALGEBRAIC CONVERGENCE");
-            wg_glyph(330, 162, 10 | 0x20000, 0xFF4ADE80, "Commutativity (A+B==B+A): PASS");
-            wg_glyph(330, 181, 10 | 0x20000, 0xFF4ADE80, "Associativity ((A+B)+C) : PASS");
-            wg_glyph(330, 200, 10 | 0x20000, 0xFF4ADE80, "Idempotency (Dup Merge) : PASS");
-            p = 0; p = q_append(q_line_buf, p, "State Hash: ");
-            p = q_append(q_line_buf, p, crdt::get_hex());
-            p = q_append(q_line_buf, p, " (100%)");
-            wg_glyph(330, 219, 10 | 0x20000, 0xFF38BDF8, q_line_buf);
+            // Right Bottom: CRDT Convergence
+            wg_glyph(332, 244, 10 | 0x10000, 0xFFC084FC, "CRDT G-Counter Convergence");
+            p = q_app(line_s, 0, 48, "Sum="); p = q_app_i(line_s, p, 48, qraft::get_crdt_sum());
+            p = q_app(line_s, p, 48, " | State: ");
+            p = q_app(line_s, p, 48, qraft::get_crdt_conv() != 0 ? "100% CONVERGED" : "DIVERGED (SPLIT)");
+            wg_glyph(332, 266, 10 | 0x10000, qraft::get_crdt_conv() != 0 ? 0xFF4ADE80 : 0xFFFACC15, line_s);
 
-            // Bottom Card: 3 Unified Certification Badges
-            wg_glyph(20,  258, 11 | 0x10000, 0xFF4ADE80, "QUORUM Strong + Eventual Consistency Guarantees (3 / 3 PASS):");
-            wg_glyph(34,  284, 10 | 0x20000, 0xFF4ADE80, "Raft-lite + HMAC-256");
-            wg_glyph(232, 284, 10 | 0x20000, 0xFF4ADE80, "CRDT G-Counter + LWW");
-            wg_glyph(432, 284, 10 | 0x20000, 0xFF4ADE80, "100% Convergent Sync");
+            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            wg_glyph(wg_w - 150, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 13.0 | Ctrl+C");
         }
-        for (spin = 0; spin < 2400; spin++) {}
+
+        for (spin = 0; spin < 2200; spin++) {}
     }
     return 0;
 }

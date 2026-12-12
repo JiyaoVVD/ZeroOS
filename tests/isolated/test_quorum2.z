@@ -1,0 +1,54 @@
+// Release 95: QUORUM 2.0 5-Node Raft Fault-Injection & CRDT E2E Test
+#define QUORUM_VER 20
+import qraft;
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func main() {
+    var ok1 = 0; var ok2 = 0; var ok3 = 0; var ok4 = 0;
+    var rc = 0; var t0 = 0; var nl = 0;
+    p_puts("=== Release 95: QUORUM 2.0 5-Node Raft & CRDT E2E Test ===\n");
+    qraft::reset();
+
+    // Stage 1: Kill Leader N0 -> step() elects new Leader (ldr != 0) at term + 1
+    t0 = qraft::get_term();
+    qraft::toggle_node(0);
+    rc = qraft::step();
+    nl = qraft::get_ldr();
+    if (rc == 2 && nl > 0 && qraft::get_term() == t0 + 1) { ok1 = 1; }
+    p_puts("[Stage 1] Kill N0 -> elected N"); p_puti(nl); p_puts(" Term "); p_puti(qraft::get_term()); p_puts(": ok="); p_puti(ok1); p_puts("\n");
+
+    // Stage 2: Append succeeds with >=3 alive, refuses with <3 alive
+    rc = qraft::append_cmd(); // 4 alive -> commit=1
+    qraft::toggle_node(2); qraft::toggle_node(3); // now only 2 alive (N1, N4)
+    if (rc == 1 && qraft::append_cmd() == -1) { ok2 = 1; }
+    p_puts("[Stage 2] Quorum append (4 alive OK, 2 alive REJECT=-1): ok="); p_puti(ok2); p_puts("\n");
+
+    // Stage 3: Partition 3|2 -> append in majority -> heal -> step() catches up N3 & N4!
+    qraft::reset();
+    qraft::toggle_part(); // {0,1,2} | {3,4}
+    qraft::append_cmd(); qraft::append_cmd(); // N0..N2 at log=2, N3..N4 at log=0
+    if (qraft::get_nlog(3) == 0 && qraft::get_nlog(0) == 2) {
+        qraft::toggle_part(); // heal!
+        qraft::step();        // catch up!
+        if (qraft::get_nlog(3) == 2 && qraft::get_nlog(4) == 2 && qraft::get_ncom(4) == 2) { ok3 = 1; }
+    }
+    p_puts("[Stage 3] Partition 3|2 -> Heal -> Catch-up (N3/N4 log="); p_puti(qraft::get_nlog(3)); p_puts("): ok="); p_puti(ok3); p_puts("\n");
+
+    // Stage 4: CRDT G-Counter merge converges all 5 alive nodes
+    qraft::crdt_merge();
+    if (qraft::get_crdt_sum() == 5 && qraft::get_crdt_conv() == 1) { ok4 = 1; }
+    p_puts("[Stage 4] CRDT G-Counter merge (sum="); p_puti(qraft::get_crdt_sum()); p_puts(" conv=1): ok="); p_puti(ok4); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0 && ok4 != 0) { p_puts("QUORUM 2.0 5-NODE RAFT & CRDT E2E PASS!\n"); }
+    else { p_puts("QUORUM 2.0 E2E FAIL!\n"); }
+    return 0;
+}
