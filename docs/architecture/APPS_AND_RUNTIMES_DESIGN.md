@@ -236,3 +236,11 @@
 
 - **源码路径**：`apps/files/main.z` + `mod_files.z` → `/bin/zfiles.app`（`31,387 B`）；`apps/canvas/main.z` → `/bin/canvas.app`（`105,111 B`，均由 `ZLang 14.0` 编译）。
 - **核心能力**：`Files 2.0` 选中任意 `.bmp` 时实时解析标准 24-bit BMP 头并在右侧 `INSPECTOR & PREVIEW` 渲染 `200×120` 真彩缩放缩略图；点击 `OPEN` / `Enter` 写入 `/tmp/open_img.txt` 与 `/dev/clip` 并拉起 `CANVAS 2.0` 自动加载该图；`CANVAS 2.0` 的 `LOAD` 支持 `/home/prism.bmp` → `/home/shot.bmp` → `/home/art.bmp` 三源循环切换。
+
+
+---
+
+## 二十六、CODEX IDE 4.0 源码查找、报错自动定位与 `ZLang 14.0` 新建模板（Release 105）
+
+- **源码路径**：`apps/ide/mod_codex.z` + `apps/ide/main.z` → `/bin/zide.app`（`57,476 B`，`ZLang 14.0` 编译）。
+- **核心能力**：新增 `FIND`（`Ctrl+F`）大小写不敏感循环查找与自动滚屏高亮；`BUILD` 失败时通过 `codex::parse_err_ln()` 解析 `ERR L<n>` 自动滚屏跳转并以深红背景带（`0x3A1018`）高亮报错行；新增 `NEW` 按钮一键生成可编译的 `ZLang 14.0` 模板 `/home/app_N.z`（使用 `var nums[] = { 10, 20, 30 };`）并载入 Tab 0，机内真编译运行输出 `RUN> ZLang 14.0 OK (sum=60)`。

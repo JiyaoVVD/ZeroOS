@@ -42,8 +42,13 @@ byte c_line[96];
 byte tok_s[72];
 byte bld_msg[80];
 byte run_msg[84];
-var  built_sz = 0;
-var  bld_err  = 0;
+var  built_sz  = 0;
+var  bld_err   = 0;
+var  err_line  = -1;
+var  find_mode = 0;
+byte find_q[32];
+var  find_qlen = 0;
+byte new_path[64];
 
 var scroll_y = 0;
 
@@ -80,23 +85,49 @@ func tok_color(cls) {
     return 0xFFE2E8F0;
 }
 
+func jump_to_line(ln0) {
+    if (ln0 < 0) { ln0 = 0; }
+    codex::set_cursor(ln0, 0);
+    scroll_y = ln0 - 4;
+    if (scroll_y < 0) { scroll_y = 0; }
+}
+
+func do_find_next() {
+    var hits = 0; var p = 0; var ln = 0; var col = 0;
+    if (find_qlen <= 0) { cx_append(run_msg, 0, "FIND: Type search query and press Enter"); return 0; }
+    hits = codex::find_next(find_q);
+    if (hits > 0) {
+        ln = codex::get_cln(); col = codex::get_ccol();
+        if (ln < scroll_y || ln >= scroll_y + 13) { scroll_y = ln - 4; if (scroll_y < 0) { scroll_y = 0; } }
+        p = cx_append(run_msg, 0, "FIND: Match at Ln "); p = cx_append_int(run_msg, p, ln + 1);
+        p = cx_append(run_msg, p, ":"); p = cx_append_int(run_msg, p, col + 1);
+        p = cx_append(run_msg, p, " ("); p = cx_append_int(run_msg, p, hits);
+        cx_append(run_msg, p, " hits)");
+    } else {
+        cx_append(run_msg, 0, "FIND: Not found");
+    }
+    return hits;
+}
+
 func do_real_build() {
-    var rc = 0; var p = 0; var n = 0;
+    var rc = 0; var p = 0; var n = 0; var el = 0;
     copied_ln = 0;
     if (codex::build_file() != 0) {
         bld_err = 1; built_sz = 0;
-        p = cx_append(bld_msg, 0, "ERR L"); p = cx_append_int(bld_msg, p, codex::get_eline());
+        el = codex::get_eline();
+        if (el > 0) { err_line = el - 1; jump_to_line(err_line); }
+        p = cx_append(bld_msg, 0, "ERR L"); p = cx_append_int(bld_msg, p, el);
         p = cx_append(bld_msg, p, ": ");    cx_append(bld_msg, p, codex::get_emsg());
         return -1;
     }
     if (codex::get_tab() == 3) {
-        bld_err = 0; built_sz = 0;
+        bld_err = 0; built_sz = 0; err_line = -1;
         cx_append(bld_msg, 0, "Markdown Doc (OK)");
         return 0;
     }
     rc = os_build(codex::tab_path(codex::get_tab()), "/tmp/codex_out.rom");
     if (rc > 0) {
-        bld_err = 0; built_sz = rc;
+        bld_err = 0; built_sz = rc; err_line = -1;
         p = cx_append(bld_msg, 0, "BUILD OK: /tmp/codex_out.rom (");
         p = cx_append_int(bld_msg, p, rc);
         cx_append(bld_msg, p, " B)");
@@ -107,6 +138,8 @@ func do_real_build() {
     if (n > 0) {
         w8(clip_tmp + n, 0);
         cx_append(bld_msg, 0, clip_tmp);
+        el = codex::parse_err_ln(clip_tmp);
+        if (el > 0) { err_line = el - 1; jump_to_line(err_line); }
     } else {
         p = cx_append(bld_msg, 0, "BUILD ERR (rc="); p = cx_append_int(bld_msg, p, rc);
         cx_append(bld_msg, p, ")");
@@ -151,8 +184,8 @@ func main() {
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
 
-    cx_append(bld_msg, 0, "BUILD READY (ZLang 12.0)");
-    cx_append(run_msg, 0, "RUN> Click BUILD or RUN (Ctrl+B / Ctrl+R)");
+    cx_append(bld_msg, 0, "BUILD READY (ZLang 14.0)");
+    cx_append(run_msg, 0, "RUN> Ctrl+F:Find | Ctrl+B:Build | Ctrl+R:Run");
 
     // Support /tmp/open_file.txt handoff from Spotlight 2.0 & Files 2.0
     cn = os_fs_read("/tmp/open_file.txt", clip_tmp, 94);
@@ -187,19 +220,29 @@ func main() {
             hs = zso_ui_hit(mx, my, 18,  212, 54, 18); // SAVE
             hb = zso_ui_hit(mx, my, 80,  212, 54, 18); // BUILD
             hr = zso_ui_hit(mx, my, 18,  234, 116, 18);// RUN >
-            hu = zso_ui_hit(mx, my, 18,  256, 54, 14); // PG UP
-            hd = zso_ui_hit(mx, my, 80,  256, 54, 14); // PG DN
+            hu = zso_ui_hit(mx, my, 18,  256, 54, 14); // FIND
+            hd = zso_ui_hit(mx, my, 80,  256, 54, 14); // NEW
         }
         if (clk != 0) {
-            if (h0 != 0) { codex::open_tab(0); codex::set_cursor(5, 0); scroll_y = 0; dirty = 1; }
-            else if (h1 != 0) { codex::open_tab(1); scroll_y = 0; dirty = 1; }
-            else if (h2 != 0) { codex::open_tab(2); scroll_y = 0; dirty = 1; }
-            else if (h3 != 0) { codex::open_tab(3); scroll_y = 0; dirty = 1; }
+            if (h0 != 0) { codex::open_tab(0); codex::set_cursor(5, 0); err_line = -1; scroll_y = 0; dirty = 1; }
+            else if (h1 != 0) { codex::open_tab(1); err_line = -1; scroll_y = 0; dirty = 1; }
+            else if (h2 != 0) { codex::open_tab(2); err_line = -1; scroll_y = 0; dirty = 1; }
+            else if (h3 != 0) { codex::open_tab(3); err_line = -1; scroll_y = 0; dirty = 1; }
             else if (hs != 0) { codex::save_file(); cx_append(bld_msg, 0, "SAVED to ZeroFS (OK)"); bld_err = 0; dirty = 1; }
             else if (hb != 0) { do_real_build(); dirty = 1; }
             else if (hr != 0) { do_real_run(); dirty = 1; }
-            else if (hu != 0 && scroll_y > 0) { scroll_y -= 6; if (scroll_y < 0) { scroll_y = 0; } dirty = 1; }
-            else if (hd != 0 && scroll_y + 13 < codex::get_nl()) { scroll_y += 6; dirty = 1; }
+            else if (hu != 0) {
+                if (find_mode != 0 && find_qlen > 0) { do_find_next(); }
+                else { find_mode = 1; cx_append(run_msg, 0, "FIND> Type query + Enter (Esc to exit)"); }
+                dirty = 1;
+            } else if (hd != 0) {
+                codex::new_z14(new_path);
+                err_line = -1; scroll_y = 0; bld_err = 0;
+                p = cx_append(bld_msg, 0, "CREATED "); p = cx_append(bld_msg, p, new_path);
+                cx_append(bld_msg, p, " (ZLang 14.0)");
+                cx_append(run_msg, 0, "RUN> Ready! Press Ctrl+B or RUN to compile");
+                dirty = 1;
+            }
             else if (mx >= 186 && mx < 608 && my >= 58 && my < 270) {
                 cln = scroll_y + ((my - 58) / 16);
                 ccol = (mx - 192) / 6;
@@ -209,7 +252,16 @@ func main() {
             }
         }
         if (key != 0) {
-            if (key == 19) { codex::save_file(); cx_append(bld_msg, 0, "SAVED to ZeroFS (OK)"); bld_err = 0; copied_ln = 0; dirty = 1; } // Ctrl+S
+            if (key == 6) {
+                find_mode ^= 1;
+                if (find_mode != 0) { cx_append(run_msg, 0, "FIND> Type query + Enter (Esc to exit)"); }
+                dirty = 1;
+            } else if (find_mode != 0) {
+                if (key == 27) { find_mode = 0; dirty = 1; }
+                else if (key == 10 || key == 13) { do_find_next(); dirty = 1; }
+                else if ((key == 8 || key == 127) && find_qlen > 0) { find_qlen -= 1; w8(find_q + find_qlen, 0); dirty = 1; }
+                else if (key >= 32 && key <= 126 && find_qlen < 28) { w8(find_q + find_qlen, key); find_qlen += 1; w8(find_q + find_qlen, 0); dirty = 1; }
+            } else if (key == 19) { codex::save_file(); cx_append(bld_msg, 0, "SAVED to ZeroFS (OK)"); bld_err = 0; copied_ln = 0; dirty = 1; } // Ctrl+S
             else if (key == 2)  { do_real_build(); dirty = 1; } // Ctrl+B
             else if (key == 18) { do_real_run(); dirty = 1; }   // Ctrl+R
             else if (key == 3)  { cn = codex::copy_line(clip_tmp, 120); clip_set(clip_tmp, cn); copied_ln = codex::get_cln() + 1; dirty = 1; }
@@ -250,8 +302,8 @@ func main() {
             wg_fill_rect(18, 212, 54,  18, (hs != 0) ? 0x16533A : 0x0E3A2F); wg_rect(18, 212, 54,  18, 0x4ADE80);
             wg_fill_rect(80, 212, 54,  18, (hb != 0) ? 0x1A4B70 : 0x12324A); wg_rect(80, 212, 54,  18, 0x38BDF8);
             wg_fill_rect(18, 234, 116, 18, (hr != 0) ? 0x3B2F0C : 0x1C2E1A); wg_rect(18, 234, 116, 18, 0xFACC15);
-            wg_fill_rect(18, 256, 54,  14, 0x12243A); wg_rect(18, 256, 54, 14, 0x2A4870);
-            wg_fill_rect(80, 256, 54,  14, 0x12243A); wg_rect(80, 256, 54, 14, 0x2A4870);
+            wg_fill_rect(18, 256, 54,  14, (find_mode != 0) ? 0x261A46 : 0x12243A); wg_rect(18, 256, 54, 14, 0xC084FC);
+            wg_fill_rect(80, 256, 54,  14, 0x0E3024); wg_rect(80, 256, 54, 14, 0x4ADE80);
 
             // Main Code Editor Surface (x=152..610, y=54..274)
             wg_fill_rect(152, 54, 458, 220, 0x060C18);
@@ -259,10 +311,15 @@ func main() {
             wg_fill_rect(153, 55, 32, 218, 0x0A1324);
             wg_fill_rect(185, 55, 1,  218, 0x1E3554);
 
+            // Crimson Compile Error Line Highlight (CODEX 4.0)
+            if (err_line >= scroll_y && err_line < scroll_y + 13) {
+                wg_fill_rect(186, 58 + (err_line - scroll_y) * 16, 422, 15, 0x3A1018);
+            }
+
             // Active Cursor Line Highlight & 2px Bright Cyan Caret
             if (cln >= scroll_y && cln < scroll_y + 13) {
                 crow = cln - scroll_y;
-                wg_fill_rect(186, 58 + crow * 16, 422, 15, 0x102038);
+                if (cln != err_line) { wg_fill_rect(186, 58 + crow * 16, 422, 15, 0x102038); }
                 cx = 192 + ccol * 6;
                 if (cx > 602) { cx = 602; }
                 wg_fill_rect(cx, 59 + crow * 16, 2, 13, 0x00E5FF);
@@ -276,14 +333,14 @@ func main() {
 
             // Header Typography
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 15 | 0x10000, 0xFF38BDF8, "CODEX IDE 3.5");
+            wg_glyph(12, 6, 15 | 0x10000, 0xFF38BDF8, "CODEX IDE 4.0");
             wg_glyph(wg_w - 74, 7, 13 | 0x10000, 0xFF38BDF8, clk_s);
 
             wg_glyph(20,  28, 10 | 0x10000, (tab == 0) ? 0xFF4ADE80 : 0xFF94A3B8, "hello.z");
             wg_glyph(102, 28, 10 | 0x10000, (tab == 1) ? 0xFFE2E8F0 : 0xFF94A3B8, "mod_tsdb.z");
             wg_glyph(200, 28, 10 | 0x10000, (tab == 2) ? 0xFFE2E8F0 : 0xFF94A3B8, "mod_motion.z");
             wg_glyph(304, 28, 10 | 0x10000, (tab == 3) ? 0xFFE2E8F0 : 0xFF94A3B8, "ZLANG_GUIDE.md");
-            wg_glyph(476, 28, 10 | 0x10000, 0xFF4ADE80, "ZLang 12.0 LIVE");
+            wg_glyph(476, 28, 10 | 0x10000, 0xFF4ADE80, "ZLang 14.0 LIVE");
 
             // Left Explorer Tree & Action Labels
             wg_glyph(18, 58,  10 | 0x10000, 0xFF94A3B8, "EXPLORER");
@@ -298,8 +355,8 @@ func main() {
             wg_glyph(30, 215, 9 | 0x10000, 0xFF4ADE80, "SAVE");
             wg_glyph(90, 215, 9 | 0x10000, 0xFF38BDF8, "BUILD");
             wg_glyph(44, 237, 9 | 0x10000, 0xFFFACC15, "RUN  (Ctrl+R)");
-            wg_glyph(28, 258, 8 | 0x10000, 0xFF94A3B8, "PG UP");
-            wg_glyph(90, 258, 8 | 0x10000, 0xFF94A3B8, "PG DN");
+            wg_glyph(30, 258, 8 | 0x10000, 0xFFC084FC, "FIND");
+            wg_glyph(96, 258, 8 | 0x10000, 0xFF4ADE80, "NEW");
 
             // Syntax-Highlighted Code Lines (13 visible rows)
             src = codex::get_src();
@@ -345,7 +402,13 @@ func main() {
                 p = cx_append(c_line, p, ":");       p = cx_append_int(c_line, p, ccol + 1);
                 wg_glyph(18, 285, 9 | 0x10000, (bld_err != 0) ? 0xFFF43F5E : 0xFF4ADE80, c_line);
             }
-            wg_glyph(18, 302, 9 | 0x20000, 0xFF38BDF8, run_msg);
+            if (find_mode != 0) {
+                p = cx_append(c_line, 0, "Find> "); p = cx_append(c_line, p, find_q);
+                cx_append(c_line, p, "_  [Enter:Next  Esc:Close]");
+                wg_glyph(18, 302, 9 | 0x10000, 0xFFC084FC, c_line);
+            } else {
+                wg_glyph(18, 302, 9 | 0x20000, 0xFF38BDF8, run_msg);
+            }
         }
         for (spin = 0; spin < 2400; spin++) {}
     }

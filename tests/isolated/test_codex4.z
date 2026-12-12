@@ -1,0 +1,76 @@
+// =============================================================================
+// /src/tests/test_codex4.z - Release 105 CODEX IDE 4.0 E2E Verification
+// Verifies: find_next wrap-around, parse_err_ln("ERR L14"), new_z14 template
+// =============================================================================
+
+import codex;
+
+var u_dig[12];
+byte mock_buf[1024];
+var  mock_len = 0;
+byte out_p[64];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb += 1; }
+    while (nb > 0) { nb -= 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func cdx_fs_write(path, src, len) {
+    var i = 0;
+    for (i = 0; i < len && i < 1023; i += 1) { w8(mock_buf + i, r8(src + i)); }
+    w8(mock_buf + i, 0);
+    mock_len = i;
+    return i;
+}
+
+func cdx_fs_read(path, dst, maxl) {
+    var i = 0; var n = mock_len;
+    if (n > maxl) { n = maxl; }
+    for (i = 0; i < n; i += 1) { w8(dst + i, r8(mock_buf + i)); }
+    return n;
+}
+
+func main() {
+    var pass = 0; var hits = 0; var l1 = 0; var c1 = 0; var l2 = 0; var l3 = 0;
+    var el = 0; var nsz = 0; var brc = 0;
+    var sample = "// Test\nstruct Vec2 { x; y; };\nstruct Vec2 pt;\nfunc main() { return 0; }\n";
+    var slen = 0;
+
+    while (r8(sample + slen) != 0) { slen += 1; }
+    cdx_fs_write("/home/test.z", sample, slen);
+    codex::open_path("/home/test.z");
+    codex::set_cursor(0, 0);
+
+    // 1. find_next("Vec2") -> 1st match Ln 1, 2nd match Ln 2, 3rd match wraps to Ln 1!
+    hits = codex::find_next("Vec2"); l1 = codex::get_cln(); c1 = codex::get_ccol();
+    codex::find_next("Vec2");        l2 = codex::get_cln();
+    codex::find_next("Vec2");        l3 = codex::get_cln();
+    puts_u("[CODEX4] find_next(Vec2) hits="); puti_u(hits);
+    puts_u(" lines="); puti_u(l1); puts_u(","); puti_u(l2); puts_u(","); puti_u(l3);
+    puts_u(" col="); puti_u(c1); puts_u("\n");
+    if (hits == 2 && l1 == 1 && c1 == 7 && l2 == 2 && l3 == 1) { pass += 1; }
+
+    // 2. parse_err_ln("[zsc3] ERR L14: expected ';' near 'return'") -> 14
+    el = codex::parse_err_ln("[zsc3] ERR L14: expected ';' near 'return'");
+    puts_u("[CODEX4] parse_err_ln="); puti_u(el); puts_u("\n");
+    if (el == 14) { pass += 1; }
+
+    // 3. new_z14 creates valid ZLang 14.0 template (/home/app_1.z) & passes build_file()
+    nsz = codex::new_z14(out_p);
+    brc = codex::build_file();
+    puts_u("[CODEX4] new_z14 path="); puts_u(out_p);
+    puts_u(" sz="); puti_u(nsz); puts_u(" build_rc="); puti_u(brc); puts_u("\n");
+    if (nsz > 100 && brc == 0 && r8(out_p + 6) == 'a' && r8(out_p + 10) == '1') { pass += 1; }
+
+    puts_u("CODEX IDE 4.0 E2E: "); puti_u(pass); puts_u("/3 PASS!\n");
+    return 0;
+}
