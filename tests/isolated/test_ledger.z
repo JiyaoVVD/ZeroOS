@@ -1,0 +1,80 @@
+// =============================================================================
+// /src/tests/test_ledger.z - Release 108 LEDGER Formula Spreadsheet E2E Test
+// Verifies: SUM/AVG/MIN/MAX + precedence expr + dynamic recalc + CSV export
+// =============================================================================
+
+import sheet;
+
+var u_dig[12];
+byte csv_store[2048];
+var  csv_len = 0;
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb += 1; }
+    while (nb > 0) { nb -= 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func sh_fs_write(path, src, len) {
+    var i = 0;
+    for (i = 0; i < len && i < 2047; i += 1) { w8(csv_store + i, r8(src + i)); }
+    w8(csv_store + i, 0);
+    csv_len = i;
+    return i;
+}
+func sh_fs_read(path, dst, maxl) {
+    var i = 0; var n = csv_len;
+    if (n > maxl) { n = maxl; }
+    for (i = 0; i < n; i += 1) { w8(dst + i, r8(csv_store + i)); }
+    return n;
+}
+
+func main() {
+    var pass = 0; var s1 = 0; var a1 = 0; var mn1 = 0; var mx1 = 0; var ar1 = 0;
+    var s2 = 0; var a2 = 0; var ar2 = 0; var eb = 0;
+
+    sheet::clear_all();
+    sheet::set_cell(0, 0, "Item"); sheet::set_cell(1, 0, "Val");
+    sheet::set_cell(1, 1, "10");   // B2
+    sheet::set_cell(1, 2, "20");   // B3
+    sheet::set_cell(1, 3, "30");   // B4
+    sheet::set_cell(1, 4, "40");   // B5
+    sheet::set_cell(2, 1, "=SUM(B2:B5)");
+    sheet::set_cell(2, 2, "=AVG(B2:B5)");
+    sheet::set_cell(2, 3, "=MIN(B2:B5)");
+    sheet::set_cell(2, 4, "=MAX(B2:B5)");
+    sheet::set_cell(3, 1, "=B2+B3*2");
+    sheet::recalc();
+
+    s1 = sheet::get_val(2, 1); a1 = sheet::get_val(2, 2);
+    mn1 = sheet::get_val(2, 3); mx1 = sheet::get_val(2, 4);
+    ar1 = sheet::get_val(3, 1);
+    puts_u("[LEDGER] sum="); puti_u(s1); puts_u(" avg="); puti_u(a1);
+    puts_u(" min="); puti_u(mn1); puts_u(" max="); puti_u(mx1);
+    puts_u(" expr="); puti_u(ar1); puts_u("\n");
+    if (s1 == 100 && a1 == 25 && mn1 == 10 && mx1 == 40 && ar1 == 50) { pass += 1; }
+
+    // 2. Edit B2: 10 -> 50 and recalc -> SUM=140, AVG=35, B2+B3*2=90
+    sheet::set_cell(1, 1, "50");
+    sheet::recalc();
+    s2 = sheet::get_val(2, 1); a2 = sheet::get_val(2, 2); ar2 = sheet::get_val(3, 1);
+    puts_u("[LEDGER] after_edit sum="); puti_u(s2); puts_u(" avg="); puti_u(a2);
+    puts_u(" expr="); puti_u(ar2); puts_u("\n");
+    if (s2 == 140 && a2 == 35 && ar2 == 90) { pass += 1; }
+
+    // 3. Export CSV -> /home/sheet_out.csv
+    eb = sheet::export_csv("/home/sheet_out.csv");
+    puts_u("[LEDGER] csv_export_bytes="); puti_u(eb); puts_u("\n");
+    if (eb > 40 && csv_len == eb) { pass += 1; }
+
+    puts_u("LEDGER E2E: "); puti_u(pass); puts_u("/3 PASS!\n");
+    return 0;
+}

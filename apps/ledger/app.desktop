@@ -1,0 +1,6 @@
+title=LEDGER Sheet
+exec=/bin/ledger.app
+width=620
+height=326
+accent=0x4ADE80
+category=Office
