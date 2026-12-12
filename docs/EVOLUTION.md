@@ -230,3 +230,5 @@ flowchart LR
 | **真·机内 2MB 管道自举圣杯** | Release 113 | 内核开辟高位 `2 MB` 编译管道 `BUILD_PIPE_A/B`（`0x03A00000`/`0x03C00000`，`2048 KB` = 旧上限 8×）+ `/proc/buildinfo` + 根治大源码自编译 AP 栈冲突（`zsc3`/`zsasm2` 缓冲迁至 `0x00800000..0x00C00000`）；`POLARIS Shell 5.0` `selfhost` 实机在运行中桌面内直接编译 `zsc3.z`（`116,909 B` → **`298,009 B` 汇编突破原 256 KB 上限** → **`112,516 B` 与 `/sys/zsc3.rom` 逐字节大小一致**，`IN-OS SELF-HOST VERIFIED!`） |
 
 | **全新生态：双栏 Markdown 笔记** | Release 114 | **`CHRONICLE Notes`**（`/bin/chronicle.app` `34,010 B`，全旗舰矩阵 **23/23**）：双栏实时 Markdown 编辑与富文本渲染（H1–H3、勾选清单、引用、代码块）、多笔记 `/home/note_*.md` 持久化及一键 `PUBLISH` 导出 `/home/pub.html` 直通 `VORTEX 2.0` |
+
+| **全新生态：科学计算与绘图仪** | Release 115 | **`SIGMA Math`**（`/bin/sigma.app` `82,385 B`，全旗舰矩阵 **24/24**）：递归下降科学/位运算表达式求值器 + 实时 `DEC/HEX/BIN` 转换 + 软键盘 + 实时 2D 四曲线函数绘图仪（滚轮缩放 + 十字准星 `(x,y)` + 导出 24-bit `/home/plot.bmp`） |

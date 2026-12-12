@@ -1,0 +1,339 @@
+// =============================================================================
+// /src/apps/sigma/main.z - SIGMA Scientific Calculator & 2D Function Plotter
+// (/bin/sigma.app) | ZLang 15.0 + AURA 5.6 + Hex/Bin Lab + 24-bit BMP Export
+// =============================================================================
+
+#define SIGMA_VER 10
+import smath;
+
+func sm_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
+
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+struct UiEvent uev;
+
+var cur_tab = 1; // 0=CALC, 1=PLOT (default PLOT for rich visual launch!)
+var zoom_lvl = 1; // 1..4
+var curve_on[4] = { 1, 1, 1, 1 };
+var last_val = 112;
+var expr_len = 0;
+
+byte expr_buf[48];
+byte expr_disp[56];
+byte res_s[32];
+byte hex_s[16];
+byte bin_s[24];
+byte clk_s[16];
+byte hud_s[64];
+byte status_s[80];
+byte clip_s[96];
+byte h_line[64];
+
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+
+func eval_and_push() {
+    last_val = smath::eval_expr(expr_buf);
+    var p = rt_s_app(res_s, 0, "= ", 30);
+    rt_i_app(res_s, p, last_val, 30);
+    smath::fmt_hex32(last_val, hex_s);
+    smath::fmt_bin16(last_val, bin_s);
+
+    var hp = rt_s_app(h_line, 0, expr_buf, 62);
+    hp = rt_s_app(h_line, hp, " = ", 62);
+    rt_i_app(h_line, hp, last_val, 62);
+    smath::hist_push(h_line);
+
+    var sp = rt_s_app(status_s, 0, "CALC: ", 78);
+    sp = rt_s_app(status_s, sp, h_line, 78);
+    sp = rt_s_app(status_s, sp, " | ", 78);
+    rt_s_app(status_s, sp, hex_s, 78);
+}
+
+func append_expr(s) {
+    var i = 0;
+    while (r8(s + i) != 0 && expr_len < 44) {
+        w8(expr_buf + expr_len, r8(s + i));
+        expr_len += 1; i += 1;
+    }
+    w8(expr_buf + expr_len, 0);
+}
+
+func do_copy_clip() {
+    var p = rt_s_app(clip_s, 0, "SIGMA: ", 94);
+    p = rt_s_app(clip_s, p, expr_buf, 94);
+    p = rt_s_app(clip_s, p, " = ", 94);
+    p = rt_i_app(clip_s, p, last_val, 94);
+    p = rt_s_app(clip_s, p, " (", 94);
+    p = rt_s_app(clip_s, p, hex_s, 94);
+    rt_s_app(clip_s, p, ")", 94);
+    clip_set(clip_s);
+    rt_s_app(status_s, 0, "Copied result & HEX to /dev/clip!", 78);
+}
+
+func plot_px(x, y, col) {
+    if (x < 12 || x >= 460 || y < 58 || y >= 286) { return; }
+    w32(wg_canvas + ((y * wg_w + x) << 2), col);
+}
+
+func draw_plot_line(x0, y0, x1, y1, col) {
+    var dy = y1 - y0;
+    var sy = dy >= 0 ? 1 : -1;
+    var ady = dy >= 0 ? dy : 0 - dy;
+    var y = y0; var step = 0;
+    plot_px(x0, y0, col);
+    plot_px(x0, y0 + 1, col);
+    while (step < ady) {
+        y += sy;
+        plot_px(x1, y, col);
+        plot_px(x1, y + 1, col);
+        step += 1;
+    }
+}
+
+func render_plot_canvas(mx, my) {
+    var px = 12; var py = 58; var pw = 448; var ph = 228;
+    var cx = px + (pw >> 1);
+    var cy = py + (ph >> 1);
+    wg_fill_rect(px, py, pw, ph, 0x050A14);
+    wg_rect(px, py, pw, ph, 0x2A5490);
+
+    // Subtle Cartesian grid lines
+    var gx = px + 32;
+    while (gx < px + pw) { wg_fill_rect(gx, py + 1, 1, ph - 2, 0x0D1B2E); gx += 32; }
+    var gy = py + 28;
+    while (gy < py + ph) { wg_fill_rect(px + 1, gy, pw - 2, 1, 0x0D1B2E); gy += 28; }
+
+    // Principal X and Y axes
+    wg_fill_rect(px + 1, cy, pw - 2, 1, 0x335577);
+    wg_fill_rect(cx, py + 1, 1, ph - 2, 0x335577);
+
+    // Plot all active toggled curves!
+    var cols[4] = { 0x38BDF8, 0x4ADE80, 0xFACC15, 0xC084FC };
+    var cid = 0; var i = 0;
+    for (cid = 0; cid < 4; cid += 1) {
+        if (curve_on[cid] == 0) { continue; }
+        var col = cols[cid];
+        var prev_y = -1;
+        for (i = 0; i < pw - 4; i += 1) {
+            var x_deg = ((i - (pw >> 1)) * 2) / zoom_lvl;
+            var yv = smath::eval_curve(cid, x_deg);
+            var sy = cy - (yv * 88) / 100;
+            if (prev_y >= 0) { draw_plot_line(px + 2 + i - 1, prev_y, px + 2 + i, sy, col); }
+            prev_y = sy;
+        }
+    }
+
+    // Live Mouse Crosshair inside plot viewport
+    if (mx > px && mx < px + pw - 1 && my > py && my < py + ph - 1) {
+        wg_fill_rect(mx, py + 1, 1, ph - 2, 0x264A6E);
+        wg_fill_rect(px + 1, my, pw - 2, 1, 0x264A6E);
+        var cd = ((mx - cx) * 2) / zoom_lvl;
+        var cyv = ((cy - my) * 100) / 88;
+        var p = rt_s_app(hud_s, 0, "X=", 60); p = rt_i_app(hud_s, p, cd, 60);
+        p = rt_s_app(hud_s, p, " Y=", 60); p = rt_i_app(hud_s, p, cyv, 60);
+        p = rt_s_app(hud_s, p, " | ZOOM:", 60); p = rt_i_app(hud_s, p, zoom_lvl, 60);
+        rt_s_app(hud_s, p, "x", 60);
+    } else {
+        var p = rt_s_app(hud_s, 0, "Origin(0,0) | ZOOM:", 60);
+        p = rt_i_app(hud_s, p, zoom_lvl, 60);
+        rt_s_app(hud_s, p, "x (Wheel)", 60);
+    }
+}
+
+func main() {
+    var mx = 0; var my = 0; var clk = 0; var key = 0; var whl = 0;
+    var ht0 = 0; var ht1 = 0; var hexp = 0; var hcp = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var i = 0; var r = 0; var c = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+
+    expr_len = rt_s_app(expr_buf, 0, "(12 + 8) * 5 + sqrt(144)", 46);
+    eval_and_push();
+    rt_s_app(hud_s, 0, "Origin(0,0) | ZOOM:1x (Wheel)", 60);
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            if (cur_tab == 1 && (uev.mx != mx || uev.my != my) && uev.mx >= 12 && uev.mx < 460 && uev.my >= 58 && uev.my < 286) { dirty = 1; }
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (uev.resized != 0) { dirty = 1; }
+        }
+
+        if (whl != 0 && cur_tab == 1) {
+            zoom_lvl += whl;
+            if (zoom_lvl < 1) { zoom_lvl = 1; }
+            if (zoom_lvl > 4) { zoom_lvl = 4; }
+            dirty = 1;
+        }
+
+        if (key != 0) {
+            if (key == 3) { do_copy_clip(); dirty = 1; }
+            else if (cur_tab == 1 && key == '1') { cur_tab = 0; dirty = 1; }
+            else if (cur_tab == 0 && key == 10 || key == 13) { eval_and_push(); dirty = 1; }
+            else if (cur_tab == 0 && (key == 8 || key == 127) && expr_len > 0) {
+                expr_len -= 1; w8(expr_buf + expr_len, 0); dirty = 1;
+            } else if (cur_tab == 0 && key >= 32 && key < 127 && expr_len < 44) {
+                w8(expr_buf + expr_len, key); expr_len += 1; w8(expr_buf + expr_len, 0); dirty = 1;
+            }
+        }
+
+        if (ui_ok != 0) {
+            ht0  = zso_ui_hit(mx, my, 130, 8, 66, 18); // 1: CALC
+            ht1  = zso_ui_hit(mx, my, 200, 8, 66, 18); // 2: PLOT
+            hexp = zso_ui_hit(mx, my, 274, 8, 60, 18); // EXPORT
+            hcp  = zso_ui_hit(mx, my, 338, 8, 46, 18); // COPY
+        }
+
+        if (clk != 0) {
+            if (ht0 != 0)      { cur_tab = 0; dirty = 1; }
+            else if (ht1 != 0) { cur_tab = 1; dirty = 1; }
+            else if (hcp != 0) { do_copy_clip(); dirty = 1; }
+            else if (hexp != 0) {
+                if (cur_tab != 1) { cur_tab = 1; render_plot_canvas(mx, my); }
+                var bsz = smath::export_plot_bmp(wg_canvas, wg_w, 12, 58, 448, 228, "/home/plot.bmp");
+                var p = rt_s_app(status_s, 0, "EXPORTED /home/plot.bmp (", 78);
+                p = rt_i_app(status_s, p, bsz, 78);
+                rt_s_app(status_s, p, " B, 160x100 24b)", 78);
+                dirty = 1;
+            } else if (cur_tab == 1) {
+                for (i = 0; i < 4; i += 1) {
+                    if (rt_hit(mx, my, 468, 66 + i * 44, 140, 34) != 0) {
+                        curve_on[i] = 1 - curve_on[i]; dirty = 1;
+                    }
+                }
+            } else {
+                // Soft keypad clicks in CALC tab (4 cols x 4 rows at x=12, y=132)
+                for (r = 0; r < 4; r += 1) {
+                    for (c = 0; c < 4; c += 1) {
+                        if (rt_hit(mx, my, 12 + c * 74, 132 + r * 38, 68, 32) != 0) {
+                            var idx = r * 4 + c;
+                            if (idx == 0)       { append_expr("7"); }
+                            else if (idx == 1)  { append_expr("8"); }
+                            else if (idx == 2)  { append_expr("9"); }
+                            else if (idx == 3)  { append_expr("+"); }
+                            else if (idx == 4)  { append_expr("4"); }
+                            else if (idx == 5)  { append_expr("5"); }
+                            else if (idx == 6)  { append_expr("6"); }
+                            else if (idx == 7)  { append_expr("-"); }
+                            else if (idx == 8)  { append_expr("1"); }
+                            else if (idx == 9)  { append_expr("2"); }
+                            else if (idx == 10) { append_expr("3"); }
+                            else if (idx == 11) { append_expr("*"); }
+                            else if (idx == 12) { expr_len = 0; w8(expr_buf, 0); }
+                            else if (idx == 13) { append_expr("0"); }
+                            else if (idx == 14) { append_expr("sqrt("); }
+                            else                { eval_and_push(); }
+                            dirty = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 130, 8, 66, 18, cur_tab == 0 ? 0x0E3622 : 0x0B1528, cur_tab == 0 ? 0x4ADE80 : 0x2A5490, ht0);
+                zso_ui_btn(wg_canvas, wg_w, 200, 8, 66, 18, cur_tab == 1 ? 0x0E3622 : 0x0B1528, cur_tab == 1 ? 0x4ADE80 : 0x2A5490, ht1);
+                zso_ui_btn(wg_canvas, wg_w, 274, 8, 60, 18, 0x2A1846, 0xC084FC, hexp);
+                zso_ui_btn(wg_canvas, wg_w, 338, 8, 46, 18, 0x102A48, 0x38BDF8, hcp);
+            }
+
+            if (cur_tab == 1) {
+                // PLOT TAB: Left Cartesian 2D Plotter + Right Curve Toggles
+                wg_fill_rect(6, 34, 608, 260, 0x081020);
+                wg_rect(6, 34, 608, 260, 0x24426C);
+                render_plot_canvas(mx, my);
+                var ccols[4] = { 0x38BDF8, 0x4ADE80, 0xFACC15, 0xC084FC };
+                for (i = 0; i < 4; i += 1) {
+                    wg_fill_rect(468, 66 + i * 44, 140, 34, curve_on[i] != 0 ? 0x0E223A : 0x09111E);
+                    wg_rect(468, 66 + i * 44, 140, 34, curve_on[i] != 0 ? ccols[i] : 0x1E3048);
+                }
+                wg_fill_rect(468, 242, 140, 44, 0x071324);
+                wg_rect(468, 242, 140, 44, 0x2A5490);
+            } else {
+                // CALC TAB: Expression bar + HEX/BIN strip + Soft Keypad + History
+                wg_fill_rect(6, 34, 608, 260, 0x081020);
+                wg_rect(6, 34, 608, 260, 0x24426C);
+                wg_fill_rect(12, 40, 596, 34, 0x050A14); wg_rect(12, 40, 596, 34, 0x4ADE80);
+                wg_fill_rect(12, 80, 596, 42, 0x0A1526); wg_rect(12, 80, 596, 42, 0x2A5490);
+                for (r = 0; r < 4; r += 1) {
+                    for (c = 0; c < 4; c += 1) {
+                        wg_fill_rect(12 + c * 74, 132 + r * 38, 68, 32, (r == 3 && c == 3) ? 0x0E3622 : 0x0F2038);
+                        wg_rect(12 + c * 74, 132 + r * 38, 68, 32, (r == 3 && c == 3) ? 0x4ADE80 : 0x2B4F78);
+                    }
+                }
+                wg_fill_rect(314, 132, 294, 152, 0x060E1C); wg_rect(314, 132, 294, 152, 0x24426C);
+            }
+
+            // Footer
+            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
+            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
+            wg_present();
+
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12,  10, 12 | 0x10000, 0xFF38BDF8, "SIGMA Math");
+            wg_glyph(140, 11,  9 | 0x10000, cur_tab == 0 ? 0xFF4ADE80 : 0xFF94A3B8, "1: CALC");
+            wg_glyph(210, 11,  9 | 0x10000, cur_tab == 1 ? 0xFF4ADE80 : 0xFF94A3B8, "2: PLOT");
+            wg_glyph(281, 11,  9 | 0x10000, 0xFFC084FC, "EXPORT");
+            wg_glyph(346, 11,  9 | 0x10000, 0xFF38BDF8, "COPY");
+            wg_glyph(wg_w - 68, 10, 11 | 0x10000, 0xFFFFD166, clk_s);
+
+            if (cur_tab == 1) {
+                wg_glyph(14,  40, 10 | 0x10000, 0xFFFFD166, "2D CARTESIAN FUNCTION PLOTTER");
+                wg_glyph(246, 40,  9 | 0x20000, 0xFF7DD3FC, hud_s);
+                wg_glyph(476, 40,  9 | 0x10000, 0xFF94A3B8, "CURVES (Click):");
+                wg_glyph(478, 72,  10 | 0x10000, curve_on[0] != 0 ? 0xFF38BDF8 : 0xFF475569, "f0: sin(x)");
+                wg_glyph(478, 86,   8 | 0x20000, 0xFF94A3B8, "Cyan Wave");
+                wg_glyph(478, 116, 10 | 0x10000, curve_on[1] != 0 ? 0xFF4ADE80 : 0xFF475569, "f1: cos(x)");
+                wg_glyph(478, 130,  8 | 0x20000, 0xFF94A3B8, "Emerald Phase");
+                wg_glyph(478, 160, 10 | 0x10000, curve_on[2] != 0 ? 0xFFFACC15 : 0xFF475569, "f2: x^2 / 100");
+                wg_glyph(478, 174,  8 | 0x20000, 0xFF94A3B8, "Amber Parabola");
+                wg_glyph(478, 204, 10 | 0x10000, curve_on[3] != 0 ? 0xFFC084FC : 0xFF475569, "f3: Harmonic");
+                wg_glyph(478, 218,  8 | 0x20000, 0xFF94A3B8, "sin+0.5cos2x");
+                wg_glyph(476, 248,  9 | 0x10000, 0xFF4ADE80, res_s);
+                wg_glyph(476, 266,  9 | 0x20000, 0xFF38BDF8, hex_s);
+            } else {
+                var p = rt_s_app(expr_disp, 0, "Expr> ", 54);
+                p = rt_s_app(expr_disp, p, expr_buf, 54);
+                rt_s_app(expr_disp, p, "_", 54);
+                wg_glyph(20,  49, 11 | 0x20000, 0xFFF8FAFC, expr_disp);
+                wg_glyph(460, 49, 13 | 0x10000, 0xFF4ADE80, res_s);
+                wg_glyph(20,  86, 10 | 0x10000, 0xFF38BDF8, "HEX:");
+                wg_glyph(62,  86, 10 | 0x20000, 0xFFFACC15, hex_s);
+                wg_glyph(186, 86, 10 | 0x10000, 0xFFC084FC, "BIN:");
+                wg_glyph(228, 86, 10 | 0x20000, 0xFF7DD3FC, bin_s);
+                wg_glyph(20,  104, 9 | 0x20000, 0xFF94A3B8, "Ops: + - * / % & | ^ << >> | Fn: sqrt pow abs sin cos fact");
+
+                wg_glyph(38, 141, 11 | 0x10000, 0xFFF8FAFC, "7"); wg_glyph(112, 141, 11 | 0x10000, 0xFFF8FAFC, "8");
+                wg_glyph(186, 141, 11 | 0x10000, 0xFFF8FAFC, "9"); wg_glyph(260, 141, 11 | 0x10000, 0xFF38BDF8, "+");
+                wg_glyph(38, 179, 11 | 0x10000, 0xFFF8FAFC, "4"); wg_glyph(112, 179, 11 | 0x10000, 0xFFF8FAFC, "5");
+                wg_glyph(186, 179, 11 | 0x10000, 0xFFF8FAFC, "6"); wg_glyph(260, 179, 11 | 0x10000, 0xFF38BDF8, "-");
+                wg_glyph(38, 217, 11 | 0x10000, 0xFFF8FAFC, "1"); wg_glyph(112, 217, 11 | 0x10000, 0xFFF8FAFC, "2");
+                wg_glyph(186, 217, 11 | 0x10000, 0xFFF8FAFC, "3"); wg_glyph(260, 217, 11 | 0x10000, 0xFF38BDF8, "*");
+                wg_glyph(30, 255, 10 | 0x10000, 0xFFF43F5E, "CLR"); wg_glyph(112, 255, 11 | 0x10000, 0xFFF8FAFC, "0");
+                wg_glyph(174, 255, 9 | 0x10000, 0xFFC084FC, "sqrt"); wg_glyph(260, 255, 12 | 0x10000, 0xFF4ADE80, "=");
+
+                wg_glyph(324, 138, 9 | 0x10000, 0xFFFFD166, "HISTORY (Last 6):");
+                for (i = 0; i < smath::hist_cnt() && i < 6; i += 1) {
+                    wg_glyph(324, 158 + i * 20, 9 | 0x20000, 0xFF4ADE80, smath::hist_get(i));
+                }
+            }
+
+            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            wg_glyph(wg_w - 122, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 15.0 | Ctrl+C");
+        }
+    }
+    return 0;
+}

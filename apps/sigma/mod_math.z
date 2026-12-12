@@ -1,0 +1,300 @@
+// =============================================================================
+// /src/apps/sigma/mod_math.z - SIGMA Scientific Evaluator, Bitwise & 2D Plotter
+// ZLang 15.0 Namespaced Module (`module smath`) | Recursive Descent + BMP Export
+// =============================================================================
+
+module smath {
+    // Quarter-wave sine table (0..90 deg in 5-deg steps, scaled x100)
+    var sin_q[19] = { 0, 9, 17, 26, 34, 42, 50, 57, 64, 71, 77, 82, 87, 91, 94, 97, 98, 100, 100 };
+
+    var p_src = 0;
+    var p_pos = 0;
+    var p_err = 0;
+
+    byte hist_buf[384]; // 6 * 64
+    var  hist_n = 0;
+    byte bmp_out[49000]; // 54 + 160*100*3 = 48054 B
+
+    func sin100(deg) {
+        var d = deg % 360;
+        if (d < 0) { d += 360; }
+        var sgn = 1;
+        if (d >= 180) { d -= 180; sgn = -1; }
+        if (d > 90)   { d = 180 - d; }
+        var idx = d / 5;
+        var rem = d % 5;
+        if (idx >= 18) { return sgn * 100; }
+        var v0 = sin_q[idx];
+        var v1 = sin_q[idx + 1];
+        var v = v0 + ((v1 - v0) * rem) / 5;
+        return sgn * v;
+    }
+
+    func cos100(deg) { return sin100(deg + 90); }
+
+    func isqrt(x) {
+        if (x <= 0) { return 0; }
+        var r = 1; var nxt = 0;
+        var i = 0;
+        for (i = 0; i < 16; i += 1) {
+            nxt = (r + x / r) >> 1;
+            if (nxt == r) { break; }
+            r = nxt;
+        }
+        while ((r + 1) * (r + 1) <= x) { r += 1; }
+        while (r * r > x) { r -= 1; }
+        return r;
+    }
+
+    func ipow(a, b) {
+        if (b < 0) { return 0; }
+        var r = 1; var i = 0;
+        for (i = 0; i < b && i < 30; i += 1) { r = r * a; }
+        return r;
+    }
+
+    func ifact(n) {
+        if (n < 0) { return 0; }
+        if (n > 12) { n = 12; }
+        var r = 1; var i = 2;
+        for (i = 2; i <= n; i += 1) { r = r * i; }
+        return r;
+    }
+
+    func skip_ws() {
+        while (r8(p_src + p_pos) == ' ' || r8(p_src + p_pos) == 9) { p_pos += 1; }
+    }
+
+    func match_kw(kw) {
+        var i = 0;
+        while (r8(kw + i) != 0) {
+            if (r8(p_src + p_pos + i) != r8(kw + i)) { return 0; }
+            i += 1;
+        }
+        p_pos += i;
+        return 1;
+    }
+
+    // Intra-module forward calls powered by ZLang 15.0!
+    func parse_atom() {
+        skip_ws();
+        var c = r8(p_src + p_pos);
+        if (c == '(') {
+            p_pos += 1;
+            var v = parse_bor();
+            skip_ws();
+            if (r8(p_src + p_pos) == ')') { p_pos += 1; }
+            return v;
+        }
+        if (c == '-') {
+            p_pos += 1;
+            return 0 - parse_atom();
+        }
+        if (c == '0' && (r8(p_src + p_pos + 1) == 'x' || r8(p_src + p_pos + 1) == 'X')) {
+            p_pos += 2;
+            var hv = 0;
+            while (1) {
+                var hc = r8(p_src + p_pos);
+                if (hc >= '0' && hc <= '9')      { hv = (hv << 4) | (hc - '0'); }
+                else if (hc >= 'a' && hc <= 'f') { hv = (hv << 4) | (hc - 'a' + 10); }
+                else if (hc >= 'A' && hc <= 'F') { hv = (hv << 4) | (hc - 'A' + 10); }
+                else { break; }
+                p_pos += 1;
+            }
+            return hv;
+        }
+        if (c >= '0' && c <= '9') {
+            var nv = 0;
+            while (r8(p_src + p_pos) >= '0' && r8(p_src + p_pos) <= '9') {
+                nv = nv * 10 + (r8(p_src + p_pos) - '0');
+                p_pos += 1;
+            }
+            return nv;
+        }
+        // Built-in functions
+        if (match_kw("sqrt(") != 0) {
+            var a = parse_bor(); skip_ws(); if (r8(p_src + p_pos) == ')') { p_pos += 1; }
+            return isqrt(a);
+        }
+        if (match_kw("abs(") != 0) {
+            var a = parse_bor(); skip_ws(); if (r8(p_src + p_pos) == ')') { p_pos += 1; }
+            return a < 0 ? 0 - a : a;
+        }
+        if (match_kw("sin(") != 0) {
+            var a = parse_bor(); skip_ws(); if (r8(p_src + p_pos) == ')') { p_pos += 1; }
+            return sin100(a);
+        }
+        if (match_kw("cos(") != 0) {
+            var a = parse_bor(); skip_ws(); if (r8(p_src + p_pos) == ')') { p_pos += 1; }
+            return cos100(a);
+        }
+        if (match_kw("fact(") != 0) {
+            var a = parse_bor(); skip_ws(); if (r8(p_src + p_pos) == ')') { p_pos += 1; }
+            return ifact(a);
+        }
+        if (match_kw("pow(") != 0) {
+            var a = parse_bor(); skip_ws();
+            if (r8(p_src + p_pos) == ',') { p_pos += 1; }
+            var b = parse_bor(); skip_ws();
+            if (r8(p_src + p_pos) == ')') { p_pos += 1; }
+            return ipow(a, b);
+        }
+        p_err = 1;
+        return 0;
+    }
+
+    func parse_mul() {
+        var v = parse_atom();
+        while (1) {
+            skip_ws();
+            var c = r8(p_src + p_pos);
+            if (c == '*')      { p_pos += 1; v = v * parse_atom(); }
+            else if (c == '/') { p_pos += 1; var d = parse_atom(); v = (d != 0) ? (v / d) : 0; }
+            else if (c == '%') { p_pos += 1; var d = parse_atom(); v = (d != 0) ? (v % d) : 0; }
+            else { break; }
+        }
+        return v;
+    }
+
+    func parse_add() {
+        var v = parse_mul();
+        while (1) {
+            skip_ws();
+            var c = r8(p_src + p_pos);
+            if (c == '+')      { p_pos += 1; v = v + parse_mul(); }
+            else if (c == '-') { p_pos += 1; v = v - parse_mul(); }
+            else { break; }
+        }
+        return v;
+    }
+
+    func parse_shift() {
+        var v = parse_add();
+        while (1) {
+            skip_ws();
+            var c = r8(p_src + p_pos);
+            var n = r8(p_src + p_pos + 1);
+            if (c == '<' && n == '<')      { p_pos += 2; v = v << parse_add(); }
+            else if (c == '>' && n == '>') { p_pos += 2; v = v >> parse_add(); }
+            else { break; }
+        }
+        return v;
+    }
+
+    func parse_band() {
+        var v = parse_shift();
+        while (1) {
+            skip_ws();
+            if (r8(p_src + p_pos) == '&') { p_pos += 1; v = v & parse_shift(); }
+            else { break; }
+        }
+        return v;
+    }
+
+    func parse_bxor() {
+        var v = parse_band();
+        while (1) {
+            skip_ws();
+            if (r8(p_src + p_pos) == '^') { p_pos += 1; v = v ^ parse_band(); }
+            else { break; }
+        }
+        return v;
+    }
+
+    func parse_bor() {
+        var v = parse_bxor();
+        while (1) {
+            skip_ws();
+            if (r8(p_src + p_pos) == '|') { p_pos += 1; v = v | parse_bxor(); }
+            else { break; }
+        }
+        return v;
+    }
+
+    func eval_expr(str) {
+        p_src = str; p_pos = 0; p_err = 0;
+        return parse_bor();
+    }
+
+    func fmt_hex32(v, dst) {
+        w8(dst + 0, '0'); w8(dst + 1, 'x');
+        var i = 0; var d = 0;
+        for (i = 0; i < 8; i += 1) {
+            d = (v >>> ((7 - i) << 2)) & 15;
+            w8(dst + 2 + i, d < 10 ? 48 + d : 55 + d);
+        }
+        w8(dst + 10, 0);
+    }
+
+    func fmt_bin16(v, dst) {
+        var i = 0; var p = 0;
+        for (i = 15; i >= 0; i -= 1) {
+            w8(dst + p, ((v >>> i) & 1) != 0 ? '1' : '0'); p += 1;
+            if (i > 0 && (i & 3) == 0) { w8(dst + p, ' '); p += 1; }
+        }
+        w8(dst + p, 0);
+    }
+
+    func hist_push(line) {
+        var i = 0;
+        if (hist_n >= 6) {
+            for (i = 0; i < 5; i += 1) {
+                var j = 0;
+                while (j < 63) { w8(hist_buf + (i << 6) + j, r8(hist_buf + ((i + 1) << 6) + j)); j += 1; }
+            }
+            hist_n = 5;
+        }
+        var dst = hist_buf + (hist_n << 6);
+        i = 0;
+        while (r8(line + i) != 0 && i < 62) { w8(dst + i, r8(line + i)); i += 1; }
+        w8(dst + i, 0);
+        hist_n += 1;
+    }
+    func hist_cnt()   { return hist_n; }
+    func hist_get(i)  { return hist_buf + (i << 6); }
+
+    // 4-curve 2D plotter evaluator (returns Y in -100..+100)
+    func eval_curve(cid, x_deg) {
+        if (cid == 0) { return sin100(x_deg); }
+        if (cid == 1) { return cos100(x_deg); }
+        if (cid == 2) {
+            var y = (x_deg * x_deg) / 250 - 70;
+            if (y > 120) { y = 120; }
+            return y;
+        }
+        return (sin100(x_deg) * 2 + cos100(x_deg * 2)) / 3;
+    }
+
+    // Export 160x100 24-bit BMP snapshot of plot region -> /home/plot.bmp
+    func w16(off, v) { w8(bmp_out + off, v & 255); w8(bmp_out + off + 1, (v >> 8) & 255); }
+    func w32l(off, v) {
+        w8(bmp_out + off, v & 255); w8(bmp_out + off + 1, (v >> 8) & 255);
+        w8(bmp_out + off + 2, (v >> 16) & 255); w8(bmp_out + off + 3, (v >> 24) & 255);
+    }
+
+    func export_plot_bmp(fb, fb_w, sx, sy, sw, sh, out_path) {
+        var bw = 160; var bh = 100;
+        var fsz = 54 + bw * bh * 3;
+        var i = 0;
+        for (i = 0; i < 54; i += 1) { w8(bmp_out + i, 0); }
+        w8(bmp_out + 0, 'B'); w8(bmp_out + 1, 'M');
+        w32l(2, fsz); w32l(10, 54); w32l(14, 40);
+        w32l(18, bw); w32l(22, bh); w16(26, 1); w16(28, 24);
+        w32l(34, bw * bh * 3);
+
+        var y = 0; var x = 0; var p = 54;
+        for (y = bh - 1; y >= 0; y -= 1) {
+            var fy = sy + (y * sh) / bh;
+            for (x = 0; x < bw; x += 1) {
+                var fx = sx + (x * sw) / bw;
+                var px = r32(fb + ((fy * fb_w + fx) << 2));
+                w8(bmp_out + p, px & 255);
+                w8(bmp_out + p + 1, (px >> 8) & 255);
+                w8(bmp_out + p + 2, (px >> 16) & 255);
+                p += 3;
+            }
+        }
+        sm_fs_write(out_path, bmp_out, fsz);
+        return fsz;
+    }
+}

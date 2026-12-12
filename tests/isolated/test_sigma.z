@@ -1,0 +1,107 @@
+// =============================================================================
+// /src/tests/test_sigma.z - SIGMA Math & 2D Plotter E2E Verification (3/3)
+// =============================================================================
+
+import smath;
+
+const RAMDISK_BASE = 0x02000000;
+const FAKE_FB      = 0x01900000;
+var u_dig[12];
+byte hx[16];
+byte bn[24];
+byte bmp_rd[49000];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+func memcpy8(dst, src, n) {
+    var i = 0;
+    if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, r8(src + i)); }
+}
+func memset8(dst, val, n) {
+    var i = 0;
+    if (val == 0 && (n & 3) == 0 && (dst & 3) == 0) { fast_memset32(dst, 0, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, val); }
+}
+func hw_blit_fill(dst, val, cnt) { fast_memset32(dst, val, cnt); }
+func strlen(s) { var n = 0; while (r8(s + n) != 0) { n++; } return n; }
+func strcpy(dst, src) {
+    var i = 0; var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i++; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+func strcmp(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (1) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0)  { return 0; }
+        i++;
+    }
+}
+func str_eq(a, b) { return strcmp(a, b) == 0; }
+
+func disk_read(sec, buf)  { fast_memcpy32(buf, RAMDISK_BASE + (sec << 9), 128); }
+func disk_write(sec, buf) { fast_memcpy32(RAMDISK_BASE + (sec << 9), buf, 128); }
+
+func sm_fs_write(path, src, len) { return fs_write(path, src, len, FS_FLAG_FILE); }
+
+func main() {
+    var pass = 0;
+    puts_u("=== SIGMA Math & Plotter E2E Verification ===\n");
+    fs_format();
+    fs_mkdir("/home");
+
+    // 1. Recursive-descent scientific & bitwise expression evaluator
+    var v1 = smath::eval_expr("(12 + 8) * 5 + sqrt(144)");
+    var v2 = smath::eval_expr("pow(2, 10)");
+    var v3 = smath::eval_expr("0xFF & 0x0F");
+    var v4 = smath::eval_expr("fact(6)");
+    if (v1 == 112 && v2 == 1024 && v3 == 15 && v4 == 720) {
+        puts_u("[1/3] Expressions (112, 1024, 15, 720): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/3] Expressions: FAIL\n");
+    }
+
+    // 2. DEC / HEX / BIN formatting accuracy
+    smath::fmt_hex32(112, hx);
+    smath::fmt_bin16(112, bn);
+    if (str_eq(hx, "0x00000070") != 0 && str_eq(bn, "0000 0000 0111 0000") != 0) {
+        puts_u("[2/3] HEX (0x00000070) & BIN (0000 0000 0111 0000): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/3] HEX/BIN: FAIL\n");
+    }
+
+    // 3. 2D curve evaluator + valid 24-bit BMP export to /home/plot.bmp
+    var c0 = smath::eval_curve(0, 90);  // sin(90) == 100
+    var c1 = smath::eval_curve(1, 0);   // cos(0)  == 100
+    var c2 = smath::eval_curve(2, 0);   // -70
+    fast_memset32(FAKE_FB, 0x0038BDF8, 160 * 100);
+    var bsz = smath::export_plot_bmp(FAKE_FB, 160, 0, 0, 160, 100, "/home/plot.bmp");
+    var rsz = fs_read("/home/plot.bmp", bmp_rd, 49000);
+    struct BmpInfo bi;
+    var bok = img_parse_bmp(bmp_rd, rsz, &bi);
+    if (c0 == 100 && c1 == 100 && c2 == -70 && bok != 0 && bi.w == 160 && bi.h == 100 && bi.bpp == 24) {
+        puts_u("[3/3] 2D Curves + /home/plot.bmp ("); puti_u(bsz); puts_u(" B, 160x100 24b): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/3] Curves/BMP: FAIL\n");
+    }
+
+    puts_u("SIGMA SUMMARY: "); puti_u(pass); puts_u("/3 PASS\n");
+    w32(0x003F0050, 0);
+    return 0;
+}
