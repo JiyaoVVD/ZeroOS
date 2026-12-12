@@ -181,3 +181,11 @@
 
 - **源码路径**：`apps/canvas/mod_paint.z`（`ZLang 13.0` `#define` + `module paint`）+ `apps/canvas/main.z` → `/bin/canvas.app`（`104,171 B`）。
 - **核心能力**：128×76 像素画布（3× 高清缩放 384×228），支持 `BRUSH`（自由插值画笔）、`RECT`、`ERASE`、`CLR`、滚轮调画笔粗细（`1..4 px`）与 8 色霓虹色板；内置 3 套空间滤镜（3×3 Sobel 边缘检测、RGB 反色、亮度灰度）；支持加载 `/home/prism.bmp` 与 `AURA 5.3` 截屏 `/home/shot.bmp`，并编码导出标准 24-bit `/home/art.bmp`（`29,238 B`）同步至 `/dev/clip`。
+
+
+---
+
+## 十九、CORTEX 2.0 交互式 8×8 神经网络手绘推理与训练实验室（Release 93）
+
+- **源码路径**：`apps/cortex/mod_nn.z`（`ZLang 13.0` `#define` + `module nn`）+ `apps/cortex/main.z` → `/bin/cortex.app`（`27,616 B`，较旧版净瘦身 `-3,214 B`）。
+- **核心能力**：64→12→4 Q8 定点 ReLU MLP + 真·梯度下降反向传播（25 Epoch 内 Loss `1075 → 293`，4 类 `0/1/+/X` 100% 识别）；三栏交互界面提供 8×8 手绘输入网格（拖拽即实时推理）、12 神经元隐层热力图 + 4 类置信度进度条、实时 Loss 下降曲线及 `TRAIN +10`/`SAMPLE`/`CLEAR`/`RESET`/`COPY`（`/dev/clip`）。
