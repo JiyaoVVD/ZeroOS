@@ -1,9 +1,12 @@
 // =============================================================================
 // /src/apps/vortex/mod_render.z - VORTEX HTML/Markdown Hypertext Engine
-// ZLang 14.5 module vdoc: docs://, file://, http://, History Stack, Bookmarks
+// ZLang 15.0 module vdoc: docs://, file://, http://, History Stack, Bookmarks
 // =============================================================================
 
 module vdoc {
+    var is_app = 0;
+    byte img_path[64];
+    var has_img = 0;
     const MAX_VLINES = 128;
     const R_TEXT   = 0;
     const R_H1     = 1;
@@ -203,7 +206,7 @@ module vdoc {
     }
 
     func load_portal() {
-        var html = "<h1>ZeroOS 26.0 VORTEX Portal</h1><p>AURA 5.5 + ZLang 14.5 Lightweight Hypertext Browser</p><h2>In-OS Documentation (Click Any Link)</h2><li><a href=\"docs://README.md\">ZeroOS 26.0 User Quick Start (README.md)</a></li><li><a href=\"docs://ZLANG_GUIDE.md\">ZLang 14.5 Language & std_core Reference</a></li><li><a href=\"docs://SYSTEM_GUIDE.md\">AURA 5.5, BRIDGE VFS & AEGIS Security Guide</a></li><li><a href=\"docs://APPS_MANUAL.md\">20/20 All-Flagship Applications Manual</a></li><h2>System Files & Source Inspection</h2><li><a href=\"file:///home/codex_demo.z\">Inspect /home/codex_demo.z (ZLang 14.5)</a></li><li><a href=\"file:///etc/aura.cfg\">Inspect /etc/aura.cfg (Theme Config)</a></li><p>Tip: Click links, use < > history, wheel scroll, or +BM.</p>";
+        var html = "<h1>ZeroOS 26.0 VORTEX 2.0 Portal</h1><li><a href=\"http://zeroos.local/webapp\">Launch Programmable WebApp (Inline IMG + VALENCE VM)</a></li><p>AURA 5.6 + ZLang 15.0 Lightweight Hypertext Browser</p><h2>In-OS Documentation (Click Any Link)</h2><li><a href=\"docs://README.md\">ZeroOS 26.0 User Quick Start (README.md)</a></li><li><a href=\"docs://ZLANG_GUIDE.md\">ZLang 15.0 Language & std_core Reference</a></li><li><a href=\"docs://SYSTEM_GUIDE.md\">AURA 5.6, BRIDGE VFS & AEGIS Security Guide</a></li><li><a href=\"docs://APPS_MANUAL.md\">22/22 All-Flagship Applications Manual</a></li><h2>System Files & Source Inspection</h2><li><a href=\"file:///home/codex_demo.z\">Inspect /home/codex_demo.z (ZLang 15.0)</a></li><li><a href=\"file:///etc/aura.cfg\">Inspect /etc/aura.cfg (Theme Config)</a></li><p>Tip: Click links, use < > history, wheel scroll, or +BM.</p>";
         return parse_html(html, slen(html));
     }
 
@@ -214,6 +217,14 @@ module vdoc {
             if (hist_pos < 15) { hist_pos += 1; }
             scpy(hist_url + (hist_pos << 6), cur_url, 64);
             hist_cnt = hist_pos + 1;
+        }
+        is_app = 0; has_img = 0; w8(img_path, 0);
+        if (streq(cur_url, "http://zeroos.local/webapp") != 0 || streq(cur_url, "webapp") != 0) {
+            scpy(cur_url, "http://zeroos.local/webapp", 64);
+            scpy(cur_title, "VORTEX 2.0 WebApp", 48);
+            scpy(img_path, "/home/prism.bmp", 64);
+            is_app = 1; has_img = 1; ln_cnt = 0;
+            return 1;
         }
         if (streq(cur_url, "http://zeroos.local/home") != 0 || streq(cur_url, "home") != 0) {
             scpy(cur_url, "http://zeroos.local/home", 64);
@@ -261,11 +272,11 @@ module vdoc {
 
     func bm_seed() {
         bm_cnt = 0;
-        scpy(bm_lbl + 0,  "Portal",  16); scpy(bm_url + 0,   "http://zeroos.local/home", 64);
-        scpy(bm_lbl + 16, "README",  16); scpy(bm_url + 64,  "docs://README.md", 64);
-        scpy(bm_lbl + 32, "ZLang14", 16); scpy(bm_url + 128, "docs://ZLANG_GUIDE.md", 64);
-        scpy(bm_lbl + 48, "SysGuide",16); scpy(bm_url + 192, "docs://SYSTEM_GUIDE.md", 64);
-        scpy(bm_lbl + 64, "AppsDoc", 16); scpy(bm_url + 256, "docs://APPS_MANUAL.md", 64);
+        scpy(bm_lbl + 0,  "WebApp",  16); scpy(bm_url + 0,   "http://zeroos.local/webapp", 64);
+        scpy(bm_lbl + 16, "Portal",  16); scpy(bm_url + 64,  "http://zeroos.local/home", 64);
+        scpy(bm_lbl + 32, "README",  16); scpy(bm_url + 128, "docs://README.md", 64);
+        scpy(bm_lbl + 48, "ZLang15", 16); scpy(bm_url + 192, "docs://ZLANG_GUIDE.md", 64);
+        scpy(bm_lbl + 64, "SysGuide",16); scpy(bm_url + 256, "docs://SYSTEM_GUIDE.md", 64);
         bm_cnt = 5;
     }
 
@@ -324,4 +335,6 @@ module vdoc {
     func get_bm_cnt()   { return bm_cnt; }
     func get_bm_lbl(i)  { return bm_lbl + (i << 4); }
     func get_bm_url(i)  { return bm_url + (i << 6); }
+    func is_webapp()    { return is_app; }
+    func get_img_path() { return img_path; }
 }

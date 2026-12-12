@@ -1,0 +1,93 @@
+// =============================================================================
+// /src/tests/test_vortex2.z - VORTEX 2.0 WebApp & VALENCE Gas VM E2E (4/4)
+// =============================================================================
+
+import vscript;
+
+var u_dig[12];
+byte fake_bmp[37000];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func w16_le(buf, off, v) { w8(buf + off, v & 255); w8(buf + off + 1, (v >> 8) & 255); }
+func w32_le(buf, off, v) {
+    w8(buf + off, v & 255); w8(buf + off + 1, (v >> 8) & 255);
+    w8(buf + off + 2, (v >> 16) & 255); w8(buf + off + 3, (v >> 24) & 255);
+}
+
+func main() {
+    var pass = 0;
+    puts_u("=== VORTEX 2.0 E2E Verification Suite ===\n");
+
+    // 1. Shared sdk/img_codec.z 24-bit 128x96 BMP header parse
+    w8(fake_bmp + 0, 'B'); w8(fake_bmp + 1, 'M');
+    w32_le(fake_bmp, 10, 54);
+    w32_le(fake_bmp, 18, 128);
+    w32_le(fake_bmp, 22, 96);
+    w16_le(fake_bmp, 28, 24);
+    struct BmpInfo bi;
+    var ok1 = img_parse_bmp(fake_bmp, 54 + 128 * 96 * 3, &bi);
+    if (ok1 != 0 && bi.ok == 1 && bi.w == 128 && bi.h == 96 && bi.bpp == 24) {
+        puts_u("[1/4] sdk/img_codec.z 128x96 24-bit BMP parse: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/4] sdk/img_codec.z BMP parse: FAIL\n");
+    }
+
+    // 2. VALENCE Bytecode VM: 5! = 120 and 7! = 5040 from DOM <input>
+    vscript::set_input_str("5");
+    var rc5 = vscript::exec_script(0);
+    var r5  = vscript::get_result();
+    var g5  = vscript::get_gas();
+    vscript::set_input_str("7");
+    var rc7 = vscript::exec_script(0);
+    var r7  = vscript::get_result();
+    var g7  = vscript::get_gas();
+    if (rc5 == 0 && r5 == 120 && g5 > 0 && rc7 == 0 && r7 == 5040 && g7 > g5) {
+        puts_u("[2/4] VALENCE VM 5!=120 (gas="); puti_u(g5);
+        puts_u(") & 7!=5040 (gas="); puti_u(g7); puts_u("): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/4] VALENCE VM factorial: FAIL\n");
+    }
+
+    // 3. Persistent DOM state Count +1 & Reset
+    vscript::exec_script(2); // reset -> 0
+    vscript::exec_script(1); // -> 1
+    vscript::exec_script(1); // -> 2
+    var s2 = vscript::get_state();
+    vscript::exec_script(2); // -> 0
+    var s0 = vscript::get_state();
+    if (s2 == 2 && s0 == 0) {
+        puts_u("[3/4] VALENCE DOM State Count+1 (0->2->0): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/4] VALENCE DOM State: FAIL\n");
+    }
+
+    // 4. Gas Metering infinite-loop sandbox safety (must halt at 256 gas with rc == -2)
+    var rci = vscript::exec_inf_loop();
+    var gi  = vscript::get_gas();
+    if (rci == -2 && gi == 256) {
+        puts_u("[4/4] VALENCE Gas-Limit Sandbox (rc=-2, gas=256/256): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[4/4] VALENCE Gas-Limit: FAIL\n");
+    }
+
+    puts_u("VORTEX2 SUMMARY: "); puti_u(pass); puts_u("/4 PASS\n");
+    w32(0x003F0050, 0);
+    return 0;
+}

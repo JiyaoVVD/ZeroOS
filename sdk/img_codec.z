@@ -1,0 +1,64 @@
+// =============================================================================
+// /src/sdk/img_codec.z - ZeroOS 26.0 Shared 24-bit BMP Image Codec SDK (R112)
+// Reusable BMP header parser & nearest-neighbor scaled blitter for VORTEX/Files
+// =============================================================================
+
+struct BmpInfo {
+    ok;
+    w;
+    h;
+    bpp;
+    data_off;
+    row_stride;
+};
+
+func img_rd16(buf, off) {
+    return r8(buf + off) | (r8(buf + off + 1) << 8);
+}
+
+func img_rd32(buf, off) {
+    return r8(buf + off) | (r8(buf + off + 1) << 8) | (r8(buf + off + 2) << 16) | (r8(buf + off + 3) << 24);
+}
+
+func img_parse_bmp(buf, len, struct BmpInfo *out) {
+    out->ok = 0; out->w = 0; out->h = 0; out->bpp = 0; out->data_off = 0; out->row_stride = 0;
+    if (len < 54) { return 0; }
+    if (r8(buf) != 'B' || r8(buf + 1) != 'M') { return 0; }
+    var doff = img_rd32(buf, 10);
+    var w    = img_rd32(buf, 18);
+    var h    = img_rd32(buf, 22);
+    var bpp  = img_rd16(buf, 28);
+    if (h < 0) { h = 0 - h; }
+    if (w <= 0 || h <= 0 || w > 1280 || h > 720 || bpp != 24) { return 0; }
+    var stride = ((w * 3) + 3) & -4;
+    if (doff < 54 || doff + stride * h > len) { return 0; }
+    out->ok = 1;
+    out->w = w;
+    out->h = h;
+    out->bpp = bpp;
+    out->data_off = doff;
+    out->row_stride = stride;
+    return 1;
+}
+
+func img_blit_bmp(fb, fb_w, fb_h, dx, dy, dw, dh, buf, struct BmpInfo *bi) {
+    if (bi->ok == 0 || dw <= 0 || dh <= 0) { return; }
+    var y = 0; var x = 0;
+    var sy = 0; var sx = 0;
+    var src_row = 0; var px_off = 0;
+    var r = 0; var g = 0; var b = 0;
+    var top_down = img_rd32(buf, 22) < 0 ? 1 : 0;
+    for (y = 0; y < dh; y += 1) {
+        if (dy + y < 0 || dy + y >= fb_h) { continue; }
+        sy = (y * bi->h) / dh;
+        if (top_down == 0) { sy = (bi->h - 1) - sy; }
+        src_row = buf + bi->data_off + sy * bi->row_stride;
+        for (x = 0; x < dw; x += 1) {
+            if (dx + x < 0 || dx + x >= fb_w) { continue; }
+            sx = (x * bi->w) / dw;
+            px_off = src_row + sx * 3;
+            b = r8(px_off); g = r8(px_off + 1); r = r8(px_off + 2);
+            w32(fb + (((dy + y) * fb_w + (dx + x)) << 2), (r << 16) | (g << 8) | b);
+        }
+    }
+}
