@@ -222,3 +222,5 @@ flowchart LR
 | **全新生态：街机游戏厅** | Release 109 | **`ARCADE Hall`**（`/bin/arcade.app` `33,755 B`，全旗舰矩阵 **22/22**）：3 合 1 完整可玩经典街机（俄罗斯方块 `10×18` + 霓虹贪吃蛇 `20×14` + 打砖块 `5×8` 砖墙）、`HCR-004` 8-bit 音效与持久化高分榜 `/home/scores.cfg`，`zverify_all.rom` `8/8 PASS` |
 
 | **高杠杆底座大扫除** | Release 110 | **`zfsck`**（`/home/zfsck.rom` 自动克隆解绑重复 inode + 位图修复 + `fs.z` 防重入拦截）+ **`ZLang 15.0`**（真 8-bit `byte[i]` 读写、块级中置 `var`、局部 `&struct`、模块内前向调用、64B 符号、`#include`、3-Stage 固定点 `112,516 B`）+ **`AURA 5.6`**（`260,570 B` `[A/B PASS]`、`SYS_GLYPH` 256B 缓冲）+ 统一运行库 **`sdk/app_rt.z`** + `LEDGER` 70+ 多色单元格实战升级 |
+
+| **自托管工程工作站 2.0** | Release 111 | 内核 `/proc/last_fault` 结构化崩溃诊断 + `SYS_BUILD` 原地 `#include "path"` 展开（`262,144 B` `50.00%` `[A/B PASS]`）+ 声明式构建器 `zbuild` + 批量回归 `ztest2`（`7/7 PASS`）+ `POLARIS Shell 4.5`（`fsck`/`zbuild`/`faults`）+ `CODEX IDE 5.0` 多文件 `#include` 实时编译运行（`RUN> ZLang 15.0 Multi-File OK: mag2=100 sum=42`） |

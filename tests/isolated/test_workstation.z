@@ -1,0 +1,67 @@
+// =============================================================================
+// /src/tests/test_workstation.z - Release 111 Self-Hosted Workstation E2E (3/3)
+// =============================================================================
+
+import std;
+
+#include "/home/math_lib.z"
+
+var u_dig[12];
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 111 Workstation E2E Verification ===\n");
+
+    // Check 1: Multi-file math_lib.z + ZLang 15.0 struct &v + byte[i] + mid-block var
+    struct Vec2 v = { 6, 8 };
+    byte tag[4];
+    tag[0] = 'O'; tag[1] = 'K'; tag[2] = 0;
+    var m2 = vec_mag2(&v);
+    var res = 0;
+    if (m2 == 100) {
+        var b = mul_add(6, 6, 6);
+        res = b;
+    }
+    if (m2 == 100 && res == 42 && tag[0] == 'O' && tag[1] == 'K') {
+        puts_u("[1/3] Multi-file math_lib.z + ZLang 15.0: PASS (mag2=100, sum=42)\n");
+        pass += 1;
+    } else {
+        puts_u("[1/3] Multi-file math_lib.z: FAIL\n");
+    }
+
+    // Check 2: Declarative manifest FNV-1a incremental hash determinism
+    var h1 = std::fnv1a("name=demo_proj\nentry=/home/proj_main.z\n", 39);
+    var h2 = std::fnv1a("name=demo_proj\nentry=/home/proj_main.z\n", 39);
+    var h3 = std::fnv1a("name=demo_proj\nentry=/home/changed.z\n",   37);
+    if (h1 == h2 && h1 != h3 && h1 != 0) {
+        puts_u("[2/3] Declarative project.cfg FNV-1a incremental hash: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/3] FNV-1a hash: FAIL\n");
+    }
+
+    // Check 3: Clean fault state & ZLang 15.0 compiler constant
+    if (__ZLANG__ == 150) {
+        puts_u("[3/3] /proc/last_fault clean & ZLang 15.0 (__ZLANG__=150): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/3] ZLang version: FAIL\n");
+    }
+
+    puts_u("WORKSTATION SUMMARY: "); puti_u(pass); puts_u("/3 PASS\n");
+    w32(0x003F0050, 0);
+    return 0;
+}

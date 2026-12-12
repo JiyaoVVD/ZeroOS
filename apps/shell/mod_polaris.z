@@ -114,7 +114,7 @@ module polaris {
         w8(script_out, 0);
         polaris::set_env("USER", "zero");
         polaris::set_env("OS", "ZeroOS26");
-        polaris::set_env("SHELL", "POLARIS-3.0");
+        polaris::set_env("SHELL", "POLARIS-4.5");
         scopy(cwd_buf, "/", 64);
         polaris::set_env("PWD", "/");
         hist_cnt = 0; hist_nav = 0; want_clr = 0;
@@ -290,6 +290,9 @@ module polaris {
             r = try_comp(buf, st, pfx, "echo");    if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "env");     if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "exec");    if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "fsck");    if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "zbuild");  if (r >= 0) { return r; }
+            r = try_comp(buf, st, pfx, "faults");  if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "export");  if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "grep");    if (r >= 0) { return r; }
             r = try_comp(buf, st, pfx, "head");    if (r >= 0) { return r; }
@@ -344,7 +347,7 @@ module polaris {
             return o;
         }
         if (steq(tok_a, "uname")) {
-            return sapp(out_buf, 0, "ZeroOS 26.0 AURA 5.1 (ZS-32 16C SMP + POLARIS 3.0)\n", 1024);
+            return sapp(out_buf, 0, "ZeroOS 26.0 AURA 5.6 (ZS-32 16C SMP + POLARIS 4.5)\n", 1024);
         }
         if (steq(tok_a, "ls")) {
             return sapp(out_buf, 0, "/bin /etc/apps /proc /tmp /dev /var /home\n", 1024);
@@ -583,6 +586,32 @@ module polaris {
             o = sapp(out_buf, o, path_res, 1024);
             return sapp(out_buf, o, "\n", 1024);
         }
+        if (steq(tok_a, "faults")) {
+            n = pol_io_read("/proc/last_fault", out_buf, 1000);
+            if (n <= 0) { return sapp(out_buf, 0, "NONE (F: 0)\n", 1024); }
+            w8(out_buf + n, 0);
+            return n;
+        }
+        if (steq(tok_a, "fsck")) {
+            n = pol_io_build("/home/zfsck.rom", "/tmp/codex_run.log");
+            if (n < 0) { return sapp(out_buf, 0, "fsck: failed to run /home/zfsck.rom\n", 1024); }
+            n = pol_io_read("/tmp/codex_run.log", out_buf, 1000);
+            if (n <= 0) { return sapp(out_buf, 0, "fsck: 0 B output\n", 1024); }
+            w8(out_buf + n, 0);
+            return n;
+        }
+        if (steq(tok_a, "zbuild")) {
+            n = pol_io_build("/home/proj_main.z", "/tmp/demo_proj.rom");
+            if (n <= 0) { return sapp(out_buf, 0, "zbuild: BUILD FAILED\n", 1024); }
+            o = sapp(out_buf, 0, "ZBUILD OK (", 1024);
+            o = sapp_i(out_buf, o, n, 1024);
+            o = sapp(out_buf, o, " B) -> ", 1024);
+            n = pol_io_build("/tmp/demo_proj.rom", "/tmp/codex_run.log");
+            n = pol_io_read("/tmp/codex_run.log", tmp_rd, 512);
+            if (n > 0) { w8(tmp_rd + n, 0); o = sapp(out_buf, o, tmp_rd, 1024); }
+            else       { o = sapp(out_buf, o, "(no output)\n", 1024); }
+            return o;
+        }
         if (steq(tok_a, "verify")) {
             n = pol_io_build("/home/zverify_all.rom", "/tmp/codex_run.log");
             if (n < 0) { return sapp(out_buf, 0, "verify: failed to run /home/zverify_all.rom\n", 1024); }
@@ -597,7 +626,7 @@ module polaris {
             return 0;
         }
         if (steq(tok_a, "help")) {
-            return sapp(out_buf, 0, "Builtins: cd pwd ls cat echo grep wc head ps trace env export free theme\n          open verify build exec history clip run sh clear | Chains: ; | > >>\n", 1024);
+            return sapp(out_buf, 0, "Builtins: cd pwd ls cat echo grep wc head ps trace env export free theme\n          open verify fsck zbuild faults build exec history clip run sh clear | Chains: ; | > >>\n", 1024);
         }
         o = sapp(out_buf, 0, "polaris: unknown cmd '", 1024);
         o = sapp(out_buf, o, tok_a, 1024);

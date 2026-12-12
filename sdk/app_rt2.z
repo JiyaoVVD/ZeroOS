@@ -1,0 +1,80 @@
+// =============================================================================
+// /src/sdk/app_rt2.z - ZeroOS 26.0 Unified Ring3 App UI & String Runtime (R110/R111)
+// =============================================================================
+
+const WIN_CANVAS    = 0x001C0000;
+const WIN_HD_CANVAS = 0x00100000;
+var wg_w = 620;
+var wg_h = 326;
+var wg_slot = 0;
+var wg_canvas = WIN_HD_CANVAS;
+
+func wg_sync_canvas() {
+    if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; }
+    else                     { wg_canvas = WIN_CANVAS; }
+}
+func wg_init() {
+    wg_slot = os_win_info(&wg_w, &wg_h);
+    wg_sync_canvas();
+    return wg_slot;
+}
+func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
+func wg_present() {
+    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h);
+    var nw = 0; var nh = 0;
+    if (sz > 0) {
+        nw = (sz >>> 16) & 65535; nh = sz & 65535;
+        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) {
+            wg_w = nw; wg_h = nh; wg_sync_canvas();
+        }
+    }
+}
+func wg_fill_rect(x, y, w, h, col) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > wg_w) { w = wg_w - x; }
+    if (y + h > wg_h) { h = wg_h - y; }
+    if (w <= 0 || h <= 0) { return; }
+    var r = 0;
+    while (r < h) {
+        fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w);
+        r += 1;
+    }
+}
+func wg_rect(x, y, w, h, col) {
+    wg_fill_rect(x, y, w, 1, col);
+    wg_fill_rect(x, y + h - 1, w, 1, col);
+    wg_fill_rect(x, y, 1, h, col);
+    wg_fill_rect(x + w - 1, y, 1, h, col);
+}
+func wg_glyph(x, y, sz_flags, argb, str) {
+    return os_win_glyph(x, y, sz_flags, argb, str);
+}
+
+func rt_s_app(dst, p, src, mx) {
+    var i = 0;
+    while (r8(src + i) != 0 && p < mx - 1) {
+        w8(dst + p, r8(src + i));
+        p += 1; i += 1;
+    }
+    w8(dst + p, 0);
+    return p;
+}
+func rt_i_app(dst, p, v, mx) {
+    byte tmp[16];
+    var n = 0;
+    if (v < 0 && p < mx - 1) { w8(dst + p, 45); p += 1; v = 0 - v; }
+    if (v == 0) {
+        if (p < mx - 1) { w8(dst + p, 48); p += 1; }
+        w8(dst + p, 0);
+        return p;
+    }
+    while (v > 0 && n < 12) { tmp[n] = 48 + (v % 10); v = v / 10; n += 1; }
+    while (n > 0 && p < mx - 1) { n -= 1; w8(dst + p, tmp[n]); p += 1; }
+    w8(dst + p, 0);
+    return p;
+}
+func rt_hit(mx, my, x, y, w, h) {
+    return mx >= x && mx < x + w && my >= y && my < y + h;
+}
+func int_to_str(v, dst) { return rt_i_app(dst, 0, v, 16); }

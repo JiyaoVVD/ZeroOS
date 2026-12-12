@@ -263,6 +263,7 @@ func kernel_on_fault(fault_addr, cause, epc) {
     str_append(msg, flt_hex, 48);
     str_append(msg, " KILLED!", 48);
     set_err_toast(msg);
+    aura_notify("FAULT", msg);
 
     dbg_puts("[ZeroOS 22.0 SMP] MMU ISOLATION: ");
     dbg_puts(msg);

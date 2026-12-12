@@ -5,31 +5,7 @@
 
 import codex;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+// Linked with /src/sdk/app_rt2.z (Release 111!)
 
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
@@ -184,7 +160,7 @@ func main() {
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
 
-    cx_append(bld_msg, 0, "BUILD READY (ZLang 14.0)");
+    cx_append(bld_msg, 0, "BUILD READY (ZLang 15.0)");
     cx_append(run_msg, 0, "RUN> Ctrl+F:Find | Ctrl+B:Build | Ctrl+R:Run");
 
     // Support /tmp/open_file.txt handoff from Spotlight 2.0 & Files 2.0
@@ -239,7 +215,7 @@ func main() {
                 codex::new_z14(new_path);
                 err_line = -1; scroll_y = 0; bld_err = 0;
                 p = cx_append(bld_msg, 0, "CREATED "); p = cx_append(bld_msg, p, new_path);
-                cx_append(bld_msg, p, " (ZLang 14.0)");
+                cx_append(bld_msg, p, " (ZLang 15.0)");
                 cx_append(run_msg, 0, "RUN> Ready! Press Ctrl+B or RUN to compile");
                 dirty = 1;
             }
@@ -333,22 +309,22 @@ func main() {
 
             // Header Typography
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 6, 15 | 0x10000, 0xFF38BDF8, "CODEX IDE 4.0");
+            wg_glyph(12, 6, 15 | 0x10000, 0xFF38BDF8, "CODEX IDE 5.0");
             wg_glyph(wg_w - 74, 7, 13 | 0x10000, 0xFF38BDF8, clk_s);
 
-            wg_glyph(20,  28, 10 | 0x10000, (tab == 0) ? 0xFF4ADE80 : 0xFF94A3B8, "hello.z");
-            wg_glyph(102, 28, 10 | 0x10000, (tab == 1) ? 0xFFE2E8F0 : 0xFF94A3B8, "mod_tsdb.z");
-            wg_glyph(200, 28, 10 | 0x10000, (tab == 2) ? 0xFFE2E8F0 : 0xFF94A3B8, "mod_motion.z");
+            wg_glyph(20,  28, 10 | 0x10000, (tab == 0) ? 0xFF4ADE80 : 0xFF94A3B8, "proj_main.z");
+            wg_glyph(102, 28, 10 | 0x10000, (tab == 1) ? 0xFFE2E8F0 : 0xFF94A3B8, "math_lib.z");
+            wg_glyph(200, 28, 10 | 0x10000, (tab == 2) ? 0xFFE2E8F0 : 0xFF94A3B8, "project.cfg");
             wg_glyph(304, 28, 10 | 0x10000, (tab == 3) ? 0xFFE2E8F0 : 0xFF94A3B8, "ZLANG_GUIDE.md");
-            wg_glyph(476, 28, 10 | 0x10000, 0xFF4ADE80, "ZLang 14.0 LIVE");
+            wg_glyph(476, 28, 10 | 0x10000, 0xFF4ADE80, "ZLang 15.0 LIVE");
 
             // Left Explorer Tree & Action Labels
             wg_glyph(18, 58,  10 | 0x10000, 0xFF94A3B8, "EXPLORER");
             wg_glyph(16, 76,  10 | 0x20000, 0xFFFACC15, "v home/");
-            wg_glyph(26, 93,  10 | 0x20000, 0xFF4ADE80, "hello.z *");
-            wg_glyph(16, 113, 10 | 0x20000, 0xFFFACC15, "v src/apps/");
-            wg_glyph(26, 130, 10 | 0x20000, 0xFF38BDF8, "mod_tsdb.z");
-            wg_glyph(26, 147, 10 | 0x20000, 0xFFE2E8F0, "mod_motion.z");
+            wg_glyph(26, 93,  10 | 0x20000, 0xFF4ADE80, "proj_main.z *");
+            wg_glyph(16, 113, 10 | 0x20000, 0xFFFACC15, "v project/");
+            wg_glyph(26, 130, 10 | 0x20000, 0xFF38BDF8, "math_lib.z");
+            wg_glyph(26, 147, 10 | 0x20000, 0xFFE2E8F0, "project.cfg");
             wg_glyph(16, 167, 10 | 0x20000, 0xFFFACC15, "v docs/");
             wg_glyph(26, 184, 10 | 0x20000, 0xFF67E8F9, "ZLANG_GUIDE.md");
 

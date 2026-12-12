@@ -1,35 +1,11 @@
 // =============================================================================
-// /src/apps/shell/main.z - POLARIS Shell 3.5 Interactive Retina Terminal
+// /src/apps/shell/main.z - POLARIS Shell 4.5 Interactive Retina Terminal
 // (/bin/wshell.app) | ZLang 12.5 + AURA 5.1 UiEvent + /dev/clip + History + Tab!
 // =============================================================================
 
 import polaris;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+// Linked with /src/sdk/app_rt.z (Release 111!)
 
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
@@ -248,7 +224,7 @@ func main() {
 
             // Header & Interactive Toolbar
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12,  10, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 4.0");
+            wg_glyph(12,  10, 13 | 0x10000, 0xFF4ADE80, "POLARIS Shell 4.5");
             wg_glyph(216, 12, 9  | 0x10000, 0xFF38BDF8, "HIST^");
             wg_glyph(268, 12, 9  | 0x10000, 0xFF38BDF8, "HISTv");
             wg_glyph(322, 12, 9  | 0x10000, 0xFF4ADE80, "TAB");

@@ -254,6 +254,18 @@ func vfs_read_hook(p, dst, max_len) {
             n = vfs_cat(dst, n, "\nKernelCeiling: 512 KB (0x00080000)\n");
             return n;
         }
+        if (str_eq(p, "/proc/last_fault")) {
+            if (total_faults == 0) {
+                return vfs_cat(dst, 0, "NONE (F: 0 | All Ring3 processes healthy)\n");
+            }
+            n = vfs_cat(dst, 0, "PID="); n = vfs_cat_int(dst, n, last_crash_pid);
+            n = vfs_cat(dst, n, " NAME="); n = vfs_cat(dst, n, last_crash_path);
+            n = vfs_cat(dst, n, " EPC=0x"); fmt_hex6(last_crash_epc, flt_hex); n = vfs_cat(dst, n, flt_hex);
+            n = vfs_cat(dst, n, " FAULT=0x"); fmt_hex6(last_crash_addr, flt_hex); n = vfs_cat(dst, n, flt_hex);
+            n = vfs_cat(dst, n, " TOTAL="); n = vfs_cat_int(dst, n, total_faults);
+            n = vfs_cat(dst, n, "\n");
+            return n;
+        }
         if (str_eq(p, "/proc/uptime")) {
             n = vfs_cat(dst, 0, "Ticks: ");
             n = vfs_cat_int(dst, n, procs[0].ticks);
@@ -395,9 +407,36 @@ func kernel_build_z(src_name, out_path) {
         return asm_len;
     }
 
-    // Mode B: BUILD .z source with real ZLang 12.0 /sys/zsc3.tool + /sys/zsasm2.tool
-    slen = k_read_any(src_name, PIPE_A_ADDR, 65536);
+    // Mode B: BUILD .z source with real ZLang 15.0 #include expansion + /sys/zsc3.tool + /sys/zsasm2.tool
+    slen = k_read_any(src_name, PIPE_B_ADDR, 65536);
     if (slen <= 0) { return -1; }
+    // Expand #include "path" directives directly from ZeroFS into PIPE_A_ADDR
+    var bi = 0; var bo = 0; var ls = 0; var ip = 0; var il = 0;
+    byte inc_p[64];
+    while (bi < slen && bo < 120000) {
+        ls = bi;
+        while (bi < slen && r8(PIPE_B_ADDR + bi) != 10) { bi++; }
+        if (bi < slen && r8(PIPE_B_ADDR + bi) == 10) { bi++; }
+        if (bi - ls >= 11 && r8(PIPE_B_ADDR+ls)=='#' && r8(PIPE_B_ADDR+ls+1)=='i' && r8(PIPE_B_ADDR+ls+2)=='n' && r8(PIPE_B_ADDR+ls+7)=='c' && r8(PIPE_B_ADDR+ls+8)==' ') {
+            // fallback check below
+        }
+        if (bi - ls >= 12 && r8(PIPE_B_ADDR+ls)=='#' && r8(PIPE_B_ADDR+ls+1)=='i' && r8(PIPE_B_ADDR+ls+2)=='n' && r8(PIPE_B_ADDR+ls+3)=='c' && r8(PIPE_B_ADDR+ls+4)=='l' && r8(PIPE_B_ADDR+ls+5)=='u' && r8(PIPE_B_ADDR+ls+6)=='d' && r8(PIPE_B_ADDR+ls+7)=='e') {
+            ip = ls + 8;
+            while (ip < bi && r8(PIPE_B_ADDR + ip) != 34) { ip++; }
+            if (ip < bi) {
+                ip++; il = 0;
+                while (ip < bi && r8(PIPE_B_ADDR + ip) != 34 && il < 60) {
+                    w8(inc_p + il, r8(PIPE_B_ADDR + ip)); il++; ip++;
+                }
+                w8(inc_p + il, 0);
+                il = k_read_any(inc_p, PIPE_A_ADDR + bo, 32768);
+                if (il > 0) { bo += il; w8(PIPE_A_ADDR + bo, 10); bo++; }
+                continue;
+            }
+        }
+        while (ls < bi && bo < 120000) { w8(PIPE_A_ADDR + bo, r8(PIPE_B_ADDR + ls)); bo++; ls++; }
+    }
+    slen = bo;
     crt_len = fs_read("/src/crt/tool_crt0.s", PIPE_B_ADDR, 4096);
     if (crt_len <= 0) { return -3; }
     w8(PIPE_B_ADDR + crt_len, 10); crt_len++;

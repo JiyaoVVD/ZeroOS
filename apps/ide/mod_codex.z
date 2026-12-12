@@ -111,16 +111,16 @@ module codex {
     }
 
     func tab_path(idx) {
-        if (idx == 0) { if (tab0_cust != 0) { return tab0_path; } return "/home/codex_demo.z"; }
-        if (idx == 1) { return "/src/apps/borealis/mod_tsdb.z"; }
-        if (idx == 2) { return "/src/apps/photon/mod_motion.z"; }
+        if (idx == 0) { if (tab0_cust != 0) { return tab0_path; } return "/home/proj_main.z"; }
+        if (idx == 1) { return "/home/math_lib.z"; }
+        if (idx == 2) { return "/home/project.cfg"; }
         return "/docs/ZLANG_GUIDE.md";
     }
 
     func tab_name(idx) {
-        if (idx == 0) { return "hello.z"; }
-        if (idx == 1) { return "mod_tsdb.z"; }
-        if (idx == 2) { return "mod_motion.z"; }
+        if (idx == 0) { return "proj_main.z"; }
+        if (idx == 1) { return "math_lib.z"; }
+        if (idx == 2) { return "project.cfg"; }
         return "ZLANG_GUIDE.md";
     }
 
