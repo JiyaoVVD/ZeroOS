@@ -68,3 +68,12 @@
 - **单遍词法级预处理器**：支持全局或函数体内 `#define NAME`、`#define NAME <int|0xhex|-neg|ident_alias>`、`#undef NAME` 以及最多 16 层嵌套的 `#ifdef` / `#ifndef` / `#else` / `#endif`（跳过分支安全丢弃非法语法与注释），并自动预定义内置版本宏 `__ZLANG__ = 130`。
 - **精准行号与符号诊断**：`expect(tk)` 与错误路径输出 `[zsc3] ERR L<line>: <msg> near '<tok>'`（例如 `[zsc3] ERR L3: expected ';' near 'return'`），直通 `CODEX IDE 3.5` 与 `POLARIS Shell 3.5`。
 - **3-Stage 固定点自举**：Stage 1 = Stage 2 = Stage 3 = `101,211 B` 逐字节收敛，同步安装 `/sys/zsc3.rom` 与机内 `/sys/zsc3.tool`（`100,955 B`）。
+
+
+---
+
+## 八、ZLang 14.0（Release 102）：全局/局部数组初始化列表与长度自动推导
+
+- **全局与局部数组初始化列表**：支持 `var a[N] = { e0, e1, ... };`、`byte b[N] = { ... };` 及省略长度自动推导 `var a[] = { ... };`、`byte b[] = { ... };`（全局支持负数/十六进制/`#define`/`const`/`sizeof`/字符字面量，局部支持任意运行期表达式；尾项自动零填充，超长报错 `too many initializers`）。
+- **编译期 `sizeof(arr)` 增强**：`eval_sizeof()` 支持全局与局部数组精确字节数求值；更新内置版本宏 `__ZLANG__ = 140`。
+- **3-Stage 逐字节不动点自举**：Stage 1 = Stage 2 = Stage 3 = `105,860 B` 完全收敛，同步安装 `/sys/zsc3.rom` 与机内 `/sys/zsc3.tool`（`105,604 B`）。

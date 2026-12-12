@@ -1,0 +1,89 @@
+// =============================================================================
+// /src/tests/test_zlang14.z - ZLang 14.0 Array Initializer Lists E2E Test
+// Tests: Global/Local var[] & byte[] initializers, inferred [], zero-pad,
+//        runtime exprs, sizeof(arr), #ifdef __ZLANG__ == 140, #define in {}
+// =============================================================================
+
+#define BASE_VAL 77
+#define ARR_PAD  6
+
+var g_arr[ARR_PAD] = { 10, -20, 0x30, sizeof(var) };
+var g_inf[] = { 1, 2, 3, 4, 5 };
+byte g_lut[] = { 'Z', '1', '4', 0 };
+var g_mac[3] = { BASE_VAL, BASE_VAL + 3, __ZLANG__ };
+
+static_assert(sizeof(g_arr) == 24);
+static_assert(sizeof(g_inf) == 20);
+static_assert(sizeof(g_lut) == 4);
+
+var u_dig[12];
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func test_locals(x) {
+    var loc[4] = { x + 1, x * 2, 99 };
+    var linf[] = { x + 10, x + 20 };
+    byte lb[4] = { 0x41, 0x42 };
+    var ok = 1;
+    if (loc[0] != 8 || loc[1] != 14 || loc[2] != 99 || loc[3] != 0) { ok = 0; }
+    if (linf[0] != 17 || linf[1] != 27) { ok = 0; }
+    if (r8(lb + 0) != 0x41 || r8(lb + 1) != 0x42 || r8(lb + 2) != 0 || r8(lb + 3) != 0) { ok = 0; }
+    if (sizeof(loc) != 16 || sizeof(linf) != 8 || sizeof(lb) != 4) { ok = 0; }
+    return ok;
+}
+
+func main() {
+    var pass = 0; var sum = 0; var i = 0; var zok = 0;
+
+    // 1. Global fixed-size var[6] + negative + hex + sizeof + zero-fill
+    if (g_arr[0] == 10 && g_arr[1] == -20 && g_arr[2] == 48 && g_arr[3] == 4 && g_arr[4] == 0 && g_arr[5] == 0) {
+        pass += 1;
+        puts_u("[1/4] Global var[6] init & zero-pad ... PASS\n");
+    } else {
+        puts_u("[1/4] Global var[6] init & zero-pad ... FAIL\n");
+    }
+
+    // 2. Global inferred-size var[] & byte[] + sizeof
+    for (i = 0; i < 5; i += 1) { sum += g_inf[i]; }
+    if (sum == 15 && sizeof(g_inf) == 20 && sizeof(g_lut) == 4 &&
+        r8(g_lut + 0) == 'Z' && r8(g_lut + 1) == '1' && r8(g_lut + 2) == '4' && r8(g_lut + 3) == 0) {
+        pass += 1;
+        puts_u("[2/4] Global inferred var[]/byte[]  ... PASS ("); puts_u(g_lut); puts_u(")\n");
+    } else {
+        puts_u("[2/4] Global inferred var[]/byte[]  ... FAIL\n");
+    }
+
+    // 3. Local var[4] / var[] / byte[4] with runtime exprs & zero-pad
+    if (test_locals(7) != 0) {
+        pass += 1;
+        puts_u("[3/4] Local var/byte init & exprs   ... PASS\n");
+    } else {
+        puts_u("[3/4] Local var/byte init & exprs   ... FAIL\n");
+    }
+
+    // 4. Predefined __ZLANG__ == 140 & #define inside {}
+    zok = 0;
+#ifdef __ZLANG__
+    if (__ZLANG__ == 140 && g_mac[0] == 77 && g_mac[1] == 80 && g_mac[2] == 140) { zok = 1; }
+#endif
+    if (zok != 0) {
+        pass += 1;
+        puts_u("[4/4] __ZLANG__==140 & #define init ... PASS\n");
+    } else {
+        puts_u("[4/4] __ZLANG__==140 & #define init ... FAIL\n");
+    }
+
+    puts_u("ZLANG 14.0 E2E: "); puti_u(pass); puts_u("/4 PASS!\n");
+    return 0;
+}

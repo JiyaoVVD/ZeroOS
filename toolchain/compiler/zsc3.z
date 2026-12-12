@@ -1430,11 +1430,12 @@ func prescan_fn_regs() {
                 z_strcpy(fn_cand_names + (fn_cand_n << 5), tok_str);
                 fn_cand_n += 1;
                 next_tok();
+                if (cur_tok == '[') { fn_cand_n -= 1; }
             }
             pd = 0;
             while (cur_tok != ';' && cur_tok != TK_EOF) {
-                if (cur_tok == '(' || cur_tok == '[') { pd += 1; next_tok(); }
-                else if (cur_tok == ')' || cur_tok == ']') { if (pd > 0) { pd -= 1; } next_tok(); }
+                if (cur_tok == '(' || cur_tok == '[' || cur_tok == '{') { pd += 1; next_tok(); }
+                else if (cur_tok == ')' || cur_tok == ']' || cur_tok == '}') { if (pd > 0) { pd -= 1; } next_tok(); }
                 else if (cur_tok == '&') {
                     next_tok();
                     if (cur_tok == TK_IDENT && fn_at_n < 32) {
@@ -1447,6 +1448,7 @@ func prescan_fn_regs() {
                         z_strcpy(fn_cand_names + (fn_cand_n << 5), tok_str);
                         fn_cand_n += 1;
                         next_tok();
+                        if (cur_tok == '[') { fn_cand_n -= 1; }
                     }
                 } else {
                     next_tok();
@@ -1514,7 +1516,8 @@ func eval_sizeof() {
         e = lsym_find(tok_str);
         if (e != 0) {
             ti = r32(e + 40);
-            if ((ti & 65536) == 0 && (ti & 255) > 0) { res = struct_size(ti & 255); }
+            if ((ti & 0x40000000) != 0) { res = (ti >>> 8) & 0xFFFFF; }
+            else if ((ti & 65536) == 0 && (ti & 255) > 0) { res = struct_size(ti & 255); }
             next_tok(); expect(')');
             return res;
         }
@@ -1522,7 +1525,8 @@ func eval_sizeof() {
         e = gsym_find(tok_str);
         if (e != 0) {
             ti = r32(e + 40);
-            if ((ti & 65536) == 0 && (ti & 255) > 0) { res = struct_size(ti & 255); }
+            if ((r32(e + 32) == GK_IARR || r32(e + 32) == GK_BARR) && r32(e + 36) > 0) { res = r32(e + 36); }
+            else if ((ti & 65536) == 0 && (ti & 255) > 0) { res = struct_size(ti & 255); }
             next_tok(); expect(')');
             return res;
         }
@@ -2425,28 +2429,89 @@ func parse_simple_stmt() {
     free_name();
 }
 
+// ZLang 14.0: Lookahead counter for inferred local array initializer lists (= { e0, e1, ... })
+func count_init_elems() {
+    var p_src = src_p; var p_tok = cur_tok; var p_val = tok_val; var p_ln = line_no; var p_pp = pp_sp;
+    var cnt = 0; var pd = 0; var has_any = 0;
+    if (cur_tok != '=') { return 0; }
+    next_tok();
+    if (cur_tok != '{') {
+        src_p = p_src; cur_tok = p_tok; tok_val = p_val; line_no = p_ln; pp_sp = p_pp;
+        return 0;
+    }
+    next_tok();
+    while (cur_tok != TK_EOF) {
+        if (cur_tok == '}' && pd == 0) { break; }
+        if (cur_tok == '(' || cur_tok == '[' || cur_tok == '{') { pd += 1; has_any = 1; }
+        else if (cur_tok == ')' || cur_tok == ']' || cur_tok == '}') { if (pd > 0) { pd -= 1; } }
+        else if (cur_tok == ',' && pd == 0) { cnt += 1; has_any = 0; }
+        else { has_any = 1; }
+        next_tok();
+    }
+    if (has_any != 0) { cnt += 1; }
+    src_p = p_src; cur_tok = p_tok; tok_val = p_val; line_no = p_ln; pp_sp = p_pp;
+    return cnt;
+}
+
 func parse_local_var() {
     var name = alloc_name();
-    var rn = 0;
+    var rn = 0; var sz = 0; var aligned = 0; var arr_off = 0; var idx = 0; var inf = 0;
     next_tok();
     while (1) {
         if (cur_tok != TK_IDENT) { fatal("expected ident"); free_name(); return; }
         z_strcpy(name, tok_str);
         next_tok();
-        rn = fn_reg_slot(name);
-        if (rn > 0) {
-            lsym_add_kind(name, 2, rn, 0);
+        if (cur_tok == '[') {
+            next_tok();
+            inf = 0; sz = 0;
+            if (cur_tok == ']') { inf = 1; next_tok(); }
+            else { sz = parse_const_val(); expect(']'); }
+            if (inf != 0) {
+                sz = count_init_elems();
+                if (sz <= 0) { fatal("array size missing"); free_name(); return; }
+            }
+            aligned = sz << 2;
+            if (aligned < 4) { aligned = 4; }
+            emit_s("  ADDI SP, SP, "); emit_num(-aligned); emit_nl();
+            emit_s("  MOV R1, SP\n  PUSH R1\n");
+            loc_off -= aligned;
+            arr_off = loc_off;
+            lsym_add(name, arr_off, 0x40000000 | ((sz << 2) << 8));
+            loc_off -= 4;
             if (cur_tok == '=') {
-                next_tok(); parse_expr();
-                emit_s("  MOV "); emit_reg(rn); emit_s(", R1\n");
-            } else {
-                emit_s("  MOV "); emit_reg(rn); emit_s(", R0\n");
+                next_tok(); expect('{');
+                idx = 0;
+                while (cur_tok != '}' && cur_tok != TK_EOF) {
+                    if (idx >= sz) { fatal("too many initializers"); free_name(); return; }
+                    parse_expr();
+                    emit_s("  LDW R2, FP, "); emit_num(arr_off); emit_nl();
+                    emit_s("  STW R1, R2, "); emit_num(idx << 2); emit_nl();
+                    idx += 1;
+                    if (cur_tok == ',') { next_tok(); } else { break; }
+                }
+                expect('}');
+                while (idx < sz) {
+                    emit_s("  LDW R2, FP, "); emit_num(arr_off); emit_nl();
+                    emit_s("  STW R0, R2, "); emit_num(idx << 2); emit_nl();
+                    idx += 1;
+                }
             }
         } else {
-            lsym_add(name, loc_off, 0);
-            loc_off -= 4;
-            if (cur_tok == '=') { next_tok(); parse_expr(); emit_s("  PUSH R1\n"); }
-            else { emit_s("  PUSH R0\n"); }
+            rn = fn_reg_slot(name);
+            if (rn > 0) {
+                lsym_add_kind(name, 2, rn, 0);
+                if (cur_tok == '=') {
+                    next_tok(); parse_expr();
+                    emit_s("  MOV "); emit_reg(rn); emit_s(", R1\n");
+                } else {
+                    emit_s("  MOV "); emit_reg(rn); emit_s(", R0\n");
+                }
+            } else {
+                lsym_add(name, loc_off, 0);
+                loc_off -= 4;
+                if (cur_tok == '=') { next_tok(); parse_expr(); emit_s("  PUSH R1\n"); }
+                else { emit_s("  PUSH R0\n"); }
+            }
         }
         if (cur_tok == ',') { next_tok(); } else { break; }
     }
@@ -2486,20 +2551,44 @@ func parse_local_struct() {
 
 func parse_local_byte() {
     var name = alloc_name();
-    var sz = 0;
-    var aligned = 0;
+    var sz = 0; var aligned = 0; var arr_off = 0; var idx = 0; var inf = 0;
     next_tok();
     if (cur_tok != TK_IDENT) { fatal("expected ident"); free_name(); return; }
     z_strcpy(name, tok_str);
     next_tok();
-    expect('['); sz = parse_const_val(); expect(']');
+    expect('[');
+    if (cur_tok == ']') { inf = 1; next_tok(); }
+    else { sz = parse_const_val(); expect(']'); }
+    if (inf != 0) {
+        sz = count_init_elems();
+        if (sz <= 0) { fatal("array size missing"); free_name(); return; }
+    }
     aligned = (sz + 3) & -4;
     if (aligned < 4) { aligned = 4; }
     emit_s("  ADDI SP, SP, "); emit_num(-aligned); emit_nl();
     emit_s("  MOV R1, SP\n  PUSH R1\n");
     loc_off -= aligned;
-    lsym_add(name, loc_off, 0);
+    arr_off = loc_off;
+    lsym_add(name, arr_off, 0x40000000 | (sz << 8));
     loc_off -= 4;
+    if (cur_tok == '=') {
+        next_tok(); expect('{');
+        idx = 0;
+        while (cur_tok != '}' && cur_tok != TK_EOF) {
+            if (idx >= sz) { fatal("too many initializers"); free_name(); return; }
+            parse_expr();
+            emit_s("  LDW R2, FP, "); emit_num(arr_off); emit_nl();
+            emit_s("  STB R1, R2, "); emit_num(idx); emit_nl();
+            idx += 1;
+            if (cur_tok == ',') { next_tok(); } else { break; }
+        }
+        expect('}');
+        while (idx < sz) {
+            emit_s("  LDW R2, FP, "); emit_num(arr_off); emit_nl();
+            emit_s("  STB R0, R2, "); emit_num(idx); emit_nl();
+            idx += 1;
+        }
+    }
     expect(';');
     free_name();
 }
@@ -2934,9 +3023,28 @@ func parse_program() {
             out_mode = 1;
             emit_s(".algn\n_G_"); emit_s(name); emit_s(":\n");
             if (cur_tok == '[') {
-                next_tok(); n = parse_const_val(); expect(']');
-                gsym_add(name, GK_IARR, 0, 0);
-                emit_s("  .zero "); emit_num(n << 2); emit_nl();
+                next_tok();
+                i = 0; n = 0;
+                if (cur_tok == ']') { i = 1; next_tok(); }
+                else { n = parse_const_val(); expect(']'); }
+                if (cur_tok == '=') {
+                    next_tok(); expect('{');
+                    pt = 0;
+                    while (cur_tok != '}' && cur_tok != TK_EOF) {
+                        v = parse_const_val();
+                        emit_s("  .word "); emit_num(v); emit_nl();
+                        pt += 1;
+                        if (cur_tok == ',') { next_tok(); } else { break; }
+                    }
+                    expect('}');
+                    if (i != 0) { n = pt; }
+                    else if (pt > n) { out_mode = 0; fatal("too many initializers"); free_name(); return; }
+                    else if (pt < n) { emit_s("  .zero "); emit_num((n - pt) << 2); emit_nl(); }
+                } else {
+                    if (i != 0) { out_mode = 0; fatal("array size missing"); free_name(); return; }
+                    emit_s("  .zero "); emit_num(n << 2); emit_nl();
+                }
+                gsym_add(name, GK_IARR, n << 2, 0);
             } else if (cur_tok == '=') {
                 next_tok(); v = parse_const_val();
                 gsym_add(name, GK_VAR, 0, 0);
@@ -2949,10 +3057,30 @@ func parse_program() {
             expect(';');
         } else if (cur_tok == TK_BYTE) {
             next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
-            expect('['); n = parse_const_val(); expect(']');
-            gsym_add(name, GK_BARR, 0, 0);
+            expect('[');
+            i = 0; n = 0;
+            if (cur_tok == ']') { i = 1; next_tok(); }
+            else { n = parse_const_val(); expect(']'); }
             out_mode = 1;
-            emit_s("_G_"); emit_s(name); emit_s(":\n  .zero "); emit_num(n); emit_nl();
+            emit_s("_G_"); emit_s(name); emit_s(":\n");
+            if (cur_tok == '=') {
+                next_tok(); expect('{');
+                pt = 0;
+                while (cur_tok != '}' && cur_tok != TK_EOF) {
+                    v = parse_const_val();
+                    emit_s("  .byte "); emit_num(v); emit_nl();
+                    pt += 1;
+                    if (cur_tok == ',') { next_tok(); } else { break; }
+                }
+                expect('}');
+                if (i != 0) { n = pt; }
+                else if (pt > n) { out_mode = 0; fatal("too many initializers"); free_name(); return; }
+                else if (pt < n) { emit_s("  .zero "); emit_num(n - pt); emit_nl(); }
+            } else {
+                if (i != 0) { out_mode = 0; fatal("array size missing"); free_name(); return; }
+                emit_s("  .zero "); emit_num(n); emit_nl();
+            }
+            gsym_add(name, GK_BARR, n, 0);
             out_mode = 0;
             expect(';');
         } else if (cur_tok == TK_TABLE || cur_tok == TK_BYTES) {
@@ -3030,7 +3158,7 @@ func main() {
     var i = 0;
 
     gsym_n = 0; lsym_n = 0; stab_n = 0; ftab_n = 0;
-    gsym_add("__ZLANG__", GK_CONST, 130, 0);
+    gsym_add("__ZLANG__", GK_CONST, 140, 0);
     lbl_id = 0; str_id = 0;
     data_p = Z3_DATA_BUF;
     out_mode = 0; line_no = 1; loop_sp = 0; had_err = 0; pp_sp = 0;
@@ -3052,7 +3180,7 @@ func main() {
         c = (c ^ (r8(i) & 255)) * 16777619;
         i += 1;
     }
-    emit_s("; Generated by ZeroStack ZLang 13.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
+    emit_s("; Generated by ZeroStack ZLang 14.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
     i = 28;
     while (i >= 0) {
         p = (c >>> i) & 15;
