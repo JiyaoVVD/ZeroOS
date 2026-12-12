@@ -1,8 +1,6 @@
+title=RELIC 2.0
 exec=/bin/relic.app
-x=626
-y=236
-w=620
-h=326
-accent=cyan
-title=RELIC Snapshot Vault
-name=relic
+width=620
+height=326
+accent=0x4ADE80
+category=System

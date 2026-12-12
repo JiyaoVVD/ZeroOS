@@ -213,3 +213,18 @@
 
 - **源码路径**：`apps/prism/mod_ray.z`（`ZLang 13.0` `#define` + `module ray`）+ `apps/prism/main.z` → `/bin/prism.app`（`54,496 B`）。
 - **核心能力**：纯 Ring3 定点实时光追（128×64 = 8,192 光线，2× 高清缩放 256×128），支持三球 + 棋盘格地板、硬阴影射线、Phong 高光与 1-Bounce 镜面反射；支持 `MAT`（`Neon`/`Chrome`/`Solar`）、`LIGHT`/滚轮动态光照旋转、`CAM` 俯仰及 `SAVE` 导出标准 24-bit `/home/prism.bmp`（`24,630 B`，直通 `CANVAS 2.0`）。至此默认开机 4/4 窗口实现 100% 真·交互旗舰化。
+
+
+---
+
+## 二十三、AEGIS 3.0 交互式进程能力矩阵与内核沙箱中心（Release 97）
+
+- **源码路径**：`apps/aegis/main.z`（配合 `mod_trust.z`）→ `/bin/aegis.app`（`40,916 B`，`ZLang 13.0` 编译）。
+- **核心能力**：实时读取活跃进程表与 6-bit 能力掩码（`FSR/FSW/NET/NEX/AUD/ADM`）及 `OPEN/JAIL` 状态，支持点击/滚轮选中进程并直接下发 Ring0 `SYS_AEGIS` 权限切换；`SIM ATTACK` 真实剥离 `CAP_FS_WRITE` 发起 `/etc/passwd` 越权写入探测，触发内核实阻断（`rc=-13`，`Kernel Blocks` 递增并记录 `Last Deny`）后自动恢复；集成 TPM `PCR0..2` 度量链、`HMAC-SHA256 4/4 VERIFIED` 与 1-Bit 篡改闸门（`RC=-14`）。
+
+---
+
+## 二十四、RELIC 2.0 真实 `/home/` 快照与 FNV-1a 恢复中心（Release 98）
+
+- **源码路径**：`apps/relic/mod_snap.z`（`ZLang 13.0` `#define` + `module snap`）+ `apps/relic/main.z` → `/bin/relic.app`（`44,310 B`）。
+- **核心能力**：保护 ZeroFS 6 份独立 inode 真实文件（`/home/oracle_chat.md`、`/home/oracle.cfg`、`/home/track.sym`、`/home/ledger_bench.csv`、`/etc/aura.cfg`、`/home/init.sh`）；支持 `SNAPSHOT` 打包 `RLC2` 备份卷至 `/var/relic_snap.bin`（`1,364 B`）、`VERIFY` 逐文件 FNV-1a 比对标示 `CLEAN / MODIFIED / MISSING`、`SIM DRIFT` 模拟篡改漂移、`RESTORE` 逐字节还原自愈与 `COPY`（`/dev/clip`）。
