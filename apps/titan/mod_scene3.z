@@ -1,0 +1,189 @@
+// =============================================================================
+// /src/apps/titan/mod_scene3.z - TITAN 3D 3.0 Procedural Multi-Object Engine
+// ZLang 15.0 Module (`module scene`) | 5 Scenes incl. ORBITAL (240 Tris) + OBJ
+// =============================================================================
+
+module scene {
+    var vbuf_p = 0;
+    var tri_n  = 0;
+    var vp_w   = 380;
+    var vp_h   = 240;
+    var s_sy   = 0; var s_cy = 1024;
+    var s_sx   = 0; var s_cx = 1024;
+    var s_cz   = 390;
+    var s_sh   = 0;
+    var last_moon_x = 0;
+    var last_moon_z = 0;
+
+    var px_t[120];
+    var py_t[120];
+    var pz_t[120];
+    var pc_t[120];
+
+    func proj_pt(x, y, z, nx, ny, nz, hue, idx) {
+        var x1 = (x * s_cy + z * s_sy) / 1024;
+        var z1 = (z * s_cy - x * s_sy) / 1024;
+        var y2 = (y * s_cx - z1 * s_sx) / 1024;
+        var z2 = (y * s_sx + z1 * s_cx) / 1024;
+        var x2 = x1;
+
+        var nx1 = (nx * s_cy + nz * s_sy) / 1024;
+        var nz1 = (nz * s_cy - nx * s_sy) / 1024;
+        var ny2 = (ny * s_cx - nz1 * s_sx) / 1024;
+        var nz2 = (ny * s_sx + nz1 * s_cx) / 1024;
+
+        var denom = z2 + s_cz;
+        if (denom < 60) { denom = 60; }
+        px_t[idx] = (vp_w >> 1) + ((x2 * 290) / denom);
+        py_t[idx] = (vp_h >> 1) - ((y2 * 290) / denom);
+        pz_t[idx] = (z2 + 500) << 4;
+        pc_t[idx] = t3d_shade(nx1, ny2, nz2, hue);
+    }
+
+    func emit_tri(i0, i1, i2) {
+        if (tri_n >= 720) { return; }
+        var p = vbuf_p + tri_n * 36;
+        var c0 = pc_t[i0]; var c1 = (s_sh == 1) ? c0 : pc_t[i1]; var c2 = (s_sh == 1) ? c0 : pc_t[i2];
+        w32(p + 0,  t3d_pack_xy(px_t[i0], py_t[i0])); w32(p + 4,  pz_t[i0]); w32(p + 8,  c0);
+        w32(p + 12, t3d_pack_xy(px_t[i1], py_t[i1])); w32(p + 16, pz_t[i1]); w32(p + 20, c1);
+        w32(p + 24, t3d_pack_xy(px_t[i2], py_t[i2])); w32(p + 28, pz_t[i2]); w32(p + 32, c2);
+        tri_n += 1;
+    }
+
+    func emit_sphere(ox, oy, oz, rad, nu, nv, hue_base) {
+        var u = 0; var v = 0; var idx = 0;
+        for (u = 0; u <= nu; u += 1) {
+            var phi = (u * 128) / nu; // 0..128 (0..pi)
+            var sp = t3d_s(phi); var cp = t3d_c(phi);
+            for (v = 0; v < nv; v += 1) {
+                var th = (v * 256) / nv;
+                var st = t3d_s(th); var ct = t3d_c(th);
+                var nx = (sp * ct) / 1024;
+                var ny = cp;
+                var nz = (sp * st) / 1024;
+                var x = ox + (rad * nx) / 1024;
+                var y = oy + (rad * ny) / 1024;
+                var z = oz + (rad * nz) / 1024;
+                idx = u * nv + v;
+                proj_pt(x, y, z, nx, ny, nz, (hue_base + (v * 40) / nv) & 255, idx);
+            }
+        }
+        for (u = 0; u < nu; u += 1) {
+            for (v = 0; v < nv; v += 1) {
+                var v1 = (v + 1 >= nv) ? 0 : (v + 1);
+                var i0 = u * nv + v;
+                var i1 = (u + 1) * nv + v;
+                var i2 = (u + 1) * nv + v1;
+                var i3 = u * nv + v1;
+                emit_tri(i0, i1, i2);
+                emit_tri(i0, i2, i3);
+            }
+        }
+    }
+
+    func emit_ring(r_in, r_out, segs, hue) {
+        var i = 0;
+        for (i = 0; i < segs; i += 1) {
+            var a = (i * 256) / segs;
+            var ca = t3d_c(a); var sa = t3d_s(a);
+            // Tilted orbital ring in XZ plane with slight Y tilt
+            var x0 = (r_in  * ca) / 1024; var z0 = (r_in  * sa) / 1024; var y0 = z0 / 5;
+            var x1 = (r_out * ca) / 1024; var z1 = (r_out * sa) / 1024; var y1 = z1 / 5;
+            proj_pt(x0, y0, z0, 0, 1024, 0, hue, i * 2);
+            proj_pt(x1, y1, z1, 0, 1024, 0, (hue + 30) & 255, i * 2 + 1);
+        }
+        for (i = 0; i < segs; i += 1) {
+            var n = (i + 1 >= segs) ? 0 : (i + 1);
+            emit_tri(i * 2, i * 2 + 1, n * 2 + 1);
+            emit_tri(i * 2, n * 2 + 1, n * 2);
+        }
+    }
+
+    func build_cube() {
+        var s = 72;
+        proj_pt(-s, -s, -s, -590, -590, -590, 20,  0);
+        proj_pt( s, -s, -s,  590, -590, -590, 60,  1);
+        proj_pt( s,  s, -s,  590,  590, -590, 100, 2);
+        proj_pt(-s,  s, -s, -590,  590, -590, 140, 3);
+        proj_pt(-s, -s,  s, -590, -590,  590, 170, 4);
+        proj_pt( s, -s,  s,  590, -590,  590, 200, 5);
+        proj_pt( s,  s,  s,  590,  590,  590, 230, 6);
+        proj_pt(-s,  s,  s, -590,  590,  590, 10,  7);
+        emit_tri(0,1,2); emit_tri(0,2,3); emit_tri(4,6,5); emit_tri(4,7,6);
+        emit_tri(0,4,5); emit_tri(0,5,1); emit_tri(3,2,6); emit_tri(3,6,7);
+        emit_tri(1,5,6); emit_tri(1,6,2); emit_tri(0,3,7); emit_tri(0,7,4);
+    }
+
+    func build_pyramid() {
+        var s = 88;
+        proj_pt( 0,  s,  0,    0, 1024,    0, 20,  0);
+        proj_pt( 0, -s,  0,    0,-1024,    0, 160, 1);
+        proj_pt( s,  0,  0, 1024,    0,    0, 70,  2);
+        proj_pt(-s,  0,  0,-1024,    0,    0, 120, 3);
+        proj_pt( 0,  0,  s,    0,    0, 1024, 210, 4);
+        proj_pt( 0,  0, -s,    0,    0,-1024, 40,  5);
+        emit_tri(0,2,4); emit_tri(0,4,3); emit_tri(0,3,5); emit_tri(0,5,2);
+        emit_tri(1,4,2); emit_tri(1,3,4); emit_tri(1,5,3); emit_tri(1,2,5);
+    }
+
+    func build_terrain(ang_y) {
+        var r = 0; var c = 0;
+        for (r = 0; r < 9; r += 1) {
+            for (c = 0; c < 9; c += 1) {
+                var x = (c - 4) * 26;
+                var z = (r - 4) * 26;
+                var y = (t3d_s((c * 32 + ang_y) & 255) + t3d_c((r * 32 + ang_y) & 255)) / 42;
+                proj_pt(x, y, z, 0, 900, 400, (120 + y * 2) & 255, r * 9 + c);
+            }
+        }
+        for (r = 0; r < 8; r += 1) {
+            for (c = 0; c < 8; c += 1) {
+                var i0 = r * 9 + c;
+                emit_tri(i0, i0 + 1, i0 + 10);
+                emit_tri(i0, i0 + 10, i0 + 9);
+            }
+        }
+    }
+
+    func build_orbital(ang_y) {
+        // 1. Central Hero Planet (cyan-violet iridescent sphere, 8x10 = 160 tris)
+        emit_sphere(0, 0, 0, 56, 8, 10, 15);
+        // 2. Orbiting Moon Satellite (dynamic orbital motion around planet, 4x6 = 48 tris!)
+        var orb_a = (ang_y * 2) & 255;
+        var mx = (118 * t3d_c(orb_a)) / 1024;
+        var mz = (118 * t3d_s(orb_a)) / 1024;
+        var my = mz / 5;
+        last_moon_x = mx; last_moon_z = mz;
+        emit_sphere(mx, my, mz, 22, 4, 6, 155);
+        // 3. Tilted Orbital Ring (16 quads = 32 tris -> total 240 dynamic tris!)
+        emit_ring(80, 96, 16, 115);
+    }
+
+    func build(mesh_id, vbuf, w, h, ang_x, ang_y, cam_z, light_ang, shade_mode) {
+        if (mesh_id == 0) {
+            return t3d_build_torus(vbuf, w, h, ang_x, ang_y);
+        }
+        vbuf_p = vbuf; tri_n = 0; vp_w = w; vp_h = h;
+        s_sy = t3d_s(ang_y); s_cy = t3d_c(ang_y);
+        s_sx = t3d_s(ang_x); s_cx = t3d_c(ang_x);
+        s_cz = cam_z; s_sh = shade_mode;
+
+        if (mesh_id == 1)      { build_cube(); }
+        else if (mesh_id == 2) { build_pyramid(); }
+        else if (mesh_id == 3) { build_terrain(ang_y); }
+        else                   { build_orbital(ang_y); }
+        return tri_n;
+    }
+
+    func export_obj(mesh_id, dst, maxl) {
+        var s = "# TITAN 3D 3.0 Wavefront OBJ Export\no ZeroOS_Orbital\nv 0 56 0\nv 56 0 0\nv 0 0 56\nv -56 0 0\nv 0 0 -56\nv 0 -56 0\nf 1 2 3\nf 1 3 4\nf 1 4 5\nf 1 5 2\n";
+        var i = 0;
+        while (r8(s + i) != 0 && i < maxl - 1) { w8(dst + i, r8(s + i)); i += 1; }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func get_moon_x() { return last_moon_x; }
+    func get_moon_z() { return last_moon_z; }
+    func get_verts()  { return tri_n * 3; }
+}

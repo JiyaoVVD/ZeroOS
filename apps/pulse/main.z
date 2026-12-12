@@ -1,0 +1,262 @@
+// =============================================================================
+// /src/apps/pulse/main.z - PULSE Focus Personal Productivity Center (/bin/pulse.app)
+// ZLang 15.0 + AURA 5.6 + Todos (/home/todos.cfg) + Pomodoro + Live RTC Calendar
+// =============================================================================
+
+#define PULSE_VER 10
+import pulse;
+
+func pl_fs_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
+func pl_fs_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
+
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+struct UiEvent uev;
+
+byte inp_buf[36];
+byte inp_disp[44];
+var  inp_len = 0;
+byte clk_s[16];
+byte pom_s[16];
+byte cal_hdr[24];
+byte day_s[4];
+byte row_s[44];
+byte status_s[80];
+byte clip_s[96];
+
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+
+func play_chime() {
+    os_audio_ch(0, 523, (1 << 16) | 180);
+    os_audio_ch(1, 659, (1 << 16) | 160);
+    os_audio_ch(2, 784, (1 << 16) | 140);
+}
+
+func refresh_status(pfx) {
+    var p = rt_s_app(status_s, 0, pfx, 78);
+    p = rt_s_app(status_s, p, "Tasks: ", 78);
+    p = rt_i_app(status_s, p, pulse::done_count(), 78);
+    p = rt_s_app(status_s, p, "/", 78);
+    p = rt_i_app(status_s, p, pulse::get_n(), 78);
+    rt_s_app(status_s, p, " done | /home/todos.cfg", 78);
+}
+
+func do_copy_clip() {
+    pulse::fmt_timer(pom_s);
+    var p = rt_s_app(clip_s, 0, "PULSE Focus: ", 94);
+    p = rt_s_app(clip_s, p, pom_s, 94);
+    p = rt_s_app(clip_s, p, " | Tasks ", 94);
+    p = rt_i_app(clip_s, p, pulse::done_count(), 94);
+    p = rt_s_app(clip_s, p, "/", 94);
+    rt_i_app(clip_s, p, pulse::get_n(), 94);
+    clip_set(clip_s);
+    rt_s_app(status_s, 0, "Copied PULSE focus status to /dev/clip!", 78);
+}
+
+func main() {
+    var mx = 0; var my = 0; var clk = 0; var key = 0;
+    var hadd = 0; var hdel = 0; var hrun = 0; var hmod = 0; var hrst = 0; var hchm = 0; var hcp = 0;
+    var last_t = -1; var cur_t = 0; var last_ms = 0; var cur_ms = 0; var dirty = 1;
+    var i = 0; var r = 0; var c = 0; var y = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+
+    pulse::load_todos();
+    w8(inp_buf, 0); inp_len = 0;
+    last_ms = os_time_ms();
+    refresh_status("");
+
+    var dt = os_rtc_date();
+    var yr = (dt >>> 16) & 0xFFFF;
+    var mo = (dt >>> 8) & 255;
+    var dy = dt & 255;
+    if (yr < 2020 || mo < 1 || mo > 12 || dy < 1 || dy > 31) { yr = 2026; mo = 12; dy = 12; }
+    var dim = pulse::days_in_month(yr, mo);
+    var fdow = pulse::first_dow(yr, mo);
+
+    var cp = rt_s_app(cal_hdr, 0, "CALENDAR  ", 22);
+    cp = rt_i_app(cal_hdr, cp, yr, 22);
+    cp = rt_s_app(cal_hdr, cp, "-", 22);
+    if (mo < 10) { cp = rt_s_app(cal_hdr, cp, "0", 22); }
+    rt_i_app(cal_hdr, cp, mo, 22);
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+            if (uev.resized != 0) { dirty = 1; }
+        }
+
+        cur_ms = os_time_ms();
+        if (cur_ms - last_ms >= 250) {
+            if (pulse::pom_tick(cur_ms - last_ms) != 0) {
+                play_chime();
+                rt_s_app(status_s, 0, "POMODORO COMPLETE! HCR-004 Chime played!", 78);
+            }
+            last_ms = cur_ms;
+            dirty = 1;
+        }
+
+        if (key != 0) {
+            if (key == 3) { do_copy_clip(); dirty = 1; }
+            else if ((key == 10 || key == 13) && inp_len > 0) {
+                pulse::add_todo(inp_buf, 0);
+                pulse::save_todos();
+                w8(inp_buf, 0); inp_len = 0;
+                refresh_status("ADDED | "); dirty = 1;
+            } else if ((key == 8 || key == 127) && inp_len > 0) {
+                inp_len -= 1; w8(inp_buf + inp_len, 0); dirty = 1;
+            } else if (key >= 32 && key < 127 && inp_len < 30) {
+                w8(inp_buf + inp_len, key); inp_len += 1; w8(inp_buf + inp_len, 0); dirty = 1;
+            }
+        }
+
+        if (ui_ok != 0) {
+            hadd = zso_ui_hit(mx, my, 240, 58, 38, 18); // ADD
+            hdel = zso_ui_hit(mx, my, 282, 58, 38, 18); // DEL
+            hrun = zso_ui_hit(mx, my, 342, 126, 62, 18); // START/PAUSE
+            hmod = zso_ui_hit(mx, my, 408, 126, 62, 18); // MODE
+            hrst = zso_ui_hit(mx, my, 474, 126, 54, 18); // RESET
+            hchm = zso_ui_hit(mx, my, 532, 126, 72, 18); // CHIME
+            hcp  = zso_ui_hit(mx, my, 476, 8,   48, 18); // COPY
+        }
+
+        if (clk != 0) {
+            if (hadd != 0 && inp_len > 0) {
+                pulse::add_todo(inp_buf, 0); pulse::save_todos();
+                w8(inp_buf, 0); inp_len = 0; refresh_status("ADDED | "); dirty = 1;
+            } else if (hdel != 0) {
+                pulse::del_todo(pulse::get_sel()); pulse::save_todos();
+                refresh_status("DELETED | "); dirty = 1;
+            } else if (hrun != 0) {
+                pulse::pom_toggle_run(); dirty = 1;
+            } else if (hmod != 0) {
+                pulse::pom_toggle_mode(); dirty = 1;
+            } else if (hrst != 0) {
+                pulse::pom_reset(); dirty = 1;
+            } else if (hchm != 0) {
+                play_chime(); rt_s_app(status_s, 0, "HCR-004 FM Focus Chime Played!", 78); dirty = 1;
+            } else if (hcp != 0) {
+                do_copy_clip(); dirty = 1;
+            } else if (rt_hit(mx, my, 12, 84, 308, 200) != 0) {
+                var idx = (my - 84) / 24;
+                if (idx >= 0 && idx < pulse::get_n()) {
+                    pulse::toggle_todo(idx); pulse::save_todos();
+                    refresh_status("UPDATED | "); dirty = 1;
+                }
+            }
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 476, 8, 48, 18, 0x102A48, 0x38BDF8, hcp);
+            }
+
+            // Left Panel: Persistent Todo List
+            wg_fill_rect(6, 34, 320, 260, 0x081020);
+            wg_rect(6, 34, 320, 260, 0x24426C);
+            wg_fill_rect(7, 35, 318, 18, 0x0C1B33);
+            wg_fill_rect(12, 58, 224, 18, 0x050A14); wg_rect(12, 58, 224, 18, 0x4ADE80);
+            if (ui_ok != 0) {
+                zso_ui_btn(wg_canvas, wg_w, 240, 58, 38, 18, 0x0E3622, 0x4ADE80, hadd);
+                zso_ui_btn(wg_canvas, wg_w, 282, 58, 38, 18, 0x3A1624, 0xF43F5E, hdel);
+            }
+            for (i = 0; i < pulse::get_n() && i < 8; i += 1) {
+                y = 84 + i * 24;
+                wg_fill_rect(12, y, 308, 20, i == pulse::get_sel() ? 0x10223A : 0x0A1526);
+                wg_rect(12, y, 308, 20, pulse::get_done(i) != 0 ? 0x23523B : 0x1E3554);
+            }
+
+            // Right Top: Pomodoro Focus Timer
+            wg_fill_rect(332, 34, 282, 118, 0x081020);
+            wg_rect(332, 34, 282, 118, 0x2A5490);
+            wg_fill_rect(333, 35, 280, 18, 0x0E223A);
+            // Progress bar
+            wg_fill_rect(342, 108, 262, 10, 0x050A14);
+            wg_rect(342, 108, 262, 10, 0x24426C);
+            var pw = (pulse::pom_pct() * 260) / 100;
+            if (pw < 6) { pw = 6; }
+            wg_fill_rect(343, 109, pw, 8, pulse::get_mode() == 0 ? 0x38BDF8 : 0x4ADE80);
+            if (ui_ok != 0) {
+                zso_ui_btn(wg_canvas, wg_w, 342, 126, 62, 18, 0x0E3622, 0x4ADE80, hrun);
+                zso_ui_btn(wg_canvas, wg_w, 408, 126, 62, 18, 0x102E44, 0x38BDF8, hmod);
+                zso_ui_btn(wg_canvas, wg_w, 474, 126, 54, 18, 0x2E220C, 0xFACC15, hrst);
+                zso_ui_btn(wg_canvas, wg_w, 532, 126, 72, 18, 0x2A1846, 0xC084FC, hchm);
+            }
+
+            // Right Bottom: Live Monthly RTC Calendar
+            wg_fill_rect(332, 158, 282, 136, 0x081020);
+            wg_rect(332, 158, 282, 136, 0x2A5490);
+            wg_fill_rect(333, 159, 280, 18, 0x0C1B33);
+            // Highlight today's cell in glowing cyan!
+            var t_slot = fdow + dy - 1;
+            var tr = t_slot / 7; var tc = t_slot % 7;
+            wg_fill_rect(344 + tc * 37, 198 + tr * 16, 30, 14, 0x103E58);
+            wg_rect(344 + tc * 37, 198 + tr * 16, 30, 14, 0x38BDF8);
+
+            // Footer
+            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
+            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
+            wg_present();
+
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12,  10, 12 | 0x10000, 0xFF38BDF8, "PULSE Focus");
+            wg_glyph(140, 11,  9 | 0x20000, 0xFF94A3B8, "Todos + Pomodoro + RTC Calendar");
+            wg_glyph(484, 11,  9 | 0x10000, 0xFF38BDF8, "COPY");
+            wg_glyph(wg_w - 68, 10, 11 | 0x10000, 0xFFFFD166, clk_s);
+
+            wg_glyph(14, 38, 9 | 0x10000, 0xFFFFD166, "PERSISTENT TODOS (Click Row to Toggle)");
+            var p = rt_s_app(inp_disp, 0, "Add> ", 42);
+            p = rt_s_app(inp_disp, p, inp_buf, 42);
+            rt_s_app(inp_disp, p, "_", 42);
+            wg_glyph(16,  62, 9 | 0x20000, 0xFFF8FAFC, inp_disp);
+            wg_glyph(248, 62, 9 | 0x10000, 0xFF4ADE80, "ADD");
+            wg_glyph(290, 62, 9 | 0x10000, 0xFFF43F5E, "DEL");
+
+            for (i = 0; i < pulse::get_n() && i < 8; i += 1) {
+                y = 89 + i * 24;
+                var rp = rt_s_app(row_s, 0, pulse::get_done(i) != 0 ? "[v] " : "[ ] ", 42);
+                rt_s_app(row_s, rp, pulse::get_txt(i), 42);
+                wg_glyph(18, y, 9 | (pulse::get_done(i) != 0 ? 0x10000 : 0x20000),
+                         pulse::get_done(i) != 0 ? 0xFF4ADE80 : 0xFFE2E8F0, row_s);
+            }
+
+            // Pomodoro glyphs
+            wg_glyph(342, 38, 9 | 0x10000, 0xFF4ADE80, pulse::get_mode() == 0 ? "POMODORO: FOCUS (25m)" : "POMODORO: BREAK (5m)");
+            pulse::fmt_timer(pom_s);
+            wg_glyph(398, 62, 28 | 0x10000, pulse::get_mode() == 0 ? 0xFF38BDF8 : 0xFF4ADE80, pom_s);
+            wg_glyph(352, 130, 9 | 0x10000, 0xFF4ADE80, pulse::get_run() != 0 ? "PAUSE" : "START");
+            wg_glyph(422, 130, 9 | 0x10000, 0xFF38BDF8, "MODE");
+            wg_glyph(483, 130, 9 | 0x10000, 0xFFFACC15, "RESET");
+            wg_glyph(544, 130, 9 | 0x10000, 0xFFC084FC, "CHIME");
+
+            // Calendar glyphs
+            wg_glyph(342, 162, 9 | 0x10000, 0xFFFFD166, cal_hdr);
+            wg_glyph(348, 181, 9 | 0x10000, 0xFF94A3B8, "Su   Mo   Tu   We   Th   Fr   Sa");
+            for (i = 1; i <= dim; i += 1) {
+                var sl = fdow + i - 1;
+                r = sl / 7; c = sl % 7;
+                if (r < 6) {
+                    int_to_str(i, day_s);
+                    wg_glyph(352 + c * 37, 200 + r * 16, 9 | (i == dy ? 0x10000 : 0x20000),
+                             i == dy ? 0xFF38BDF8 : 0xFFE2E8F0, day_s);
+                }
+            }
+
+            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            wg_glyph(wg_w - 122, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 15.0 | Ctrl+C");
+        }
+    }
+    return 0;
+}

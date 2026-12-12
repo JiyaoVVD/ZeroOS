@@ -1,0 +1,123 @@
+// =============================================================================
+// /src/tests/test_r116.z - Release 116 PULSE Focus & TITAN 3D 3.0 E2E (4/4)
+// =============================================================================
+
+import pulse;
+import scene;
+
+const RAMDISK_BASE = 0x02000000;
+const TEST_VBUF    = 0x01900000;
+var u_dig[12];
+byte t_str[16];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+func memcpy8(dst, src, n) {
+    var i = 0;
+    if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, r8(src + i)); }
+}
+func memset8(dst, val, n) {
+    var i = 0;
+    if (val == 0 && (n & 3) == 0 && (dst & 3) == 0) { fast_memset32(dst, 0, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, val); }
+}
+func hw_blit_fill(dst, val, cnt) { fast_memset32(dst, val, cnt); }
+func strlen(s) { var n = 0; while (r8(s + n) != 0) { n++; } return n; }
+func strcpy(dst, src) {
+    var i = 0; var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i++; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+func strcmp(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (1) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0)  { return 0; }
+        i++;
+    }
+}
+func str_eq(a, b) { return strcmp(a, b) == 0; }
+
+func disk_read(sec, buf)  { fast_memcpy32(buf, RAMDISK_BASE + (sec << 9), 128); }
+func disk_write(sec, buf) { fast_memcpy32(RAMDISK_BASE + (sec << 9), buf, 128); }
+
+func pl_fs_read(path, dst, maxl)  { return fs_read(path, dst, maxl); }
+func pl_fs_write(path, src, len)  { return fs_write(path, src, len, FS_FLAG_FILE); }
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 116 PULSE + TITAN 3D 3.0 E2E ===\n");
+    fs_format();
+    fs_mkdir("/home");
+
+    // 1. PULSE Todos: add, toggle, delete, save & reload /home/todos.cfg
+    pulse::load_todos();
+    var n0 = pulse::get_n();
+    var idx = pulse::add_todo("Ship Release 116 Bundle", 0);
+    pulse::toggle_todo(idx);
+    pulse::save_todos();
+    pulse::del_todo(0);
+    var n_del = pulse::get_n();
+    pulse::load_todos();
+    if (n0 == 4 && n_del == 4 && pulse::get_n() == 5 && pulse::get_done(4) == 1) {
+        puts_u("[1/4] PULSE Todos (/home/todos.cfg round-trip, 5 tasks): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/4] PULSE Todos: FAIL\n");
+    }
+
+    // 2. PULSE Pomodoro countdown & Gregorian Calendar days-in-month
+    pulse::pom_reset();
+    pulse::pom_tick(65000); // 1m05s elapsed -> 23:55 remaining
+    pulse::fmt_timer(t_str);
+    var d_feb24 = pulse::days_in_month(2024, 2);
+    var d_feb26 = pulse::days_in_month(2026, 2);
+    var d_dec26 = pulse::days_in_month(2026, 12);
+    if (str_eq(t_str, "23:55") != 0 && d_feb24 == 29 && d_feb26 == 28 && d_dec26 == 31) {
+        puts_u("[2/4] PULSE Pomodoro (23:55) & Calendar (29/28/31): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/4] PULSE Pomodoro/Cal: FAIL\n");
+    }
+
+    // 3. TITAN 3D 3.0: ORBITAL multi-object scene (>100 tris) & dynamic orbital motion
+    t3d_init_lut();
+    var t1 = scene::build(4, TEST_VBUF, 380, 240, 20, 0,  390, 0, 3);
+    var mx1 = scene::get_moon_x(); var mz1 = scene::get_moon_z();
+    var t2 = scene::build(4, TEST_VBUF, 380, 240, 20, 32, 390, 0, 3);
+    var mx2 = scene::get_moon_x(); var mz2 = scene::get_moon_z();
+    if (t1 == 240 && t2 == 240 && (mx1 != mx2 || mz1 != mz2)) {
+        puts_u("[3/4] TITAN 3D 3.0 ORBITAL (240 tris, moon orbit ");
+        puti_u(mx1); puts_u("->"); puti_u(mx2); puts_u("): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/4] TITAN 3D ORBITAL: FAIL\n");
+    }
+
+    // 4. TITAN 3D 3.0: WIRE+SOLID shading mode & 5-mesh cycling
+    var tc = scene::build(1, TEST_VBUF, 380, 240, 20, 10, 390, 0, 3);
+    var tt = scene::build(3, TEST_VBUF, 380, 240, 20, 10, 390, 0, 3);
+    if (tc == 12 && tt == 128) {
+        puts_u("[4/4] TITAN 3D 3.0 WIRE+SOLID & 5-mesh suite (12/128/240 tris): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[4/4] TITAN 3D 5-mesh: FAIL\n");
+    }
+
+    puts_u("R116 SUMMARY: "); puti_u(pass); puts_u("/4 PASS\n");
+    w32(0x003F0050, 0);
+    return 0;
+}

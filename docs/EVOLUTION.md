@@ -232,3 +232,5 @@ flowchart LR
 | **全新生态：双栏 Markdown 笔记** | Release 114 | **`CHRONICLE Notes`**（`/bin/chronicle.app` `34,010 B`，全旗舰矩阵 **23/23**）：双栏实时 Markdown 编辑与富文本渲染（H1–H3、勾选清单、引用、代码块）、多笔记 `/home/note_*.md` 持久化及一键 `PUBLISH` 导出 `/home/pub.html` 直通 `VORTEX 2.0` |
 
 | **全新生态：科学计算与绘图仪** | Release 115 | **`SIGMA Math`**（`/bin/sigma.app` `82,385 B`，全旗舰矩阵 **24/24**）：递归下降科学/位运算表达式求值器 + 实时 `DEC/HEX/BIN` 转换 + 软键盘 + 实时 2D 四曲线函数绘图仪（滚轮缩放 + 十字准星 `(x,y)` + 导出 24-bit `/home/plot.bmp`） |
+
+| **个人效率与 3D 轨道引擎套装** | Release 116 | **`PULSE Focus`**（`/bin/pulse.app` `24,999 B`，全旗舰矩阵 **25/25**）：持久化 `/home/todos.cfg` 待办清单 + 25:00/05:00 番茄专注钟（`HCR-004` 提示音）+ `HCR-001` 硬件 RTC 月历；**`TITAN 3D 3.0`**（`/bin/titan.app` `44,655 B`）：新增多物体动态公转 **`ORBITAL`** 场景（240 tris 行星+行星环+卫星 `HCR-008` 硬件 Z-Buffer 遮挡）+ **`WIRE+SOLID`** 混合着色 + 实时 FPS，`zverify_all` `8/8 PASS` |
