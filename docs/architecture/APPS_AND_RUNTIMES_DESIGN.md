@@ -173,3 +173,11 @@
 
 - **源码路径**：`apps/valence/mod_vm.z`（`ZLang 13.0` `#define` + `module bvm`）+ `apps/valence/main.z` → `/bin/valence.app`（`26,170 B`，较旧版净瘦身 `-12,368 B`）。
 - **核心能力**：14 指令栈式字节码 ISA + 可读反汇编器 + 真单步执行 `bvm::step()`，内置 3 套程序（`Fibonacci(10) -> 55`、`Factorial(7) -> 5040`、`SumSq(1..8) -> 204`）；左侧高亮当前 `-> PC` 指令并支持滚轮滚动，右侧实时展示 `PC/SP/Cyc`、操作数栈 `Stack`、局部变量 `L0..L5` 与 `PRINT` 输出控制台；工具栏提供 `STEP`/`RUN`/`RESET`/`PROG`/`COPY`（`/dev/clip`）。
+
+
+---
+
+## 十八、CANVAS 2.0 交互式像素画板与 BMP 滤镜工作室（Release 92）
+
+- **源码路径**：`apps/canvas/mod_paint.z`（`ZLang 13.0` `#define` + `module paint`）+ `apps/canvas/main.z` → `/bin/canvas.app`（`104,171 B`）。
+- **核心能力**：128×76 像素画布（3× 高清缩放 384×228），支持 `BRUSH`（自由插值画笔）、`RECT`、`ERASE`、`CLR`、滚轮调画笔粗细（`1..4 px`）与 8 色霓虹色板；内置 3 套空间滤镜（3×3 Sobel 边缘检测、RGB 反色、亮度灰度）；支持加载 `/home/prism.bmp` 与 `AURA 5.3` 截屏 `/home/shot.bmp`，并编码导出标准 24-bit `/home/art.bmp`（`29,238 B`）同步至 `/dev/clip`。

@@ -1,0 +1,51 @@
+// Release 92: CANVAS 2.0 Pixel Paint, Sobel/Invert/Gray & 24-bit BMP Codec E2E Test
+#define BMP_OUT_SZ 29238
+import paint;
+
+byte bmp_tmp[30000];
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func main() {
+    var ok1 = 0; var ok2 = 0; var ok3 = 0;
+    var p0 = 0; var p_inv = 0; var p_gry = 0; var nz_edge = 0;
+    var bsz = 0; var dec_nz = 0;
+    p_puts("=== Release 92: CANVAS 2.0 Paint & BMP Filter E2E Test ===\n");
+
+    // Stage 1: Brush stroke & stamp_rect modify canvas accurately
+    paint::clear(0x000000);
+    paint::stroke(10, 10, 60, 40, 2, 0x38BDF8);
+    paint::stamp_rect(20, 20, 40, 30, 0xFACC15);
+    p0 = paint::p_get(10, 10);
+    if (p0 == 0x38BDF8 && paint::count_nonzero() > 150) { ok1 = 1; }
+    p_puts("[Stage 1] Brush stroke & rect (nonzero="); p_puti(paint::count_nonzero()); p_puts("): ok="); p_puti(ok1); p_puts("\n");
+
+    // Stage 2: INVERT, GRAY, and 3x3 Sobel EDGE filters
+    paint::filter_invert();
+    p_inv = paint::p_get(10, 10); // 0x38BDF8 ^ 0xFFFFFF = 0xC74207
+    paint::filter_gray();
+    p_gry = paint::p_get(10, 10); // R == G == B
+    paint::filter_edge();
+    nz_edge = paint::count_nonzero();
+    if (p_inv == 0xC74207 && ((p_gry >>> 16) & 255) == (p_gry & 255) && nz_edge > 100) { ok2 = 1; }
+    p_puts("[Stage 2] Filters (Invert/Gray/Sobel nz="); p_puti(nz_edge); p_puts("): ok="); p_puti(ok2); p_puts("\n");
+
+    // Stage 3: 24-bit BMP encode (29,238 B, BM header) & decode roundtrip
+    bsz = paint::encode_bmp(bmp_tmp);
+    paint::clear(0x000000);
+    dec_nz = paint::decode_bmp(bmp_tmp, bsz);
+    if (bsz == BMP_OUT_SZ && r8(bmp_tmp) == 66 && r8(bmp_tmp + 1) == 77 && dec_nz == nz_edge) { ok3 = 1; }
+    p_puts("[Stage 3] 24-bit BMP encode/decode ("); p_puti(bsz); p_puts(" B, BM ok, nz="); p_puti(dec_nz); p_puts("): ok="); p_puti(ok3); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) { p_puts("CANVAS 2.0 PAINT & BMP STUDIO E2E PASS!\n"); }
+    else { p_puts("CANVAS 2.0 E2E FAIL!\n"); }
+    return 0;
+}

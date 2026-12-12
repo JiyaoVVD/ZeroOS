@@ -1,265 +1,281 @@
 // =============================================================================
-// win_canvas.z - CANVAS UI 2.0 Studio (/bin/canvas.app)
-// 100% Declarative FlexBox Auto-Layout + Dual Theme Tokens + Dirty-Rect Diffing
+// /src/apps/canvas/main.z - CANVAS 2.0 Interactive Pixel Paint & BMP Studio
+// ZLang 13.0 + AURA 5.1 UiEvent + /home/prism.bmp & /home/shot.bmp + Sobel + Save
 // =============================================================================
+
+#define CANVAS_VER  20
+#define BMP_IO_BUF  0x00196608
+#define BMP_IO_CAP  196608
+import paint;
+
+const WIN_CANVAS    = 0x001C0000;
+const WIN_HD_CANVAS = 0x00100000;
+var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
+
+func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
+func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
+func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
+func wg_present() {
+    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
+    if (sz > 0) {
+        nw = (sz >>> 16) & 65535; nh = sz & 65535;
+        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
+    }
+}
+func wg_fill_rect(x, y, w, h, col) {
+    var r = 0;
+    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
+    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
+    if (w <= 0 || h <= 0) { return; }
+    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
+}
+func wg_rect(x, y, w, h, col) {
+    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
+    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
+}
+func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
 
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
-var ev[4];
+struct UiEvent uev;
 byte clk_s[16];
-byte c_num[24];
-byte s_nodes[48];
-byte s_ovl[48];
-byte s_saved[48];
-byte s_dnodes[48];
-byte s_dpx[48];
+byte num_b[16];
+byte line_s[72];
+byte status_s[72];
+byte clip_s[96];
 
-var id_root = 0;
-var id_btn_flex = 0;
-var id_btn_theme = 0;
-var id_btn_diff = 0;
-var id_bar_dark = 0;
-var id_bar_light = 0;
-var cur_main_theme = 0;
-var bar_val = 84;
-var last_saved_pct = 98;
-var last_dirty_nodes = 1;
-var last_dirty_px = 4004;
+var pal[8];
+var cur_tool = 0; // 0=BRUSH, 1=RECT, 2=ERASE
+var cur_col  = 0; // 0..7
+var brush_sz = 2; // 1..4
+var src_idx  = 0; // 0=/home/prism.bmp, 1=/home/shot.bmp
+var drawing  = 0;
+var last_cx  = -1;
+var last_cy  = -1;
+var last_bmp_b = 0;
 
-func zso_core_fmt_clock(t, dst) { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-func c_append(dst, pos, s) {
+func c_app(dst, pos, cap, s) {
     var i = 0; var c = 0;
-    while (1) {
-        c = r8(s + i);
-        if (c == 0) { break; }
-        w8(dst + pos, c);
-        pos = pos + 1;
-        i = i + 1;
-    }
+    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
     w8(dst + pos, 0);
     return pos;
 }
 
-func c_append_int(dst, pos, n) {
-    int_to_str(n, c_num);
-    return c_append(dst, pos, c_num);
+func c_app_i(dst, pos, cap, n) {
+    int_to_str(n, num_b);
+    return c_app(dst, pos, cap, num_b);
 }
 
-func c_hit_node(id, mx, my) {
-    if (mx >= cn_x[id] && mx < cn_x[id] + cn_w[id] && my >= cn_y[id] && my < cn_y[id] + cn_h[id]) {
-        return 1;
-    }
-    return 0;
+func tool_name(t) {
+    if (t == 1) { return "RECT"; }
+    if (t == 2) { return "ERASE"; }
+    return "BRUSH";
 }
 
-func build_declarative_tree() {
-    var hdr = 0; var hrow1 = 0; var hrow2 = 0;
-    var body = 0; var left = 0; var right = 0;
-    var c_dark = 0; var c_light = 0; var r_dark = 0; var r_light = 0;
-    var ftr = 0; var frow = 0;
+func do_load_bmp(which) {
+    var path = (which == 1 ? "/home/shot.bmp" : "/home/prism.bmp");
+    var n = os_fs_read(path, BMP_IO_BUF, BMP_IO_CAP);
     var p = 0;
-
-    canvas_reset(cur_main_theme);
-    id_root = canvas_add(-1, CN_COL, wg_w, wg_h, 1, 6, 6);
-
-    // 1. Header Card (fixed height 48)
-    hdr = canvas_add(id_root, CN_CARD, 0, 48, 0, 6, 4);
-    hrow1 = canvas_add(hdr, CN_ROW, 0, 16, 0, 0, 6);
-    canvas_set_text(canvas_add(hrow1, CN_TEXT, 0, 0, 1, 0, 0), "CANVAS UI 2.0 Studio", 2, 15);
-    canvas_set_text(canvas_add(hrow1, CN_TEXT, 68, 0, 0, 0, 0), clk_s, 2, 13);
-
-    hrow2 = canvas_add(hdr, CN_ROW, 0, 18, 0, 0, 6);
-    id_btn_flex  = canvas_add(hrow2, CN_BTN, 78,  0, 0, 2, 0);
-    canvas_set_text(id_btn_flex,  "FLEXBOX", 2, 11);
-    id_btn_theme = canvas_add(hrow2, CN_BTN, 112, 0, 0, 2, 0);
-    canvas_set_text(id_btn_theme, "THEME TOGGLE", 3, 11);
-    id_btn_diff  = canvas_add(hrow2, CN_BTN, 92,  0, 0, 2, 0);
-    canvas_set_text(id_btn_diff,  "DIRTY DIFF", 4, 11);
-    canvas_set_text(canvas_add(hrow2, CN_BADGE, 0, 0, 1, 2, 0), "CANVAS libui 2.0", 3, 11);
-
-    // 2. Split Body Row (flex_grow=1)
-    body  = canvas_add(id_root, CN_ROW, 0, 0, 1, 0, 6);
-    left  = canvas_add(body, CN_COL, 0, 0, 1, 0, 6);
-    right = canvas_add(body, CN_CARD, 0, 0, 1, 8, 5);
-
-    // Left Top: Dark Neon Theme Preview Card
-    c_dark = canvas_add(left, CN_CARD, 0, 0, 1, 8, 6);
-    canvas_set_theme(c_dark, THEME_DARK_NEON);
-    canvas_set_text(canvas_add(c_dark, CN_TEXT, 0, 14, 0, 0, 0), "Dark Neon Theme (Token #0)", 2, 11);
-    id_bar_dark = canvas_add(c_dark, CN_BAR, 0, 14, 0, 0, 0);
-    canvas_set_val(id_bar_dark, 62);
-    r_dark = canvas_add(c_dark, CN_ROW, 0, 22, 0, 0, 6);
-    canvas_set_text(canvas_add(r_dark, CN_BADGE, 0, 0, 1, 2, 0), "DARK NEON OK", 3, 10);
-    canvas_set_text(canvas_add(r_dark, CN_BTN,   0, 0, 1, 2, 0), "Neon Button",  2, 10);
-
-    // Left Bottom: Frost Light Theme Preview Card
-    c_light = canvas_add(left, CN_CARD, 0, 0, 1, 8, 6);
-    canvas_set_theme(c_light, THEME_FROST_LIGHT);
-    canvas_set_text(canvas_add(c_light, CN_TEXT, 0, 14, 0, 0, 0), "Frost Light Theme (Token #1)", 2, 11);
-    id_bar_light = canvas_add(c_light, CN_BAR, 0, 14, 0, 0, 0);
-    canvas_set_val(id_bar_light, bar_val);
-    r_light = canvas_add(c_light, CN_ROW, 0, 22, 0, 0, 6);
-    canvas_set_text(canvas_add(r_light, CN_BADGE, 0, 0, 1, 2, 0), "FROST LIGHT OK", 3, 10);
-    canvas_set_text(canvas_add(r_light, CN_BTN,   0, 0, 1, 2, 0), "Frost Button",   2, 10);
-
-    // Right Card: FlexBox & Dirty-Rect Performance Telemetry
-    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), "FlexBox & Dirty-Rect Telemetry", 4, 12);
-    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), s_nodes,  0, 11);
-    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), s_ovl,    3, 11);
-    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), s_saved,  3, 11);
-    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), s_dnodes, 2, 11);
-    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), s_dpx,    1, 10);
-    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), "UI LOC: -65% vs Manual Coords", 2, 11);
-    canvas_set_text(canvas_add(right, CN_TEXT, 0, 16, 0, 0, 0), "ABI: /lib/libui.zso 100% Compat", 1, 10);
-
-    // 3. Footer Card (fixed height 52)
-    ftr = canvas_add(id_root, CN_CARD, 0, 52, 0, 6, 4);
-    canvas_set_text(canvas_add(ftr, CN_TEXT, 0, 14, 0, 0, 0), "CANVAS libui 2.0 Framework Capabilities (3 / 3 PASS):", 3, 11);
-    frow = canvas_add(ftr, CN_ROW, 0, 22, 0, 0, 8);
-    canvas_set_text(canvas_add(frow, CN_BADGE, 0, 0, 1, 2, 0), "FlexBox Auto-Layout", 3, 11);
-    canvas_set_text(canvas_add(frow, CN_BADGE, 0, 0, 1, 2, 0), "Dual Theme Tokens",   3, 11);
-    canvas_set_text(canvas_add(frow, CN_BADGE, 0, 0, 1, 2, 0), "Dirty-Rect Diffing",  3, 11);
-
-    // Run Recursive FlexBox Layout + Automated Geometry Verification
-    canvas_layout(id_root, 0, 0, wg_w, wg_h);
-    canvas_verify_layout(id_root);
-
-    // Run real Dirty-Rect Diff benchmark (full frame -> mutate 1 progress bar -> inc diff)
-    canvas_diff();
-    canvas_commit_frame();
-    canvas_set_val(id_bar_dark, bar_val);
-    canvas_diff();
-    last_saved_pct = cn_saved_pct;
-    last_dirty_nodes = cn_dirty_nodes;
-    last_dirty_px = cn_dirty_px;
-
-    // Format telemetry strings from real layout & diff results
-    p = 0; p = c_append(s_nodes, p, "Nodes Laid Out: "); p = c_append_int(s_nodes, p, cn_count); p = c_append(s_nodes, p, " (Auto)");
-    p = 0; p = c_append(s_ovl,   p, "Zero Overlap: VERIFIED ("); p = c_append_int(s_ovl, p, cn_overlap_errs + cn_oob_errs); p = c_append(s_ovl, p, " err)");
-    p = 0; p = c_append(s_saved, p, "Dirty-Rect Saved: "); p = c_append_int(s_saved, p, last_saved_pct); p = c_append(s_saved, p, "% px");
-    p = 0; p = c_append(s_dnodes,p, "Dirty Nodes: "); p = c_append_int(s_dnodes, p, last_dirty_nodes); p = c_append(s_dnodes, p, " / "); p = c_append_int(s_dnodes, p, cn_count); p = c_append(s_dnodes, p, " (Bar)");
-    p = 0; p = c_append(s_dpx,   p, "Dirty Area: "); p = c_append_int(s_dpx, p, last_dirty_px); p = c_append(s_dpx, p, " / "); p = c_append_int(s_dpx, p, cn_full_px); p = c_append(s_dpx, p, " px");
-    return 0;
-}
-
-func c_role_fg(t, role) {
-    if (role == 1) { return th_text_sec[t]; }
-    if (role == 2) { return th_text_acc[t]; }
-    if (role == 3) { return th_text_ok[t]; }
-    if (role == 4) { return th_text_warn[t]; }
-    return th_text_pri[t];
-}
-
-func c_role_bd(t, role) {
-    if (role == 2) { return th_accent[t]; }
-    if (role == 3) { return th_success[t]; }
-    if (role == 4) { return th_warn[t]; }
-    return th_border[t];
-}
-
-// Pass 1: Render declarative node backgrounds, borders & progress bars
-func canvas_render_bg() {
-    var i = 0; var tp = 0; var t = 0;
-    var x = 0; var y = 0; var w = 0; var h = 0;
-    var fw = 0;
-
-    wg_clear(th_bg[cur_main_theme]);
-    i = 0;
-    while (i < cn_count) {
-        tp = cn_type[i];
-        t  = cn_eff_theme[i];
-        x  = cn_x[i]; y = cn_y[i]; w = cn_w[i]; h = cn_h[i];
-        if (tp == CN_CARD) {
-            wg_fill_rect(x, y, w, h, th_card[t]);
-            wg_rect(x, y, w, h, th_border[t]);
-        } else if (tp == CN_BTN) {
-            wg_fill_rect(x, y, w, h, th_btn_bg[t]);
-            wg_rect(x, y, w, h, c_role_bd(t, cn_role[i]));
-        } else if (tp == CN_BADGE) {
-            wg_fill_rect(x, y, w, h, th_badge_bg[t]);
-            wg_rect(x, y, w, h, th_success[t]);
-        } else if (tp == CN_BAR) {
-            wg_fill_rect(x, y, w, h, th_bar_bg[t]);
-            fw = (w * cn_val[i]) / 100;
-            if (fw > w) { fw = w; }
-            if (fw > 0) { wg_fill_rect(x, y, fw, h, th_accent[t]); }
-            wg_rect(x, y, w, h, th_border[t]);
-        }
-        i = i + 1;
+    if (n > 54 && paint::decode_bmp(BMP_IO_BUF, n) > 0) {
+        p = c_app(status_s, 0, 70, "Loaded "); p = c_app(status_s, p, 70, path);
+        p = c_app(status_s, p, 70, " ("); p = c_app_i(status_s, p, 70, n); p = c_app(status_s, p, 70, " B)");
+    } else {
+        paint::clear(0x0A1428);
+        paint::stamp_rect(14, 10, 100, 56, 0x38BDF8);
+        paint::stroke(18, 62, 110, 14, 2, 0xFACC15);
+        c_app(status_s, 0, 70, "Starter neon canvas ready");
     }
-    return 0;
 }
 
-// Pass 2: Render declarative node SYS_GLYPH Retina typography
-func canvas_render_glyphs() {
-    var i = 0; var tp = 0; var t = 0;
-    var x = 0; var y = 0; var h = 0;
-    var sz = 0; var fg = 0; var tx = 0;
-
-    i = 0;
-    while (i < cn_count) {
-        tx = cn_text[i];
-        if (tx != 0) {
-            tp = cn_type[i];
-            t  = cn_eff_theme[i];
-            x  = cn_x[i]; y = cn_y[i]; h = cn_h[i];
-            sz = cn_fsize[i];
-            fg = c_role_fg(t, cn_role[i]);
-            if (tp == CN_TEXT) {
-                wg_glyph(x, y + 1, sz | 0x10000, fg, tx);
-            } else if (tp == CN_BTN || tp == CN_BADGE) {
-                wg_glyph(x + 8, y + ((h - sz) / 2), sz | 0x10000, fg, tx);
-            }
-        }
-        i = i + 1;
-    }
-    return 0;
+func do_save_art() {
+    var p = 0;
+    last_bmp_b = paint::encode_bmp(BMP_IO_BUF);
+    os_fs_write("/home/art.bmp", BMP_IO_BUF, last_bmp_b, 0);
+    clip_set("/home/art.bmp");
+    p = c_app(status_s, 0, 70, "Saved /home/art.bmp (");
+    p = c_app_i(status_s, p, 70, last_bmp_b);
+    p = c_app(status_s, p, 70, " B) -> /dev/clip");
 }
 
-struct UiEvent uev;
+func do_copy_clip() {
+    var p = 0;
+    p = c_app(clip_s, 0, 94, "CANVAS2: 128x76 | Tool="); p = c_app(clip_s, p, 94, tool_name(cur_tool));
+    p = c_app(clip_s, p, 94, " Sz="); p = c_app_i(clip_s, p, 94, brush_sz);
+    p = c_app(clip_s, p, 94, " | /home/art.bmp ("); p = c_app_i(clip_s, p, 94, last_bmp_b); p = c_app(clip_s, p, 94, "B)");
+    clip_set(clip_s);
+    c_app(status_s, 0, 70, "Copied CANVAS 2.0 status -> /dev/clip");
+}
+
 func main() {
-    var spin = 0; var mx = 0; var my = 0; var clk = 0;
+    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var held = 0; var whl = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
+    var i = 0; var p = 0; var cx = 0; var cy = 0; var sx = 0; var sy = 0;
+    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0; var h4 = 0; var h5 = 0; var h6 = 0; var h7 = 0; var h8 = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+    // Pre-touch 200 KB user BMP I/O buffer (0x00196608..)
+    for (i = 0; i < BMP_IO_CAP; i += 4096) { w8(BMP_IO_BUF + i, 0); }
 
-    cur_t = os_rtc_time();
-    if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-    build_declarative_tree();
+    pal[0] = 0x38BDF8; // Cyan
+    pal[1] = 0x4ADE80; // Emerald
+    pal[2] = 0xFACC15; // Amber
+    pal[3] = 0xC084FC; // Violet
+    pal[4] = 0xFF50C8; // Magenta
+    pal[5] = 0xF43F5E; // Crimson
+    pal[6] = 0xF8FAFC; // White
+    pal[7] = 0x334155; // Slate
+
+    do_load_bmp(0); // Load /home/prism.bmp on boot!
+    do_save_art();  // Persist initial /home/art.bmp!
 
     while (1) {
-        clk = 0;
-        if (ui_poll_event(&uev) != 0) { mx = uev.mx; my = uev.my; clk = uev.clicked; if (uev.wheel != 0) { if (cur_main_theme == 0) { cur_main_theme = 1; } else { cur_main_theme = 0; } build_declarative_tree(); dirty = 1; } if (uev.key == 3) { clip_set("CANVAS UI: FlexBox + Dirty-Rect + Dual Theme"); } }
+        clk = 0; key = 0; whl = 0; held = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel; held = uev.held;
+        }
+        if (whl != 0) {
+            brush_sz += whl;
+            if (brush_sz < 1) { brush_sz = 1; }
+            if (brush_sz > 4) { brush_sz = 4; }
+            dirty = 1;
+        }
+        if (key != 0) {
+            if (key == 49) { paint::filter_edge();   c_app(status_s, 0, 70, "Applied 3x3 Sobel EDGE filter"); dirty = 1; }
+            else if (key == 50) { paint::filter_invert(); c_app(status_s, 0, 70, "Applied INVERT filter"); dirty = 1; }
+            else if (key == 51) { paint::filter_gray();   c_app(status_s, 0, 70, "Applied GRAYSCALE filter"); dirty = 1; }
+            else if (key == 3)  { do_copy_clip(); dirty = 1; }
+        }
+
+        // Freehand mouse drag inside 384x228 canvas (x=14..398, y=60..288)
+        if (held != 0 && mx >= 14 && mx < 398 && my >= 60 && my < 288) {
+            cx = (mx - 14) / 3; cy = (my - 60) / 3;
+            if (cur_tool == 1) {
+                if (drawing == 0) { paint::stamp_rect(cx - 10, cy - 8, 20, 16, pal[cur_col]); dirty = 1; }
+            } else {
+                p = (cur_tool == 2 ? 0x081020 : pal[cur_col]);
+                if (drawing != 0 && last_cx >= 0) { paint::stroke(last_cx, last_cy, cx, cy, brush_sz, p); }
+                else                              { paint::dot(cx, cy, brush_sz, p); }
+                dirty = 1;
+            }
+            drawing = 1; last_cx = cx; last_cy = cy;
+        } else {
+            drawing = 0; last_cx = -1; last_cy = -1;
+        }
+
+        if (ui_ok != 0) {
+            h0 = zso_ui_hit(mx, my, 12,  36, 56, 18); // BRUSH
+            h1 = zso_ui_hit(mx, my, 74,  36, 48, 18); // RECT
+            h2 = zso_ui_hit(mx, my, 128, 36, 54, 18); // ERASE
+            h3 = zso_ui_hit(mx, my, 192, 36, 54, 18); // LOAD
+            h4 = zso_ui_hit(mx, my, 256, 36, 52, 18); // EDGE
+            h5 = zso_ui_hit(mx, my, 314, 36, 44, 18); // INV
+            h6 = zso_ui_hit(mx, my, 364, 36, 52, 18); // GRAY
+            h7 = zso_ui_hit(mx, my, 492, 36, 54, 18); // SAVE
+            h8 = zso_ui_hit(mx, my, 552, 36, 54, 18); // CLR
+        }
         if (clk != 0) {
-            if (c_hit_node(id_btn_theme, mx, my) != 0) {
-                if (cur_main_theme == 0) { cur_main_theme = 1; } else { cur_main_theme = 0; }
-                build_declarative_tree();
-                dirty = 1;
-            } else if (c_hit_node(id_btn_diff, mx, my) != 0 || c_hit_node(id_btn_flex, mx, my) != 0) {
-                bar_val = bar_val + 7;
-                if (bar_val > 96) { bar_val = 42; }
-                build_declarative_tree();
-                dirty = 1;
+            if (h0 != 0)      { cur_tool = 0; dirty = 1; }
+            else if (h1 != 0) { cur_tool = 1; dirty = 1; }
+            else if (h2 != 0) { cur_tool = 2; dirty = 1; }
+            else if (h3 != 0) { src_idx ^= 1; do_load_bmp(src_idx); dirty = 1; }
+            else if (h4 != 0) { paint::filter_edge();   c_app(status_s, 0, 70, "Applied 3x3 Sobel EDGE filter"); dirty = 1; }
+            else if (h5 != 0) { paint::filter_invert(); c_app(status_s, 0, 70, "Applied INVERT filter"); dirty = 1; }
+            else if (h6 != 0) { paint::filter_gray();   c_app(status_s, 0, 70, "Applied GRAYSCALE filter"); dirty = 1; }
+            else if (h7 != 0) { do_save_art(); dirty = 1; }
+            else if (h8 != 0) { paint::clear(0x081020); c_app(status_s, 0, 70, "Canvas cleared"); dirty = 1; }
+            else if (mx >= 416 && mx < 600 && my >= 82 && my < 194) {
+                // Clickable 2x4 color swatches
+                for (i = 0; i < 8; i++) {
+                    sx = 418 + (i & 3) * 46;
+                    sy = 84 + (i >> 2) * 30;
+                    if (mx >= sx && mx < sx + 40 && my >= sy && my < sy + 24) { cur_col = i; dirty = 1; }
+                }
             }
         }
 
         cur_t = os_rtc_time();
-        if (cur_t != last_t) {
-            last_t = cur_t;
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            dirty = 1;
-        }
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
 
         if (dirty != 0) {
             dirty = 0;
-            canvas_render_bg();
+            wg_clear(0x060B17);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0xFF50C8);
+                zso_ui_panel(wg_canvas, wg_w, 4, 33, wg_w - 8, wg_h - 62, 0x081020, 0x204070, 0x38BDF8);
+            }
+            // Toolbar buttons
+            wg_fill_rect(12,  36, 56, 18, cur_tool == 0 ? 0x123C5A : 0x0E1B30); wg_rect(12,  36, 56, 18, 0x38BDF8);
+            wg_fill_rect(74,  36, 48, 18, cur_tool == 1 ? 0x2A1A48 : 0x0E1B30); wg_rect(74,  36, 48, 18, 0xC084FC);
+            wg_fill_rect(128, 36, 54, 18, cur_tool == 2 ? 0x3A1624 : 0x0E1B30); wg_rect(128, 36, 54, 18, 0xF43F5E);
+            wg_fill_rect(192, 36, 54, 18, 0x2E220C); wg_rect(192, 36, 54, 18, 0xFACC15);
+            wg_fill_rect(256, 36, 52, 18, 0x103238); wg_rect(256, 36, 52, 18, 0x00E5CC);
+            wg_fill_rect(314, 36, 44, 18, 0x241644); wg_rect(314, 36, 44, 18, 0xC084FC);
+            wg_fill_rect(364, 36, 52, 18, 0x182436); wg_rect(364, 36, 52, 18, 0x94A3B8);
+            wg_fill_rect(492, 36, 54, 18, 0x0F3A26); wg_rect(492, 36, 54, 18, 0x4ADE80);
+            wg_fill_rect(552, 36, 54, 18, 0x361420); wg_rect(552, 36, 54, 18, 0xF43F5E);
+
+            // Live 3x Canvas Blit (128x76 -> 384x228 at 14,60)
+            paint::blit_3x(wg_canvas, wg_w, 14, 60);
+            wg_rect(13, 59, 386, 230, 0x38BDF8);
+
+            // Right Palette & Inspector Panel
+            wg_fill_rect(408, 60, 200, 228, 0x0B1528);
+            wg_rect(408, 60, 200, 228, 0x24426C);
+            for (i = 0; i < 8; i++) {
+                sx = 418 + (i & 3) * 46;
+                sy = 84 + (i >> 2) * 30;
+                wg_fill_rect(sx, sy, 40, 24, pal[i]);
+                if (i == cur_col) { wg_rect(sx - 2, sy - 2, 44, 28, 0xFFFFFF); }
+                else              { wg_rect(sx, sy, 40, 24, 0x475569); }
+            }
+
+            // Footer
+            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
+            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
             wg_present();
-            canvas_render_glyphs();
+
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(12, 9,  13 | 0x10000, 0xFFFF50C8, "CANVAS 2.0 | Paint & BMP Studio");
+            wg_glyph(wg_w - 72, 10, 11 | 0x10000, 0xFFFFD166, clk_s);
+
+            wg_glyph(20,  40, 9 | 0x10000, 0xFF38BDF8, "BRUSH");
+            wg_glyph(84,  40, 9 | 0x10000, 0xFFC084FC, "RECT");
+            wg_glyph(136, 40, 9 | 0x10000, 0xFFF43F5E, "ERASE");
+            wg_glyph(204, 40, 9 | 0x10000, 0xFFFACC15, "LOAD");
+            wg_glyph(266, 40, 9 | 0x10000, 0xFF00E5CC, "EDGE");
+            wg_glyph(324, 40, 9 | 0x10000, 0xFFC084FC, "INV");
+            wg_glyph(374, 40, 9 | 0x10000, 0xFFE2E8F0, "GRAY");
+            wg_glyph(504, 40, 9 | 0x10000, 0xFF4ADE80, "SAVE");
+            wg_glyph(566, 40, 9 | 0x10000, 0xFFF43F5E, "CLR");
+
+            wg_glyph(418, 66, 10 | 0x10000, 0xFF38BDF8, "8-Color Neon Palette");
+
+            p = c_app(line_s, 0, 48, "Tool : "); p = c_app(line_s, p, 48, tool_name(cur_tool));
+            wg_glyph(418, 154, 10 | 0x10000, 0xFF4ADE80, line_s);
+
+            p = c_app(line_s, 0, 48, "Brush: "); p = c_app_i(line_s, p, 48, brush_sz); p = c_app(line_s, p, 48, " px (Wheel)");
+            wg_glyph(418, 174, 10 | 0x20000, 0xFFFACC15, line_s);
+
+            wg_glyph(418, 194, 10 | 0x20000, 0xFFE2E8F0, src_idx == 0 ? "Src: /home/prism.bmp" : "Src: /home/shot.bmp");
+
+            p = c_app(line_s, 0, 48, "Out: "); p = c_app_i(line_s, p, 48, last_bmp_b); p = c_app(line_s, p, 48, " B (24b)");
+            wg_glyph(418, 214, 10 | 0x20000, 0xFF38BDF8, line_s);
+
+            wg_glyph(418, 240, 9 | 0x20000, 0xFFC084FC, "1:Edge 2:Inv 3:Gray");
+            wg_glyph(418, 260, 9 | 0x20000, 0xFF94A3B8, "Drag:Paint Ctrl+C:Clip");
+
+            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            wg_glyph(wg_w - 140, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "128x76 | ZLang 13.0");
         }
-        for (spin = 0; spin < 2400; spin++) {}
+
+        for (spin = 0; spin < 1800; spin++) {}
     }
     return 0;
 }
