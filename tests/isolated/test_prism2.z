@@ -1,0 +1,53 @@
+// Release 96: PRISM 2.0 Real-Time Raytracing Studio & 24-bit BMP E2E Test
+#define RAY_BMP_SZ 24630
+import ray;
+
+byte bmp_o[25000];
+
+func p_putc(c) { w32(0x003F0024, c); }
+func p_puts(s) { var i = 0; var c = 0; while (1) { c = r8(s + i); if (c == 0) { return; } p_putc(c); i += 1; } }
+func p_puti(n) {
+    byte b[16]; var i = 0;
+    if (n < 0) { p_putc(45); n = 0 - n; }
+    if (n == 0) { p_putc(48); return; }
+    while (n > 0) { b[i] = 48 + (n % 10); n /= 10; i += 1; }
+    while (i > 0) { i -= 1; p_putc(b[i]); }
+}
+
+func sample_hash() {
+    var x = 0; var y = 0; var h = 0; var c = 0;
+    ray::setup_scene();
+    for (y = -48; y <= 48; y += 16) {
+        for (x = -96; x <= 96; x += 24) {
+            var l = ray::isqrt(x * x + y * y + 48400); c = ray::trace_ray(0, 0, 0, (x << 8) / l, (y << 8) / l, (220 << 8) / l, 0);
+            h = (h * 33 + c) & 0x7FFFFFFF;
+        }
+    }
+    return h;
+}
+
+func main() {
+    var h_neon = 0; var h_solar = 0; var h_lit = 0; var bsz = 0;
+    var ok1 = 0; var ok2 = 0; var ok3 = 0;
+    p_puts("=== Release 96: PRISM 2.0 Real-Time Raytracer E2E Test ===\n");
+
+    // Stage 1: Neon vs Solar material palettes produce distinct raytraced colors
+    ray::set_mat(0); h_neon  = sample_hash();
+    ray::set_mat(2); h_solar = sample_hash();
+    if (h_neon != 0 && h_solar != 0 && h_neon != h_solar) { ok1 = 1; }
+    p_puts("[Stage 1] MAT Neon vs Solar distinct pixels: ok="); p_puti(ok1); p_puts("\n");
+
+    // Stage 2: Dynamic light rotation produces distinct shadow/highlight colors
+    ray::step_light(135); h_lit = sample_hash();
+    if (h_lit != 0 && h_lit != h_solar) { ok2 = 1; }
+    p_puts("[Stage 2] Dynamic LIGHT rotation shadow/spec delta: ok="); p_puti(ok2); p_puts("\n");
+
+    // Stage 3: Full 24-bit BMP encode (24,630 B, BM header)
+    bsz = ray::encode_bmp(bmp_o);
+    if (bsz == RAY_BMP_SZ && r8(bmp_o) == 66 && r8(bmp_o + 1) == 77) { ok3 = 1; }
+    p_puts("[Stage 3] 24-bit BMP encode ("); p_puti(bsz); p_puts(" B, BM valid): ok="); p_puti(ok3); p_puts("\n");
+
+    if (ok1 != 0 && ok2 != 0 && ok3 != 0) { p_puts("PRISM 2.0 REAL-TIME RAYTRACER E2E PASS!\n"); }
+    else { p_puts("PRISM 2.0 E2E FAIL!\n"); }
+    return 0;
+}

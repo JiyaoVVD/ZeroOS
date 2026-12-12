@@ -205,3 +205,11 @@
 
 - **源码路径**：`apps/quorum/mod_cluster.z`（`ZLang 13.0` `#define` + `module qraft`）+ `apps/quorum/main.z` → `/bin/quorum.app`（`27,147 B`）。
 - **核心能力**：5 节点可点击五边形集群拓扑（`N0..N4`），支持点击任意节点 `KILL / REVIVE` 模拟宕机与 Leader 重选（多数派 `< 3` 拒绝提交）、`PART` 切换 `{N0,N1,N2} | {N3,N4}` 红线网络分区与愈合后 `STEP` 自动追平日志、`CRDT` G-Counter 向量时钟汇聚（`100% CONVERGED`）及 `APPEND / PART / STEP / CRDT / RESET / COPY` 工具栏（`/dev/clip`）。
+
+
+---
+
+## 二十二、PRISM 2.0 交互式实时光线追踪工作室（Release 96）
+
+- **源码路径**：`apps/prism/mod_ray.z`（`ZLang 13.0` `#define` + `module ray`）+ `apps/prism/main.z` → `/bin/prism.app`（`54,496 B`）。
+- **核心能力**：纯 Ring3 定点实时光追（128×64 = 8,192 光线，2× 高清缩放 256×128），支持三球 + 棋盘格地板、硬阴影射线、Phong 高光与 1-Bounce 镜面反射；支持 `MAT`（`Neon`/`Chrome`/`Solar`）、`LIGHT`/滚轮动态光照旋转、`CAM` 俯仰及 `SAVE` 导出标准 24-bit `/home/prism.bmp`（`24,630 B`，直通 `CANVAS 2.0`）。至此默认开机 4/4 窗口实现 100% 真·交互旗舰化。

@@ -1,0 +1,228 @@
+// =============================================================================
+// /src/apps/prism/mod_ray.z - PRISM 2.0 Real-Time Fixed-Point Raytracer Engine
+// ZLang 13.0 (#define + module ray): 3 Spheres, Checker Floor, Shadows, 1-Bounce
+// =============================================================================
+
+#define RAY_W      128
+#define RAY_H      64
+#define RAY_PIX    8192
+#define RAY_BMP_SZ 24630
+
+module ray {
+    var pix[8192];
+    var sp_x[3]; var sp_y[3]; var sp_z[3]; var sp_r[3];
+    var sp_c[3];
+
+    var mat_id    = 0;   // 0=Neon, 1=Chrome, 2=Solar
+    var light_ang = 45;  // degrees 0..359
+    var cam_y     = 48;  // camera height
+    var lx        = 180; // normalized light dir (Q8)
+    var ly        = 190;
+    var lz        = -140;
+
+    func isqrt(n) {
+        var x = 0; var b = 1 << 30;
+        if (n <= 0) { return 0; }
+        while (b > n) { b = b >>> 2; }
+        while (b != 0) {
+            if (n >= x + b) { n -= x + b; x = (x >>> 1) + b; }
+            else            { x = x >>> 1; }
+            b = b >>> 2;
+        }
+        return x;
+    }
+
+    func clamp255(v) { if (v < 0) { return 0; } if (v > 255) { return 255; } return v; }
+
+    func scale_col(col, f, spec) {
+        var r = clamp255((((col >>> 16) & 255) * f >> 8) + spec);
+        var g = clamp255((((col >>> 8)  & 255) * f >> 8) + spec);
+        var b = clamp255(((col & 255) * f >> 8) + spec);
+        return (r << 16) | (g << 8) | b;
+    }
+
+    func blend_col(c0, c1) {
+        var r = ((((c0 >>> 16) & 255) * 3) + ((c1 >>> 16) & 255)) >> 2;
+        var g = ((((c0 >>> 8)  & 255) * 3) + ((c1 >>> 8)  & 255)) >> 2;
+        var b = (((c0 & 255) * 3) + (c1 & 255)) >> 2;
+        return (r << 16) | (g << 8) | b;
+    }
+
+    func setup_scene() {
+        // 3 Spheres in Q8 world coords (radius in world units)
+        sp_x[0] = 0;    sp_y[0] = 0;   sp_z[0] = 280; sp_r[0] = 74; // Hero center
+        sp_x[1] = -112; sp_y[1] = -24; sp_z[1] = 310; sp_r[1] = 48; // Left
+        sp_x[2] = 108;  sp_y[2] = -30; sp_z[2] = 290; sp_r[2] = 42; // Right
+
+        if (mat_id == 1) {
+            // Chrome
+            sp_c[0] = 0xD8E8F8; sp_c[1] = 0x38BDF8; sp_c[2] = 0xA855F7;
+        } else if (mat_id == 2) {
+            // Solar
+            sp_c[0] = 0xF43F5E; sp_c[1] = 0xFACC15; sp_c[2] = 0x22C55E;
+        } else {
+            // Neon (classic PRISM)
+            sp_c[0] = 0x20D8E8; sp_c[1] = 0xE838A8; sp_c[2] = 0xF8B820;
+        }
+
+        // Compute directional light vector from light_ang (0..359)
+        var a = light_ang % 360;
+        if (a < 90)        { lx = -180 + (a * 4);        lz = -160; }
+        else if (a < 180)  { lx = 180;                   lz = -160 + ((a - 90) * 3); }
+        else if (a < 270)  { lx = 180 - ((a - 180) * 4); lz = 110; }
+        else               { lx = -180;                  lz = 110 - ((a - 270) * 3); }
+        ly = 185;
+    }
+
+    // Ray-sphere intersection (origin ox,oy,oz, unit-ish dir dx,dy,dz in Q8); returns hit t (>0) or 0
+    func hit_sphere(id, ox, oy, oz, dx, dy, dz) {
+        var ocx = ox - sp_x[id]; var ocy = oy - sp_y[id]; var ocz = oz - sp_z[id];
+        var b = (ocx * dx + ocy * dy + ocz * dz) >> 8;
+        var c = (ocx * ocx + ocy * ocy + ocz * ocz) - (sp_r[id] * sp_r[id]);
+        var disc = b * b - c;
+        var sq = 0; var t = 0;
+        if (disc <= 0) { return 0; }
+        sq = isqrt(disc);
+        t = (0 - b) - sq;
+        if (t > 8) { return t; }
+        return 0;
+    }
+
+    func in_shadow(hx, hy, hz) {
+        var i = 0;
+        for (i = 0; i < 3; i++) {
+            if (hit_sphere(i, hx, hy, hz, lx, ly, lz) > 0) { return 1; }
+        }
+        return 0;
+    }
+
+    func sky_col(dy) {
+        var t = (dy + 128) >> 1;
+        if (t < 0) { t = 0; } if (t > 120) { t = 120; }
+        return ((10 + (t >> 3)) << 16) | ((18 + (t >> 2)) << 8) | (42 + (t >> 1));
+    }
+
+    func trace_ray(ox, oy, oz, dx, dy, dz, depth) {
+        var i = 0; var best_t = 99999; var best_i = -1; var t = 0;
+        var hx = 0; var hy = 0; var hz = 0;
+        var nx = 0; var ny = 0; var nz = 0;
+        var diff = 0; var spec = 0; var col = 0;
+        var rdx = 0; var rdy = 0; var rdz = 0; var dn = 0; var rcol = 0;
+        var fy = -74; var ft = 0; var chk = 0;
+
+        for (i = 0; i < 3; i++) {
+            t = hit_sphere(i, ox, oy, oz, dx, dy, dz);
+            if (t > 0 && t < best_t) { best_t = t; best_i = i; }
+        }
+
+        // Check floor plane y = -74
+        if (dy < -4) {
+            ft = ((fy - oy) << 8) / dy;
+            if (ft > 8 && ft < best_t && ft < 1400) {
+                hx = ox + ((dx * ft) >> 8);
+                hz = oz + ((dz * ft) >> 8);
+                chk = (((hx + 2048) >> 6) + ((hz + 2048) >> 6)) & 1;
+                col = chk != 0 ? 0x3A4E74 : 0x10182C;
+                diff = 220 - (ft >> 3);
+                if (diff < 40) { diff = 40; }
+                if (in_shadow(hx, fy + 2, hz) != 0) { diff = diff >> 2; }
+                return scale_col(col, diff, 0);
+            }
+        }
+
+        if (best_i >= 0) {
+            hx = ox + ((dx * best_t) >> 8);
+            hy = oy + ((dy * best_t) >> 8);
+            hz = oz + ((dz * best_t) >> 8);
+            nx = ((hx - sp_x[best_i]) << 8) / sp_r[best_i];
+            ny = ((hy - sp_y[best_i]) << 8) / sp_r[best_i];
+            nz = ((hz - sp_z[best_i]) << 8) / sp_r[best_i];
+            diff = (nx * lx + ny * ly + nz * lz) >> 8;
+            if (diff < 0) { diff = 0; }
+            if (diff > 255) { diff = 255; }
+            spec = 0;
+            if (diff > 155) { spec = ((diff - 155) * (diff - 155)) >> 5; if (spec > 220) { spec = 220; } }
+            col = scale_col(sp_c[best_i], 68 + ((diff * 188) >> 8), spec);
+            // 1-Bounce Mirror Reflection on center hero sphere!
+            if (depth == 0 && best_i == 0) {
+                dn = (dx * nx + dy * ny + dz * nz) >> 8;
+                rdx = dx - ((2 * dn * nx) >> 8);
+                rdy = dy - ((2 * dn * ny) >> 8);
+                rdz = dz - ((2 * dn * nz) >> 8);
+                rcol = trace_ray(hx + (nx >> 5), hy + (ny >> 5), hz + (nz >> 5), rdx, rdy, rdz, 1);
+                col = blend_col(col, rcol);
+            }
+            return col;
+        }
+        return sky_col(dy);
+    }
+
+    func render() {
+        var y = 0; var x = 0; var dx = 0; var dy = 0; var dz = 0; var inv = 0; var len = 0;
+        setup_scene();
+        for (y = 0; y < RAY_H; y++) {
+            dy = ((RAY_H >> 1) - y) * 3 - (cam_y - 48);
+            for (x = 0; x < RAY_W; x++) {
+                dx = (x - (RAY_W >> 1)) * 3;
+                dz = 220;
+                len = isqrt(dx * dx + dy * dy + dz * dz);
+                if (len < 1) { len = 1; }
+                pix[y * RAY_W + x] = trace_ray(0, cam_y - 48, 0, (dx << 8) / len, (dy << 8) / len, (dz << 8) / len, 0);
+            }
+        }
+        return RAY_PIX;
+    }
+
+    func blit_2x(fb, fb_w, vx, vy) {
+        var y = 0; var x = 0; var c = 0; var row0 = 0; var row1 = 0; var sx = 0;
+        for (y = 0; y < RAY_H; y++) {
+            row0 = fb + (((vy + (y << 1)) * fb_w + vx) << 2);
+            row1 = fb + (((vy + (y << 1) + 1) * fb_w + vx) << 2);
+            for (x = 0; x < RAY_W; x++) {
+                c = pix[y * RAY_W + x];
+                sx = x << 3;
+                w32(row0 + sx, c); w32(row0 + sx + 4, c);
+                w32(row1 + sx, c); w32(row1 + sx + 4, c);
+            }
+        }
+    }
+
+    func wr_u16(buf, off, v) { w8(buf + off, v & 255); w8(buf + off + 1, (v >>> 8) & 255); }
+    func wr_u32(buf, off, v) {
+        w8(buf + off, v & 255); w8(buf + off + 1, (v >>> 8) & 255);
+        w8(buf + off + 2, (v >>> 16) & 255); w8(buf + off + 3, (v >>> 24) & 255);
+    }
+
+    func encode_bmp(dst) {
+        var y = 0; var x = 0; var p = 54; var c = 0;
+        w8(dst + 0, 66); w8(dst + 1, 77); // "BM"
+        wr_u32(dst, 2, RAY_BMP_SZ);
+        wr_u32(dst, 6, 0); wr_u32(dst, 10, 54);
+        wr_u32(dst, 14, 40); wr_u32(dst, 18, RAY_W); wr_u32(dst, 22, RAY_H);
+        wr_u16(dst, 26, 1); wr_u16(dst, 28, 24);
+        wr_u32(dst, 30, 0); wr_u32(dst, 34, RAY_W * RAY_H * 3);
+        wr_u32(dst, 38, 2835); wr_u32(dst, 42, 2835);
+        wr_u32(dst, 46, 0); wr_u32(dst, 50, 0);
+        for (y = RAY_H - 1; y >= 0; y--) {
+            for (x = 0; x < RAY_W; x++) {
+                c = pix[y * RAY_W + x];
+                w8(dst + p, c & 255); w8(dst + p + 1, (c >>> 8) & 255); w8(dst + p + 2, (c >>> 16) & 255);
+                p += 3;
+            }
+        }
+        return p;
+    }
+
+    func checksum() {
+        var i = 0; var h = 0;
+        for (i = 0; i < RAY_PIX; i += 7) { h = (h * 33 + pix[i]) & 0x7FFFFFFF; }
+        return h;
+    }
+
+    func get_mat()     { return mat_id; }
+    func set_mat(m)    { mat_id = m % 3; }
+    func get_light()   { return light_ang; }
+    func step_light(d) { light_ang = (light_ang + d + 360) % 360; }
+    func get_cam()     { return cam_y; }
+    func step_cam(d)   { cam_y += d; if (cam_y < 16) { cam_y = 16; } if (cam_y > 88) { cam_y = 88; } }
+}
