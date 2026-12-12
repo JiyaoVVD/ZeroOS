@@ -1,0 +1,99 @@
+// =============================================================================
+// /src/tests/test_vortex.z - Release 107 VORTEX Browser E2E Verification
+// Verifies: HTML parser & href extraction, docs:// navigation + Back/Forward,
+//           persistent /home/bookmarks.cfg save & reload
+// =============================================================================
+
+import vdoc;
+
+var u_dig[12];
+byte bm_store[512];
+var  bm_store_len = 0;
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb += 1; }
+    while (nb > 0) { nb -= 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func str_eq_u(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i += 1;
+    }
+    return 0;
+}
+
+func vd_fs_write(path, src, len) {
+    var i = 0;
+    if (str_eq_u(path, "/home/bookmarks.cfg") != 0) {
+        for (i = 0; i < len && i < 511; i += 1) { w8(bm_store + i, r8(src + i)); }
+        w8(bm_store + i, 0);
+        bm_store_len = i;
+    }
+    return len;
+}
+
+func vd_fs_read(path, dst, maxl) {
+    var i = 0; var p = 0;
+    var doc = "# ZLang 14.5 Guide\n## Struct & Array Initializers\n- Global and local struct initializers\n- Array initializer lists\n- See /docs/README.md for quick start\n";
+    if (str_eq_u(path, "/home/bookmarks.cfg") != 0) {
+        for (i = 0; i < bm_store_len && i < maxl; i += 1) { w8(dst + i, r8(bm_store + i)); }
+        return bm_store_len;
+    }
+    if (str_eq_u(path, "/docs/ZLANG_GUIDE.md") != 0) {
+        while (r8(doc + p) != 0 && p < maxl) { w8(dst + p, r8(doc + p)); p += 1; }
+        return p;
+    }
+    return -1;
+}
+
+func vd_http_get(url, dst, maxl) { return -1; }
+
+func main() {
+    var pass = 0; var i = 0; var found_z = 0; var hr = 0;
+    var ok_doc = 0; var ok_bk = 0; var ok_fw = 0;
+
+    // 1. Portal HTML parsing & clickable link extraction
+    vdoc::go("http://zeroos.local/home", 1);
+    for (i = 0; i < vdoc::get_cnt(); i += 1) {
+        hr = vdoc::get_href(i);
+        if (str_eq_u(hr, "docs://ZLANG_GUIDE.md") != 0) { found_z = 1; }
+    }
+    puts_u("[VORTEX] portal_lines="); puti_u(vdoc::get_cnt());
+    puts_u(" title="); puts_u(vdoc::get_title()); puts_u("\n");
+    if (vdoc::get_cnt() >= 8 && found_z == 1) { pass += 1; }
+
+    // 2. Navigate link -> docs://ZLANG_GUIDE.md, Back (<) -> portal, Forward (>) -> docs://ZLANG_GUIDE.md
+    vdoc::go("docs://ZLANG_GUIDE.md", 1);
+    ok_doc = (vdoc::get_cnt() >= 4 && str_eq_u(vdoc::get_url(), "docs://ZLANG_GUIDE.md") != 0);
+    vdoc::back();
+    ok_bk  = (str_eq_u(vdoc::get_url(), "http://zeroos.local/home") != 0);
+    vdoc::fwd();
+    ok_fw  = (str_eq_u(vdoc::get_url(), "docs://ZLANG_GUIDE.md") != 0);
+    puts_u("[VORTEX] nav_doc="); puti_u(ok_doc);
+    puts_u(" back="); puti_u(ok_bk); puts_u(" fwd="); puti_u(ok_fw); puts_u("\n");
+    if (ok_doc != 0 && ok_bk != 0 && ok_fw != 0) { pass += 1; }
+
+    // 3. Persistent /home/bookmarks.cfg save & reload
+    vdoc::bm_load();
+    vdoc::bm_add("DemoZ", "file:///home/codex_demo.z");
+    vdoc::bm_load();
+    puts_u("[VORTEX] bookmarks="); puti_u(vdoc::get_bm_cnt());
+    puts_u(" last="); puts_u(vdoc::get_bm_lbl(5)); puts_u("\n");
+    if (vdoc::get_bm_cnt() == 6 && str_eq_u(vdoc::get_bm_lbl(5), "DemoZ") != 0) { pass += 1; }
+
+    puts_u("VORTEX E2E: "); puti_u(pass); puts_u("/3 PASS!\n");
+    return 0;
+}

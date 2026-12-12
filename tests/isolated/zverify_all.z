@@ -1,12 +1,12 @@
 // =============================================================================
-// /src/tests/zverify_all.z - ZeroOS 26.0 Release 102 Full-Stack Verification
+// /src/tests/zverify_all.z - ZeroOS 26.0 Release 107 Full-Stack Verification
 // Compiled with ZLang 14.0 (/sys/zsc3.rom) | Audits all 8 architectural pillars
 // 19/19 All-Flagship Fleet + ZLang 14.0 Array Initializer Lists
 // =============================================================================
 
 #define R102_MAGIC 102
 #define R102_EXPECT_ZLANG 140
-#define FLAGSHIP_CNT 19
+#define FLAGSHIP_CNT 20
 
 import snap;
 
@@ -119,7 +119,8 @@ func app_path(i) {
     if (i == 15) { return "/bin/oracle.app"; }
     if (i == 16) { return "/bin/cortex.app"; }
     if (i == 17) { return "/bin/aegis.app"; }
-    return "/bin/relic.app";
+    if (i == 18) { return "/bin/relic.app"; }
+    return "/bin/vortex.app";
 }
 
 func desk_path(i) {
@@ -141,7 +142,8 @@ func desk_path(i) {
     if (i == 15) { return "/etc/apps/oracle.desktop"; }
     if (i == 16) { return "/etc/apps/cortex.desktop"; }
     if (i == 17) { return "/etc/apps/aegis.desktop"; }
-    return "/etc/apps/relic.desktop";
+    if (i == 18) { return "/etc/apps/relic.desktop"; }
+    return "/etc/apps/vortex.desktop";
 }
 
 func seed_ramdisk_fs() {
@@ -203,7 +205,7 @@ func main() {
     mnt = fs_mount();
     if (mnt == 0) { seed_ramdisk_fs(); }
 
-    puts_u("=== ZeroOS 26.0 Release 102 Full-Stack Verification ===\n");
+    puts_u("=== ZeroOS 26.0 Release 107 Full-Stack Verification ===\n");
 
     // [1/8] ZLang 14.0 Language, Preprocessor & Initializer Lists
     ok = 0;
@@ -248,7 +250,7 @@ func main() {
         if (fsize(app_path(i)) > 0 && fsize(desk_path(i)) > 0) { cnt = cnt + 1; }
     }
     ok = (cnt == FLAGSHIP_CNT && fsize("/bin/lumen.app") > 20000 && fsize("/bin/zsettings.app") > 15000);
-    puts_u("[4/8] 19/19 All-Flagship Fleet (R101+)   ... ");
+    puts_u("[4/8] 20/20 All-Flagship Fleet (+VORTEX)   ... ");
     passed += print_res(ok);
 
     // [5/8] ZSO 2.0 Shared Libraries
@@ -284,7 +286,7 @@ func main() {
 
     puts_u("RESULT: "); puti_u(passed); puts_u("/8 PASS");
     if (passed == 8) {
-        puts_u(" -- ZEROOS 26.0 RELEASE 102 VERIFIED!\n");
+        puts_u(" -- ZEROOS 26.0 RELEASE 107 VERIFIED!\n");
     } else {
         puts_u(" -- VERIFICATION INCOMPLETE!\n");
     }

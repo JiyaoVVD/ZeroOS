@@ -214,3 +214,6 @@ flowchart LR
 | **Release 100 全栈验证** | Release 100 | 新增 `/home/zverify_all.rom` 8 项全栈自动化验证套件（**`8/8 PASS`**），机内 `/docs/README.md` 与宿主机架构文档同步定版，720p 默认 4 窗旗舰实机 **`F: 0`** 零异常验收通过 |
 
 | **结构精炼与应用收拢** | Release 101 | **24 → 19 全旗舰应用收拢**（`sentinel/bridge/cronos/helios` 无损并入 `LUMEN 2.0` 3 标签、`atlas` 无损并入 `Settings 2.0` 2 标签，`/home/zverify_all.rom` `8/8 PASS`）；宿主机 `apps/`、`sdk/`、`kernel/`、`tests/isolated/` 全量分层归档至 `legacy/`，同步升级 `tools/sync_from_iso.ps1` |
+
+| **OS 底座与工具链大合集** | Release 106 | **`ZLang 14.5`**（全局/局部结构体初始化列表 `{...}`、`__ZLANG__=145`、3-Stage 固定点 `107,285 B`）+ `std_core` 公共算法（`fnv1a`/`sort_i32`/`str_find_ci`）+ **`AURA 5.5`**（`260,258 B` `49.64%` `[A/B PASS]`、`Alt+1/2` 与右键跨工作区迁移窗口 + 可选 PIN 增强锁屏）+ **`POLARIS Shell 4.0`**（`free`/`theme`/`open`/`verify` + 分号命令链） |
+| **全新生态：原生浏览器** | Release 107 | **`VORTEX Browser`**（`/bin/vortex.app` `55,265 B`，全旗舰矩阵迈入 **20/20**）：支持 `http://`（内置 HTML 门户 + `HCR-002` TCP 联网与离线降级）、`docs://` 与 `file://`、轻量 HTML/Markdown 渲染与可点击超链接跳转、16 级前进/后退历史、持久化书签栏 `/home/bookmarks.cfg`，`zverify_all.rom` `8/8 PASS` |

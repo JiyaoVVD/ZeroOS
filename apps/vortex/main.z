@@ -1,0 +1,256 @@
+// =============================================================================
+// /src/apps/vortex/main.z - VORTEX Lightweight HTML/Markdown Hypertext Browser
+// ZLang 14.5 + AURA 5.5 + UiEvent + Clickable Links + History + Bookmarks
+// =============================================================================
+
+#define VORTEX_VER 10
+import vdoc;
+
+const WIN_CANVAS    = 0x001C0000;
+const WIN_HD_CANVAS = 0x00100000;
+var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
+
+func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
+func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
+func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
+func wg_present() {
+    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
+    if (sz > 0) {
+        nw = (sz >>> 16) & 65535; nh = sz & 65535;
+        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
+    }
+}
+func wg_fill_rect(x, y, w, h, col) {
+    var r = 0;
+    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
+    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
+    if (w <= 0 || h <= 0) { return; }
+    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
+}
+func wg_rect(x, y, w, h, col) {
+    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
+    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
+}
+func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+
+// Ring3 hooks for module vdoc
+func vd_fs_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
+func vd_fs_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
+func vd_http_get(url, dst, maxl)  { var fd = os_syscall(SYS_TCPC_CONNECT, url, 80, 0, 0); if (fd < 0) { return -1; } var n = os_syscall(SYS_TCPC_RECV, fd, dst, maxl, 0); os_syscall(SYS_TCPC_CLOSE, fd, 0, 0, 0); return n; }
+
+struct VState { scroll; url_focus; bm_added; };
+struct VState vs = { 0, 0, 0 };
+
+var ui_ok = 0; var core_ok = 0;
+var ui_inf[4]; var core_inf[4];
+struct UiEvent uev;
+byte clk_s[16];
+byte url_in[64];
+var  url_len = 0;
+byte url_disp[68];
+byte status_s[80];
+byte clip_s[112];
+byte num_b[16];
+
+func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
+func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
+func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
+func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+
+func v_app(dst, p, mx, s) {
+    var i = 0; var c = 0;
+    while (p + 1 < mx) { c = r8(s + i); if (c == 0) { break; } w8(dst + p, c); p += 1; i += 1; }
+    w8(dst + p, 0);
+    return p;
+}
+func v_app_i(dst, p, mx, n) { int_to_str(n, num_b); return v_app(dst, p, mx, num_b); }
+
+func sync_url_bar() {
+    var p = 0;
+    url_len = v_app(url_in, 0, 62, vdoc::get_url());
+    vs.scroll = 0;
+    p = v_app(status_s, 0, 76, "Loaded: ");
+    p = v_app(status_s, p, 76, vdoc::get_title());
+    p = v_app(status_s, p, 76, " (");
+    p = v_app_i(status_s, p, 76, vdoc::get_cnt());
+    v_app(status_s, p, 76, " lines)");
+}
+
+func do_copy_clip() {
+    var p = v_app(clip_s, 0, 108, "VORTEX: ");
+    p = v_app(clip_s, p, 108, vdoc::get_url());
+    p = v_app(clip_s, p, 108, " | ");
+    p = v_app(clip_s, p, 108, vdoc::get_title());
+    clip_set(clip_s);
+    v_app(status_s, 0, 76, "Copied URL + title -> /dev/clip");
+}
+
+func main() {
+    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
+    var hb = 0; var hf = 0; var hh = 0; var hg = 0; var hbm = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+    var i = 0; var r = 0; var lidx = 0; var y = 0; var role = 0; var p = 0; var n = 0; var hr = 0;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+
+    vdoc::bm_load();
+    vdoc::go("http://zeroos.local/home", 1);
+    sync_url_bar();
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (uev.resized != 0) { dirty = 1; }
+        }
+
+        if (whl != 0) {
+            vs.scroll -= whl * 2;
+            if (vs.scroll < 0) { vs.scroll = 0; }
+            n = vdoc::get_cnt();
+            if (n > 12 && vs.scroll > n - 12) { vs.scroll = n - 12; }
+            if (n <= 12) { vs.scroll = 0; }
+            dirty = 1;
+        }
+
+        if (key != 0) {
+            if (key == 3) { do_copy_clip(); dirty = 1; }
+            else if (key == 22) {
+                n = clip_get(url_disp, 60);
+                if (n > 0) {
+                    w8(url_disp + n, 0);
+                    url_len = v_app(url_in, 0, 62, url_disp);
+                    vs.url_focus = 1; dirty = 1;
+                }
+            } else if (key == 10 || key == 13) {
+                if (url_len > 0) { vdoc::go(url_in, 1); sync_url_bar(); vs.url_focus = 0; dirty = 1; }
+            } else if ((key == 8 || key == 127) && url_len > 0) {
+                url_len -= 1; w8(url_in + url_len, 0); vs.url_focus = 1; dirty = 1;
+            } else if (key >= 32 && key < 127 && url_len < 60) {
+                w8(url_in + url_len, key); url_len += 1; w8(url_in + url_len, 0); vs.url_focus = 1; dirty = 1;
+            }
+        }
+
+        if (ui_ok != 0) {
+            hb  = zso_ui_hit(mx, my, 10,  8, 24, 18); // <
+            hf  = zso_ui_hit(mx, my, 38,  8, 24, 18); // >
+            hh  = zso_ui_hit(mx, my, 66,  8, 44, 18); // HOME
+            hg  = zso_ui_hit(mx, my, 466, 8, 34, 18); // GO
+            hbm = zso_ui_hit(mx, my, 504, 8, 38, 18); // +BM
+        }
+
+        if (clk != 0) {
+            if (hb != 0 && vdoc::can_back() != 0) { vdoc::back(); sync_url_bar(); dirty = 1; }
+            else if (hf != 0 && vdoc::can_fwd() != 0) { vdoc::fwd(); sync_url_bar(); dirty = 1; }
+            else if (hh != 0) { vdoc::go("http://zeroos.local/home", 1); sync_url_bar(); dirty = 1; }
+            else if (hg != 0 && url_len > 0) { vdoc::go(url_in, 1); sync_url_bar(); vs.url_focus = 0; dirty = 1; }
+            else if (hbm != 0) {
+                vdoc::bm_add("Saved", vdoc::get_url());
+                vs.bm_added += 1;
+                v_app(status_s, 0, 76, "Bookmarked -> /home/bookmarks.cfg");
+                dirty = 1;
+            } else if (mx >= 116 && mx < 462 && my >= 8 && my < 26) {
+                vs.url_focus = 1; dirty = 1;
+            } else if (my >= 35 && my < 53) {
+                // Clickable bookmark bar
+                i = (mx - 12) / 96;
+                if (i >= 0 && i < vdoc::get_bm_cnt()) {
+                    vdoc::go(vdoc::get_bm_url(i), 1);
+                    sync_url_bar(); dirty = 1;
+                }
+            } else if (my >= 64 && my < 292 && mx >= 12 && mx < 608) {
+                // Clickable rendered hyperlink lines!
+                r = (my - 64) / 19;
+                lidx = vs.scroll + r;
+                if (lidx >= 0 && lidx < vdoc::get_cnt()) {
+                    hr = vdoc::get_href(lidx);
+                    if (r8(hr) != 0) {
+                        vdoc::go(hr, 1);
+                        sync_url_bar(); dirty = 1;
+                    }
+                }
+            }
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            if (ui_ok != 0) {
+                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0x38BDF8);
+                zso_ui_btn(wg_canvas, wg_w, 10,  8, 24, 18, vdoc::can_back() != 0 ? 0x12324A : 0x0A1220, 0x38BDF8, hb);
+                zso_ui_btn(wg_canvas, wg_w, 38,  8, 24, 18, vdoc::can_fwd() != 0  ? 0x12324A : 0x0A1220, 0x38BDF8, hf);
+                zso_ui_btn(wg_canvas, wg_w, 66,  8, 44, 18, 0x102E24, 0x4ADE80, hh);
+                zso_ui_btn(wg_canvas, wg_w, 466, 8, 34, 18, 0x0E3622, 0x4ADE80, hg);
+                zso_ui_btn(wg_canvas, wg_w, 504, 8, 38, 18, 0x2E220C, 0xFACC15, hbm);
+            }
+            // URL Address Input Bar
+            wg_fill_rect(116, 8, 346, 18, 0x050914);
+            wg_rect(116, 8, 346, 18, vs.url_focus != 0 ? 0x38BDF8 : 0x24426C);
+
+            // Bookmark Bar
+            wg_fill_rect(4, 33, wg_w - 8, 22, 0x091326);
+            wg_rect(4, 33, wg_w - 8, 22, 0x203A60);
+            for (i = 0; i < vdoc::get_bm_cnt() && i < 6; i += 1) {
+                wg_fill_rect(12 + i * 96, 36, 90, 16, 0x10243E);
+                wg_rect(12 + i * 96, 36, 90, 16, 0x38BDF8);
+            }
+
+            // Hypertext Viewport
+            wg_fill_rect(4, 58, wg_w - 8, 238, 0x070E1D);
+            wg_rect(4, 58, wg_w - 8, 238, 0x24426C);
+
+            for (r = 0; r < 12; r += 1) {
+                lidx = vs.scroll + r;
+                if (lidx >= vdoc::get_cnt()) { break; }
+                y = 64 + r * 19;
+                role = vdoc::get_role(lidx);
+                if (role == 1)      { wg_fill_rect(14, y + 15, 360, 1, 0x1E4A7A); }
+                else if (role == 4) { wg_fill_rect(14, y - 1, 592, 16, 0x0C182C); }
+                else if (role == 5) { wg_fill_rect(16, y + 14, 280, 1, 0x6D28D9); }
+            }
+
+            // Footer
+            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
+            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
+            wg_present();
+
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            wg_glyph(18,  11, 10 | 0x10000, vdoc::can_back() != 0 ? 0xFF38BDF8 : 0xFF475569, "<");
+            wg_glyph(46,  11, 10 | 0x10000, vdoc::can_fwd() != 0  ? 0xFF38BDF8 : 0xFF475569, ">");
+            wg_glyph(73,  11,  9 | 0x10000, 0xFF4ADE80, "HOME");
+            p = v_app(url_disp, 0, 56, url_in);
+            if (vs.url_focus != 0) { v_app(url_disp, p, 58, "_"); }
+            wg_glyph(122, 11,  9 | 0x20000, 0xFFE2E8F0, url_disp);
+            wg_glyph(474, 11,  9 | 0x10000, 0xFF4ADE80, "GO");
+            wg_glyph(511, 11,  9 | 0x10000, 0xFFFACC15, "+BM");
+            wg_glyph(wg_w - 68, 10, 11 | 0x10000, 0xFFFFD166, clk_s);
+
+            for (i = 0; i < vdoc::get_bm_cnt() && i < 6; i += 1) {
+                wg_glyph(18 + i * 96, 39, 9 | 0x10000, 0xFF38BDF8, vdoc::get_bm_lbl(i));
+            }
+
+            for (r = 0; r < 12; r += 1) {
+                lidx = vs.scroll + r;
+                if (lidx >= vdoc::get_cnt()) { break; }
+                y = 64 + r * 19;
+                role = vdoc::get_role(lidx);
+                if (role == 1)      { wg_glyph(14, y,     13 | 0x10000, 0xFF38BDF8, vdoc::get_txt(lidx)); }
+                else if (role == 2) { wg_glyph(14, y + 1, 11 | 0x10000, 0xFF4ADE80, vdoc::get_txt(lidx)); }
+                else if (role == 3) { wg_glyph(14, y + 2, 10 | 0x10000, 0xFFFACC15, vdoc::get_txt(lidx)); }
+                else if (role == 4) { wg_glyph(18, y + 2,  9 | 0x20000, 0xFF7DD3FC, vdoc::get_txt(lidx)); }
+                else if (role == 5) { wg_glyph(16, y + 2,  9 | 0x10000, 0xFFC084FC, vdoc::get_txt(lidx)); }
+                else                { wg_glyph(14, y + 2,  9 | 0x20000, 0xFFE2E8F0, vdoc::get_txt(lidx)); }
+            }
+
+            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            wg_glyph(wg_w - 146, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 14.5 | Ctrl+C");
+        }
+        for (spin = 0; spin < 2200; spin++) {}
+    }
+    return 0;
+}

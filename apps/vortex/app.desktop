@@ -1,0 +1,6 @@
+title=VORTEX Browser
+exec=/bin/vortex.app
+width=620
+height=326
+accent=0x38BDF8
+category=Network

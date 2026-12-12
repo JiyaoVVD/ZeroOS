@@ -1,0 +1,327 @@
+// =============================================================================
+// /src/apps/vortex/mod_render.z - VORTEX HTML/Markdown Hypertext Engine
+// ZLang 14.5 module vdoc: docs://, file://, http://, History Stack, Bookmarks
+// =============================================================================
+
+module vdoc {
+    const MAX_VLINES = 128;
+    const R_TEXT   = 0;
+    const R_H1     = 1;
+    const R_H2     = 2;
+    const R_H3     = 3;
+    const R_CODE   = 4;
+    const R_LINK   = 5;
+    const R_BULLET = 6;
+
+    byte ln_txt[8192];  // 128 x 64 B
+    var  ln_role[128];
+    byte ln_href[6144]; // 128 x 48 B
+    var  ln_cnt = 0;
+
+    byte cur_url[64];
+    byte cur_title[48];
+    byte raw_buf[8192];
+    byte tmp_p[80];
+    byte tmp_ln[64];
+    byte tmp_hr[48];
+    byte bm_io[512];
+
+    // 16-entry navigation history stack
+    byte hist_url[1024]; // 16 x 64 B
+    var  hist_cnt = 0;
+    var  hist_pos = -1;
+
+    // 6-entry persistent bookmarks (/home/bookmarks.cfg)
+    byte bm_lbl[96];  // 6 x 16 B
+    byte bm_url[384]; // 6 x 64 B
+    var  bm_cnt = 0;
+
+    func slen(s) { var i = 0; while (r8(s + i) != 0) { i += 1; } return i; }
+
+    func scpy(dst, src, mx) {
+        var i = 0; var c = 0;
+        while (i + 1 < mx) { c = r8(src + i); w8(dst + i, c); if (c == 0) { return i; } i += 1; }
+        w8(dst + mx - 1, 0);
+        return i;
+    }
+
+    func sapp(dst, p, mx, src) {
+        var i = 0; var c = 0;
+        while (p + 1 < mx) { c = r8(src + i); if (c == 0) { break; } w8(dst + p, c); p += 1; i += 1; }
+        w8(dst + p, 0);
+        return p;
+    }
+
+    func starts(s, pre) {
+        var i = 0; var c = 0;
+        while (1) {
+            c = r8(pre + i); if (c == 0) { return 1; }
+            if (r8(s + i) != c) { return 0; }
+            i += 1;
+        }
+        return 0;
+    }
+
+    func streq(a, b) {
+        var i = 0; var ca = 0; var cb = 0;
+        while (1) {
+            ca = r8(a + i); cb = r8(b + i);
+            if (ca != cb) { return 0; }
+            if (ca == 0)  { return 1; }
+            i += 1;
+        }
+        return 0;
+    }
+
+    func add_line(txt, role, href) {
+        if (ln_cnt >= MAX_VLINES) { return 0; }
+        scpy(ln_txt + (ln_cnt << 6), txt, 64);
+        ln_role[ln_cnt] = role;
+        if (href != 0) { scpy(ln_href + ln_cnt * 48, href, 48); }
+        else           { w8(ln_href + ln_cnt * 48, 0); }
+        if (role == R_H1 && r8(cur_title) == 0) { scpy(cur_title, txt, 48); }
+        ln_cnt += 1;
+        return ln_cnt;
+    }
+
+    // Parse lightweight HTML: <h1>..<h3>, <p>, <li>, <pre>/<code>, <a href="...">, <br>
+    func parse_html(buf, len) {
+        var i = 0; var lp = 0; var role = R_TEXT; var c = 0; var c1 = 0; var c2 = 0;
+        var has_hr = 0; var hp = 0; var k = 0;
+        ln_cnt = 0; w8(cur_title, 0); w8(tmp_ln, 0); w8(tmp_hr, 0);
+        while (i < len && ln_cnt < MAX_VLINES) {
+            c = r8(buf + i);
+            if (c == '<') {
+                c1 = r8(buf + i + 1); c2 = r8(buf + i + 2);
+                if (c1 == '/') {
+                    if (lp > 0) {
+                        w8(tmp_ln + lp, 0);
+                        add_line(tmp_ln, has_hr != 0 ? R_LINK : role, has_hr != 0 ? tmp_hr : 0);
+                        lp = 0; w8(tmp_ln, 0);
+                    }
+                    if (c2 == 'a' || c2 == 'A') { has_hr = 0; w8(tmp_hr, 0); }
+                    else { role = R_TEXT; has_hr = 0; w8(tmp_hr, 0); }
+                } else if ((c1 == 'h' || c1 == 'H') && c2 == '1') {
+                    if (lp > 0) { w8(tmp_ln + lp, 0); add_line(tmp_ln, role, 0); lp = 0; }
+                    role = R_H1;
+                } else if ((c1 == 'h' || c1 == 'H') && c2 == '2') {
+                    if (lp > 0) { w8(tmp_ln + lp, 0); add_line(tmp_ln, role, 0); lp = 0; }
+                    role = R_H2;
+                } else if ((c1 == 'h' || c1 == 'H') && c2 == '3') {
+                    if (lp > 0) { w8(tmp_ln + lp, 0); add_line(tmp_ln, role, 0); lp = 0; }
+                    role = R_H3;
+                } else if (c1 == 'p' || c1 == 'P') {
+                    if (lp > 0) { w8(tmp_ln + lp, 0); add_line(tmp_ln, role, 0); lp = 0; }
+                    role = R_TEXT;
+                } else if ((c1 == 'l' || c1 == 'L') && (c2 == 'i' || c2 == 'I')) {
+                    if (lp > 0) { w8(tmp_ln + lp, 0); add_line(tmp_ln, role, 0); lp = 0; }
+                    role = R_BULLET;
+                    w8(tmp_ln + 0, '*'); w8(tmp_ln + 1, ' '); lp = 2;
+                } else if ((c1 == 'b' || c1 == 'B') && (c2 == 'r' || c2 == 'R')) {
+                    w8(tmp_ln + lp, 0); add_line(tmp_ln, has_hr != 0 ? R_LINK : role, has_hr != 0 ? tmp_hr : 0); lp = 0;
+                } else if ((c1 == 'c' || c1 == 'C') && (c2 == 'o' || c2 == 'O')) {
+                    role = R_CODE;
+                } else if ((c1 == 'a' || c1 == 'A') && c2 == ' ') {
+                    // Extract href="..."
+                    k = i + 2; hp = 0; has_hr = 0;
+                    while (k < len && r8(buf + k) != '>') {
+                        if (r8(buf + k) == 'h' && r8(buf + k + 1) == 'r' && r8(buf + k + 2) == 'e' && r8(buf + k + 3) == 'f' && r8(buf + k + 4) == '=') {
+                            k += 5;
+                            if (r8(buf + k) == 34 || r8(buf + k) == 39) { k += 1; }
+                            while (k < len && r8(buf + k) != 34 && r8(buf + k) != 39 && r8(buf + k) != '>' && hp < 46) {
+                                w8(tmp_hr + hp, r8(buf + k)); hp += 1; k += 1;
+                            }
+                            w8(tmp_hr + hp, 0);
+                            if (hp > 0) { has_hr = 1; }
+                            break;
+                        }
+                        k += 1;
+                    }
+                }
+                while (i < len && r8(buf + i) != '>') { i += 1; }
+                if (i < len) { i += 1; }
+            } else {
+                if (c == 10 || c == 13) { i += 1; continue; }
+                if (c >= 32 && c < 127 && lp < 61) {
+                    w8(tmp_ln + lp, c); lp += 1;
+                }
+                i += 1;
+            }
+        }
+        if (lp > 0) { w8(tmp_ln + lp, 0); add_line(tmp_ln, has_hr != 0 ? R_LINK : role, has_hr != 0 ? tmp_hr : 0); }
+        if (r8(cur_title) == 0) { scpy(cur_title, cur_url, 48); }
+        return ln_cnt;
+    }
+
+    // Parse Markdown / plain text into styled visual lines with auto-detected /docs/*.md links
+    func parse_md(buf, len, is_code_file) {
+        var i = 0; var lp = 0; var c = 0; var role = R_TEXT; var in_code = 0;
+        var st = 0; var k = 0; var hp = 0; var has_hr = 0;
+        ln_cnt = 0; w8(cur_title, 0);
+        while (i < len && ln_cnt < MAX_VLINES) {
+            lp = 0;
+            while (i < len && lp < 62) {
+                c = r8(buf + i); i += 1;
+                if (c == 10) { break; }
+                if (c >= 32 && c < 127) { w8(tmp_ln + lp, c); lp += 1; }
+            }
+            while (i < len && c != 10) { c = r8(buf + i); i += 1; }
+            w8(tmp_ln + lp, 0);
+            if (is_code_file != 0) {
+                add_line(tmp_ln, R_CODE, 0);
+                continue;
+            }
+            if (starts(tmp_ln, "```") != 0) { in_code ^= 1; continue; }
+            if (in_code != 0) { add_line(tmp_ln, R_CODE, 0); continue; }
+            if (lp == 0) { continue; }
+            role = R_TEXT; st = 0; has_hr = 0; w8(tmp_hr, 0);
+            if (starts(tmp_ln, "### ") != 0)     { role = R_H3; st = 4; }
+            else if (starts(tmp_ln, "## ") != 0) { role = R_H2; st = 3; }
+            else if (starts(tmp_ln, "# ") != 0)  { role = R_H1; st = 2; }
+            else if (starts(tmp_ln, "- ") != 0 || starts(tmp_ln, "* ") != 0) { role = R_BULLET; }
+
+            // Detect inline /docs/<file>.md clickable link
+            k = st;
+            while (k + 6 < lp) {
+                if (starts(tmp_ln + k, "/docs/") != 0) {
+                    hp = sapp(tmp_hr, 0, 46, "docs://");
+                    k += 6;
+                    while (k < lp && r8(tmp_ln + k) != ' ' && r8(tmp_ln + k) != '`' && r8(tmp_ln + k) != ')' && r8(tmp_ln + k) != '|' && hp < 46) {
+                        w8(tmp_hr + hp, r8(tmp_ln + k)); hp += 1; k += 1;
+                    }
+                    w8(tmp_hr + hp, 0);
+                    has_hr = 1;
+                    role = R_LINK;
+                    break;
+                }
+                k += 1;
+            }
+            add_line(tmp_ln + st, role, has_hr != 0 ? tmp_hr : 0);
+        }
+        if (r8(cur_title) == 0) { scpy(cur_title, cur_url, 48); }
+        return ln_cnt;
+    }
+
+    func load_portal() {
+        var html = "<h1>ZeroOS 26.0 VORTEX Portal</h1><p>AURA 5.5 + ZLang 14.5 Lightweight Hypertext Browser</p><h2>In-OS Documentation (Click Any Link)</h2><li><a href=\"docs://README.md\">ZeroOS 26.0 User Quick Start (README.md)</a></li><li><a href=\"docs://ZLANG_GUIDE.md\">ZLang 14.5 Language & std_core Reference</a></li><li><a href=\"docs://SYSTEM_GUIDE.md\">AURA 5.5, BRIDGE VFS & AEGIS Security Guide</a></li><li><a href=\"docs://APPS_MANUAL.md\">20/20 All-Flagship Applications Manual</a></li><h2>System Files & Source Inspection</h2><li><a href=\"file:///home/codex_demo.z\">Inspect /home/codex_demo.z (ZLang 14.5)</a></li><li><a href=\"file:///etc/aura.cfg\">Inspect /etc/aura.cfg (Theme Config)</a></li><p>Tip: Click links, use < > history, wheel scroll, or +BM.</p>";
+        return parse_html(html, slen(html));
+    }
+
+    func go(url, push_h) {
+        var n = 0; var p = 0; var is_code = 0;
+        scpy(cur_url, url, 64);
+        if (push_h != 0) {
+            if (hist_pos < 15) { hist_pos += 1; }
+            scpy(hist_url + (hist_pos << 6), cur_url, 64);
+            hist_cnt = hist_pos + 1;
+        }
+        if (streq(cur_url, "http://zeroos.local/home") != 0 || streq(cur_url, "home") != 0) {
+            scpy(cur_url, "http://zeroos.local/home", 64);
+            return load_portal();
+        }
+        if (starts(cur_url, "docs://") != 0) {
+            p = sapp(tmp_p, 0, 78, "/docs/");
+            sapp(tmp_p, p, 78, cur_url + 7);
+            n = vd_fs_read(tmp_p, raw_buf, 8000);
+            if (n > 0) { w8(raw_buf + n, 0); return parse_md(raw_buf, n, 0); }
+            return parse_html("<h1>404 Document Not Found</h1><p>Could not read ZeroFS document.</p><li><a href=\"http://zeroos.local/home\">Return to VORTEX Portal</a></li>", 142);
+        }
+        if (starts(cur_url, "file://") != 0) {
+            scpy(tmp_p, cur_url + 7, 78);
+            n = vd_fs_read(tmp_p, raw_buf, 8000);
+            if (n > 0) {
+                w8(raw_buf + n, 0);
+                is_code = 1;
+                if (n > 3 && r8(tmp_p + slen(tmp_p) - 2) == 'm' && r8(tmp_p + slen(tmp_p) - 1) == 'd') { is_code = 0; }
+                return parse_md(raw_buf, n, is_code);
+            }
+            return parse_html("<h1>404 File Not Found</h1><p>Could not read ZeroFS file.</p><li><a href=\"http://zeroos.local/home\">Return to VORTEX Portal</a></li>", 134);
+        }
+        // External http:// via HCR-002 hook with graceful offline fallback
+        n = vd_http_get(cur_url, raw_buf, 7800);
+        if (n > 8) {
+            w8(raw_buf + n, 0);
+            return parse_html(raw_buf, n);
+        }
+        return parse_html("<h1>Offline / Host Unreachable</h1><p>HCR-002 network bridge offline or host unreachable.</p><li><a href=\"http://zeroos.local/home\">Return to VORTEX Local Portal</a></li><li><a href=\"docs://README.md\">Browse Offline /docs/README.md</a></li>", 238);
+    }
+
+    func can_back() { return hist_pos > 0; }
+    func can_fwd()  { return hist_pos + 1 < hist_cnt; }
+    func back() {
+        if (hist_pos <= 0) { return 0; }
+        hist_pos -= 1;
+        return go(hist_url + (hist_pos << 6), 0);
+    }
+    func fwd() {
+        if (hist_pos + 1 >= hist_cnt) { return 0; }
+        hist_pos += 1;
+        return go(hist_url + (hist_pos << 6), 0);
+    }
+
+    func bm_seed() {
+        bm_cnt = 0;
+        scpy(bm_lbl + 0,  "Portal",  16); scpy(bm_url + 0,   "http://zeroos.local/home", 64);
+        scpy(bm_lbl + 16, "README",  16); scpy(bm_url + 64,  "docs://README.md", 64);
+        scpy(bm_lbl + 32, "ZLang14", 16); scpy(bm_url + 128, "docs://ZLANG_GUIDE.md", 64);
+        scpy(bm_lbl + 48, "SysGuide",16); scpy(bm_url + 192, "docs://SYSTEM_GUIDE.md", 64);
+        scpy(bm_lbl + 64, "AppsDoc", 16); scpy(bm_url + 256, "docs://APPS_MANUAL.md", 64);
+        bm_cnt = 5;
+    }
+
+    func bm_save() {
+        var i = 0; var p = 0;
+        for (i = 0; i < bm_cnt; i += 1) {
+            p = sapp(bm_io, p, 500, bm_lbl + (i << 4));
+            p = sapp(bm_io, p, 500, "|");
+            p = sapp(bm_io, p, 500, bm_url + (i << 6));
+            p = sapp(bm_io, p, 500, "\n");
+        }
+        vd_fs_write("/home/bookmarks.cfg", bm_io, p);
+        return p;
+    }
+
+    func bm_load() {
+        var n = vd_fs_read("/home/bookmarks.cfg", bm_io, 500);
+        var i = 0; var lp = 0; var up = 0; var c = 0;
+        if (n <= 4) { bm_seed(); bm_save(); return bm_cnt; }
+        bm_cnt = 0;
+        while (i < n && bm_cnt < 6) {
+            lp = 0; up = 0;
+            while (i < n && r8(bm_io + i) != '|' && r8(bm_io + i) != 10) {
+                if (lp < 15) { w8(bm_lbl + (bm_cnt << 4) + lp, r8(bm_io + i)); lp += 1; }
+                i += 1;
+            }
+            w8(bm_lbl + (bm_cnt << 4) + lp, 0);
+            if (i < n && r8(bm_io + i) == '|') { i += 1; }
+            while (i < n && r8(bm_io + i) != 10 && r8(bm_io + i) != 13) {
+                if (up < 63) { w8(bm_url + (bm_cnt << 6) + up, r8(bm_io + i)); up += 1; }
+                i += 1;
+            }
+            w8(bm_url + (bm_cnt << 6) + up, 0);
+            while (i < n && (r8(bm_io + i) == 10 || r8(bm_io + i) == 13)) { i += 1; }
+            if (lp > 0 && up > 0) { bm_cnt += 1; }
+        }
+        if (bm_cnt == 0) { bm_seed(); }
+        return bm_cnt;
+    }
+
+    func bm_add(lbl, url) {
+        var idx = bm_cnt;
+        if (idx >= 6) { idx = 5; } else { bm_cnt += 1; }
+        scpy(bm_lbl + (idx << 4), lbl, 16);
+        scpy(bm_url + (idx << 6), url, 64);
+        bm_save();
+        return bm_cnt;
+    }
+
+    func get_url()      { return cur_url; }
+    func get_title()    { return cur_title; }
+    func get_cnt()      { return ln_cnt; }
+    func get_txt(i)     { return ln_txt + (i << 6); }
+    func get_role(i)    { return ln_role[i]; }
+    func get_href(i)    { return ln_href + i * 48; }
+    func get_bm_cnt()   { return bm_cnt; }
+    func get_bm_lbl(i)  { return bm_lbl + (i << 4); }
+    func get_bm_url(i)  { return bm_url + (i << 6); }
+}
