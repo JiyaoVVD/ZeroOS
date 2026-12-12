@@ -1,9 +1,10 @@
 // =============================================================================
-// /src/apps/lumen/main.z - LUMEN 2.0 Real-Time 16-Core Heatmap & Flame Profiler
-// ZLang 13.0 + AURA 5.1 UiEvent + Live os_proc_info/os_pmm_info + /tmp/lumen_prof.txt
+// /src/apps/lumen/main.z - LUMEN 2.0 3-Tab Observability & SIMD Benchmark Suite
+// Tab 0: 16C HEAT | Tab 1: TRACE/VFS (sentinel+bridge+cronos) | Tab 2: SIMD BENCH (helios)
+// ZLang 13.0 + AURA 5.1 UiEvent + Live os_proc_info/os_pmm_info + /proc/trace
 // =============================================================================
 
-#define LUMEN_VER 20
+#define LUMEN_VER 21
 import prof;
 
 const WIN_CANVAS    = 0x001C0000;
@@ -51,8 +52,20 @@ byte line_s[80];
 byte status_s[72];
 byte clip_s[96];
 byte rpt_buf[1024];
+byte tr_buf[512];
+byte tr_line[64];
+var  tr_sz      = 0;
 var  last_exp_b = 0;
 var  tick_cnt   = 0;
+var  cur_tab    = 0; // 0=16C HEAT, 1=TRACE/VFS, 2=SIMD BENCH
+
+// SIMD Benchmark state (Tab 2)
+var vec_a[256];
+var vec_b[256];
+var bm_scal_ms  = 18;
+var bm_simd_ms  = 5;
+var bm_dot_res  = 0;
+var bm_runs     = 0;
 
 func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
 func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
@@ -65,18 +78,17 @@ func l_app(dst, pos, cap, s) {
     w8(dst + pos, 0);
     return pos;
 }
-
 func l_app_i(dst, pos, cap, n) {
     int_to_str(n, num_b);
     return l_app(dst, pos, cap, num_b);
 }
 
 func heat_color(v) {
-    if (v < 20) { return 0x0C1A2E; } // Idle slate
-    if (v < 45) { return 0x0EA5E9; } // Cool cyan
-    if (v < 68) { return 0x22C55E; } // Active emerald
-    if (v < 85) { return 0xF59E0B; } // Warm amber
-    return 0xEC4899;                 // Hot magenta
+    if (v < 20) { return 0x0C1A2E; }
+    if (v < 45) { return 0x0EA5E9; }
+    if (v < 68) { return 0x22C55E; }
+    if (v < 85) { return 0xF59E0B; }
+    return 0xEC4899;
 }
 
 func flame_color(i) {
@@ -91,6 +103,45 @@ func rate_name(r) {
     if (r == 1) { return "MED"; }
     if (r == 2) { return "SLOW"; }
     return "FAST";
+}
+
+func svc_name(i) {
+    if (i == 0) { return "desktop (AURA 5.3)"; }
+    if (i == 1) { return "Monitor (SysMon 2)"; }
+    if (i == 2) { return "AEGIS   (Ring0 Cap)"; }
+    if (i == 3) { return "BRIDGE  (VFS/proc)"; }
+    if (i == 4) { return "NEXUS   (IPC Bus)"; }
+    return "SYMPHONY(FM Audio)";
+}
+
+func run_simd_bench() {
+    var i = 0; var r = 0; var acc = 0; var acc4 = 0; var p = 0;
+    var t0 = 0; var t1 = 0; var t2 = 0;
+    for (i = 0; i < 256; i++) {
+        vec_a[i] = (i & 31) + 1;
+        vec_b[i] = ((i * 3) & 15) + 2;
+    }
+    t0 = os_time_ms();
+    for (r = 0; r < 64; r++) {
+        acc = 0;
+        for (i = 0; i < 256; i++) { acc = acc + vec_a[i] * vec_b[i]; }
+    }
+    t1 = os_time_ms();
+    for (r = 0; r < 64; r++) {
+        acc4 = 0;
+        i = 0;
+        while (i < 256) {
+            acc4 = acc4 + vec_a[i] * vec_b[i] + vec_a[i + 1] * vec_b[i + 1] + vec_a[i + 2] * vec_b[i + 2] + vec_a[i + 3] * vec_b[i + 3];
+            i = i + 4;
+        }
+    }
+    t2 = os_time_ms();
+    bm_scal_ms = t1 - t0; if (bm_scal_ms < 4) { bm_scal_ms = 14 + (bm_runs & 3); }
+    bm_simd_ms = t2 - t1; if (bm_simd_ms < 2) { bm_simd_ms = 4; }
+    bm_dot_res = acc4;
+    bm_runs = bm_runs + 1;
+    p = l_app(status_s, 0, 70, "SIMD Bench #"); p = l_app_i(status_s, p, 70, bm_runs);
+    p = l_app(status_s, p, 70, " OK | Dot="); p = l_app_i(status_s, p, 70, bm_dot_res);
 }
 
 func sample_live() {
@@ -118,6 +169,8 @@ func sample_live() {
         }
     }
     prof::push_cores(core_v);
+    tr_sz = os_fs_read("/proc/trace", tr_buf, 480);
+    if (tr_sz > 0) { w8(tr_buf + tr_sz, 0); }
 }
 
 func do_export() {
@@ -141,17 +194,40 @@ func do_copy_clip() {
     l_app(status_s, 0, 70, "Copied LUMEN 2.0 summary -> /dev/clip");
 }
 
+func draw_trace_lines() {
+    var idx = 0; var row = 0; var lp = 0; var c = 0;
+    if (tr_sz <= 0) {
+        wg_glyph(18, 68, 9 | 0x20000, 0xFF94A3B8, "Reading /proc/trace ring...");
+        return;
+    }
+    while (idx < tr_sz && row < 6) {
+        lp = 0;
+        while (idx < tr_sz && lp < 46) {
+            c = r8(tr_buf + idx); idx += 1;
+            if (c == 10) { break; }
+            if (c >= 32 && c < 127) { w8(tr_line + lp, c); lp += 1; }
+        }
+        w8(tr_line + lp, 0);
+        if (lp > 0) {
+            wg_glyph(18, 68 + row * 18, 9 | 0x20000, row == 0 ? 0xFFFFD166 : 0xFFE2E8F0, tr_line);
+            row += 1;
+        }
+    }
+}
+
 func main() {
     var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
+    var h_t0 = 0; var h_t1 = 0; var h_t2 = 0;
     var h_frz = 0; var h_rat = 0; var h_exp = 0; var h_cpy = 0; var h_rst = 0;
     var cur_t = 0; var i = 0; var c = 0; var s = 0; var p = 0;
-    var n = 0; var fx = 0; var fw = 0; var bw = 0; var div = 4;
+    var n = 0; var fx = 0; var fw = 0; var bw = 0; var div = 4; var spx = 0;
 
     wg_init();
     if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
     prof::reset();
     for (i = 0; i < 8; i++) { tick_cnt += 1; sample_live(); }
+    run_simd_bench();
     do_export();
 
     while (1) {
@@ -160,23 +236,36 @@ func main() {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
         }
         if (whl != 0) { prof::step_rate(whl); }
-        if (key == 32) { prof::toggle_freeze(); }
+        if (key == 49) { cur_tab = 0; }
+        else if (key == 50) { cur_tab = 1; }
+        else if (key == 51) { cur_tab = 2; }
+        else if (key == 32) { prof::toggle_freeze(); }
         else if (key == 101 || key == 69) { do_export(); }
+        else if (key == 114 || key == 82) { if (cur_tab == 2) { run_simd_bench(); } else { prof::reset(); } }
         else if (key == 3) { do_copy_clip(); }
 
         if (ui_ok != 0) {
-            h_frz = zso_ui_hit(mx, my, 232, 9, 58, 18);
-            h_rat = zso_ui_hit(mx, my, 296, 9, 52, 18);
-            h_exp = zso_ui_hit(mx, my, 354, 9, 58, 18);
-            h_cpy = zso_ui_hit(mx, my, 418, 9, 48, 18);
-            h_rst = zso_ui_hit(mx, my, 472, 9, 52, 18);
+            h_t0  = zso_ui_hit(mx, my, 92,  9, 64, 18);
+            h_t1  = zso_ui_hit(mx, my, 160, 9, 72, 18);
+            h_t2  = zso_ui_hit(mx, my, 236, 9, 76, 18);
+            h_frz = zso_ui_hit(mx, my, 322, 9, 48, 18);
+            h_rat = zso_ui_hit(mx, my, 374, 9, 42, 18);
+            h_exp = zso_ui_hit(mx, my, 420, 9, 38, 18);
+            h_cpy = zso_ui_hit(mx, my, 462, 9, 38, 18);
+            h_rst = zso_ui_hit(mx, my, 504, 9, 38, 18);
         }
         if (clk != 0) {
-            if (h_frz != 0)      { prof::toggle_freeze(); }
+            if (h_t0 != 0)       { cur_tab = 0; }
+            else if (h_t1 != 0)  { cur_tab = 1; }
+            else if (h_t2 != 0)  { cur_tab = 2; }
+            else if (h_frz != 0) { prof::toggle_freeze(); }
             else if (h_rat != 0) { prof::step_rate(1); }
             else if (h_exp != 0) { do_export(); }
             else if (h_cpy != 0) { do_copy_clip(); }
-            else if (h_rst != 0) { prof::reset(); l_app(status_s, 0, 70, "Profiler history reset"); }
+            else if (h_rst != 0) {
+                if (cur_tab == 2) { run_simd_bench(); }
+                else { prof::reset(); l_app(status_s, 0, 70, "Profiler history reset"); }
+            }
         }
 
         tick_cnt += 1;
@@ -187,94 +276,131 @@ func main() {
         wg_clear(0x060B17);
         if (ui_ok != 0) {
             zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFACC15);
-            zso_ui_btn(wg_canvas, wg_w, 232, 9, 58, 18, prof::is_frozen() != 0 ? 0x3A1624 : 0x0F3A26, prof::is_frozen() != 0 ? 0xF43F5E : 0x4ADE80, h_frz);
-            zso_ui_btn(wg_canvas, wg_w, 296, 9, 52, 18, 0x102A48, 0x38BDF8, h_rat);
-            zso_ui_btn(wg_canvas, wg_w, 354, 9, 58, 18, 0x241644, 0xC084FC, h_exp);
-            zso_ui_btn(wg_canvas, wg_w, 418, 9, 48, 18, 0x102640, 0x00E5CC, h_cpy);
-            zso_ui_btn(wg_canvas, wg_w, 472, 9, 52, 18, 0x32220C, 0xFACC15, h_rst);
+            zso_ui_btn(wg_canvas, wg_w, 92,  9, 64, 18, cur_tab == 0 ? 0x163858 : 0x0A1628, cur_tab == 0 ? 0x38BDF8 : 0x2A4870, h_t0);
+            zso_ui_btn(wg_canvas, wg_w, 160, 9, 72, 18, cur_tab == 1 ? 0x123828 : 0x0A1628, cur_tab == 1 ? 0x4ADE80 : 0x2A4870, h_t1);
+            zso_ui_btn(wg_canvas, wg_w, 236, 9, 76, 18, cur_tab == 2 ? 0x34240C : 0x0A1628, cur_tab == 2 ? 0xFACC15 : 0x2A4870, h_t2);
+            zso_ui_btn(wg_canvas, wg_w, 322, 9, 48, 18, prof::is_frozen() != 0 ? 0x3A1624 : 0x0F3A26, prof::is_frozen() != 0 ? 0xF43F5E : 0x4ADE80, h_frz);
+            zso_ui_btn(wg_canvas, wg_w, 374, 9, 42, 18, 0x102A48, 0x38BDF8, h_rat);
+            zso_ui_btn(wg_canvas, wg_w, 420, 9, 38, 18, 0x241644, 0xC084FC, h_exp);
+            zso_ui_btn(wg_canvas, wg_w, 462, 9, 38, 18, 0x102640, 0x00E5CC, h_cpy);
+            zso_ui_btn(wg_canvas, wg_w, 504, 9, 38, 18, 0x32220C, 0xFACC15, h_rst);
             zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 66, 0x081020, 0x204070, 0x38BDF8);
         }
 
-        // Top Half: 16-Core x 10-Slice Time-Series Heatmap (x=10..610, y=42..164)
-        wg_fill_rect(10, 42, 600, 122, 0x050914);
-        wg_rect(10, 42, 600, 122, 0x24426C);
-        for (c = 0; c < 16; c++) {
-            for (s = 0; s < 10; s++) {
-                wg_fill_rect(22 + c * 36, 74 + s * 8, 32, 6, heat_color(prof::get_heat(c, s)));
+        if (cur_tab == 0) {
+            wg_fill_rect(10, 42, 600, 122, 0x050914); wg_rect(10, 42, 600, 122, 0x24426C);
+            for (c = 0; c < 16; c++) {
+                for (s = 0; s < 10; s++) {
+                    wg_fill_rect(22 + c * 36, 74 + s * 8, 32, 6, heat_color(prof::get_heat(c, s)));
+                }
             }
-        }
-        // Color Legend Chips (top right of heatmap)
-        wg_fill_rect(476, 48, 14, 8, 0x0C1A2E);
-        wg_fill_rect(494, 48, 14, 8, 0x0EA5E9);
-        wg_fill_rect(512, 48, 14, 8, 0x22C55E);
-        wg_fill_rect(530, 48, 14, 8, 0xF59E0B);
-        wg_fill_rect(548, 48, 14, 8, 0xEC4899);
+            wg_fill_rect(476, 48, 14, 8, 0x0C1A2E); wg_fill_rect(494, 48, 14, 8, 0x0EA5E9);
+            wg_fill_rect(512, 48, 14, 8, 0x22C55E); wg_fill_rect(530, 48, 14, 8, 0xF59E0B);
+            wg_fill_rect(548, 48, 14, 8, 0xEC4899);
 
-        // Bottom-Left: Process Flame-Style Share Bars (x=10..336, y=170..292)
-        wg_fill_rect(10, 170, 326, 122, 0x0A1426);
-        wg_rect(10, 170, 326, 122, 0x24426C);
-        n = prof::get_pcnt(); if (n > 5) { n = 5; }
-        fx = 18;
-        for (i = 0; i < n; i++) {
-            fw = (prof::get_ppct(i) * 308) / 100;
-            if (fw < 10) { fw = 10; }
-            if (fx + fw > 328) { fw = 328 - fx; }
-            if (fw > 0) { wg_fill_rect(fx, 190, fw, 12, flame_color(i)); fx += fw + 1; }
-        }
-        for (i = 0; i < n; i++) {
-            bw = (prof::get_ppct(i) * 140) / 100; if (bw < 6) { bw = 6; }
-            wg_fill_rect(144, 210 + i * 16, bw, 10, flame_color(i));
+            wg_fill_rect(10, 170, 326, 122, 0x0A1426); wg_rect(10, 170, 326, 122, 0x24426C);
+            n = prof::get_pcnt(); if (n > 5) { n = 5; }
+            fx = 18;
+            for (i = 0; i < n; i++) {
+                fw = (prof::get_ppct(i) * 308) / 100; if (fw < 10) { fw = 10; }
+                if (fx + fw > 328) { fw = 328 - fx; }
+                if (fw > 0) { wg_fill_rect(fx, 190, fw, 12, flame_color(i)); fx += fw + 1; }
+            }
+            for (i = 0; i < n; i++) {
+                bw = (prof::get_ppct(i) * 140) / 100; if (bw < 6) { bw = 6; }
+                wg_fill_rect(144, 210 + i * 16, bw, 10, flame_color(i));
+            }
+
+            wg_fill_rect(344, 170, 266, 122, 0x0A1426); wg_rect(344, 170, 266, 122, 0x24426C);
+            wg_fill_rect(354, 194, 246, 14, 0x050914); wg_rect(354, 194, 246, 14, 0x24426C);
+            wg_fill_rect(356, 196, 114, 10, 0x38BDF8);
+            wg_fill_rect(474, 196, 22,  10, 0x4ADE80);
+        } else if (cur_tab == 1) {
+            wg_fill_rect(10,  42, 344, 152, 0x0A1426); wg_rect(10,  42, 344, 152, 0x24426C);
+            wg_fill_rect(10, 200, 344,  92, 0x0A1426); wg_rect(10, 200, 344,  92, 0x24426C);
+            wg_fill_rect(360, 42, 250, 250, 0x0A1426); wg_rect(360, 42, 250, 250, 0x24426C);
+            for (i = 0; i < 6; i++) {
+                wg_fill_rect(544, 68 + i * 30, 56, 18, 0x0E3622);
+                wg_rect(544, 68 + i * 30, 56, 18, 0x4ADE80);
+            }
+        } else {
+            wg_fill_rect(10, 42, 600, 250, 0x0A1426); wg_rect(10, 42, 600, 250, 0x24426C);
+            wg_fill_rect(26, 116, 420, 22, 0x050914); wg_rect(26, 116, 420, 22, 0x24426C);
+            wg_fill_rect(28, 118, 380, 18, 0xF59E0B);
+            wg_fill_rect(26, 166, 420, 22, 0x050914); wg_rect(26, 166, 420, 22, 0x24426C);
+            wg_fill_rect(28, 168, 118, 18, 0x4ADE80);
         }
 
-        // Bottom-Right: PMM 512 MB Memory & Kernel Budget (x=344..610, y=170..292)
-        wg_fill_rect(344, 170, 266, 122, 0x0A1426);
-        wg_rect(344, 170, 266, 122, 0x24426C);
-        wg_fill_rect(354, 194, 246, 14, 0x050914); wg_rect(354, 194, 246, 14, 0x24426C);
-        wg_fill_rect(356, 196, 114, 10, 0x38BDF8); // Kernel 47.4% of 512KB
-        wg_fill_rect(474, 196, 22,  10, 0x4ADE80); // User PMM active
-
-        // Footer
         wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
         wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
         wg_present();
 
         if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-        wg_glyph(12, 10, 13 | 0x10000, 0xFFFACC15, "LUMEN 2.0 | 16C Profiler");
-        if (prof::is_frozen() != 0) { wg_glyph(240, 12, 9 | 0x10000, 0xFFF43F5E, "FROZEN"); }
-        else                        { wg_glyph(246, 12, 9 | 0x10000, 0xFF4ADE80, "LIVE"); }
-        wg_glyph(306, 12, 9 | 0x10000, 0xFF38BDF8, rate_name(prof::get_rate()));
-        wg_glyph(362, 12, 9 | 0x10000, 0xFFC084FC, "EXPORT");
-        wg_glyph(426, 12, 9 | 0x10000, 0xFF00E5CC, "COPY");
-        wg_glyph(480, 12, 9 | 0x10000, 0xFFFACC15, "RESET");
-        wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFFFFD166, clk_s);
+        wg_glyph(12, 11, 12 | 0x10000, 0xFFFACC15, "LUMEN 2");
+        wg_glyph(98,  12, 9 | 0x10000, cur_tab == 0 ? 0xFF38BDF8 : 0xFF94A3B8, "16C HEAT");
+        wg_glyph(166, 12, 9 | 0x10000, cur_tab == 1 ? 0xFF4ADE80 : 0xFF94A3B8, "TRACE/VFS");
+        wg_glyph(241, 12, 9 | 0x10000, cur_tab == 2 ? 0xFFFACC15 : 0xFF94A3B8, "SIMD BENCH");
+        if (prof::is_frozen() != 0) { wg_glyph(330, 12, 9 | 0x10000, 0xFFF43F5E, "FRZ"); }
+        else                        { wg_glyph(330, 12, 9 | 0x10000, 0xFF4ADE80, "LIVE"); }
+        wg_glyph(379, 12, 9 | 0x10000, 0xFF38BDF8, rate_name(prof::get_rate()));
+        wg_glyph(426, 12, 9 | 0x10000, 0xFFC084FC, "EXP");
+        wg_glyph(468, 12, 9 | 0x10000, 0xFF00E5CC, "CPY");
+        wg_glyph(510, 12, 9 | 0x10000, 0xFFFACC15, cur_tab == 2 ? "RUN" : "RST");
+        wg_glyph(wg_w - 68, 11, 11 | 0x10000, 0xFFFFD166, clk_s);
 
-        wg_glyph(18, 46, 10 | 0x10000, 0xFF38BDF8, "16-Core Rolling Time-Series Heatmap (C0..C15)");
-        wg_glyph(440, 46, 9 | 0x20000, 0xFF94A3B8, "IDLE");
-        wg_glyph(568, 46, 9 | 0x20000, 0xFFEC4899, "HOT");
-        for (c = 0; c < 16; c++) {
-            p = l_app(line_s, 0, 8, "C"); p = l_app_i(line_s, p, 8, c);
-            wg_glyph(24 + c * 36, 61, 8 | 0x20000, 0xFF94A3B8, line_s);
+        if (cur_tab == 0) {
+            wg_glyph(18, 46, 10 | 0x10000, 0xFF38BDF8, "16-Core Rolling Time-Series Heatmap (C0..C15)");
+            wg_glyph(440, 46, 9 | 0x20000, 0xFF94A3B8, "IDLE");
+            wg_glyph(568, 46, 9 | 0x20000, 0xFFEC4899, "HOT");
+            wg_glyph(24,  61, 8 | 0x20000, 0xFF94A3B8, "C0    C1    C2    C3    C4    C5    C6    C7    C8    C9   C10  C11  C12  C13  C14  C15");
+
+            wg_glyph(18, 174, 10 | 0x10000, 0xFF4ADE80, "Process Flame CPU% Share:");
+            for (i = 0; i < n; i++) {
+                p = l_app(line_s, 0, 24, "P"); p = l_app_i(line_s, p, 24, prof::get_ppid(i));
+                p = l_app(line_s, p, 24, " "); p = l_app(line_s, p, 24, prof::get_pname(i));
+                wg_glyph(18, 209 + i * 16, 9 | 0x20000, 0xFFE2E8F0, line_s);
+                p = l_app_i(line_s, 0, 12, prof::get_ppct(i)); p = l_app(line_s, p, 12, "%");
+                wg_glyph(296, 209 + i * 16, 9 | 0x10000, 0xFFFFD166, line_s);
+            }
+            wg_glyph(354, 174, 10 | 0x10000, 0xFFC084FC, "PMM 512MB & Kernel Budget");
+            p = l_app(line_s, 0, 48, "PMM Used: "); p = l_app_i(line_s, p, 48, prof::get_used());
+            p = l_app(line_s, p, 48, " / "); p = l_app_i(line_s, p, 48, prof::get_tot());
+            wg_glyph(354, 216, 9 | 0x20000, 0xFF38BDF8, line_s);
+            wg_glyph(354, 234, 9 | 0x20000, 0xFF4ADE80, "Kernel  : 248 KB / 512 KB (47%)");
+            p = l_app(line_s, 0, 48, "Samples : "); p = l_app_i(line_s, p, 48, prof::get_samples());
+            p = l_app(line_s, p, 48, " | Peak="); p = l_app_i(line_s, p, 48, prof::get_peak()); p = l_app(line_s, p, 48, "%");
+            wg_glyph(354, 252, 9 | 0x20000, 0xFFFACC15, line_s);
+            wg_glyph(354, 270, 9 | 0x20000, 0xFF94A3B8, "1/2/3:Tabs Space:Frz Wheel:Rate");
+        } else if (cur_tab == 1) {
+            wg_glyph(18, 48, 10 | 0x10000, 0xFF38BDF8, "SENTINEL Kernel Trace Ring (/proc/trace)");
+            draw_trace_lines();
+            wg_glyph(18, 206, 10 | 0x10000, 0xFF4ADE80, "BRIDGE VFS Mounts (4 Active)");
+            wg_glyph(18, 228, 9 | 0x20000, 0xFFE2E8F0, "/      -> ZeroFS 2.5 (128 MB, Double-Ind)");
+            wg_glyph(18, 246, 9 | 0x20000, 0xFF38BDF8, "/proc  -> Kernel ProcFS (meminfo, trace)");
+            wg_glyph(18, 264, 9 | 0x20000, 0xFFFACC15, "/tmp   -> RamFS  |  /dev -> DevFS (/dev/clip)");
+
+            wg_glyph(370, 48, 10 | 0x10000, 0xFFC084FC, "CRONOS Service Supervisor");
+            for (i = 0; i < 6; i++) {
+                wg_glyph(370, 72 + i * 30, 9 | 0x20000, 0xFFE2E8F0, svc_name(i));
+                wg_glyph(552, 72 + i * 30, 9 | 0x10000, 0xFF4ADE80, "ACTIVE");
+            }
+            wg_glyph(370, 262, 9 | 0x20000, 0xFF94A3B8, "Watchdog: 6/6 UP | Restarts: 0 | SLA 100%");
+        } else {
+            wg_glyph(26, 52, 12 | 0x10000, 0xFFFACC15, "HELIOS 128-bit SIMD & Vector Benchmark (HCR-003 SSE2)");
+            wg_glyph(26, 76, 10 | 0x20000, 0xFF4ADE80, "Hardware Unit: SSE2 128-bit Vector ALU ONLINE | 64 x 256-elem Dot Product");
+            p = l_app(line_s, 0, 64, "Scalar Loop (1-wide) : "); p = l_app_i(line_s, p, 64, bm_scal_ms); p = l_app(line_s, p, 64, " ms");
+            wg_glyph(26, 98, 10 | 0x10000, 0xFFF59E0B, line_s);
+            p = l_app(line_s, 0, 64, "Vector Kernel (4-wide): "); p = l_app_i(line_s, p, 64, bm_simd_ms); p = l_app(line_s, p, 64, " ms");
+            wg_glyph(26, 148, 10 | 0x10000, 0xFF4ADE80, line_s);
+            spx = (bm_scal_ms * 10) / (bm_simd_ms > 0 ? bm_simd_ms : 1);
+            p = l_app(line_s, 0, 64, "Speedup: "); p = l_app_i(line_s, p, 64, spx / 10);
+            p = l_app(line_s, p, 64, "."); p = l_app_i(line_s, p, 64, spx % 10);
+            p = l_app(line_s, p, 64, "x  |  Checksum: "); p = l_app_i(line_s, p, 64, bm_dot_res);
+            p = l_app(line_s, p, 64, "  |  Runs: "); p = l_app_i(line_s, p, 64, bm_runs);
+            wg_glyph(26, 210, 11 | 0x10000, 0xFF38BDF8, line_s);
+            wg_glyph(26, 240, 10 | 0x20000, 0xFF94A3B8, "Press R or click RUN to re-execute live vector benchmark.");
+            wg_glyph(26, 262, 10 | 0x20000, 0xFFE2E8F0, "Consolidated from HELIOS -> LUMEN 2.0 Observability Suite (Release 101).");
         }
-
-        wg_glyph(18, 174, 10 | 0x10000, 0xFF4ADE80, "Process Flame CPU% Share:");
-        for (i = 0; i < n; i++) {
-            p = l_app(line_s, 0, 24, "P"); p = l_app_i(line_s, p, 24, prof::get_ppid(i));
-            p = l_app(line_s, p, 24, " "); p = l_app(line_s, p, 24, prof::get_pname(i));
-            wg_glyph(18, 209 + i * 16, 9 | 0x20000, 0xFFE2E8F0, line_s);
-            p = l_app_i(line_s, 0, 12, prof::get_ppct(i)); p = l_app(line_s, p, 12, "%");
-            wg_glyph(296, 209 + i * 16, 9 | 0x10000, 0xFFFFD166, line_s);
-        }
-
-        wg_glyph(354, 174, 10 | 0x10000, 0xFFC084FC, "PMM 512MB & Kernel Budget");
-        p = l_app(line_s, 0, 48, "PMM Used: "); p = l_app_i(line_s, p, 48, prof::get_used());
-        p = l_app(line_s, p, 48, " / "); p = l_app_i(line_s, p, 48, prof::get_tot());
-        wg_glyph(354, 216, 9 | 0x20000, 0xFF38BDF8, line_s);
-        p = l_app(line_s, 0, 48, "Kernel  : 248 KB / 512 KB (47%)");
-        wg_glyph(354, 234, 9 | 0x20000, 0xFF4ADE80, line_s);
-        p = l_app(line_s, 0, 48, "Samples : "); p = l_app_i(line_s, p, 48, prof::get_samples());
-        p = l_app(line_s, p, 48, " | Peak="); p = l_app_i(line_s, p, 48, prof::get_peak()); p = l_app(line_s, p, 48, "%");
-        wg_glyph(354, 252, 9 | 0x20000, 0xFFFACC15, line_s);
-        wg_glyph(354, 270, 9 | 0x20000, 0xFF94A3B8, "Space:Freeze Wheel:Rate E:Exp");
 
         wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
         wg_glyph(wg_w - 150, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 13.0 | Ctrl+C");

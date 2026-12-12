@@ -212,3 +212,5 @@ flowchart LR
 | **自举开发闭环** | Release 70, 72, 74, 76, 79, 80 | **`CODEX IDE 3.5`**（编辑 + 保存 + 机内 `SYS_BUILD` 真编译 + 原生 `RUN` 输出控制台）、**`POLARIS Shell 3.5`**（历史、Tab 补全、`cd/pwd`、`build`/`exec` 管道闭环）、**`Files 2.0`**（新建/安全删除/关联打开）、**24/24 应用 100% 统一 `UiEvent` + `/dev/clip`** |
 | **旗舰交互工作台全面 2.0/3.0 化** | Release 82–98 | `System Monitor 2.0`、`Settings 2.0`、`TITAN 3D 2.0`、`MERIDIAN 3.0`、`SYMPHONY 2.0`、`ORACLE AI 2.0`、`STRATA 3.0`、`KINETIC 2.0`、`VALENCE 2.0`、`CANVAS 2.0`、`CORTEX 2.0`、`LUMEN 2.0`、`QUORUM 2.0`、`PRISM 2.0`（默认 4/4 窗口全交互旗舰化）、`AEGIS 3.0`、`RELIC 2.0` |
 | **Release 100 全栈验证** | Release 100 | 新增 `/home/zverify_all.rom` 8 项全栈自动化验证套件（**`8/8 PASS`**），机内 `/docs/README.md` 与宿主机架构文档同步定版，720p 默认 4 窗旗舰实机 **`F: 0`** 零异常验收通过 |
+
+| **结构精炼与应用收拢** | Release 101 | **24 → 19 全旗舰应用收拢**（`sentinel/bridge/cronos/helios` 无损并入 `LUMEN 2.0` 3 标签、`atlas` 无损并入 `Settings 2.0` 2 标签，`/home/zverify_all.rom` `8/8 PASS`）；宿主机 `apps/`、`sdk/`、`kernel/`、`tests/isolated/` 全量分层归档至 `legacy/`，同步升级 `tools/sync_from_iso.ps1` |

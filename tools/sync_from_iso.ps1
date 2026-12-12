@@ -14,18 +14,24 @@ New-Item -ItemType Directory -Path $TmpD -Force | Out-Null
 $lines = & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$TmpD\_ls.tmp"
 
 function Map-HostPath($gPath) {
+    if ($gPath -match "^/src/sdk/(aegis_sec|atlas_pkg|atlas_v2|chrono_vcs|cronos_svc|forge_ci|foundry_ci|helios_simd|kinetic_3d|ledger_sheet|lumen_prof|meridian_net|oracle_ai|prism_3d|spectrum_img|strata_db|symphony_dsp|titan_3d|valence_vm)\.z$") { return $null } # Archived to sdk/legacy/ in Release 101
     if ($gPath -match "^/src/sdk/(.+)$")       { return "$Root\sdk\$($Matches[1])" }
+    if ($gPath -eq "/src/kernel/zeroos.z")     { return $null } # Archived to kernel/legacy/ in Release 101
     if ($gPath -match "^/src/kernel/(.+)$")    { return "$Root\kernel\$($Matches[1])" }
     if ($gPath -eq "/src/toolchain/zsc3.z")    { return "$Root\toolchain\compiler\zsc3.z" }
     if ($gPath -eq "/src/toolchain/zsasm2.z")  { return "$Root\toolchain\assembler\zsasm2.z" }
     if ($gPath -eq "/src/toolchain/zld.z")     { return "$Root\toolchain\linker\zld.z" }
     if ($gPath -match "^/src/toolchain/(.+)$") { return "$Root\toolchain\$($Matches[1])" }
-    if ($gPath -match "^/src/apps/(apphub|zso_mon|forge|dbg|legacy|stdlib|rune|pack|orion|photon|borealis|lattice|helix|mirage|cipher|aether|conductor|solaris|vulcan|veritas|tessera|echo|foundry|nexus_bus|spectrum|ledger|chronicle|epoch|nebula)/") { return $null } # Consolidated/archived in Release 35 & 67
+    if ($gPath -match "^/src/apps/(apphub|zso_mon|forge|dbg|legacy|stdlib|rune|pack|orion|photon|borealis|lattice|helix|mirage|cipher|aether|conductor|solaris|vulcan|veritas|tessera|echo|foundry|nexus_bus|spectrum|ledger|chronicle|epoch|nebula|sentinel|bridge|cronos|helios|atlas)/") { return $null } # Consolidated/archived in Release 35, 67 & 101
+    if ($gPath -match "^/src/apps/(cortex/mod_rt|quorum/mod_raft|quorum/mod_crdt|relic/mod_vault)\.z$") { return $null } # Superseded old mods archived in Release 101
     if ($gPath -match "^/src/apps/([^/]+/.+)$") { return "$Root\apps\$($Matches[1])" }
     if ($gPath -match "^/src/apps/[^/]+$")     { return $null } # Skip legacy flat /src/apps/*.z after Release 34 refactor
     if ($gPath -match "^/src/crt/(.+)$")       { return "$Root\sdk\crt\$($Matches[1])" }
     if ($gPath -match "^/src/tools/(.+)$")     { return "$Root\tools\guest\$($Matches[1])" }
-    if ($gPath -match "^/src/tests/(.+)$")     { return "$Root\tests\isolated\$($Matches[1])" }
+    if ($gPath -match "^/src/tests/(.+)$") {
+        if (Test-Path "$Root\tests\isolated\legacy\$($Matches[1])") { return $null } # Archived in Release 101
+        return "$Root\tests\isolated\$($Matches[1])"
+    }
     return $null
 }
 

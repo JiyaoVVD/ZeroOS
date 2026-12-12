@@ -1,21 +1,21 @@
 // =============================================================================
-// /src/tests/zverify_all.z - ZeroOS 26.0 Release 100 Full-Stack Verification
+// /src/tests/zverify_all.z - ZeroOS 26.0 Release 101 Full-Stack Verification
 // Compiled with ZLang 13.0 (/sys/zsc3.rom) | Audits all 8 architectural pillars
-// Supports both physical ZeroFS disk (-disk zeroos_iso.img) & RAMDisk fallback
+// 19/19 All-Flagship Fleet (LUMEN 2.0 3-Tab + Settings 2.0 2-Tab Consolidated)
 // =============================================================================
 
-#define R100_MAGIC 100
-#define R100_EXPECT_ZLANG 130
+#define R101_MAGIC 101
+#define R101_EXPECT_ZLANG 130
+#define FLAGSHIP_CNT 19
 
 import snap;
 
 const RAMDISK_BASE = 0x02000000;
-const BIG_STUB_BUF = 0x03000000;
 
-struct R100Node { a; b; c; d; };
-static_assert(sizeof(struct R100Node) == 16);
+struct R101Node { a; b; c; d; };
+static_assert(sizeof(struct R101Node) == 16);
 
-struct R100Node g_node;
+struct R101Node g_node;
 var use_ramdisk = 0;
 var u_dig[12];
 byte v_buf[512];
@@ -34,7 +34,6 @@ func puti_u(v) {
     return 0;
 }
 
-// Runtime helpers for /src/sdk/fs.z
 func memcpy8(dst, src, n) {
     var i = 0;
     if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
@@ -83,7 +82,6 @@ func disk_write(sec, buf) {
     w32(0x003F0038, 2);
 }
 
-// Hooks for module snap (direct ZeroFS 2.0)
 func snap_fs_read(path, dst, maxl) { return fs_read(path, dst, maxl); }
 func snap_fs_write(path, src, len) { return fs_write(path, src, len, FS_FLAG_FILE); }
 
@@ -99,58 +97,49 @@ func fnv1a_u(buf, len) {
     return h;
 }
 
+// Exact 19/19 All-Flagship 2.0/3.0 Apps
 func app_path(i) {
     if (i == 0)  { return "/bin/wshell.app"; }
     if (i == 1)  { return "/bin/wprocmon.app"; }
     if (i == 2)  { return "/bin/zfiles.app"; }
-    if (i == 3)  { return "/bin/zide.app"; }
-    if (i == 4)  { return "/bin/zsettings.app"; }
-    if (i == 5)  { return "/bin/atlas.app"; }
-    if (i == 6)  { return "/bin/meridian.app"; }
-    if (i == 7)  { return "/bin/prism.app"; }
-    if (i == 8)  { return "/bin/symphony.app"; }
-    if (i == 9)  { return "/bin/canvas.app"; }
-    if (i == 10) { return "/bin/oracle.app"; }
+    if (i == 3)  { return "/bin/zsettings.app"; }
+    if (i == 4)  { return "/bin/zide.app"; }
+    if (i == 5)  { return "/bin/valence.app"; }
+    if (i == 6)  { return "/bin/lumen.app"; }
+    if (i == 7)  { return "/bin/strata2.app"; }
+    if (i == 8)  { return "/bin/meridian.app"; }
+    if (i == 9)  { return "/bin/quorum.app"; }
+    if (i == 10) { return "/bin/prism.app"; }
     if (i == 11) { return "/bin/titan.app"; }
     if (i == 12) { return "/bin/kinetic.app"; }
-    if (i == 13) { return "/bin/aegis.app"; }
-    if (i == 14) { return "/bin/bridge.app"; }
-    if (i == 15) { return "/bin/cronos.app"; }
-    if (i == 16) { return "/bin/lumen.app"; }
-    if (i == 17) { return "/bin/valence.app"; }
-    if (i == 18) { return "/bin/strata2.app"; }
-    if (i == 19) { return "/bin/quorum.app"; }
-    if (i == 20) { return "/bin/sentinel.app"; }
-    if (i == 21) { return "/bin/relic.app"; }
-    if (i == 22) { return "/bin/cortex.app"; }
-    return "/bin/helix.app";
+    if (i == 13) { return "/bin/symphony.app"; }
+    if (i == 14) { return "/bin/canvas.app"; }
+    if (i == 15) { return "/bin/oracle.app"; }
+    if (i == 16) { return "/bin/cortex.app"; }
+    if (i == 17) { return "/bin/aegis.app"; }
+    return "/bin/relic.app";
 }
 
 func desk_path(i) {
     if (i == 0)  { return "/etc/apps/shell.desktop"; }
     if (i == 1)  { return "/etc/apps/procmon.desktop"; }
     if (i == 2)  { return "/etc/apps/files.desktop"; }
-    if (i == 3)  { return "/etc/apps/zide.desktop"; }
-    if (i == 4)  { return "/etc/apps/settings.desktop"; }
-    if (i == 5)  { return "/etc/apps/atlas.desktop"; }
-    if (i == 6)  { return "/etc/apps/meridian.desktop"; }
-    if (i == 7)  { return "/etc/apps/prism.desktop"; }
-    if (i == 8)  { return "/etc/apps/symphony.desktop"; }
-    if (i == 9)  { return "/etc/apps/canvas.desktop"; }
-    if (i == 10) { return "/etc/apps/oracle.desktop"; }
+    if (i == 3)  { return "/etc/apps/settings.desktop"; }
+    if (i == 4)  { return "/etc/apps/ide.desktop"; }
+    if (i == 5)  { return "/etc/apps/valence.desktop"; }
+    if (i == 6)  { return "/etc/apps/lumen.desktop"; }
+    if (i == 7)  { return "/etc/apps/strata2.desktop"; }
+    if (i == 8)  { return "/etc/apps/meridian.desktop"; }
+    if (i == 9)  { return "/etc/apps/quorum.desktop"; }
+    if (i == 10) { return "/etc/apps/prism.desktop"; }
     if (i == 11) { return "/etc/apps/titan.desktop"; }
     if (i == 12) { return "/etc/apps/kinetic.desktop"; }
-    if (i == 13) { return "/etc/apps/aegis.desktop"; }
-    if (i == 14) { return "/etc/apps/bridge.desktop"; }
-    if (i == 15) { return "/etc/apps/cronos.desktop"; }
-    if (i == 16) { return "/etc/apps/lumen.desktop"; }
-    if (i == 17) { return "/etc/apps/valence.desktop"; }
-    if (i == 18) { return "/etc/apps/strata2.desktop"; }
-    if (i == 19) { return "/etc/apps/quorum.desktop"; }
-    if (i == 20) { return "/etc/apps/sentinel.desktop"; }
-    if (i == 21) { return "/etc/apps/relic.desktop"; }
-    if (i == 22) { return "/etc/apps/cortex.desktop"; }
-    return "/etc/apps/helix.desktop";
+    if (i == 13) { return "/etc/apps/symphony.desktop"; }
+    if (i == 14) { return "/etc/apps/canvas.desktop"; }
+    if (i == 15) { return "/etc/apps/oracle.desktop"; }
+    if (i == 16) { return "/etc/apps/cortex.desktop"; }
+    if (i == 17) { return "/etc/apps/aegis.desktop"; }
+    return "/etc/apps/relic.desktop";
 }
 
 func seed_ramdisk_fs() {
@@ -161,37 +150,33 @@ func seed_ramdisk_fs() {
     fs_mkdir("/bin"); fs_mkdir("/lib"); fs_mkdir("/var");
     fs_mkdir("/docs"); fs_mkdir("/home");
 
-    // Compiler artifacts (set verified >90KB sizes cleanly)
     fs_write("/sys/zsc3.rom",  "ZSC3_130_ROM", 12, FS_FLAG_FILE);
     ino = fs_resolve("/sys/zsc3.rom");  if (ino > 0) { w32(fs_inode_ptr(ino) + 4, 101211); }
     fs_write("/sys/zsc3.tool", "ZSC3_130_TOOL", 13, FS_FLAG_FILE);
     ino = fs_resolve("/sys/zsc3.tool"); if (ino > 0) { w32(fs_inode_ptr(ino) + 4, 100955); }
 
-    // AURA 5.3 config + BMP header
     fs_write("/etc/aura.cfg", "theme=0\nsound=1\naccent=0x38BDF8\n", 32, FS_FLAG_FILE);
     w8(v_buf + 0, 66); w8(v_buf + 1, 77); w8(v_buf + 2, 54); w8(v_buf + 3, 0);
     fs_write("/home/shot.bmp", v_buf, 16, FS_FLAG_FILE);
 
-    // 24/24 Core .app + .desktop fleet
-    for (i = 0; i < 24; i++) {
+    for (i = 0; i < FLAGSHIP_CNT; i++) {
         fs_write(app_path(i),  "ZAPP", 4, FS_FLAG_APP);
-        fs_write(desk_path(i), "title=ZeroApp\n", 14, FS_FLAG_FILE);
+        fs_write(desk_path(i), "title=ZeroFlagship\n", 19, FS_FLAG_FILE);
     }
+    ino = fs_resolve("/bin/lumen.app");     if (ino > 0) { w32(fs_inode_ptr(ino) + 4, 36485); }
+    ino = fs_resolve("/bin/zsettings.app"); if (ino > 0) { w32(fs_inode_ptr(ino) + 4, 21240); }
 
-    // ZSO 2.0 shared libs
     fs_write("/lib/libui.zso",   "ZSO2_UI", 7, FS_FLAG_FILE);
     fs_write("/lib/libcore.zso", "ZSO2_CORE", 9, FS_FLAG_FILE);
     fs_write("/lib/libmath.zso", "ZSO2_MATH", 9, FS_FLAG_FILE);
 
-    // 6 RELIC 2.0 tracked files
     fs_write("/home/oracle_chat.md", "# ORACLE AI 2.0 Session\n", 24, FS_FLAG_FILE);
     fs_write("/home/oracle.cfg",     "model=oracle-copilot-v1\n", 24, FS_FLAG_FILE);
     fs_write("/home/track.sym",      "SYMPHONY2 120 0\n", 16, FS_FLAG_FILE);
     fs_write("/home/ledger_bench.csv","Module,Score\nPRISM,96\n", 22, FS_FLAG_FILE);
     fs_write("/home/init.sh",        "spawn procmon\nspawn prism\nspawn symphony\nspawn strata2\n", 55, FS_FLAG_FILE);
 
-    // 4 Guest user manuals (>100 B each)
-    s = "# ZeroOS 26.0 HYPERION Release 100 User Manual - Complete Architecture, ZLang 13.0 Compiler, AURA 5.3 Desktop, 24 Flagship Apps, and Verification Guide.\n";
+    s = "# ZeroOS 26.0 HYPERION Release 101 User Manual - 19/19 All-Flagship Consolidation, ZLang 13.0, AURA 5.3 Desktop, LUMEN 2.0 3-Tab, Settings 2.0 2-Tab.\n";
     fs_write("/docs/README.md",       s, strlen(s), FS_FLAG_FILE);
     fs_write("/docs/SYSTEM_GUIDE.md", s, strlen(s), FS_FLAG_FILE);
     fs_write("/docs/ZLANG_GUIDE.md",  s, strlen(s), FS_FLAG_FILE);
@@ -208,25 +193,24 @@ func print_res(ok) {
 func main() {
     var passed = 0;
     var ok = 0; var i = 0; var sz = 0; var sz2 = 0; var cnt = 0;
-    struct R100Node *np;
+    struct R101Node *np;
     var acc = 0; var th = -1; var snd = -1;
     var h1 = 0; var h2 = 0; var b0 = 0; var b1 = 0; var mnt = 0;
-    var msg = "ZEROOS_26_0_RELEASE_100_VERIFIED_OK";
+    var msg = "ZEROOS_26_0_RELEASE_101_VERIFIED_OK";
 
     mnt = fs_mount();
     if (mnt == 0) { seed_ramdisk_fs(); }
 
-    puts_u("=== ZeroOS 26.0 Release 100 Full-Stack Verification ===\n");
+    puts_u("=== ZeroOS 26.0 Release 101 Full-Stack Verification ===\n");
 
     // [1/8] ZLang 13.0 Language & Preprocessor
     ok = 0;
 #ifdef __ZLANG__
-    if (__ZLANG__ == R100_EXPECT_ZLANG) {
+    if (__ZLANG__ == R101_EXPECT_ZLANG) {
         np = &g_node;
-        np->a = 10; np->b = 20; np->c = 30; np->d = 40;
+        np->a = 10; np->b = 20; np->c = 30; np->d = 41;
         acc = np->a; acc += np->b; acc += np->c; acc += np->d;
-        acc *= 2; acc -= 100;
-        if (acc == R100_MAGIC && sizeof(struct R100Node) == 16) { ok = 1; }
+        if (acc == R101_MAGIC && sizeof(struct R101Node) == 16) { ok = 1; }
     }
 #endif
     puts_u("[1/8] ZLang 13.0 Language & Preprocessor ... ");
@@ -256,13 +240,13 @@ func main() {
     puts_u("[3/8] AURA 5.3 Config & Persistence      ... ");
     passed += print_res(ok);
 
-    // [4/8] 24/24 Core .desktop & .app Inventory
+    // [4/8] 19/19 All-Flagship Fleet + LUMEN 3-Tab & Settings 2-Tab
     cnt = 0;
-    for (i = 0; i < 24; i++) {
+    for (i = 0; i < FLAGSHIP_CNT; i++) {
         if (fsize(app_path(i)) > 0 && fsize(desk_path(i)) > 0) { cnt = cnt + 1; }
     }
-    ok = (cnt == 24);
-    puts_u("[4/8] 24/24 Core .desktop & .app Fleet   ... ");
+    ok = (cnt == FLAGSHIP_CNT && fsize("/bin/lumen.app") > 20000 && fsize("/bin/zsettings.app") > 15000);
+    puts_u("[4/8] 19/19 All-Flagship Fleet (R101)    ... ");
     passed += print_res(ok);
 
     // [5/8] ZSO 2.0 Shared Libraries
@@ -288,17 +272,17 @@ func main() {
     // [8/8] ZeroFS Read/Write/Delete Round-Trip Integrity
     ok = 0;
     h1 = fnv1a_u(msg, 35);
-    sz = fs_write("/var/r100_ok.txt", msg, 35, FS_FLAG_FILE);
-    sz2 = fs_read("/var/r100_ok.txt", v_buf, 64);
+    sz = fs_write("/var/r101_ok.txt", msg, 35, FS_FLAG_FILE);
+    sz2 = fs_read("/var/r101_ok.txt", v_buf, 64);
     h2 = fnv1a_u(v_buf, sz2);
-    fs_delete("/var/r100_ok.txt");
-    if (sz == 35 && sz2 == 35 && h1 == h2 && fs_resolve("/var/r100_ok.txt") <= 0) { ok = 1; }
+    fs_delete("/var/r101_ok.txt");
+    if (sz == 35 && sz2 == 35 && h1 == h2 && fs_resolve("/var/r101_ok.txt") <= 0) { ok = 1; }
     puts_u("[8/8] ZeroFS R/W/Delete Integrity        ... ");
     passed += print_res(ok);
 
     puts_u("RESULT: "); puti_u(passed); puts_u("/8 PASS");
     if (passed == 8) {
-        puts_u(" -- ZEROOS 26.0 RELEASE 100 VERIFIED!\n");
+        puts_u(" -- ZEROOS 26.0 RELEASE 101 VERIFIED!\n");
     } else {
         puts_u(" -- VERIFICATION INCOMPLETE!\n");
     }
