@@ -33,6 +33,10 @@ func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, a
 
 const FM_MAX_ENT = 48;
 const FM_VIS     = 12;
+const FM_BMP_BUF = 0x00200000;
+const FM_BMP_CAP = 196608;
+var   bmp_hdr[4];
+var   bmp_ok     = 0;
 
 var ui_ok = 0; var core_ok = 0;
 var ui_inf[4]; var core_inf[4];
@@ -105,12 +109,46 @@ func build_sel_path() {
     fm_app(full_p, p, names + sel_idx * 24, 92);
 }
 
+func draw_bmp_thumb(dx, dy, dw, dh) {
+    var sw = bmp_hdr[0]; var sh = bmp_hdr[1]; var off = bmp_hdr[3];
+    var top_dn = 0; var ah = sh; var stride = 0;
+    var y = 0; var x = 0; var sy = 0; var sx = 0; var src_row = 0; var sp = 0;
+    var b = 0; var g = 0; var r = 0; var col = 0; var dst_row = 0;
+    if (bmp_ok == 0 || sw <= 0 || sh == 0) { return; }
+    if (sh < 0) { top_dn = 1; ah = 0 - sh; }
+    stride = (sw * 3 + 3) & -4;
+    wg_fill_rect(dx - 2, dy - 2, dw + 4, dh + 4, 0x050914);
+    wg_rect(dx - 2, dy - 2, dw + 4, dh + 4, 0x38BDF8);
+    for (y = 0; y < dh; y += 1) {
+        sy = (y * ah) / dh;
+        if (top_dn == 0) { sy = ah - 1 - sy; }
+        src_row = FM_BMP_BUF + off + sy * stride;
+        dst_row = wg_canvas + (((dy + y) * wg_w + dx) << 2);
+        for (x = 0; x < dw; x += 1) {
+            sx = (x * sw) / dw;
+            sp = src_row + sx * 3;
+            b = r8(sp) & 255; g = r8(sp + 1) & 255; r = r8(sp + 2) & 255;
+            col = (r << 16) | (g << 8) | b;
+            w32(dst_row + (x << 2), col);
+        }
+    }
+}
+
 func load_preview() {
+    var n = 0;
     prev_sz = 0;
+    bmp_ok  = 0;
     w8(prev_buf, 0);
     build_sel_path();
     if (r8(full_p) == 0) { return; }
-    if (flags[sel_idx] == FS_FLAG_APP || files::ext_kind(full_p) == 2 || files::ext_kind(full_p) == 3) {
+    if (files::ext_kind(full_p) == 3) {
+        n = os_fs_read(full_p, FM_BMP_BUF, FM_BMP_CAP);
+        if (n > 54 && files::parse_bmp_hdr(FM_BMP_BUF, n, bmp_hdr) != 0) {
+            bmp_ok = 1;
+        }
+        return;
+    }
+    if (flags[sel_idx] == FS_FLAG_APP || files::ext_kind(full_p) == 2) {
         return;
     }
     prev_sz = os_fs_read(full_p, prev_buf, 480);
@@ -139,12 +177,14 @@ func load_dir(d) {
         }
         i += 1;
     }
-    // Prefer selecting hello.z or first .z/.md file in /home for instant rich preview
+    // Prefer selecting a .bmp in /home (instant True-Color thumbnail!), else first .z/.md
     i = 0;
     while (i < ent_n) {
-        if (files::ext_kind(names + i * 24) == 1) { sel_idx = i; break; }
+        if (d == 0 && files::ext_kind(names + i * 24) == 3) { sel_idx = i; break; }
+        if (d != 0 && files::ext_kind(names + i * 24) == 1) { sel_idx = i; break; }
         i += 1;
     }
+    if (sel_idx >= FM_VIS) { scroll_y = sel_idx - 2; }
     load_preview();
     p = fm_app(st_msg, 0, "READY | ", 78);
     p = fm_app(st_msg, p, dp, 78);
@@ -292,6 +332,7 @@ func main() {
             wg_fill_rect(338, 54, 272, 232, 0x0A1222);
             wg_rect(338, 54, 272, 232, 0x2A4870);
             wg_fill_rect(344, 114, 260, 1, 0x1E3554);
+            if (bmp_ok != 0) { draw_bmp_thumb(374, 124, 200, 120); }
 
             // Bottom Status Bar (x=10..610, y=292..318)
             wg_fill_rect(10, 292, 600, 26, (st_err != 0) ? 0x2A0F18 : 0x091A16);
@@ -307,7 +348,7 @@ func main() {
             wg_glyph(228, 10, 9  | 0x10000, 0xFFC084FC, "COPY");
             wg_glyph(280, 10, 9  | 0x10000, 0xFF38BDF8, "OPEN");
             wg_glyph(331, 10, 9  | 0x10000, 0xFF94A3B8, "REFR");
-            wg_glyph(450, 10, 10 | 0x10000, 0xFF4ADE80, "ZLang 12.0");
+            wg_glyph(450, 10, 10 | 0x10000, 0xFF4ADE80, "ZLang 14.0");
             wg_glyph(wg_w - 72, 9, 12 | 0x10000, 0xFF38BDF8, clk_s);
 
             wg_glyph(20,  30, 9 | 0x10000, (cur_dir == 0) ? 0xFF38BDF8 : 0xFF94A3B8, "/home");
@@ -316,7 +357,7 @@ func main() {
             wg_glyph(193, 30, 9 | 0x10000, (cur_dir == 3) ? 0xFF38BDF8 : 0xFF94A3B8, "/etc");
             wg_glyph(245, 30, 9 | 0x10000, (cur_dir == 4) ? 0xFF38BDF8 : 0xFF94A3B8, "/src");
             wg_glyph(297, 30, 9 | 0x10000, (cur_dir == 5) ? 0xFF38BDF8 : 0xFF94A3B8, "/tmp");
-            wg_glyph(356, 30, 9 | 0x20000, 0xFF94A3B8, "AURA 5.2 | /dev/clip + CODEX Handoff");
+            wg_glyph(356, 30, 9 | 0x20000, 0xFF94A3B8, "AURA 5.4 | /dev/clip + CANVAS/CODEX");
 
             // Left Pane Header & Entries
             wg_glyph(18,  58, 9 | 0x10000, 0xFFFACC15, "NAME");
@@ -346,11 +387,18 @@ func main() {
                 k = files::ext_kind(full_p);
                 if (k == 1)      { fm_app(f_line, p, "CODEX IDE", 64); }
                 else if (k == 2) { fm_app(f_line, p, "Run App",   64); }
-                else if (k == 3) { fm_app(f_line, p, "PRISM BMP", 64); }
+                else if (k == 3) { fm_app(f_line, p, "CANVAS 2.0", 64); }
                 else             { fm_app(f_line, p, "Binary",    64); }
                 wg_glyph(346, 94, 9 | 0x20000, 0xFFFACC15, f_line);
 
-                if (prev_sz > 0) {
+                if (bmp_ok != 0) {
+                    p = fm_app(f_line, 0, "BMP ", 64);
+                    p = fm_app_i(f_line, p, bmp_hdr[0], 64);
+                    p = fm_app(f_line, p, "x", 64);
+                    p = fm_app_i(f_line, p, (bmp_hdr[1] < 0 ? 0 - bmp_hdr[1] : bmp_hdr[1]), 64);
+                    fm_app(f_line, p, " 24-bit | OPEN -> CANVAS 2.0", 64);
+                    wg_glyph(346, 256, 9 | 0x10000, 0xFF4ADE80, f_line);
+                } else if (prev_sz > 0) {
                     pi = 0; r = 0;
                     while (r < 10 && pi < prev_sz) {
                         pl = 0;

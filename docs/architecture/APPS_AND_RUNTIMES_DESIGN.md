@@ -228,3 +228,11 @@
 
 - **源码路径**：`apps/relic/mod_snap.z`（`ZLang 13.0` `#define` + `module snap`）+ `apps/relic/main.z` → `/bin/relic.app`（`44,310 B`）。
 - **核心能力**：保护 ZeroFS 6 份独立 inode 真实文件（`/home/oracle_chat.md`、`/home/oracle.cfg`、`/home/track.sym`、`/home/ledger_bench.csv`、`/etc/aura.cfg`、`/home/init.sh`）；支持 `SNAPSHOT` 打包 `RLC2` 备份卷至 `/var/relic_snap.bin`（`1,364 B`）、`VERIFY` 逐文件 FNV-1a 比对标示 `CLEAN / MODIFIED / MISSING`、`SIM DRIFT` 模拟篡改漂移、`RESTORE` 逐字节还原自愈与 `COPY`（`/dev/clip`）。
+
+
+---
+
+## 二十五、多媒体图像生态闭环：Files 2.0 真彩 BMP 缩略图与 CANVAS 2.0 联动（Release 104）
+
+- **源码路径**：`apps/files/main.z` + `mod_files.z` → `/bin/zfiles.app`（`31,387 B`）；`apps/canvas/main.z` → `/bin/canvas.app`（`105,111 B`，均由 `ZLang 14.0` 编译）。
+- **核心能力**：`Files 2.0` 选中任意 `.bmp` 时实时解析标准 24-bit BMP 头并在右侧 `INSPECTOR & PREVIEW` 渲染 `200×120` 真彩缩放缩略图；点击 `OPEN` / `Enter` 写入 `/tmp/open_img.txt` 与 `/dev/clip` 并拉起 `CANVAS 2.0` 自动加载该图；`CANVAS 2.0` 的 `LOAD` 支持 `/home/prism.bmp` → `/home/shot.bmp` → `/home/art.bmp` 三源循环切换。
