@@ -1,12 +1,12 @@
 // =============================================================================
-// /src/tests/zverify_all.z - ZeroOS 26.0 Release 109 Full-Stack Verification
-// Compiled with ZLang 14.0 (/sys/zsc3.rom) | Audits all 8 architectural pillars
-// 19/19 All-Flagship Fleet + ZLang 14.0 Array Initializer Lists
+// /src/tests/zverify_all.z - ZeroOS 26.0 Release 114 Full-Stack Verification
+// Compiled with ZLang 15.0 (/sys/zsc3.rom) | Audits all 8 architectural pillars
+// 19/19 All-Flagship Fleet + ZLang 15.0 Array Initializer Lists
 // =============================================================================
 
 #define R102_MAGIC 102
-#define R102_EXPECT_ZLANG 140
-#define FLAGSHIP_CNT 22
+#define R102_EXPECT_ZLANG 150
+#define FLAGSHIP_CNT 23
 
 import snap;
 
@@ -184,7 +184,7 @@ func seed_ramdisk_fs() {
     fs_write("/home/ledger_bench.csv","Module,Score\nPRISM,96\n", 22, FS_FLAG_FILE);
     fs_write("/home/init.sh",        "spawn procmon\nspawn prism\nspawn symphony\nspawn strata2\n", 55, FS_FLAG_FILE);
 
-    s = "# ZeroOS 26.0 HYPERION Release 102 User Manual - ZLang 14.0 Fixed-Point Compiler, 19/19 All-Flagship Fleet, AURA 5.3 Desktop.\n";
+    s = "# ZeroOS 26.0 HYPERION Release 102 User Manual - ZLang 15.0 Fixed-Point Compiler, 19/19 All-Flagship Fleet, AURA 5.3 Desktop.\n";
     fs_write("/docs/README.md",       s, strlen(s), FS_FLAG_FILE);
     fs_write("/docs/SYSTEM_GUIDE.md", s, strlen(s), FS_FLAG_FILE);
     fs_write("/docs/ZLANG_GUIDE.md",  s, strlen(s), FS_FLAG_FILE);
@@ -209,9 +209,9 @@ func main() {
     mnt = fs_mount();
     if (mnt == 0) { seed_ramdisk_fs(); }
 
-    puts_u("=== ZeroOS 26.0 Release 109 Full-Stack Verification ===\n");
+    puts_u("=== ZeroOS 26.0 Release 114 Full-Stack Verification ===\n");
 
-    // [1/8] ZLang 14.0 Language, Preprocessor & Initializer Lists
+    // [1/8] ZLang 15.0 Language, Preprocessor & Initializer Lists
     ok = 0;
 #ifdef __ZLANG__
     if (__ZLANG__ >= R102_EXPECT_ZLANG) {
@@ -221,7 +221,7 @@ func main() {
         if (acc == R102_MAGIC && sizeof(struct R102Node) == 16 && sizeof(g_r102) == 16) { ok = 1; }
     }
 #endif
-    puts_u("[1/8] ZLang 14.0 Language & Init Lists   ... ");
+    puts_u("[1/8] ZLang 15.0 Language & Init Lists   ... ");
     passed += print_res(ok);
 
     // [2/8] Compiler Fixed-Point Artifacts
@@ -254,7 +254,7 @@ func main() {
         if (fsize(app_path(i)) > 0 && fsize(desk_path(i)) > 0) { cnt = cnt + 1; }
     }
     ok = (cnt == FLAGSHIP_CNT && fsize("/bin/lumen.app") > 20000 && fsize("/bin/zsettings.app") > 15000);
-    puts_u("[4/8] 22/22 All-Flagship Fleet (+ARCADE)   ... ");
+    puts_u("[4/8] 23/23 All-Flagship Fleet (+CHRONICLE)   ... ");
     passed += print_res(ok);
 
     // [5/8] ZSO 2.0 Shared Libraries
@@ -290,7 +290,7 @@ func main() {
 
     puts_u("RESULT: "); puti_u(passed); puts_u("/8 PASS");
     if (passed == 8) {
-        puts_u(" -- ZEROOS 26.0 RELEASE 109 VERIFIED!\n");
+        puts_u(" -- ZEROOS 26.0 RELEASE 114 VERIFIED!\n");
     } else {
         puts_u(" -- VERIFICATION INCOMPLETE!\n");
     }
