@@ -1,0 +1,130 @@
+// ZeroOS 26.0 - RELIC 2.0 E2E Test (ZLang 13.0)
+// Verifies: RLC2 Snapshot -> 6/6 CLEAN -> Mutate /home/export.csv (1 MODIFIED) -> Restore -> 6/6 CLEAN
+
+import snap;
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+var u_dig[12];
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+// 7-slot in-RAM VFS: 0..5 = 6 tracked files, 6 = /var/relic_snap.bin
+byte vfs_data[20480];
+var vfs_off[7];
+var vfs_len[7];
+
+func str_eq_u(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+func vfs_slot(path) {
+    if (str_eq_u(path, "/home/oracle_chat.md") != 0)      { return 0; }
+    if (str_eq_u(path, "/home/oracle.cfg") != 0)    { return 1; }
+    if (str_eq_u(path, "/home/track.sym") != 0)    { return 2; }
+    if (str_eq_u(path, "/home/ledger_bench.csv") != 0)   { return 3; }
+    if (str_eq_u(path, "/etc/aura.cfg") != 0)      { return 4; }
+    if (str_eq_u(path, "/home/init.sh") != 0)      { return 5; }
+    if (str_eq_u(path, "/var/relic_snap.bin") != 0){ return 6; }
+    return -1;
+}
+
+func vfs_seed(idx, s) {
+    var i = 0; var c = r8(s); var base = vfs_off[idx];
+    while (c != 0) { w8(vfs_data + base + i, c); i = i + 1; c = r8(s + i); }
+    vfs_len[idx] = i;
+}
+
+func snap_fs_read(path, dst, maxl) {
+    var s = vfs_slot(path); var n = 0; var i = 0; var base = 0;
+    if (s < 0) { return -1; }
+    n = vfs_len[s];
+    if (n > maxl) { n = maxl; }
+    base = vfs_off[s];
+    for (i = 0; i < n; i++) { w8(dst + i, r8(vfs_data + base + i)); }
+    return n;
+}
+
+func snap_fs_write(path, src, len) {
+    var s = vfs_slot(path); var i = 0; var base = 0;
+    if (s < 0) { return -1; }
+    base = vfs_off[s];
+    for (i = 0; i < len; i++) { w8(vfs_data + base + i, r8(src + i)); }
+    vfs_len[s] = len;
+    return len;
+}
+
+byte h_orig[16];
+byte h_rest[16];
+
+func main() {
+    var pass = 0; var i = 0;
+    for (i = 0; i < 6; i++) { vfs_off[i] = i * 512; vfs_len[i] = 0; }
+    vfs_off[6] = 4096; vfs_len[6] = 0;
+
+    vfs_seed(0, "// ZLang 13.0 Hello\nfunc main(){return 99;}\n");
+    vfs_seed(1, "# TITAN 3D OBJ\no Cube\nv -1 -1 1\nf 1 2 3\n");
+    vfs_seed(2, "SYMPHONY2 120 0\n1000101000101010\n");
+    vfs_seed(3, "id,key,val,tag\n1,kernel,248,sys\n2,zsc3,101,tool\n");
+    vfs_seed(4, "theme=0\nsound=1\naccent=0x38BDF8\n");
+    vfs_seed(5, "spawn procmon\nspawn prism\nspawn symphony\nspawn strata2\n");
+
+    // 1. SNAPSHOT -> /var/relic_snap.bin (RLC2) + VERIFY 6/6 CLEAN
+    var ssz = snap::take();
+    var cl1 = snap::verify();
+    var orig_len = snap::get_llen(3);
+    var orig_h   = snap::get_lhash(3);
+    snap::fmt_hex8(orig_h, h_orig);
+    puts_u("[RELIC2] snap_sz="); puti_u(ssz);
+    puts_u(" magic="); putc_u(r8(vfs_data + 4096)); putc_u(r8(vfs_data + 4097)); putc_u(r8(vfs_data + 4098)); putc_u(r8(vfs_data + 4099));
+    puts_u(" clean="); puti_u(cl1); puts_u("/6 export_fnv="); puts_u(h_orig); puts_u("\n");
+    if (ssz > 200 && cl1 == 6 && r8(vfs_data + 4096) == 82 && r8(vfs_data + 4099) == 50) {
+        pass = pass + 1;
+    }
+
+    // 2. SIM DRIFT on /home/export.csv -> 5 CLEAN, 1 MODIFIED
+    var mod_cnt = snap::sim_drift();
+    var cl2 = snap::get_clean();
+    puts_u("[RELIC2] after_drift clean="); puti_u(cl2);
+    puts_u(" mod="); puti_u(mod_cnt);
+    puts_u(" export_stat="); puti_u(snap::get_stat(3)); puts_u("\n");
+    if (cl2 == 5 && mod_cnt == 1 && snap::get_stat(3) == 1) {
+        pass = pass + 1;
+    }
+
+    // 3. RESTORE from /var/relic_snap.bin -> 6/6 CLEAN + byte-for-byte hash match
+    var rcnt = snap::restore_all();
+    var cl3  = snap::get_clean();
+    var rest_len = snap::get_llen(3);
+    var rest_h   = snap::get_lhash(3);
+    snap::fmt_hex8(rest_h, h_rest);
+    puts_u("[RELIC2] restored="); puti_u(rcnt);
+    puts_u(" clean="); puti_u(cl3); puts_u("/6 export_len="); puti_u(rest_len);
+    puts_u(" fnv="); puts_u(h_rest); puts_u("\n");
+    if (rcnt == 1 && cl3 == 6 && rest_len == orig_len && rest_h == orig_h) {
+        pass = pass + 1;
+    }
+
+    if (pass == 3) {
+        puts_u("RELIC 2.0 E2E PASS (3/3)!\n");
+    } else {
+        puts_u("RELIC 2.0 E2E FAIL!\n");
+    }
+    return 0;
+}

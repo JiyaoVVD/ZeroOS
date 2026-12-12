@@ -199,3 +199,16 @@ flowchart LR
 ---
 
 *本文档随 ZeroStack 主干演进持续更新。关于完整架构细则与规范，请参见 [README.md](../README.md)、[ENGINEERING.md](ENGINEERING.md) 与 [ISA_SPEC.md](ISA_SPEC.md)。*
+
+
+---
+
+## Release 68 – Release 100 里程碑总览（ZeroOS 26.0 HYPERION）
+
+| 阶段 | 里程碑 | 核心交付 |
+| :--- | :--- | :--- |
+| **输入修复与语言底座** | Release 68–69, 77, 81 | 修复 20 款应用 `os_win_poll` 轮询与点击位掩码；自举演进至 **`ZLang 13.0`**（`p->field`、`sizeof`、10 项复合赋值、`.zsym` v2 哈希、Peephole 3.0 窥孔优化器、16 层嵌套 `#define/#ifdef` 预处理器与精准行号诊断，3-Stage 逐字节不动点收敛 `101,211 B`） |
+| **内核与桌面基础设施** | Release 71, 73, 78, 82, 84, 90 | **`AURA 5.3`**（`248,302 B / 512 KB` = `47.36%`）：全局 `/dev/clip`、硬件滚轮与强类型 `UiEvent` SDK、窗口焦点自愈与 Spotlight 2.0、真实 `512 KB` 物理上限正式化、`SIGSTOP`/`SIGCONT` 进程挂起恢复、`/etc/aura.cfg` 4 主题持久化与 `SNAP` 原生 24-bit BMP 截屏 + `Alt+Arrow` 窗口平铺 |
+| **自举开发闭环** | Release 70, 72, 74, 76, 79, 80 | **`CODEX IDE 3.5`**（编辑 + 保存 + 机内 `SYS_BUILD` 真编译 + 原生 `RUN` 输出控制台）、**`POLARIS Shell 3.5`**（历史、Tab 补全、`cd/pwd`、`build`/`exec` 管道闭环）、**`Files 2.0`**（新建/安全删除/关联打开）、**24/24 应用 100% 统一 `UiEvent` + `/dev/clip`** |
+| **旗舰交互工作台全面 2.0/3.0 化** | Release 82–98 | `System Monitor 2.0`、`Settings 2.0`、`TITAN 3D 2.0`、`MERIDIAN 3.0`、`SYMPHONY 2.0`、`ORACLE AI 2.0`、`STRATA 3.0`、`KINETIC 2.0`、`VALENCE 2.0`、`CANVAS 2.0`、`CORTEX 2.0`、`LUMEN 2.0`、`QUORUM 2.0`、`PRISM 2.0`（默认 4/4 窗口全交互旗舰化）、`AEGIS 3.0`、`RELIC 2.0` |
+| **Release 100 全栈验证** | Release 100 | 新增 `/home/zverify_all.rom` 8 项全栈自动化验证套件（**`8/8 PASS`**），机内 `/docs/README.md` 与宿主机架构文档同步定版，720p 默认 4 窗旗舰实机 **`F: 0`** 零异常验收通过 |
