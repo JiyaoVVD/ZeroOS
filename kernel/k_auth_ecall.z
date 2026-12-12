@@ -914,7 +914,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         slot = procs[caller].win_slot;
         if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
         if (r32(MMIO_GLYPH_CAPS) != GLYPH_CAPS_MAGIC) { return -1; }
-        if (copy_str_from_user(u_glyph_str, a4, 120) < 0) { return -1; }
+        if (copy_str_from_user(u_glyph_str, a4, 240) < 0) { return -1; }
         w32(MMIO_GLYPH_FB,     wins[slot].fb);
         w32(MMIO_GLYPH_STRIDE, wins[slot].w);
         w32(MMIO_GLYPH_X,      a1 & 0xFFFF);

@@ -42,7 +42,7 @@ const Z3_DATA_BUF  = 0x00700000;
 //   [32]     kind (low 8 bits: GK_* / LK_*)
 //   [36]     val / fp_offset
 //   [40]     type_info: low 16 bits = struct_id (1..63, 0=int), bit 16 = is_ptr
-const SYM_STRIDE   = 44;
+const SYM_STRIDE   = 76;
 
 // STAB entry layout (32 bytes): [0..23] name, [24] size_bytes, [28] first_field
 // FTAB entry layout (36 bytes): [0..23] name, [24] struct_id, [28] offset, [32] is_byte_arr
@@ -116,7 +116,7 @@ const GK_FUNC      = 7;  // module-scoped function symbol
 
 byte cur_mod[24];
 var  mod_brace     = 0;
-byte mod_tmp[64];
+byte mod_tmp[128];
 byte mod_rhs[32];
 var  defer_pos[16];
 var  defer_line[16];
@@ -143,10 +143,10 @@ var last_was_ret = 0; // struct_id of last evaluated primary/expr (0 if plain in
 var field_next_sid = 0; // target struct_id for chained p->next->val / s.inner.x
 
 byte tok_str[512];
-byte param_names[512]; // 16 * 32
+byte param_names[1024]; // 16 * 64
 var  param_types[16];
 byte emit_nb[20];
-byte name_stk[2560];   // 64 * 40
+byte name_stk[4096];   // 64 * 64
 var  name_sp     = 0;
 var  loop_brk[32];
 var  loop_cnt[32];
@@ -161,7 +161,7 @@ var sav_src_p   = 0;
 var sav_tok     = 0;
 var sav_val     = 0;
 var sav_line    = 0;
-byte sav_str[64];
+byte sav_str[128];
 
 // 4-line sliding-window Assembly Peephole Optimizer buffers (ZLang 4.5)
 byte peep_q[512];   // 4 lines * 128 bytes
@@ -173,17 +173,17 @@ var  peep_saved = 0; // total instructions eliminated by peephole optimizer!
 
 // ZLang 4.5 Local Register Allocator (promotes up to 5 non-address-taken scalar
 // local variables per function directly into callee-saved R6, R7, R8, R9, R10!)
-byte fn_at_names[1024];  // up to 32 address-taken ident names (32 B each)
+byte fn_at_names[2048];  // up to 32 address-taken ident names (64 B each)
 var  fn_at_n    = 0;
-byte fn_cand_names[512]; // up to 16 candidate scalar var names (32 B each)
+byte fn_cand_names[1024]; // up to 16 candidate scalar var names (64 B each)
 var  fn_cand_n  = 0;
-byte fn_reg_names[160];  // up to 5 allocated reg vars R6..R10 (32 B each)
+byte fn_reg_names[320];  // up to 5 allocated reg vars R6..R10 (64 B each)
 var  fn_reg_n   = 0;
-byte ps_sav_str[64];
+byte ps_sav_str[128];
 var  reg_alloc_cnt = 0;
 
 func alloc_name() {
-    var p = name_stk + name_sp * 40;
+    var p = name_stk + (name_sp << 6);
     name_sp += 1;
     return p;
 }
@@ -994,7 +994,7 @@ func pp_handle_define() {
         } else if (is_alpha(c)) {
             pp_read_ident();
             e = gsym_find(pp_ident);
-            if (e != 0 && r32(e + 32) == GK_CONST) { val = r32(e + 36); }
+            if (e != 0 && r32(e + 64) == GK_CONST) { val = r32(e + 68); }
             else { val = 1; }
             if (neg != 0) { val = 0 - val; }
         }
@@ -1002,8 +1002,8 @@ func pp_handle_define() {
     pp_skip_line();
     e = gsym_find(pp_name);
     if (e != 0) {
-        w32(e + 32, GK_CONST);
-        w32(e + 36, val);
+        w32(e + 64, GK_CONST);
+        w32(e + 68, val);
     } else {
         gsym_add(pp_name, GK_CONST, val, 0);
     }
@@ -1299,11 +1299,12 @@ func field_find(sid, fname) {
 
 // --- Symbol Tables ---
 func gsym_add(name, kind, val, tinfo) {
+    if (kind == GK_FUNC && gsym_find(name) != 0) { return; }
     var e = Z3_GSYM + gsym_n * SYM_STRIDE;
     z_strcpy(e, name);
-    w32(e + 32, kind);
-    w32(e + 36, val);
-    w32(e + 40, tinfo);
+    w32(e + 64, kind);
+    w32(e + 68, val);
+    w32(e + 72, tinfo);
     gsym_n += 1;
 }
 
@@ -1318,6 +1319,31 @@ func gsym_find(name) {
 }
 
 // ZLang 7.0 Module Name Mangling Helpers
+func prescan_mod_funcs() {
+    var p_src = src_p; var p_tok = cur_tok; var p_val = tok_val; var p_ln = line_no; var p_pp = pp_sp;
+    var depth = 1;
+    var fn_n = alloc_name();
+    z_strcpy(ps_sav_str, tok_str);
+    while (cur_tok != TK_EOF && depth > 0) {
+        if (cur_tok == '{') { depth += 1; next_tok(); }
+        else if (cur_tok == '}') { depth -= 1; next_tok(); }
+        else if (cur_tok == TK_FUNC && depth == 1) {
+            next_tok();
+            if (cur_tok == TK_IDENT) {
+                z_strcpy(fn_n, tok_str);
+                mod_apply(fn_n);
+                gsym_add(fn_n, GK_FUNC, 0, 0);
+            }
+            next_tok();
+        } else {
+            next_tok();
+        }
+    }
+    free_name();
+    src_p = p_src; cur_tok = p_tok; tok_val = p_val; line_no = p_ln; pp_sp = p_pp;
+    z_strcpy(tok_str, ps_sav_str);
+}
+
 func mod_apply(name) {
     if (r8(cur_mod) == 0) { return; }
     if (z_startswith(name, "__mod_")) { return; }
@@ -1343,9 +1369,9 @@ func mod_resolve(name) {
 func lsym_add_kind(name, kind, off, tinfo) {
     var e = Z3_LSYM + lsym_n * SYM_STRIDE;
     z_strcpy(e, name);
-    w32(e + 32, kind);
-    w32(e + 36, off);
-    w32(e + 40, tinfo);
+    w32(e + 64, kind);
+    w32(e + 68, off);
+    w32(e + 72, tinfo);
     lsym_n += 1;
 }
 
@@ -1378,7 +1404,7 @@ func emit_epilogue() {
 func fn_is_addr_taken(name) {
     var i = 0;
     for (i = 0; i < fn_at_n; i += 1) {
-        if (z_streq(fn_at_names + (i << 5), name)) { return 1; }
+        if (z_streq(fn_at_names + (i << 6), name)) { return 1; }
     }
     return 0;
 }
@@ -1386,7 +1412,7 @@ func fn_is_addr_taken(name) {
 func fn_reg_slot(name) {
     var i = 0;
     for (i = 0; i < fn_reg_n; i += 1) {
-        if (z_streq(fn_reg_names + (i << 5), name)) { return 6 + i; }
+        if (z_streq(fn_reg_names + (i << 6), name)) { return 6 + i; }
     }
     return 0;
 }
@@ -1422,13 +1448,13 @@ func prescan_fn_regs() {
         } else if (cur_tok == '&') {
             next_tok();
             if (cur_tok == TK_IDENT && fn_at_n < 32) {
-                z_strcpy(fn_at_names + (fn_at_n << 5), tok_str);
+                z_strcpy(fn_at_names + (fn_at_n << 6), tok_str);
                 fn_at_n += 1;
             }
-        } else if (cur_tok == TK_VAR || cur_tok == TK_FLOAT) {
+        } else if ((cur_tok == TK_VAR || cur_tok == TK_FLOAT) && depth == 1) {
             next_tok();
             if (cur_tok == TK_IDENT && fn_cand_n < 16) {
-                z_strcpy(fn_cand_names + (fn_cand_n << 5), tok_str);
+                z_strcpy(fn_cand_names + (fn_cand_n << 6), tok_str);
                 fn_cand_n += 1;
                 next_tok();
                 if (cur_tok == '[') { fn_cand_n -= 1; }
@@ -1440,13 +1466,13 @@ func prescan_fn_regs() {
                 else if (cur_tok == '&') {
                     next_tok();
                     if (cur_tok == TK_IDENT && fn_at_n < 32) {
-                        z_strcpy(fn_at_names + (fn_at_n << 5), tok_str);
+                        z_strcpy(fn_at_names + (fn_at_n << 6), tok_str);
                         fn_at_n += 1;
                     }
                 } else if (cur_tok == ',' && pd == 0) {
                     next_tok();
                     if (cur_tok == TK_IDENT && fn_cand_n < 16) {
-                        z_strcpy(fn_cand_names + (fn_cand_n << 5), tok_str);
+                        z_strcpy(fn_cand_names + (fn_cand_n << 6), tok_str);
                         fn_cand_n += 1;
                         next_tok();
                         if (cur_tok == '[') { fn_cand_n -= 1; }
@@ -1469,15 +1495,15 @@ func prescan_fn_regs() {
     z_strcpy(tok_str, ps_sav_str);
 
     for (i = 0; i < fn_cand_n && fn_reg_n < 5; i += 1) {
-        cname = fn_cand_names + (i << 5);
+        cname = fn_cand_names + (i << 6);
         if (fn_is_addr_taken(cname)) { continue; }
         if (lsym_find(cname) != 0)   { continue; }
         dup = 0;
         for (j = 0; j < fn_reg_n; j += 1) {
-            if (z_streq(fn_reg_names + (j << 5), cname)) { dup = 1; break; }
+            if (z_streq(fn_reg_names + (j << 6), cname)) { dup = 1; break; }
         }
         if (dup == 0) {
-            z_strcpy(fn_reg_names + (fn_reg_n << 5), cname);
+            z_strcpy(fn_reg_names + (fn_reg_n << 6), cname);
             fn_reg_n += 1;
             reg_alloc_cnt += 1;
         }
@@ -1485,11 +1511,12 @@ func prescan_fn_regs() {
 }
 
 func lsym_find(name) {
-    var i = 0;
-    var e = Z3_LSYM;
-    for (i = 0; i < lsym_n; i += 1) {
+    var i = lsym_n - 1;
+    var e = 0;
+    while (i >= 0) {
+        e = Z3_LSYM + i * SYM_STRIDE;
         if (z_streq(e, name)) { return e; }
-        e += SYM_STRIDE;
+        i -= 1;
     }
     return 0;
 }
@@ -1516,7 +1543,7 @@ func eval_sizeof() {
         if (sid != 0) { next_tok(); expect(')'); return struct_size(sid); }
         e = lsym_find(tok_str);
         if (e != 0) {
-            ti = r32(e + 40);
+            ti = r32(e + 72);
             if ((ti & 0x40000000) != 0) { res = (ti >>> 8) & 0xFFFFF; }
             else if ((ti & 65536) == 0 && (ti & 255) > 0) { res = struct_size(ti & 255); }
             next_tok(); expect(')');
@@ -1525,8 +1552,8 @@ func eval_sizeof() {
         mod_resolve(tok_str);
         e = gsym_find(tok_str);
         if (e != 0) {
-            ti = r32(e + 40);
-            if ((r32(e + 32) == GK_IARR || r32(e + 32) == GK_BARR) && r32(e + 36) > 0) { res = r32(e + 36); }
+            ti = r32(e + 72);
+            if ((r32(e + 64) == GK_IARR || r32(e + 64) == GK_BARR) && r32(e + 68) > 0) { res = r32(e + 68); }
             else if ((ti & 65536) == 0 && (ti & 255) > 0) { res = struct_size(ti & 255); }
             next_tok(); expect(')');
             return res;
@@ -1553,8 +1580,8 @@ func parse_const_atom() {
     if (cur_tok == TK_IDENT) {
         mod_resolve(tok_str);
         e = gsym_find(tok_str);
-        if (e == 0 || r32(e + 32) != GK_CONST) { fatal("expected const"); return 0; }
-        v = r32(e + 36); next_tok(); return v;
+        if (e == 0 || r32(e + 64) != GK_CONST) { fatal("expected const"); return 0; }
+        v = r32(e + 68); next_tok(); return v;
     }
     fatal("expected const expr");
     return 0;
@@ -1639,8 +1666,8 @@ func try_imm_rhs(min_v, max_v, allow_mul_after) {
         v = tok_val;
     } else if (cur_tok == TK_IDENT) {
         e = gsym_find(tok_str);
-        if (e == 0 || r32(e + 32) != GK_CONST) { return 0; }
-        v = r32(e + 36);
+        if (e == 0 || r32(e + 64) != GK_CONST) { return 0; }
+        v = r32(e + 68);
     } else {
         return 0;
     }
@@ -1799,13 +1826,13 @@ func parse_call_after(name) {
     expect(')');
     // Support indirect calls through local/global function pointer variables!
     if (lsym_find(name) != 0) {
-        if (r32(lsym_find(name) + 32) == 2) {
-            emit_s("  JALR LR, "); emit_reg(r32(lsym_find(name) + 36)); emit_s(", 0\n");
+        if (r32(lsym_find(name) + 64) == 2) {
+            emit_s("  JALR LR, "); emit_reg(r32(lsym_find(name) + 68)); emit_s(", 0\n");
         } else {
-            emit_s("  LDW R2, FP, "); emit_num(r32(lsym_find(name) + 36)); emit_nl();
+            emit_s("  LDW R2, FP, "); emit_num(r32(lsym_find(name) + 68)); emit_nl();
             emit_s("  JALR LR, R2, 0\n");
         }
-    } else if (gsym_find(name) != 0 && r32(gsym_find(name) + 32) == GK_VAR) {
+    } else if (gsym_find(name) != 0 && r32(gsym_find(name) + 64) == GK_VAR) {
         emit_s("  LA R2, _G_"); emit_s(name); emit_s("\n  LDW R2, R2, 0\n  JALR LR, R2, 0\n");
     } else {
         emit_s("  CALL _F_"); emit_s(name); emit_nl();
@@ -1850,22 +1877,23 @@ func parse_primary() {
         } else {
             e = lsym_find(name);
             if (e != 0) {
-                tinfo = r32(e + 40);
+                tinfo = r32(e + 72);
                 sid = tinfo & 255;
-                if (r32(e + 32) == 2) {
-                    emit_s("  MOV R1, "); emit_reg(r32(e + 36)); emit_nl();
+                if ((tinfo & 0x20000000) != 0) { elem_sz = 1; }
+                if (r32(e + 64) == 2) {
+                    emit_s("  MOV R1, "); emit_reg(r32(e + 68)); emit_nl();
                 } else {
-                    emit_s("  LDW R1, FP, "); emit_num(r32(e + 36)); emit_nl();
+                    emit_s("  LDW R1, FP, "); emit_num(r32(e + 68)); emit_nl();
                 }
             } else {
                 mod_resolve(name);
                 e = gsym_find(name);
                 if (e == 0) { fatal("undefined var"); free_name(); return; }
-                k = r32(e + 32);
-                tinfo = r32(e + 40);
+                k = r32(e + 64);
+                tinfo = r32(e + 72);
                 sid = tinfo & 255;
                 if (k == GK_CONST) {
-                    emit_li_r1(r32(e + 36));
+                    emit_li_r1(r32(e + 68));
                 } else if (k == GK_VAR) {
                     emit_s("  LA R1, _G_"); emit_s(name); emit_s("\n  LDW R1, R1, 0\n");
                 } else if (k == GK_STRUCT) {
@@ -1979,7 +2007,12 @@ func parse_unary() {
         next_tok();
         e = lsym_find(name);
         if (e != 0) {
-            emit_s("  ADDI R1, FP, "); emit_num(r32(e + 36)); emit_nl();
+            k = r32(e + 72);
+            if ((k & 65536) == 0 && (k & 255) > 0) {
+                emit_s("  LDW R1, FP, "); emit_num(r32(e + 68)); emit_nl();
+            } else {
+                emit_s("  ADDI R1, FP, "); emit_num(r32(e + 68)); emit_nl();
+            }
         } else {
             e = gsym_find(name);
             if (e == 0) {
@@ -1988,8 +2021,8 @@ func parse_unary() {
             } else {
                 emit_s("  LA R1, _G_"); emit_s(name); emit_nl();
                 if (cur_tok == '[') {
-                    k = r32(e + 32);
-                    sid = r32(e + 40) & 255;
+                    k = r32(e + 64);
+                    sid = r32(e + 72) & 255;
                     emit_s("  PUSH R1\n");
                     next_tok(); parse_expr(); expect(']');
                     if (k == GK_SARR && sid > 0) {
@@ -2298,18 +2331,20 @@ func parse_simple_stmt() {
     if (cur_tok == '[' || cur_tok == '.' || cur_tok == TK_ARROW) {
         e = lsym_find(name);
         if (e != 0) {
-            sid = r32(e + 40) & 255;
-            if (r32(e + 32) == 2) {
-                emit_s("  MOV R1, "); emit_reg(r32(e + 36)); emit_nl();
+            k = r32(e + 72);
+            sid = k & 255;
+            if ((k & 0x20000000) != 0) { width = 1; }
+            if (r32(e + 64) == 2) {
+                emit_s("  MOV R1, "); emit_reg(r32(e + 68)); emit_nl();
             } else {
-                emit_s("  LDW R1, FP, "); emit_num(r32(e + 36)); emit_nl();
+                emit_s("  LDW R1, FP, "); emit_num(r32(e + 68)); emit_nl();
             }
         } else {
             mod_resolve(name);
             e = gsym_find(name);
             if (e == 0) { fatal("undefined var"); free_name(); return; }
-            k = r32(e + 32);
-            sid = r32(e + 40) & 255;
+            k = r32(e + 64);
+            sid = r32(e + 72) & 255;
             emit_s("  LA R1, _G_"); emit_s(name); emit_nl();
             if (k == GK_VAR)  { emit_s("  LDW R1, R1, 0\n"); }
             if (k == GK_BARR) { width = 1; }
@@ -2363,8 +2398,8 @@ func parse_simple_stmt() {
         next_tok();
         e = lsym_find(name);
         if (e != 0) {
-            off = r32(e + 36);
-            if (r32(e + 32) == 2) {
+            off = r32(e + 68);
+            if (r32(e + 64) == 2) {
                 emit_s("  ADDI "); emit_reg(off); emit_s(", "); emit_reg(off);
                 if (op == TK_INC) { emit_s(", 1\n"); }
                 else              { emit_s(", -1\n"); }
@@ -2392,8 +2427,8 @@ func parse_simple_stmt() {
     parse_expr();
     e = lsym_find(name);
     if (e != 0) {
-        off = r32(e + 36);
-        if (r32(e + 32) == 2) {
+        off = r32(e + 68);
+        if (r32(e + 64) == 2) {
             if (op == '=') {
                 emit_s("  MOV "); emit_reg(off); emit_s(", R1\n");
             } else {
@@ -2597,7 +2632,7 @@ func parse_local_byte() {
     emit_s("  MOV R1, SP\n  PUSH R1\n");
     loc_off -= aligned;
     arr_off = loc_off;
-    lsym_add(name, arr_off, 0x40000000 | (sz << 8));
+    lsym_add(name, arr_off, 0x60000000 | (sz << 8));
     loc_off -= 4;
     if (cur_tok == '=') {
         next_tok(); expect('{');
@@ -2622,9 +2657,16 @@ func parse_local_byte() {
 }
 
 func parse_block() {
+    var sv_lsym = lsym_n;
+    var sv_loc = loc_off;
     expect('{');
     while (cur_tok != '}' && cur_tok != TK_EOF) { parse_stmt(); }
     expect('}');
+    if (loc_off != sv_loc && last_was_ret == 0) {
+        emit_s("  ADDI SP, SP, "); emit_num(sv_loc - loc_off); emit_nl();
+    }
+    loc_off = sv_loc;
+    lsym_n = sv_lsym;
 }
 
 func parse_switch_stmt() {
@@ -3006,7 +3048,7 @@ func parse_program() {
             if (cur_tok != TK_IDENT) { fatal("expected module name"); free_name(); return; }
             z_strcpy(cur_mod, tok_str);
             next_tok();
-            if (cur_tok == '{') { mod_brace = 1; next_tok(); }
+            if (cur_tok == '{') { mod_brace = 1; next_tok(); prescan_mod_funcs(); }
             else { mod_brace = 0; expect(';'); }
         } else if (cur_tok == TK_IMPORT) {
             next_tok();
@@ -3029,7 +3071,7 @@ func parse_program() {
                 gsym_add(name, GK_CONST, 0, 0);
                 de = gsym_find(name);
                 v = parse_const_val();
-                if (de != 0) { w32(de + 36, v); }
+                if (de != 0) { w32(de + 68, v); }
             } else if (cur_tok == TK_IDENT && z_streq(tok_str, "include")) {
                 // Expanded by ZeroOS kernel_build_z or host build script; skip string literal here
                 next_tok();
@@ -3158,7 +3200,7 @@ func parse_program() {
                 } else if (cur_tok == TK_FLOAT) {
                     next_tok();
                 }
-                z_strcpy(param_names + (n << 5), tok_str);
+                z_strcpy(param_names + (n << 6), tok_str);
                 param_types[n] = pt;
                 n += 1;
                 next_tok();
@@ -3167,7 +3209,7 @@ func parse_program() {
             expect(')');
             lsym_n = 0;
             for (i = 0; i < n; i += 1) {
-                lsym_add(param_names + (i << 5), 8 + ((n - 1 - i) << 2), param_types[i]);
+                lsym_add(param_names + (i << 6), 8 + ((n - 1 - i) << 2), param_types[i]);
             }
             prescan_fn_regs();
             defer_n = 0; defer_busy = 0;
@@ -3201,7 +3243,7 @@ func main() {
     var i = 0;
 
     gsym_n = 0; lsym_n = 0; stab_n = 0; ftab_n = 0;
-    gsym_add("__ZLANG__", GK_CONST, 145, 0);
+    gsym_add("__ZLANG__", GK_CONST, 150, 0);
     lbl_id = 0; str_id = 0;
     data_p = Z3_DATA_BUF;
     out_mode = 0; line_no = 1; loop_sp = 0; had_err = 0; pp_sp = 0;
@@ -3223,7 +3265,7 @@ func main() {
         c = (c ^ (r8(i) & 255)) * 16777619;
         i += 1;
     }
-    emit_s("; Generated by ZeroStack ZLang 14.5 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
+    emit_s("; Generated by ZeroStack ZLang 15.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
     i = 28;
     while (i >= 0) {
         p = (c >>> i) & 15;

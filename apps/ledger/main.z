@@ -1,37 +1,12 @@
 // =============================================================================
 // /src/apps/ledger/main.z - LEDGER Interactive Formula Spreadsheet (/bin/ledger.app)
-// ZLang 14.5 + AURA 5.5 + UiEvent + SUM/AVG/MIN/MAX + STRATA 3.0 CSV Integration
+// ZLang 15.0 + AURA 5.6 + UiEvent + SUM/AVG/MIN/MAX + STRATA 3.0 CSV Integration
 // =============================================================================
 
 #define LEDGER_VER 20
 import sheet;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+// Linked with /src/sdk/app_rt.z (Release 110 unified Ring3 UI runtime!)
 
 // Ring3 ZeroFS hooks for module sheet
 func sh_fs_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
@@ -64,7 +39,7 @@ func lg_app(dst, p, mx, s) {
     w8(dst + p, 0);
     return p;
 }
-func lg_app_i(dst, p, mx, n) { int_to_str(n, num_b); return lg_app(dst, p, mx, num_b); }
+func lg_app_i(dst, p, mx, n) { return rt_i_app(dst, p, n, mx); }
 
 func sync_fx_bar() {
     lc.fx_len = lg_app(fx_buf, 0, 24, sheet::get_raw(lc.col, lc.row));
@@ -240,13 +215,30 @@ func main() {
             lg_app(fx_disp, p, 44, "_");
             wg_glyph(54, 39, 9 | 0x20000, 0xFF4ADE80, fx_disp);
 
-            wg_glyph(10, 63, 9 | 0x10000, 0xFFFFD166, "        A           B           C           D           E           F");
+            // Per-column header labels (gold bold)
+            wg_glyph(72, 63, 9 | 0x10000, 0xFFFFD166, "A");
+            wg_glyph(167, 63, 9 | 0x10000, 0xFFFFD166, "B");
+            wg_glyph(262, 63, 9 | 0x10000, 0xFFFFD166, "C");
+            wg_glyph(357, 63, 9 | 0x10000, 0xFFFFD166, "D");
+            wg_glyph(452, 63, 9 | 0x10000, 0xFFFFD166, "E");
+            wg_glyph(547, 63, 9 | 0x10000, 0xFFFFD166, "F");
+            // Per-cell multi-color Retina glyphs (70+ glyphs/frame on AURA 5.6!)
             for (r = 0; r < 10; r += 1) {
-                fmt_row_line(r);
                 cy = 82 + r * 21;
-                if (r == 0)      { wg_glyph(10, cy, 9 | 0x10000, 0xFFFFD166, row_line); }
-                else if (r >= 7) { wg_glyph(10, cy, 9 | 0x10000, 0xFF4ADE80, row_line); }
-                else             { wg_glyph(10, cy, 9 | 0x20000, 0xFFE2E8F0, row_line); }
+                if (r < 9) { w8(row_line, '1' + r); w8(row_line + 1, 0); }
+                else       { w8(row_line, '1'); w8(row_line + 1, '0'); w8(row_line + 2, 0); }
+                wg_glyph(12, cy, 9 | 0x20000, 0xFF94A3B8, row_line);
+                for (c = 0; c < 6; c += 1) {
+                    sheet::fmt_cell(c, r, cell_s);
+                    if (r8(cell_s) != 0) {
+                        cx = 40 + c * 95;
+                        ty = sheet::get_typ(c, r);
+                        if (r == 0)       { wg_glyph(cx, cy, 9 | 0x10000, 0xFFFFD166, cell_s); }
+                        else if (ty == 3) { wg_glyph(cx, cy, 9 | 0x10000, 0xFF4ADE80, cell_s); }
+                        else if (ty == 2) { wg_glyph(cx, cy, 9 | 0x20000, 0xFF38BDF8, cell_s); }
+                        else              { wg_glyph(cx, cy, 9 | 0x20000, 0xFFF8FAFC, cell_s); }
+                    }
+                }
             }
 
             wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);

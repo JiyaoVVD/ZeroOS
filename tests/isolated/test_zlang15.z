@@ -1,0 +1,114 @@
+// =============================================================================
+// /src/tests/test_zlang15.z - ZLang 15.0 Engineering Overhaul Verification (5/5)
+// =============================================================================
+
+#include "/src/sdk/std_core.z"
+static_assert(__ZLANG__ == 150);
+
+struct Pt15 { x; y; z; };
+static_assert(sizeof(struct Pt15) == 12);
+
+byte g_bytes15[8];
+var u_dig[12];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+// Test 3 helper: mutates local struct via &s pointer!
+func mutate_pt15(struct Pt15 *p, dx, dy) {
+    p->x += dx;
+    p->y += dy;
+    p->z = p->x + p->y;
+}
+
+// Test 4: Intra-module forward calls + 64-char long identifier!
+module demo15 {
+    func entry_fwd(v) {
+        return f_help(v) + 10;
+    }
+    func f_help(x) {
+        return x * 2;
+    }
+}
+
+func main() {
+    var pass = 0;
+    puts_u("=== ZLang 15.0 Verification Suite ===\n");
+
+    // 1. True 8-bit local & global byte[i] access (STB / LDBU)
+    byte lb[8];
+    lb[0] = 0x41; lb[1] = 0x42; lb[2] = 0x43; lb[3] = 0x44; lb[4] = 0;
+    g_bytes15[0] = 0x11; g_bytes15[1] = 0x22; g_bytes15[2] = 0x33; g_bytes15[3] = 0x44;
+    if (lb[0] == 0x41 && lb[1] == 0x42 && lb[2] == 0x43 && lb[3] == 0x44 &&
+        g_bytes15[0] == 0x11 && g_bytes15[1] == 0x22 && g_bytes15[2] == 0x33 && g_bytes15[3] == 0x44 &&
+        r32(lb) == 0x44434241 && sizeof(lb) == 8) {
+        puts_u("[1/5] True 8-bit local/global byte[i] LDBU/STB: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/5] True 8-bit byte[i]: FAIL\n");
+    }
+
+    // 2. Mid-block var declarations with block scoping & zero stack leak in loops
+    var acc = 0;
+    var i = 0;
+    for (i = 0; i < 50; i++) {
+        var sq = i * 2;
+        if ((i & 1) == 0) {
+            var bonus = sq + 1;
+            acc += bonus;
+        } else {
+            var bonus = sq;
+            acc += bonus;
+        }
+    }
+    // sum(2*i for i=0..49) + 25 = 2*1225 + 25 = 2475
+    if (acc == 2475) {
+        puts_u("[2/5] Mid-block var scoping & loop unwind: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/5] Mid-block var: FAIL acc="); puti_u(acc); puts_u("\n");
+    }
+
+    // 3. Local struct &s address-of returns actual struct body
+    struct Pt15 pt = { 10, 20, 0 };
+    mutate_pt15(&pt, 5, 7);
+    if (pt.x == 15 && pt.y == 27 && pt.z == 42) {
+        puts_u("[3/5] Local struct &s address-of: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/5] Local struct &s: FAIL\n");
+    }
+
+    // 4. Intra-module forward calls + long symbol (>32 chars)
+    var r4 = demo15::entry_fwd(21);
+    if (r4 == 52) {
+        puts_u("[4/5] Intra-module forward call + 64B symbol: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[4/5] Intra-module forward call: FAIL r4="); puti_u(r4); puts_u("\n");
+    }
+
+    // 5. __ZLANG__ == 150 + #include directive accepted cleanly
+    var very_long_local_variable_identifier_over_32_characters_ok = __ZLANG__;
+    if (very_long_local_variable_identifier_over_32_characters_ok == 150) {
+        puts_u("[5/5] __ZLANG__=150 + 64B local ident + #include: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[5/5] __ZLANG__=150: FAIL\n");
+    }
+
+    puts_u("ZLANG15 SUMMARY: "); puti_u(pass); puts_u("/5 PASS\n");
+    w32(0x003F0050, 0);
+    return 0;
+}

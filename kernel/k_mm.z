@@ -42,7 +42,7 @@ const MMIO_GLYPH_OUT_W = 0x003F02D8;
 const MMIO_GLYPH_CAPS  = 0x003F02DC;
 const GLYPH_CAPS_MAGIC = 0x474C5950; // "GLYP"
 const SYS_GLYPH       = 69;
-byte u_glyph_str[128];
+byte u_glyph_str[256];
 const SYS_IMGDEC       = 70;
 const MMIO_KHTTP_URL   = 0x003F0220;
 const MMIO_KHTTP_BLEN  = 0x003F0228;

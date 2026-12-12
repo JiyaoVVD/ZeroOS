@@ -311,6 +311,7 @@ func fs_dir_lookup(dir_ino, name) {
 }
 
 func fs_dir_add(dir_ino, name, child_ino) {
+    if (fs_dir_lookup(dir_ino, name) > 0) { return -1; }
     var dp = fs_inode_ptr(dir_ino);
     var nb = r32(dp + 12);
     var b = 0;

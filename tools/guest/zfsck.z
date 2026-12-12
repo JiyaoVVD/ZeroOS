@@ -1,0 +1,312 @@
+// =============================================================================
+// /src/tools/zfsck.z - ZeroFS 2.5 Consistency Checker & Auto-Repair Tool
+// Detects & repairs duplicate dentry->inode aliases (refcnt > 1) and bitmap drift
+// =============================================================================
+
+const RAMDISK_BASE = 0x02000000;
+const ZFSCK_DIR_BUF = 0x01800000;
+const ZFSCK_CP_BUF  = 0x01800400;
+const ZFSCK_BM_SEEN = 0x01801000; // 16384 bytes = 131072 blocks
+
+var use_ramdisk = 0;
+var u_dig[12];
+var ino_ref[2048];
+var dir_q[512];
+var st_dirs = 0;
+var st_files = 0;
+var st_aliases = 0;
+var st_fixed_aliases = 0;
+var st_bm_drift = 0;
+var st_fixed_bm = 0;
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+
+func memcpy8(dst, src, n) {
+    var i = 0;
+    if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, r8(src + i)); }
+}
+func memset8(dst, val, n) {
+    var i = 0;
+    if (val == 0 && (n & 3) == 0 && (dst & 3) == 0) { fast_memset32(dst, 0, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, val); }
+}
+func hw_blit_fill(dst, val, cnt) { fast_memset32(dst, val, cnt); }
+func strlen(s) { var n = 0; while (r8(s + n) != 0) { n++; } return n; }
+func strcpy(dst, src) {
+    var i = 0; var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i++; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+func strcmp(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (1) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0)  { return 0; }
+        i++;
+    }
+}
+func str_eq(a, b) { return strcmp(a, b) == 0; }
+
+func disk_read(sec, buf) {
+    if (use_ramdisk != 0) {
+        fast_memcpy32(buf, RAMDISK_BASE + (sec << 9), 128);
+        return;
+    }
+    w32(0x003F0030, sec);
+    w32(0x003F0034, buf);
+    w32(0x003F0038, 1);
+}
+func disk_write(sec, buf) {
+    if (use_ramdisk != 0) {
+        fast_memcpy32(RAMDISK_BASE + (sec << 9), buf, 128);
+        return;
+    }
+    w32(0x003F0030, sec);
+    w32(0x003F0034, buf);
+    w32(0x003F0038, 2);
+}
+
+func seen_set(blk) {
+    if (blk < 0 || blk >= FS_TOTAL_BLKS) { return; }
+    var bi = blk >> 3;
+    var bm = 1 << (blk & 7);
+    w8(ZFSCK_BM_SEEN + bi, r8(ZFSCK_BM_SEEN + bi) | bm);
+}
+func seen_get(blk) {
+    if (blk < 0 || blk >= FS_TOTAL_BLKS) { return 0; }
+    return (r8(ZFSCK_BM_SEEN + (blk >> 3)) >> (blk & 7)) & 1;
+}
+
+func clone_inode(src_ino, parent_ino) {
+    var sp = fs_inode_ptr(src_ino);
+    var flags = r32(sp + 0);
+    var sz = r32(sp + 4);
+    var nb = r32(sp + 12);
+    var new_ino = fs_alloc_inode();
+    if (new_ino < 0) { return -1; }
+    var np = fs_inode_ptr(new_ino);
+    w32(np + 0, flags);
+    w32(np + 4, sz);
+    w32(np + 8, parent_ino);
+    w32(np + 12, nb);
+    var bi = 0;
+    var sblk = 0;
+    var dblk = 0;
+    for (bi = 0; bi < nb; bi++) {
+        sblk = fs_inode_get_blk(src_ino, bi);
+        dblk = fs_alloc_blk();
+        if (dblk < 0) { return -1; }
+        fs_read_blk(sblk, ZFSCK_CP_BUF);
+        fs_write_blk(dblk, ZFSCK_CP_BUF);
+        fs_inode_set_blk(new_ino, bi, dblk);
+        seen_set(dblk);
+    }
+    return new_ino;
+}
+
+func mark_inode_blocks(ino) {
+    var p = fs_inode_ptr(ino);
+    var fl = r32(p + 0);
+    if (fl == FS_FLAG_FREE) { return; }
+    var nb = r32(p + 12);
+    var i = 0;
+    var blk = 0;
+    for (i = 0; i < nb; i++) {
+        blk = fs_inode_get_blk(ino, i);
+        if (blk > 0) { seen_set(blk); }
+    }
+    var ind = r32(p + 56);
+    if (ind > 0) { seen_set(ind); }
+    var dind = fs_inode_get_dind(ino);
+    if (dind > 0) {
+        seen_set(dind);
+        fs_read_blk(dind, ZFSCK_CP_BUF);
+        for (i = 0; i < 256; i++) {
+            blk = r32(ZFSCK_CP_BUF + (i << 2));
+            if (blk > 0) { seen_set(blk); }
+        }
+    }
+}
+
+func zfsck_scan(do_fix) {
+    var i = 0;
+    for (i = 0; i < 2048; i++) { ino_ref[i] = 0; }
+    memset8(ZFSCK_BM_SEEN, 0, 16384);
+    st_dirs = 0;
+    st_files = 0;
+    st_aliases = 0;
+    st_fixed_aliases = 0;
+    st_bm_drift = 0;
+    st_fixed_bm = 0;
+
+    var qh = 0;
+    var qt = 0;
+    dir_q[qt] = 0; qt++;
+    ino_ref[0] = 1;
+
+    var d_ino = 0;
+    var dp = 0;
+    var nb = 0;
+    var b = 0;
+    var blk = 0;
+    var ent = 0;
+    var c_ino = 0;
+    var dirty = 0;
+    var n_ino = 0;
+
+    while (qh < qt) {
+        d_ino = dir_q[qh]; qh++;
+        st_dirs++;
+        dp = fs_inode_ptr(d_ino);
+        nb = r32(dp + 12);
+        for (b = 0; b < nb; b++) {
+            blk = fs_inode_get_blk(d_ino, b);
+            if (blk == 0) { continue; }
+            seen_set(blk);
+            fs_read_blk(blk, ZFSCK_DIR_BUF);
+            dirty = 0;
+            for (i = 0; i < 32; i++) {
+                ent = ZFSCK_DIR_BUF + (i << 5);
+                c_ino = r32(ent + 28);
+                if (c_ino <= 0 || c_ino >= FS_MAX_INODES) { continue; }
+                ino_ref[c_ino] = ino_ref[c_ino] + 1;
+                if (ino_ref[c_ino] > 1) {
+                    st_aliases++;
+                    puts_u("  [ALIAS] dentry '"); puts_u(ent);
+                    puts_u("' shares inode #"); puti_u(c_ino);
+                    if (do_fix != 0 && r32(fs_inode_ptr(c_ino)) != FS_FLAG_DIR) {
+                        n_ino = clone_inode(c_ino, d_ino);
+                        if (n_ino > 0) {
+                            w32(ent + 28, n_ino);
+                            ino_ref[n_ino] = 1;
+                            dirty = 1;
+                            st_fixed_aliases++;
+                            puts_u(" -> CLONED to inode #"); puti_u(n_ino);
+                        }
+                    }
+                    puts_u("\n");
+                } else {
+                    if (r32(fs_inode_ptr(c_ino)) == FS_FLAG_DIR) {
+                        if (qt < 512) { dir_q[qt] = c_ino; qt++; }
+                    } else {
+                        st_files++;
+                    }
+                }
+            }
+            if (dirty != 0) { fs_write_blk(blk, ZFSCK_DIR_BUF); }
+        }
+    }
+
+    for (i = 0; i < FS_MAX_INODES; i++) {
+        if (ino_ref[i] > 0) { mark_inode_blocks(i); }
+    }
+
+    // Check bitmap consistency across FS_DATA_START..total_blks-1
+    var total_blks = r32(FS_SB_BUF + 8);
+    if (total_blks <= 0 || total_blks > FS_TOTAL_BLKS) { total_blks = FS_TOTAL_BLKS; }
+    if (use_ramdisk != 0 && total_blks > 4096) { total_blks = 4096; }
+    var bm_bit = 0;
+    var s_bit = 0;
+    var b_idx = 0;
+    var b_mask = 0;
+    for (i = FS_DATA_START; i < total_blks; i++) {
+        b_idx = i >> 3;
+        b_mask = 1 << (i & 7);
+        bm_bit = (r8(FS_BM_BUF + b_idx) >> (i & 7)) & 1;
+        s_bit = seen_get(i);
+        if (bm_bit != s_bit) {
+            st_bm_drift++;
+            if (do_fix != 0) {
+                if (s_bit != 0) { w8(FS_BM_BUF + b_idx, r8(FS_BM_BUF + b_idx) | b_mask); }
+                else            { w8(FS_BM_BUF + b_idx, r8(FS_BM_BUF + b_idx) & (255 - b_mask)); }
+                st_fixed_bm++;
+            }
+        }
+    }
+    if (do_fix != 0 && (st_fixed_aliases > 0 || st_fixed_bm > 0)) {
+        fs_sync_meta();
+    }
+    return st_aliases + st_bm_drift;
+}
+
+func main() {
+    puts_u("=== ZFSCK 1.0 (ZeroFS 2.5 Consistency Checker & Repair) ===\n");
+    var mounted = fs_mount();
+    var self_test = 0;
+    if (mounted == 0) {
+        puts_u("[MODE] Standalone RAMDisk Self-Test (injecting alias + bitmap leak)\n");
+        use_ramdisk = 1;
+        self_test = 1;
+        fs_format();
+        fs_mkdir("/home");
+        fs_write("/home/a.txt", "ALPHA-DATA-110", 14, FS_FLAG_FILE);
+        fs_write("/home/b.txt", "BETA-DATA-110", 13, FS_FLAG_FILE);
+        // Intentionally inject a duplicate dentry->inode alias (/home/c.txt -> same inode as /home/a.txt)
+        var home_ino = fs_resolve_from("/home", 0);
+        var a_ino = fs_resolve_from("/home/a.txt", 0);
+        fs_dir_add(home_ino, "c.txt", a_ino);
+        // Intentionally inject a bitmap leak on block 200
+        w8(FS_BM_BUF + (200 >> 3), r8(FS_BM_BUF + (200 >> 3)) | (1 << (200 & 7)));
+        fs_sync_meta();
+    } else {
+        puts_u("[MODE] Live ZeroFS Disk Volume\n");
+    }
+
+    puts_u("[PASS 1] Scanning & Auto-Repairing...\n");
+    var err1 = zfsck_scan(1);
+    puts_u("  Dirs="); puti_u(st_dirs);
+    puts_u(" Files="); puti_u(st_files);
+    puts_u(" Aliases="); puti_u(st_aliases);
+    puts_u(" Fixed="); puti_u(st_fixed_aliases);
+    puts_u(" BmDrift="); puti_u(st_bm_drift);
+    puts_u(" BmFixed="); puti_u(st_fixed_bm);
+    puts_u("\n");
+
+    puts_u("[PASS 2] Clean Verification Scan...\n");
+    var err2 = zfsck_scan(0);
+    puts_u("  Dirs="); puti_u(st_dirs);
+    puts_u(" Files="); puti_u(st_files);
+    puts_u(" Aliases="); puti_u(st_aliases);
+    puts_u(" BmDrift="); puti_u(st_bm_drift);
+    puts_u("\n");
+
+    var ok = 1;
+    if (err2 != 0) { ok = 0; }
+    if (self_test != 0) {
+        // Verify /home/a.txt and /home/c.txt now have distinct inodes AND intact data
+        var ino_a = fs_resolve_from("/home/a.txt", 0);
+        var ino_c = fs_resolve_from("/home/c.txt", 0);
+        if (ino_a == ino_c || ino_c <= 0) { ok = 0; }
+        // Modify /home/c.txt and prove /home/a.txt is NOT clobbered!
+        fs_write("/home/c.txt", "GAMMA-CLONED!", 13, FS_FLAG_FILE);
+        var rd_a = fs_read("/home/a.txt", ZFSCK_CP_BUF, 64);
+        w8(ZFSCK_CP_BUF + rd_a, 0);
+        if (!str_eq(ZFSCK_CP_BUF, "ALPHA-DATA-110")) { ok = 0; }
+        // Verify duplicate dentry guard in fs_dir_add
+        var home_i = fs_resolve_from("/home", 0);
+        if (fs_dir_add(home_i, "a.txt", ino_a) == 0) { ok = 0; }
+        if (err1 != 2) { ok = 0; }
+    }
+
+    if (ok != 0) {
+        puts_u("ZFSCK PASS: 0 aliases, 0 bitmap drift, inode isolation verified!\n");
+    } else {
+        puts_u("ZFSCK FAIL!\n");
+    }
+    w32(0x003F0050, 0);
+    return 0;
+}
