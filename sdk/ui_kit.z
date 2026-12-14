@@ -1,5 +1,5 @@
 // =============================================================================
-// /src/sdk/ui_kit.z - LOOM UI 2.0 Declarative Auto-Layout Framework (R121)
+// /src/sdk/ui_kit.z - LOOM UI 3.0 Zero-Flicker Auto-Layout Framework (R128)
 // 80 B Retina glyph queue + tabs, slider, progress, textbox, btn, panel, list!
 // =============================================================================
 
@@ -208,6 +208,53 @@ module loom {
             q_glyph(x + w - 38, y + 3, 8 | 0x10000, 0xFF000000 | acc, bdg);
         }
         cur_y += h + gap;
+        return (hov != 0 && clk != 0) ? 1 : 0;
+    }
+
+    // LOOM UI 3.0: Dirty-frame throttling helper (returns 1 only when redraw needed)
+    var dirty_seq = 0;
+    func begin_dirty(w, h, m_x, m_y, c, key, whl, force) {
+        if (force == 0 && c == 0 && key == 0 && whl == 0 && dirty_seq > 0) { return 0; }
+        dirty_seq += 1;
+        begin(w, h, m_x, m_y, c);
+        return 1;
+    }
+
+    // LOOM UI 3.0: Scrollable list container with vertical scrollbar thumb
+    func scroll_list(x, y, w, h, total_n, vis_n, scroll_i, acc) {
+        wg_fill_rect(x, y, w, h, 0x060E1E);
+        wg_rect(x, y, w, h, 0x1E3A64);
+        var sbx = x + w - 10;
+        var sbh = h - 8;
+        wg_fill_rect(sbx, y + 4, 6, sbh, 0x0B182E);
+        var max_sc = total_n - vis_n;
+        if (max_sc < 1) { max_sc = 1; }
+        var th = (total_n > vis_n && total_n > 0) ? ((sbh * vis_n) / total_n) : sbh;
+        if (th < 14) { th = 14; }
+        var ty = y + 4 + (((sbh - th) * scroll_i) / max_sc);
+        if (ty + th > y + 4 + sbh) { ty = y + 4 + sbh - th; }
+        wg_fill_rect(sbx, ty, 6, th, acc);
+        col_begin(x + 4, y + 4, w - 18, 4);
+    }
+
+    // LOOM UI 3.0: Centered frosted/neon modal dialog card (returns 1 on button click)
+    func modal(title, l1, l2, btn_lbl, acc) {
+        var mw = 320; var mh = 132;
+        var mx0 = (win_w - mw) >> 1;
+        var my0 = (win_h - mh) >> 1;
+        wg_fill_rect(mx0 - 3, my0 - 3, mw + 6, mh + 6, 0x030712);
+        wg_fill_rect(mx0, my0, mw, mh, 0x0A162C);
+        wg_rect(mx0, my0, mw, mh, acc);
+        wg_fill_rect(mx0 + 1, my0 + 1, mw - 2, 24, 0x102544);
+        q_glyph(mx0 + 10, my0 + 7, 10 | 0x10000, 0xFF000000 | acc, title);
+        if (l1 != 0 && r8(l1) != 0) { q_glyph(mx0 + 14, my0 + 38, 9, 0xFFE2E8F0, l1); }
+        if (l2 != 0 && r8(l2) != 0) { q_glyph(mx0 + 14, my0 + 58, 9, 0xFF94A3B8, l2); }
+        var bx = mx0 + ((mw - 96) >> 1);
+        var by = my0 + mh - 36;
+        var hov = hit(bx, by, 96, 24);
+        wg_fill_rect(bx, by, 96, 24, hov != 0 ? 0x164E38 : 0x0F3A26);
+        wg_rect(bx, by, 96, 24, hov != 0 ? 0xFACC15 : acc);
+        q_glyph(bx + 26, by + 6, 10 | 0x10000, 0xFFF8FAFC, btn_lbl);
         return (hov != 0 && clk != 0) ? 1 : 0;
     }
 

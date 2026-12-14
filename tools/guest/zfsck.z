@@ -244,7 +244,7 @@ func zfsck_scan(do_fix) {
 }
 
 func main() {
-    puts_u("=== ZFSCK 1.0 (ZeroFS 2.5 Consistency Checker & Repair) ===\n");
+    puts_u("=== ZFSCK 2.0 (ZeroFS 2.5 Multi-Block >32 & Real-Disk Repair) ===\n");
     var mounted = fs_mount();
     var self_test = 0;
     if (mounted == 0) {
@@ -255,6 +255,13 @@ func main() {
         fs_mkdir("/home");
         fs_write("/home/a.txt", "ALPHA-DATA-110", 14, FS_FLAG_FILE);
         fs_write("/home/b.txt", "BETA-DATA-110", 13, FS_FLAG_FILE);
+        // R128: Create 36 extra files in /home (>32 entries -> multi-block directory!)
+        byte mb_fn[24];
+        for (var mf = 0; mf < 36; mf++) {
+            w8(mb_fn+0,'/'); w8(mb_fn+1,'h'); w8(mb_fn+2,'o'); w8(mb_fn+3,'m'); w8(mb_fn+4,'e'); w8(mb_fn+5,'/');
+            w8(mb_fn+6,'f'); w8(mb_fn+7, 48 + (mf / 10)); w8(mb_fn+8, 48 + (mf % 10)); w8(mb_fn+9, 0);
+            fs_write(mb_fn, "MB", 2, FS_FLAG_FILE);
+        }
         // Intentionally inject a duplicate dentry->inode alias (/home/c.txt -> same inode as /home/a.txt)
         var home_ino = fs_resolve_from("/home", 0);
         var a_ino = fs_resolve_from("/home/a.txt", 0);
