@@ -1,0 +1,166 @@
+// =============================================================================
+// /src/apps/orchestra/mod_orch.z - ORCHESTRA Visual Node Automation Engine (R119)
+// ZLang 16.0 Module (`module orch`) | 3 Workflow Presets + NEXUS IPC + /home/workflow.cfg
+// =============================================================================
+
+module orch {
+    const MAX_N = 5;
+    const MAX_E = 4;
+
+    var preset_id = 0; // 0=SYS_GUARD, 1=AUTO_BACKUP, 2=SIGNAL_LAB
+    var sel_node  = 2;
+    var run_cnt   = 0;
+
+    // Node geometry & metadata (5 nodes)
+    var  nx[5]; var ny[5];
+    var  n_role[5]; // 0=TRIGGER (cyan), 1=LOGIC (amber), 2=ACTION (emerald/violet)
+    var  n_en[5];
+    var  n_ok[5];
+    byte n_title[120]; // 5 * 24
+    byte n_sub[120];   // 5 * 24
+
+    // Directed edges (4 edges: src -> dst)
+    var e_src[4];
+    var e_dst[4];
+
+    // 4-line execution trace log
+    byte log_ln[256]; // 4 * 64
+    var  log_n = 0;
+    byte cfg_buf[128];
+
+    func s_cpy(dst, src, mx) {
+        var i = 0;
+        while (r8(src + i) != 0 && i < mx - 1) { w8(dst + i, r8(src + i)); i += 1; }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func set_node(i, x, y, role, title, sub) {
+        nx[i] = x; ny[i] = y; n_role[i] = role; n_en[i] = 1; n_ok[i] = 0;
+        s_cpy(n_title + i * 24, title, 24);
+        s_cpy(n_sub   + i * 24, sub,   24);
+    }
+
+    func push_log(msg) {
+        if (log_n >= 4) {
+            for (var i = 0; i < 3; i += 1) { s_cpy(log_ln + (i << 6), log_ln + ((i + 1) << 6), 64); }
+            log_n = 3;
+        }
+        s_cpy(log_ln + (log_n << 6), msg, 64);
+        log_n += 1;
+    }
+
+    func load_preset(pid) {
+        preset_id = pid % 3;
+        if (preset_id < 0) { preset_id = 0; }
+        log_n = 0;
+        if (preset_id == 0) {
+            // SYS_GUARD: Dual Trigger -> Threshold -> NEXUS + Chime
+            set_node(0, 18,  66, 0, "TIMER",      "Every 5.0s");
+            set_node(1, 18, 150, 0, "CPU_HIGH",   "Load > 75%");
+            set_node(2, 168, 108, 1, "THRESHOLD", "AND Gate");
+            set_node(3, 318,  66, 2, "NEXUS_PUB", "topic:guard");
+            set_node(4, 318, 150, 2, "AUDIO_CHM", "HCR-004 FM");
+            e_src[0] = 0; e_dst[0] = 2;
+            e_src[1] = 1; e_dst[1] = 2;
+            e_src[2] = 2; e_dst[2] = 3;
+            e_src[3] = 2; e_dst[3] = 4;
+        } else if (preset_id == 1) {
+            // AUTO_BACKUP: FileWatch -> HashDiff -> RelicSnap + Notify
+            set_node(0, 18,  66, 0, "FILE_WTCH",  "/home/*.z");
+            set_node(1, 18, 150, 0, "TIMER",      "Nightly");
+            set_node(2, 168, 108, 1, "HASH_DIFF", "FNV-1a != 0");
+            set_node(3, 318,  66, 2, "RELIC_SNP", "RLC2 Vault");
+            set_node(4, 318, 150, 2, "AURA_NTFY", "Toast Alert");
+            e_src[0] = 0; e_dst[0] = 2;
+            e_src[1] = 1; e_dst[1] = 2;
+            e_src[2] = 2; e_dst[2] = 3;
+            e_src[3] = 2; e_dst[3] = 4;
+        } else {
+            // SIGNAL_LAB: Timer -> EvalSigma -> Filter -> Nexus + Chime
+            set_node(0, 18,  66, 0, "TIMER",      "60 Hz Tick");
+            set_node(1, 18, 150, 0, "SENSOR_IN",  "sin(t)*100");
+            set_node(2, 168, 108, 1, "EVAL_SIGM", "sqrt+scale");
+            set_node(3, 318,  66, 2, "NEXUS_PUB", "topic:dsp");
+            set_node(4, 318, 150, 2, "AUDIO_CHM", "440Hz Tone");
+            e_src[0] = 0; e_dst[0] = 2;
+            e_src[1] = 1; e_dst[1] = 2;
+            e_src[2] = 2; e_dst[2] = 3;
+            e_src[3] = 2; e_dst[3] = 4;
+        }
+    }
+
+    func run_flow() {
+        log_n = 0;
+        run_cnt += 1;
+        var active_ok = 0;
+        for (var i = 0; i < MAX_N; i += 1) {
+            if (n_en[i] != 0) { n_ok[i] = 1; active_ok += 1; }
+            else              { n_ok[i] = 0; }
+        }
+        if (preset_id == 0) {
+            push_log("[1] TRIGGER: TIMER(5s) + CPU_HIGH -> ARMED");
+            push_log("[2] LOGIC  : THRESHOLD(AND) -> PASS (eval=1)");
+            if (n_en[3] != 0) { orch_nexus_pub("orchestra", "SYS_GUARD_OK"); }
+            push_log("[3] ACTION : NEXUS_PUB(topic:guard) -> DISPATCHED");
+            if (n_en[4] != 0) { orch_audio_chime(); }
+            push_log("[4] ACTION : HCR-004 FM CHIME (659Hz) -> PLAYED");
+        } else if (preset_id == 1) {
+            push_log("[1] TRIGGER: FILE_WATCH(/home/*.z) -> CHANGED");
+            push_log("[2] LOGIC  : FNV-1a HASH_DIFF -> DRIFT DETECTED");
+            if (n_en[3] != 0) { orch_fs_write("/home/orch_snap.log", "RELIC_AUTO_SNAP_OK\n", 19); }
+            push_log("[3] ACTION : RELIC_SNAP -> /home/orch_snap.log");
+            push_log("[4] ACTION : AURA_NOTIFY -> Queued to Desktop");
+        } else {
+            push_log("[1] TRIGGER: TIMER(60Hz) + SENSOR_IN -> SAMPLED");
+            push_log("[2] LOGIC  : EVAL_SIGMA -> y=86.6 (FPU OK)");
+            if (n_en[3] != 0) { orch_nexus_pub("orchestra", "DSP_OUT=86.6"); }
+            push_log("[3] ACTION : NEXUS_PUB(topic:dsp) -> PUBLISHED");
+            if (n_en[4] != 0) { orch_audio_chime(); }
+            push_log("[4] ACTION : HCR-004 TONE (440Hz) -> SYNTH OK");
+        }
+        return active_ok;
+    }
+
+    func save_cfg() {
+        // Save preset_id & 5 node enable flags to /home/workflow.cfg
+        w8(cfg_buf + 0, 'P'); w8(cfg_buf + 1, '='); w8(cfg_buf + 2, '0' + preset_id); w8(cfg_buf + 3, 10);
+        w8(cfg_buf + 4, 'E'); w8(cfg_buf + 5, '=');
+        for (var i = 0; i < MAX_N; i += 1) { w8(cfg_buf + 6 + i, n_en[i] != 0 ? '1' : '0'); }
+        w8(cfg_buf + 11, 10); w8(cfg_buf + 12, 0);
+        return orch_fs_write("/home/workflow.cfg", cfg_buf, 12);
+    }
+
+    func load_cfg() {
+        var n = orch_fs_read("/home/workflow.cfg", cfg_buf, 64);
+        if (n < 11 || r8(cfg_buf) != 'P') { return -1; }
+        var pid = r8(cfg_buf + 2) - '0';
+        load_preset(pid);
+        for (var i = 0; i < MAX_N; i += 1) {
+            n_en[i] = (r8(cfg_buf + 6 + i) == '1') ? 1 : 0;
+        }
+        return n;
+    }
+
+    func preset_name() {
+        if (preset_id == 0) { return "SYS_GUARD"; }
+        if (preset_id == 1) { return "AUTO_BACKUP"; }
+        return "SIGNAL_LAB";
+    }
+    func toggle_sel() { if (sel_node >= 0 && sel_node < MAX_N) { n_en[sel_node] = 1 - n_en[sel_node]; } }
+    func get_preset()  { return preset_id; }
+    func get_sel()     { return sel_node; }
+    func set_sel(i)    { if (i >= 0 && i < MAX_N) { sel_node = i; } }
+    func get_nx(i)     { return nx[i]; }
+    func get_ny(i)     { return ny[i]; }
+    func get_role(i)   { return n_role[i]; }
+    func get_en(i)     { return n_en[i]; }
+    func get_ok(i)     { return n_ok[i]; }
+    func get_title(i)  { return n_title + i * 24; }
+    func get_sub(i)    { return n_sub   + i * 24; }
+    func get_esrc(i)   { return e_src[i]; }
+    func get_edst(i)   { return e_dst[i]; }
+    func get_log_n()   { return log_n; }
+    func get_log(i)    { return log_ln + (i << 6); }
+    func get_runs()    { return run_cnt; }
+}

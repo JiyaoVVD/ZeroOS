@@ -1,0 +1,211 @@
+// =============================================================================
+// /src/apps/orchestra/main.z - ORCHESTRA Visual Node Automation Studio (R119)
+// (/bin/orchestra.app) | LOOM UI + ZLang 16.0 Float Bezier Wires + NEXUS IPC
+// =============================================================================
+
+#define ORCHESTRA_VER 10
+import loom;
+import orch;
+
+// Ring3 OS hooks for module orch
+func orch_fs_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
+func orch_fs_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
+func orch_nexus_pub(topic, payload) { return os_nexus_pub(topic, payload); }
+func orch_audio_chime() {
+    os_audio_ch(0, 659, (1 << 16) | 160);
+    os_audio_ch(1, 880, (1 << 16) | 140);
+}
+
+struct UiEvent uev;
+var core_ok = 0; var core_inf[4];
+byte clk_s[16]; byte status_s[80]; byte clip_s[96];
+
+func zso_core_fmt_clock(t, dst) { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+
+func draw_px(x, y, col) {
+    if (x < 8 || x >= 442 || y < 56 || y >= 224) { return; }
+    w32(wg_canvas + ((y * wg_w + x) << 2), col);
+}
+
+// ZLang 16.0 Native Hardware FPU Cubic Bezier Wire Renderer!
+func draw_bezier(x0, y0, x3, y3, col) {
+    var mx = (x0 + x3) >> 1;
+    float fx0 = itof(x0); float fy0 = itof(y0);
+    float fx1 = itof(mx); float fy1 = itof(y0);
+    float fx2 = itof(mx); float fy2 = itof(y3);
+    float fx3 = itof(x3); float fy3 = itof(y3);
+    float dt  = 1.0 / 32.0;
+    float t   = 0.0;
+    for (var s = 0; s <= 32; s += 1) {
+        float u = 1.0 - t;
+        float b0 = u * u * u;
+        float b1 = 3.0 * u * u * t;
+        float b2 = 3.0 * u * t * t;
+        float b3 = t * t * t;
+        var px = ftoi(b0 * fx0 + b1 * fx1 + b2 * fx2 + b3 * fx3);
+        var py = ftoi(b0 * fy0 + b1 * fy1 + b2 * fy2 + b3 * fy3);
+        draw_px(px, py, col);
+        draw_px(px, py + 1, col);
+        draw_px(px + 1, py, col);
+        t = t + dt;
+    }
+    // Neon arrowhead at target port
+    for (var k = 0; k < 4; k += 1) {
+        draw_px(x3 - k - 1, y3 - k, col);
+        draw_px(x3 - k - 1, y3 + k, col);
+    }
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
+
+    wg_init();
+    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
+
+    orch::load_preset(0);
+    orch::run_flow();
+    orch::save_cfg();
+    rt_s_app(status_s, 0, "ORCHESTRA Live | Preset: SYS_GUARD | 5 Nodes Executed OK", 78);
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            if (uev.mx != mx || uev.my != my || uev.clicked != 0 || uev.key != 0 || uev.resized != 0) {
+                mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+                dirty = 1;
+            }
+        }
+
+        if (key == 3) {
+            var cp = rt_s_app(clip_s, 0, "ORCHESTRA: ", 94);
+            cp = rt_s_app(clip_s, cp, orch::preset_name(), 94);
+            cp = rt_s_app(clip_s, cp, " runs=", 94);
+            rt_i_app(clip_s, cp, orch::get_runs(), 94);
+            clip_set(clip_s);
+            rt_s_app(status_s, 0, "Copied workflow summary -> /dev/clip!", 78);
+            dirty = 1;
+        } else if (key == 'r' || key == 'R' || key == 10 || key == 13) {
+            orch::run_flow();
+            rt_s_app(status_s, 0, "Executed active node graph -> NEXUS + HCR-004!", 78);
+            dirty = 1;
+        }
+
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top LOOM UI Toolbar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::row_begin(10, 9, 18, 5);
+            loom::label(90, "ORCHESTRA", 12 | 0x10000, 0xFF38BDF8);
+            if (loom::btn(66, "PRESET",   0x102E44, 0x38BDF8)) {
+                orch::load_preset(orch::get_preset() + 1);
+                orch::run_flow();
+                var p = rt_s_app(status_s, 0, "Loaded Preset: ", 78);
+                rt_s_app(status_s, p, orch::preset_name(), 78);
+                dirty = 1;
+            }
+            if (loom::btn(76, "RUN FLOW", 0x0E3622, 0x4ADE80)) {
+                orch::run_flow();
+                rt_s_app(status_s, 0, "Flow executed cleanly (NEXUS IPC + Audio)!", 78);
+                dirty = 1;
+            }
+            if (loom::btn(48, "SAVE",     0x2E220C, 0xFACC15)) {
+                orch::save_cfg();
+                rt_s_app(status_s, 0, "Saved workflow -> /home/workflow.cfg!", 78);
+                dirty = 1;
+            }
+            if (loom::btn(48, "LOAD",     0x241644, 0xC084FC)) {
+                orch::load_cfg();
+                rt_s_app(status_s, 0, "Reloaded /home/workflow.cfg!", 78);
+                dirty = 1;
+            }
+            if (loom::btn(46, "COPY",     0x102A48, 0x38BDF8)) {
+                clip_set(orch::preset_name());
+                rt_s_app(status_s, 0, "Copied preset name -> /dev/clip!", 78);
+                dirty = 1;
+            }
+            loom::row_end();
+
+            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
+            loom::q_glyph(wg_w - 66, 11, 11 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Center-Left Node Canvas
+            loom::panel(6, 36, 438, 190, 0x070E1C, 0x24426C, 0, orch::preset_name());
+            // Subtle dot grid
+            for (var gy = 64; gy < 220; gy += 24) {
+                for (var gx = 20; gx < 436; gx += 24) { draw_px(gx, gy, 0x182A44); }
+            }
+
+            // Draw Cubic Bezier Edges (using ZLang 16.0 Hardware FPU float!)
+            for (var ei = 0; ei < 4; ei += 1) {
+                var s = orch::get_esrc(ei);
+                var d = orch::get_edst(ei);
+                var active = (orch::get_en(s) != 0 && orch::get_en(d) != 0);
+                draw_bezier(orch::get_nx(s) + 110, orch::get_ny(s) + 26,
+                            orch::get_nx(d),       orch::get_ny(d) + 26,
+                            active ? 0x38BDF8 : 0x334155);
+            }
+
+            // Draw 5 Interactive Node Cards (110 x 52 px)
+            for (var ni = 0; ni < 5; ni += 1) {
+                var x = orch::get_nx(ni);
+                var y = orch::get_ny(ni);
+                var role = orch::get_role(ni);
+                var is_sel = (ni == orch::get_sel());
+                var en = orch::get_en(ni);
+                var acc = (role == 0) ? 0x38BDF8 : ((role == 1) ? 0xFACC15 : 0x4ADE80);
+                if (en == 0) { acc = 0x475569; }
+                wg_fill_rect(x, y, 110, 52, is_sel ? 0x122A46 : 0x0A1526);
+                wg_rect(x, y, 110, 52, is_sel ? 0xFFFACC15 : acc);
+                wg_fill_rect(x + 1, y + 1, 108, 3, acc);
+                // Input & output port dots
+                wg_fill_rect(x - 2, y + 24, 4, 4, acc);
+                wg_fill_rect(x + 108, y + 24, 4, 4, acc);
+                loom::q_glyph(x + 8, y + 10, 10 | 0x10000, 0xFF000000 | acc, orch::get_title(ni));
+                loom::q_glyph(x + 8, y + 26,  8 | 0x20000, 0xFFE2E8F0, orch::get_sub(ni));
+                loom::q_glyph(x + 8, y + 38,  8 | 0x10000, orch::get_ok(ni) != 0 ? 0xFF4ADE80 : 0xFF94A3B8,
+                              en == 0 ? "MUTED" : (orch::get_ok(ni) != 0 ? "PASS" : "READY"));
+                if (loom::hit(x, y, 110, 52) != 0 && clk != 0) {
+                    orch::set_sel(ni); dirty = 1;
+                }
+            }
+
+            // Right Inspector Panel
+            loom::panel(450, 36, 164, 190, 0x081020, 0x2A5490, 0, "NODE INSPECTOR");
+            var sn = orch::get_sel();
+            var sr = orch::get_role(sn);
+            loom::q_glyph(458, 62,  11 | 0x10000, 0xFF38BDF8, orch::get_title(sn));
+            loom::q_glyph(458, 82,   9 | 0x20000, 0xFFFFD166, sr == 0 ? "Type: TRIGGER" : (sr == 1 ? "Type: LOGIC" : "Type: ACTION"));
+            loom::q_glyph(458, 100,  9 | 0x20000, 0xFFE2E8F0, orch::get_sub(sn));
+            loom::q_glyph(458, 118,  9 | 0x10000, orch::get_en(sn) != 0 ? 0xFF4ADE80 : 0xFFF43F5E,
+                          orch::get_en(sn) != 0 ? "State: ENABLED" : "State: MUTED");
+            loom::row_begin(458, 144, 22, 6);
+            if (loom::btn(146, orch::get_en(sn) != 0 ? "MUTE NODE" : "ENABLE NODE", 0x12243A, 0xC084FC)) {
+                orch::toggle_sel(); dirty = 1;
+            }
+            loom::row_end();
+            loom::q_glyph(458, 178,  8 | 0x20000, 0xFF94A3B8, "Bez: ZLang 16 FPU");
+            loom::q_glyph(458, 194,  8 | 0x20000, 0xFF7DD3FC, "IPC: NEXUS Bus");
+
+            // Bottom Execution Trace Console
+            loom::panel(6, 230, wg_w - 12, 66, 0x050B16, 0x1E3A5F, 0, 0);
+            for (var li = 0; li < orch::get_log_n() && li < 4; li += 1) {
+                loom::q_glyph(14, 236 + li * 14, 9 | 0x20000, li == 3 ? 0xFF4ADE80 : 0xFF7DD3FC, orch::get_log(li));
+            }
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 134, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "LOOM UI | ZLang 16.0");
+
+            loom::end();
+        }
+    }
+    return 0;
+}

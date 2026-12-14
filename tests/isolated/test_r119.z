@@ -1,0 +1,128 @@
+// =============================================================================
+// /src/tests/test_r119.z - Release 119 ORCHESTRA + VALENCE 3.0 E2E (3/3)
+// =============================================================================
+
+import orch;
+import zdis;
+
+const RAMDISK_BASE = 0x02000000;
+var u_dig[12];
+var nexus_cnt = 0;
+var chime_cnt = 0;
+byte d_out[64];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+func memcpy8(dst, src, n) {
+    var i = 0;
+    if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, r8(src + i)); }
+}
+func memset8(dst, val, n) {
+    var i = 0;
+    if (val == 0 && (n & 3) == 0 && (dst & 3) == 0) { fast_memset32(dst, 0, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, val); }
+}
+func hw_blit_fill(dst, val, cnt) { fast_memset32(dst, val, cnt); }
+func strlen(s) { var n = 0; while (r8(s + n) != 0) { n++; } return n; }
+func strcpy(dst, src) {
+    var i = 0; var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i++; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+func strcmp(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (1) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0)  { return 0; }
+        i++;
+    }
+}
+func str_eq(a, b) { return strcmp(a, b) == 0; }
+func str_has(hay, ndl) {
+    var hl = strlen(hay); var nl = strlen(ndl);
+    for (var i = 0; i + nl <= hl; i += 1) {
+        var ok = 1;
+        for (var j = 0; j < nl; j += 1) { if (r8(hay + i + j) != r8(ndl + j)) { ok = 0; break; } }
+        if (ok != 0) { return 1; }
+    }
+    return 0;
+}
+
+func disk_read(sec, buf)  { fast_memcpy32(buf, RAMDISK_BASE + (sec << 9), 128); }
+func disk_write(sec, buf) { fast_memcpy32(RAMDISK_BASE + (sec << 9), buf, 128); }
+
+func orch_fs_read(path, dst, maxl)  { return fs_read(path, dst, maxl); }
+func orch_fs_write(path, src, len)  { return fs_write(path, src, len, FS_FLAG_FILE); }
+func orch_nexus_pub(t, p)           { nexus_cnt += 1; return 0; }
+func orch_audio_chime()             { chime_cnt += 1; }
+func zd_fs_read(path, dst, maxl)    { return fs_read(path, dst, maxl); }
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 119 ORCHESTRA + VALENCE 3.0 E2E ===\n");
+    fs_format();
+    fs_mkdir("/home");
+    fs_mkdir("/proc");
+
+    // 1. ORCHESTRA flow execution + NEXUS IPC + /home/workflow.cfg save/load
+    orch::load_preset(0);
+    var act = orch::run_flow();
+    orch::set_sel(1);
+    orch::toggle_sel(); // mute node 1
+    orch::save_cfg();
+    orch::load_preset(2);
+    orch::load_cfg();
+    if (act == 5 && nexus_cnt == 1 && chime_cnt == 1 && orch::get_preset() == 0 && orch::get_en(1) == 0) {
+        puts_u("[1/3] ORCHESTRA Flow + NEXUS IPC + /home/workflow.cfg: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/3] ORCHESTRA: FAIL\n");
+    }
+
+    // 2. VALENCE 3.0 real ZS-32 32-bit instruction decoder accuracy
+    // ADD R1, R2, R3 = (1<<26)|(1<<22)|(2<<18)|(3<<14)
+    zdis::decode_word(0x080000, (1 << 26) | (1 << 22) | (2 << 18) | (3 << 14), d_out);
+    var ok_add = str_has(d_out, "ADD R1, R2, R3");
+    // FADD R1, R2, R1 = (45<<26)|(1<<22)|(2<<18)|(1<<14)
+    zdis::decode_word(0x080004, (45 << 26) | (1 << 22) | (2 << 18) | (1 << 14), d_out);
+    var ok_fadd = str_has(d_out, "FADD R1, R2, R1");
+    // ECALL = 0xAC000000, RET = 0xA03C0000
+    zdis::decode_word(0x080008, 0xAC000000, d_out);
+    var ok_ec = str_has(d_out, "ECALL");
+    zdis::decode_word(0x08000C, 0xA03C0000, d_out);
+    var ok_ret = str_has(d_out, "RET");
+    if (ok_add && ok_fadd && ok_ec && ok_ret) {
+        puts_u("[2/3] VALENCE 3.0 ZS-32 Decoder (ADD/FADD/ECALL/RET): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/3] VALENCE 3.0 Decoder: FAIL\n");
+    }
+
+    // 3. VALENCE 3.0 /proc/last_fault EPC parsing
+    var flt = "PID=4 NAME=/bin/demo.app EPC=0x08001C FAULT=0x000000 TOTAL=1\n";
+    fs_write("/proc/last_fault", flt, strlen(flt), FS_FLAG_FILE);
+    var got_f = zdis::load_fault();
+    if (got_f != 0 && zdis::get_fault_epc() == 0x08001C) {
+        puts_u("[3/3] VALENCE 3.0 /proc/last_fault EPC=0x08001C Parse: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/3] /proc/last_fault: FAIL\n");
+    }
+
+    puts_u("R119 SUMMARY: "); puti_u(pass); puts_u("/3 PASS\n");
+    w32(0x003F0050, 0);
+    return 0;
+}

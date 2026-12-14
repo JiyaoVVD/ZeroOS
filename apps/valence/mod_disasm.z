@@ -1,0 +1,234 @@
+// =============================================================================
+// /src/apps/valence/mod_disasm.z - VALENCE 3.0 Native ZS-32 Disassembler & Crash Analyzer
+// ZLang 16.0 Module (`module zdis`) | Decodes real 32-bit ZS-32 machine code + /proc/last_fault
+// =============================================================================
+
+module zdis {
+    byte bin_buf[2048];
+    var  bin_len  = 0;
+    var  base_pc  = 0;
+    var  bin_id   = 0; // 0=/home/test_r118.rom, 1=/bin/pulse.app, 2=/sys/zsc3.rom
+    var  fault_epc = -1;
+    var  sim_fault = 0;
+
+    byte bin_path[48];
+    byte fault_raw[128];
+    byte fault_sum[80];
+    byte dis_line[64];
+
+    func s_cpy(dst, src, mx) {
+        var i = 0;
+        while (r8(src + i) != 0 && i < mx - 1) { w8(dst + i, r8(src + i)); i += 1; }
+        w8(dst + i, 0);
+        return i;
+    }
+    func s_app(dst, p, src, mx) {
+        var i = 0;
+        while (r8(src + i) != 0 && p < mx - 1) { w8(dst + p, r8(src + i)); p += 1; i += 1; }
+        w8(dst + p, 0);
+        return p;
+    }
+    func hex_app(dst, p, v, digs, mx) {
+        var sh = (digs - 1) << 2;
+        while (sh >= 0 && p < mx - 1) {
+            var d = (v >>> sh) & 15;
+            w8(dst + p, d < 10 ? 48 + d : 55 + d);
+            p += 1; sh -= 4;
+        }
+        w8(dst + p, 0);
+        return p;
+    }
+    func i_app(dst, p, v, mx) {
+        byte d[16]; var n = 0;
+        if (v < 0 && p < mx - 1) { w8(dst + p, '-'); p += 1; v = 0 - v; }
+        if (v == 0) { if (p < mx - 1) { w8(dst + p, '0'); p += 1; } w8(dst + p, 0); return p; }
+        while (v > 0 && n < 12) { d[n] = 48 + (v % 10); v = v / 10; n += 1; }
+        while (n > 0 && p < mx - 1) { n -= 1; w8(dst + p, d[n]); p += 1; }
+        w8(dst + p, 0);
+        return p;
+    }
+    func reg_app(dst, p, r, mx) {
+        if (r == 13) { return s_app(dst, p, "FP", mx); }
+        if (r == 14) { return s_app(dst, p, "SP", mx); }
+        if (r == 15) { return s_app(dst, p, "LR", mx); }
+        p = s_app(dst, p, "R", mx);
+        return i_app(dst, p, r, mx);
+    }
+
+    func opc_name(opc) {
+        if (opc == 1)  { return "ADD"; }
+        if (opc == 2)  { return "SUB"; }
+        if (opc == 3)  { return "MUL"; }
+        if (opc == 4)  { return "DIV"; }
+        if (opc == 5)  { return "MOD"; }
+        if (opc == 6)  { return "AND"; }
+        if (opc == 7)  { return "OR"; }
+        if (opc == 8)  { return "XOR"; }
+        if (opc == 9)  { return "SHL"; }
+        if (opc == 10) { return "SHR"; }
+        if (opc == 11) { return "SAR"; }
+        if (opc == 12) { return "SLT"; }
+        if (opc == 13) { return "SLTU"; }
+        if (opc == 14) { return "SEQ"; }
+        if (opc == 15) { return "SNE"; }
+        if (opc == 16) { return "ADDI"; }
+        if (opc == 17) { return "ANDI"; }
+        if (opc == 18) { return "ORI"; }
+        if (opc == 19) { return "XORI"; }
+        if (opc == 20) { return "SHLI"; }
+        if (opc == 21) { return "SHRI"; }
+        if (opc == 22) { return "SARI"; }
+        if (opc == 23) { return "SLTI"; }
+        if (opc == 24) { return "LUI"; }
+        if (opc == 25) { return "LDW"; }
+        if (opc == 28) { return "LDB"; }
+        if (opc == 29) { return "LDBU"; }
+        if (opc == 30) { return "STW"; }
+        if (opc == 32) { return "STB"; }
+        if (opc == 33) { return "BEQ"; }
+        if (opc == 34) { return "BNE"; }
+        if (opc == 35) { return "BLT"; }
+        if (opc == 36) { return "BGE"; }
+        if (opc == 40) { return "JALR"; }
+        if (opc == 45) { return "FADD"; }
+        if (opc == 46) { return "FSUB"; }
+        if (opc == 47) { return "FMUL"; }
+        if (opc == 48) { return "FDIV"; }
+        if (opc == 49) { return "FSQRT"; }
+        if (opc == 50) { return "ITOF"; }
+        if (opc == 51) { return "FTOI"; }
+        if (opc == 52) { return "FLT"; }
+        return ".WORD";
+    }
+
+    // Decode a single 32-bit ZS-32 machine instruction into human-readable assembly
+    func decode_word(pc, w, dst) {
+        var p = 0;
+        p = hex_app(dst, p, pc, 6, 62);
+        p = s_app(dst, p, ": ", 62);
+        p = hex_app(dst, p, w, 8, 62);
+        p = s_app(dst, p, "  ", 62);
+
+        if (w == 0)          { s_app(dst, p, "HALT",  62); return p; }
+        if (w == 0x40000000) { s_app(dst, p, "NOP",   62); return p; }
+        if (w == 0xAC000000) { s_app(dst, p, "ECALL", 62); return p; }
+        if (w == 0xB0000000) { s_app(dst, p, "ERET",  62); return p; }
+        if (w == 0xA03C0000) { s_app(dst, p, "RET",   62); return p; }
+
+        var opc = (w >>> 26) & 63;
+        var rd  = (w >>> 22) & 15;
+        var rs1 = (w >>> 18) & 15;
+        var rs2 = (w >>> 14) & 15;
+        var imm = w & 0x3FFF;
+        if (imm >= 8192) { imm -= 16384; }
+
+        if (opc == 24) {
+            p = s_app(dst, p, "LUI ", 62); p = reg_app(dst, p, rd, 62);
+            p = s_app(dst, p, ", 0x", 62); return hex_app(dst, p, w & 0x3FFFF, 5, 62);
+        }
+        if (opc == 39) {
+            var off = w & 0x3FFFFF;
+            if (off >= 0x200000) { off -= 0x400000; }
+            var tgt = pc + (off << 2);
+            if (rd == 15)     { p = s_app(dst, p, "CALL 0x", 62); return hex_app(dst, p, tgt, 6, 62); }
+            else if (rd == 0) { p = s_app(dst, p, "JMP 0x",  62); return hex_app(dst, p, tgt, 6, 62); }
+            else              { p = s_app(dst, p, "JAL ", 62); p = reg_app(dst, p, rd, 62); p = s_app(dst, p, ", 0x", 62); return hex_app(dst, p, tgt, 6, 62); }
+        }
+
+        var mn = opc_name(opc);
+        p = s_app(dst, p, mn, 62);
+        p = s_app(dst, p, " ", 62);
+
+        if ((opc >= 1 && opc <= 15) || (opc >= 45 && opc <= 52)) {
+            p = reg_app(dst, p, rd, 62); p = s_app(dst, p, ", ", 62);
+            p = reg_app(dst, p, rs1, 62); p = s_app(dst, p, ", ", 62);
+            return reg_app(dst, p, rs2, 62);
+        }
+        if ((opc >= 16 && opc <= 23) || (opc >= 25 && opc <= 32) || opc == 40) {
+            p = reg_app(dst, p, rd, 62); p = s_app(dst, p, ", ", 62);
+            p = reg_app(dst, p, rs1, 62); p = s_app(dst, p, ", ", 62);
+            return i_app(dst, p, imm, 62);
+        }
+        if (opc >= 33 && opc <= 38) {
+            p = reg_app(dst, p, rd, 62); p = s_app(dst, p, ", ", 62);
+            p = reg_app(dst, p, rs1, 62); p = s_app(dst, p, ", 0x", 62);
+            return hex_app(dst, p, pc + (imm << 2), 6, 62);
+        }
+        return hex_app(dst, p, w, 8, 62);
+    }
+
+    func load_bin(id) {
+        bin_id = id % 3;
+        if (bin_id < 0) { bin_id = 0; }
+        if (bin_id == 0)      { s_cpy(bin_path, "/home/test_r118.rom", 48); base_pc = 0x000000; }
+        else if (bin_id == 1) { s_cpy(bin_path, "/bin/pulse.app",      48); base_pc = 0x080000; }
+        else                  { s_cpy(bin_path, "/sys/zsc3.rom",       48); base_pc = 0x000000; }
+        var n = zd_fs_read(bin_path, bin_buf, 2048);
+        bin_len = (n > 0) ? n : 0;
+        // Skip ZEXE 32-byte header for .app files if present ("ZEXE")
+        if (bin_len > 36 && r8(bin_buf) == 'Z' && r8(bin_buf + 1) == 'E' && r8(bin_buf + 2) == 'X' && r8(bin_buf + 3) == 'E') {
+            for (var i = 0; i < bin_len - 32; i += 1) { bin_buf[i] = bin_buf[i + 32]; }
+            bin_len -= 32;
+        }
+        return bin_len;
+    }
+
+    func load_fault() {
+        sim_fault = 0;
+        fault_epc = -1;
+        var n = zd_fs_read("/proc/last_fault", fault_raw, 120);
+        if (n <= 0) {
+            s_cpy(fault_sum, "NONE (F: 0 | All Ring3 processes healthy)", 78);
+            return 0;
+        }
+        w8(fault_raw + n, 0);
+        for (var i = 0; i < n; i += 1) { if (r8(fault_raw + i) == 10) { w8(fault_raw + i, 0); break; } }
+        s_cpy(fault_sum, fault_raw, 78);
+        // Parse EPC=0x... if present
+        for (var i = 0; i + 10 < n; i += 1) {
+            if (r8(fault_raw + i) == 'E' && r8(fault_raw + i + 1) == 'P' && r8(fault_raw + i + 2) == 'C' && r8(fault_raw + i + 3) == '=') {
+                var ep = 0;
+                for (var j = i + 6; j < n; j += 1) {
+                    var c = r8(fault_raw + j);
+                    if (c >= '0' && c <= '9')      { ep = (ep << 4) | (c - '0'); }
+                    else if (c >= 'A' && c <= 'F') { ep = (ep << 4) | (c - 'A' + 10); }
+                    else if (c >= 'a' && c <= 'f') { ep = (ep << 4) | (c - 'a' + 10); }
+                    else { break; }
+                }
+                fault_epc = ep;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    func sim_flt() {
+        sim_fault = 1 - sim_fault;
+        if (sim_fault != 0) {
+            fault_epc = base_pc + 12; // Highlight instruction #3 (PC+0x0C) in crimson!
+            var p = s_app(fault_sum, 0, "SIM FAULT: PID=9 EPC=0x", 78);
+            p = hex_app(fault_sum, p, fault_epc, 6, 78);
+            s_app(fault_sum, p, " (PAGE_FAULT)", 78);
+        } else {
+            load_fault();
+        }
+    }
+
+    func get_word(idx) {
+        var off = idx << 2;
+        if (off + 4 > bin_len) { return 0; }
+        return r8(bin_buf + off) | (r8(bin_buf + off + 1) << 8) | (r8(bin_buf + off + 2) << 16) | (r8(bin_buf + off + 3) << 24);
+    }
+
+    func fmt_inst(idx) {
+        decode_word(base_pc + (idx << 2), get_word(idx), dis_line);
+        return dis_line;
+    }
+
+    func get_path()      { return bin_path; }
+    func get_bin_id()    { return bin_id; }
+    func get_n_inst()    { return bin_len >> 2; }
+    func get_base_pc()   { return base_pc; }
+    func get_fault_str() { return fault_sum; }
+    func get_fault_epc() { return fault_epc; }
+}
