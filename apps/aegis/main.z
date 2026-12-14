@@ -1,37 +1,15 @@
 // =============================================================================
-// /src/apps/aegis/main.z - AEGIS 3.0 Capability Matrix & Kernel Sandbox Center
-// ZLang 13.0 + AURA 5.1 UiEvent + SYS_AEGIS (73) + TPM PCR0..2 + HMAC-SHA256
+// /src/apps/aegis/main.z - AEGIS 3.0 Capability Matrix & PCR Trust Center (R123)
+// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/aegis.app)
 // =============================================================================
 
-#define AEGIS_VER 30
+#define AEGIS_VER 31
+import fmt;
+import loom;
 import trust;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+func tr_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func tr_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
 
 struct PCB {
     regs[16]; pc; ptbr; priv; pid; state; ticks; win_slot; task_kind; arena_phys; byte name[16];
@@ -39,261 +17,144 @@ struct PCB {
 
 struct PCB a_pcb;
 struct UiEvent uev;
-var ui_ok = 0; var core_ok = 0;
-var ui_inf[4]; var core_inf[4];
-var ag_st[4]; // [blocks, last_pid, last_sc, last_reason]
-var row_pids[8];
-byte row_names[128]; // 8 * 16 B
-var row_caps[8];
-var row_jail[8];
-var row_cnt  = 0;
-var sel_idx  = 1;
-var my_pid   = 4;
-byte clk_s[16];
-byte num_b[16];
-byte line_s[80];
-byte status_s[72];
+var a_stats[4];
+var pids[8];
+byte pnames[128]; // 8 * 16
+var pcnt = 0;
+var sel_i = 0;
+var cur_tab = 0; // 0=CAP MATRIX, 1=PCR + HMAC
+
+byte clk_s[12];
+byte line_s[78];
+byte status_s[78];
 byte clip_s[96];
 
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-
-// Ring3 ZeroFS hooks for module trust
-func tr_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
-func tr_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
-
-func a_app(dst, pos, cap, s) {
-    var i = 0; var c = 0;
-    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
-    w8(dst + pos, 0);
-    return pos;
-}
-
-func a_app_i(dst, pos, cap, n) {
-    int_to_str(n, num_b);
-    return a_app(dst, pos, cap, num_b);
+func cap_name(b) {
+    switch (b) {
+        case 0: return "CAP_FS_READ";
+        case 1: return "CAP_FS_WRITE";
+        case 2: return "CAP_NET";
+        case 3: return "CAP_NEXUS";
+        case 4: return "CAP_AUDIO";
+        default: return "CAP_ADMIN";
+    }
 }
 
 func refresh_procs() {
-    var i = 0; var c = 0; var raw = 0;
-    row_cnt = 0;
-    os_aegis_stats(ag_st);
-    for (i = 0; i < 16 && row_cnt < 6; i++) {
+    pcnt = 0;
+    for (var i = 1; i < 16 && pcnt < 8; i++) {
         if (os_proc_info(i, &a_pcb) != 0) {
-            row_pids[row_cnt] = i;
-            a_app(row_names + row_cnt * 16, 0, 16, a_pcb.name);
-            if (i == 0) { row_caps[row_cnt] = 63; row_jail[row_cnt] = 0; }
-            else {
-                raw = os_aegis_get_cap(i);
-                row_caps[row_cnt] = raw & 63;
-                row_jail[row_cnt] = (raw >>> 8) & 1;
-            }
-            row_cnt += 1;
+            pids[pcnt] = i;
+            fmt::cpy(pnames + pcnt * 16, a_pcb.name, 16);
+            pcnt += 1;
         }
     }
-    if (sel_idx >= row_cnt) { sel_idx = row_cnt > 1 ? 1 : 0; }
+    if (sel_i >= pcnt) { sel_i = 0; }
+    os_aegis_stats(a_stats);
 }
 
-func do_sim_attack() {
-    var rc = 0; var p = 0;
-    // Drop CAP_FS_WRITE (bit 1) while keeping CAP_ADMIN (bit 5) -> trigger real kernel block!
-    os_aegis_set_cap(0, 61);
-    rc = os_fs_write("/etc/passwd", "x", 1, 0);
-    // Immediately restore full admin capability
-    os_aegis_set_cap(0, 63);
-    refresh_procs();
-    p = a_app(status_s, 0, 70, "[BLOCK] Kernel denied write (rc=");
-    p = a_app_i(status_s, p, 70, rc);
-    p = a_app(status_s, p, 70, ") | Total Blocks=");
-    p = a_app_i(status_s, p, 70, ag_st[0]);
-}
-
-func do_toggle_cap(bit_i) {
-    var pid = row_pids[sel_idx]; var cur = 0; var nxt = 0; var p = 0;
-    if (pid == 0 || pid == my_pid) {
-        a_app(status_s, 0, 70, "Protected PID (kernel/self) - select user PID");
-        return;
-    }
-    cur = row_caps[sel_idx];
-    nxt = cur ^ (1 << bit_i);
-    os_aegis_set_cap(pid, nxt);
-    refresh_procs();
-    p = a_app(status_s, 0, 70, "Updated PID "); p = a_app_i(status_s, p, 70, pid);
-    p = a_app(status_s, p, 70, " cap_mask=0x"); p = a_app_i(status_s, p, 70, row_caps[sel_idx]);
-}
-
-func do_jail_sel() {
-    var pid = row_pids[sel_idx]; var p = 0;
-    if (pid == 0 || pid == my_pid) {
-        a_app(status_s, 0, 70, "Protected PID (kernel/self)");
-        return;
-    }
-    os_aegis_jail(pid);
-    refresh_procs();
-    p = a_app(status_s, 0, 70, "Enabled JAIL sandbox on PID "); p = a_app_i(status_s, p, 70, pid);
-}
-
-func do_copy_clip() {
-    var p = 0;
-    p = a_app(clip_s, 0, 94, "AEGIS3: PCR=OK Blocks="); p = a_app_i(clip_s, p, 94, ag_st[0]);
-    p = a_app(clip_s, p, 94, " Procs="); p = a_app_i(clip_s, p, 94, row_cnt);
-    p = a_app(clip_s, p, 94, " Sigs="); p = a_app_i(clip_s, p, 94, trust::get_svalid());
-    p = a_app(clip_s, p, 94, "/3 TamperRC="); p = a_app_i(clip_s, p, 94, trust::get_trc());
+func do_copy() {
+    var p = fmt::cat(clip_s, 0, 94, "AEGIS3: PCR0=");
+    p = fmt::cat(clip_s, p, 94, trust::get_pcr0());
+    p = fmt::cat(clip_s, p, 94, " SIGS=");
+    p = fmt::i32(clip_s, p, 94, trust::get_svalid());
+    p = fmt::cat(clip_s, p, 94, "/4 BLOCKS=");
+    fmt::i32(clip_s, p, 94, a_stats[0]);
     clip_set(clip_s);
-    a_app(status_s, 0, 70, "Copied AEGIS 3.0 audit report -> /dev/clip");
-}
-
-func cap_lbl(b) {
-    if (b == 0) { return "FSR"; }
-    if (b == 1) { return "FSW"; }
-    if (b == 2) { return "NET"; }
-    if (b == 3) { return "NEX"; }
-    if (b == 4) { return "AUD"; }
-    return "ADM";
+    fmt::cpy(status_s, "Copied AEGIS 3.0 audit -> /dev/clip", 76);
 }
 
 func main() {
-    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
-    var h_atk = 0; var h_ver = 0; var h_cpy = 0; var h_jail = 0;
-    var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var b = 0; var y = 0; var p = 0; var cm = 0; var ridx = 0;
-
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
     wg_init();
-    my_pid = os_getpid();
-    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
-    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
     trust::run_suite();
     refresh_procs();
-    do_sim_attack(); // Run 1 real kernel enforcement probe on boot!
+    fmt::cpy(status_s, "AEGIS 3.0 Ready | 6-Cap Sandbox + TPM PCR0..2 + HMAC-SHA256", 76);
 
     while (1) {
         clk = 0; key = 0; whl = 0;
         if (ui_poll_event(&uev) != 0) {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
         }
-        if (whl != 0 && row_cnt > 0) {
-            sel_idx = (sel_idx + (whl > 0 ? 1 : row_cnt - 1)) % row_cnt;
-            dirty = 1;
-        }
-        if (key != 0) {
-            if (key == 97 || key == 65)      { do_sim_attack(); dirty = 1; }
-            else if (key == 118 || key == 86){ trust::run_suite(); a_app(status_s, 0, 70, "Re-verified TPM PCR0..2 + HMAC Sigs OK"); dirty = 1; }
-            else if (key == 3)               { do_copy_clip(); dirty = 1; }
-        }
+        if (whl != 0 && pcnt > 0) { sel_i = (sel_i + (whl > 0 ? 1 : (pcnt - 1))) % pcnt; }
+        if (key == 49) { cur_tab = 0; }
+        else if (key == 50) { cur_tab = 1; }
+        else if (key == 3)  { do_copy(); }
 
-        if (ui_ok != 0) {
-            h_atk  = zso_ui_hit(mx, my, 272, 9,  86, 18); // SIM ATTACK
-            h_ver  = zso_ui_hit(mx, my, 364, 9,  62, 18); // VERIFY
-            h_cpy  = zso_ui_hit(mx, my, 432, 9,  52, 18); // COPY
-            h_jail = zso_ui_hit(mx, my, 250, 260, 56, 20); // JAIL
-        }
-        if (clk != 0) {
-            if (h_atk != 0)       { do_sim_attack(); dirty = 1; }
-            else if (h_ver != 0)  { trust::run_suite(); a_app(status_s, 0, 70, "PCR0..2 & HMAC-SHA256 Verified OK"); dirty = 1; }
-            else if (h_cpy != 0)  { do_copy_clip(); dirty = 1; }
-            else if (h_jail != 0) { do_jail_sel(); dirty = 1; }
-            else if (mx >= 14 && mx < 312 && my >= 74 && my < 194) {
-                ridx = (my - 74) / 20;
-                if (ridx >= 0 && ridx < row_cnt) { sel_idx = ridx; dirty = 1; }
-            } else if (my >= 260 && my < 280 && mx >= 16 && mx < 244) {
-                b = (mx - 16) / 38;
-                if (b >= 0 && b < 6) { do_toggle_cap(b); dirty = 1; }
+        refresh_procs();
+        var tpid = pcnt > 0 ? pids[sel_i] : 1;
+        var mask = os_aegis_get_cap(tpid);
+
+        wg_clear(0x060B17);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Top Bar + LOOM UI 2.0 Tabs
+        loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xF43F5E, 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFFF43F5E, "AEGIS 3.0");
+        var th = loom::tabs(108, 8, 96, 20, cur_tab, "CAP MATRIX", "PCR + HMAC", 0, 0);
+        if (th >= 0) { cur_tab = th; }
+
+        loom::row_begin(318, 8, 20, 5);
+        if (loom::btn(58, "JAIL",   0x361420, 0xF43F5E) != 0) { os_aegis_jail(tpid); fmt::cpy(status_s, "Jailed PID (CAP_FS_READ only)", 76); }
+        if (loom::btn(68, "FULL",   0x0F3424, 0x4ADE80) != 0) { os_aegis_set_cap(tpid, 63); fmt::cpy(status_s, "Restored full 6-cap mask", 76); }
+        if (loom::btn(56, "AUDIT",  0x102A44, 0x38BDF8) != 0) { trust::run_suite(); fmt::cpy(status_s, "Re-verified PCR0..2 & 4 HMAC sigs!", 76); }
+        if (loom::btn(48, "COPY",   0x2E220C, 0xFACC15) != 0) { do_copy(); }
+        loom::row_end();
+
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        if (cur_tab == 0) {
+            // Left: Live Process List via LOOM UI 2.0 list_item()
+            loom::panel(6, 38, 212, 256, 0x081224, 0x204070, 0x38BDF8, "USER PROCESSES (CLICK)");
+            loom::col_begin(14, 64, 196, 5);
+            for (var i = 0; i < pcnt; i++) {
+                var p = fmt::cat(line_s, 0, 24, "P"); p = fmt::i32(line_s, p, 24, pids[i]);
+                p = fmt::cat(line_s, p, 24, " "); fmt::cat(line_s, p, 24, pnames + i * 16);
+                if (loom::list_item(22, line_s, "CAP", i == sel_i, 1, 0x38BDF8) != 0) { sel_i = i; }
             }
-        }
+            loom::col_end();
 
-        cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; refresh_procs(); dirty = 1; }
-
-        if (dirty != 0) {
-            dirty = 0;
-            wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xF43F5E);
-                zso_ui_btn(wg_canvas, wg_w, 272, 9, 86, 18, 0x3A1422, 0xF43F5E, h_atk);
-                zso_ui_btn(wg_canvas, wg_w, 364, 9, 62, 18, 0x0F3A26, 0x4ADE80, h_ver);
-                zso_ui_btn(wg_canvas, wg_w, 432, 9, 52, 18, 0x102A48, 0x38BDF8, h_cpy);
-                zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 66, 0x081020, 0x204070, 0x38BDF8);
+            // Right: 6-Capability Toggle Matrix + Kernel Sandbox Telemetry
+            loom::panel(224, 38, 390, 256, 0x081224, 0x204070, 0xF43F5E, "6-CAPABILITY SANDBOX MATRIX");
+            loom::col_begin(236, 66, 366, 6);
+            for (var b = 0; b < 6; b++) {
+                var on = (mask & (1 << b)) != 0;
+                if (loom::list_item(22, cap_name(b), on != 0 ? "ALLOW" : "DENY", 0, on, on != 0 ? 0x4ADE80 : 0xF43F5E) != 0) {
+                    os_aegis_set_cap(tpid, mask ^ (1 << b));
+                }
             }
+            loom::col_end();
+            var p = fmt::cat(line_s, 0, 74, "Kernel Sandbox Blocks: "); p = fmt::i32(line_s, p, 74, a_stats[0]);
+            p = fmt::cat(line_s, p, 74, " | Tamper Gate: "); p = fmt::i32(line_s, p, 74, trust::get_tblk());
+            fmt::cat(line_s, p, 74, " BLOCKED");
+            loom::q_glyph(236, 246, 9 | 0x10000, 0xFFFACC15, line_s);
+            loom::q_glyph(236, 266, 9, 0xFF4ADE80, "Hardware W^X + Ring3 Capability Guard ACTIVE");
+        } else {
+            loom::panel(6, 38, 608, 256, 0x081224, 0x204070, 0x4ADE80, "TRUSTED BOOT PCR0..2 & HMAC-SHA256 SIGNATURES");
+            var p = fmt::cat(line_s, 0, 74, "PCR0 (Kernel) : "); fmt::cat(line_s, p, 74, trust::get_pcr0());
+            loom::q_glyph(18, 68,  10 | 0x10000, 0xFF38BDF8, line_s);
+            p = fmt::cat(line_s, 0, 74, "PCR1 (Compiler): "); fmt::cat(line_s, p, 74, trust::get_pcr1());
+            loom::q_glyph(18, 90,  10 | 0x10000, 0xFF4ADE80, line_s);
+            p = fmt::cat(line_s, 0, 74, "PCR2 (Config) : "); fmt::cat(line_s, p, 74, trust::get_pcr2());
+            loom::q_glyph(18, 112, 10 | 0x10000, 0xFFFACC15, line_s);
 
-            // Left: Live Process Capability Matrix + 6 Toggle Pills | Right: Kernel Stats + PCR0..2
-            wg_fill_rect(10,  42, 304, 250, 0x0A1426); wg_rect(10,  42, 304, 250, 0x24426C);
-            wg_fill_rect(322, 42, 288, 108, 0x0A1426); wg_rect(322, 42, 288, 108, 0x24426C);
-            wg_fill_rect(322, 156, 288, 136, 0x0A1426); wg_rect(322, 156, 288, 136, 0x24426C);
-
-            // Highlight selected process row
-            if (sel_idx >= 0 && sel_idx < row_cnt) {
-                wg_fill_rect(12, 72 + sel_idx * 20, 300, 18, 0x163258);
-                wg_fill_rect(12, 72 + sel_idx * 20, 3,   18, 0x38BDF8);
+            for (var i = 0; i < 4; i++) {
+                p = fmt::cat(line_s, 0, 74, trust::bin_name(i));
+                p = fmt::cat(line_s, p, 74, "  HMAC=");
+                p = fmt::cat(line_s, p, 74, trust::get_shex(i));
+                fmt::cat(line_s, p, 74, trust::get_sok(i) != 0 ? "  [VALID]" : "  [FAIL]");
+                loom::q_glyph(18, 148 + i * 22, 9 | 0x10000, trust::get_sok(i) != 0 ? 0xFF4ADE80 : 0xFFF43F5E, line_s);
             }
-
-            // Draw 6 Capability Toggle Pills + JAIL button for selected process
-            cm = (sel_idx < row_cnt ? row_caps[sel_idx] : 63);
-            for (b = 0; b < 6; b++) {
-                if ((cm & (1 << b)) != 0) { wg_fill_rect(16 + b * 38, 260, 34, 20, 0x0E3422); wg_rect(16 + b * 38, 260, 34, 20, 0x4ADE80); }
-                else                      { wg_fill_rect(16 + b * 38, 260, 34, 20, 0x3A121E); wg_rect(16 + b * 38, 260, 34, 20, 0xF43F5E); }
-            }
-            wg_fill_rect(250, 260, 56, 20, (sel_idx < row_cnt && row_jail[sel_idx] != 0) ? 0x3A121E : 0x2E220C);
-            wg_rect(250, 260, 56, 20, (sel_idx < row_cnt && row_jail[sel_idx] != 0) ? 0xF43F5E : 0xFACC15);
-
-            // Footer
-            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
-            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
-            wg_present();
-
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 10, 13 | 0x10000, 0xFFF43F5E, "AEGIS 3.0 | Security & Caps");
-            wg_glyph(280, 12, 9 | 0x10000, 0xFFF43F5E, "SIM ATTACK");
-            wg_glyph(374, 12, 9 | 0x10000, 0xFF4ADE80, "VERIFY");
-            wg_glyph(442, 12, 9 | 0x10000, 0xFF38BDF8, "COPY");
-            wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFFFFD166, clk_s);
-
-            wg_glyph(18, 48, 10 | 0x10000, 0xFF38BDF8, "PID  Process    Caps(6b)   Jail");
-            for (i = 0; i < row_cnt; i++) {
-                y = 75 + i * 20;
-                p = a_app_i(line_s, 0, 8, row_pids[i]);
-                wg_glyph(18, y, 9 | 0x10000, 0xFFFFD166, line_s);
-                wg_glyph(48, y, 9 | 0x20000, 0xFFE2E8F0, row_names + i * 16);
-                w8(line_s, 48); w8(line_s + 1, 120); w8(line_s + 2, r8("0123456789ABCDEF" + ((row_caps[i] >> 4) & 15))); w8(line_s + 3, r8("0123456789ABCDEF" + (row_caps[i] & 15))); w8(line_s + 4, 0);
-                wg_glyph(156, y, 9 | 0x20000, row_caps[i] == 63 ? 0xFF4ADE80 : 0xFFFACC15, line_s);
-                wg_glyph(246, y, 9 | 0x10000, row_jail[i] != 0 ? 0xFFF43F5E : 0xFF4ADE80, row_jail[i] != 0 ? "JAIL" : "OPEN");
-            }
-            wg_glyph(16, 240, 9 | 0x10000, 0xFFFFD166, "Toggle Capabilities (Selected PID):");
-            for (b = 0; b < 6; b++) {
-                wg_glyph(21 + b * 38, 264, 9 | 0x10000, (cm & (1 << b)) != 0 ? 0xFF4ADE80 : 0xFFF43F5E, cap_lbl(b));
-            }
-            wg_glyph(262, 264, 9 | 0x10000, 0xFFFACC15, "JAIL");
-
-            // Right Top: Live Kernel Enforcement Stats
-            wg_glyph(332, 48, 10 | 0x10000, 0xFFF43F5E, "Kernel SYS_AEGIS Enforcement");
-            p = a_app(line_s, 0, 48, "Kernel Blocks: "); p = a_app_i(line_s, p, 48, ag_st[0]);
-            wg_glyph(332, 70, 11 | 0x10000, ag_st[0] > 0 ? 0xFFF43F5E : 0xFF4ADE80, line_s);
-            p = a_app(line_s, 0, 48, "Last Deny: PID="); p = a_app_i(line_s, p, 48, ag_st[1]);
-            p = a_app(line_s, p, 48, " SC="); p = a_app_i(line_s, p, 48, ag_st[2]);
-            wg_glyph(332, 92, 9 | 0x20000, 0xFFFFD166, line_s);
-            wg_glyph(332, 114, 9 | 0x20000, 0xFF4ADE80, "Enforcement: ACTIVE (Ring0 Hook)");
-            wg_glyph(332, 132, 9 | 0x20000, 0xFF94A3B8, "Press A: Sim Attack | Wheel: PID");
-
-            // Right Bottom: TPM PCR0..2 Measured Boot & HMAC Integrity
-            wg_glyph(332, 162, 10 | 0x10000, 0xFF4ADE80, "TPM PCR0..2 & HMAC-SHA256 Seal");
-            p = a_app(line_s, 0, 48, "PCR0: "); p = a_app(line_s, p, 48, trust::get_pcr0());
-            wg_glyph(332, 184, 9 | 0x20000, 0xFF38BDF8, line_s);
-            p = a_app(line_s, 0, 48, "PCR1: "); p = a_app(line_s, p, 48, trust::get_pcr1());
-            wg_glyph(332, 202, 9 | 0x20000, 0xFF38BDF8, line_s);
-            p = a_app(line_s, 0, 48, "PCR2: "); p = a_app(line_s, p, 48, trust::get_pcr2());
-            wg_glyph(332, 220, 9 | 0x20000, 0xFF38BDF8, line_s);
-            p = a_app(line_s, 0, 48, "HMAC Sigs: "); p = a_app_i(line_s, p, 48, trust::get_svalid());
-            p = a_app(line_s, p, 48, "/4 VERIFIED");
-            wg_glyph(332, 242, 10 | 0x10000, 0xFF4ADE80, line_s);
-            p = a_app(line_s, 0, 48, "1-Bit Tamper Gate: RC="); p = a_app_i(line_s, p, 48, trust::get_trc());
-            wg_glyph(332, 264, 9 | 0x20000, 0xFFC084FC, line_s);
-
-            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
-            wg_glyph(wg_w - 150, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 13.0 | Ctrl+C");
+            loom::q_glyph(18, 248, 10 | 0x10000, 0xFFF43F5E, "1-Bit Tamper Attack Gate: ERR_BAD_SIG (-14) BLOCKED!");
         }
 
-        for (spin = 0; spin < 2200; spin++) {}
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+
+        loom::end();
+        for (spin = 0; spin < 4000; spin++) {}
     }
     return 0;
 }

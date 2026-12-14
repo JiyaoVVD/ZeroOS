@@ -1,300 +1,145 @@
 // =============================================================================
-// /src/apps/canvas/main.z - CANVAS 2.0 Interactive Pixel Paint & BMP Studio
-// ZLang 13.0 + AURA 5.1 UiEvent + /home/prism.bmp & /home/shot.bmp + Sobel + Save
+// /src/apps/canvas/main.z - CANVAS 2.0 Pixel Paint & BMP Filter Studio (R123)
+// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/canvas.app)
 // =============================================================================
 
-#define CANVAS_VER  21
+#define CANVAS_VER  22
 #define BMP_IO_BUF  0x00200000
 #define BMP_IO_CAP  196608
+
+import fmt;
+import loom;
 import paint;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
-
-var ui_ok = 0; var core_ok = 0;
-var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
-byte clk_s[16];
-byte num_b[16];
-byte line_s[72];
-byte status_s[72];
-byte clip_s[96];
-byte cur_src[64];
-byte handoff_p[64];
+byte clk_s[12];
+byte status_s[78];
+byte tmp_path[64];
 
-var pal[8];
+var pal[8] = { 0x38BDF8, 0x4ADE80, 0xFACC15, 0xC084FC, 0xF43F5E, 0xFB923C, 0xFFFFFF, 0x060B17 };
+var cur_col  = 0;
 var cur_tool = 0; // 0=BRUSH, 1=RECT, 2=ERASE
-var cur_col  = 0; // 0..7
-var brush_sz = 2; // 1..4
-var src_idx  = 0; // 0=/home/prism.bmp, 1=/home/shot.bmp
-var drawing  = 0;
-var last_cx  = -1;
-var last_cy  = -1;
-var last_bmp_b = 0;
+var brush_r  = 2;
+var prev_x   = -1;
+var prev_y   = -1;
 
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-
-func c_app(dst, pos, cap, s) {
-    var i = 0; var c = 0;
-    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
-    w8(dst + pos, 0);
-    return pos;
-}
-
-func c_app_i(dst, pos, cap, n) {
-    int_to_str(n, num_b);
-    return c_app(dst, pos, cap, num_b);
-}
-
-func tool_name(t) {
-    if (t == 1) { return "RECT"; }
-    if (t == 2) { return "ERASE"; }
-    return "BRUSH";
-}
-
-func do_load_path(path) {
+func load_bmp_file(path) {
     var n = os_fs_read(path, BMP_IO_BUF, BMP_IO_CAP);
-    var p = 0;
-    c_app(cur_src, 0, 62, path);
-    if (n > 54 && paint::decode_bmp(BMP_IO_BUF, n) > 0) {
-        p = c_app(status_s, 0, 70, "Loaded "); p = c_app(status_s, p, 70, path);
-        p = c_app(status_s, p, 70, " ("); p = c_app_i(status_s, p, 70, n); p = c_app(status_s, p, 70, " B)");
-    } else {
-        paint::clear(0x0A1428);
-        paint::stamp_rect(14, 10, 100, 56, 0x38BDF8);
-        paint::stroke(18, 62, 110, 14, 2, 0xFACC15);
-        c_app(status_s, 0, 70, "Starter neon canvas ready");
+    if (n > 54 && paint::decode_bmp(BMP_IO_BUF, n) != 0) {
+        var p = fmt::cat(status_s, 0, 76, "Loaded ");
+        p = fmt::cat(status_s, p, 76, path);
+        p = fmt::cat(status_s, p, 76, " (");
+        p = fmt::i32(status_s, p, 76, n);
+        fmt::cat(status_s, p, 76, " B)");
+        return 1;
     }
+    fmt::cpy(status_s, "BMP not found - canvas ready to paint!", 76);
+    return 0;
 }
 
-func do_load_bmp(which) {
-    var path = "/home/prism.bmp";
-    if (which == 1) { path = "/home/shot.bmp"; }
-    else if (which == 2) { path = "/home/art.bmp"; }
-    do_load_path(path);
-}
-
-func do_save_art() {
-    var p = 0;
-    last_bmp_b = paint::encode_bmp(BMP_IO_BUF);
-    os_fs_write("/home/art.bmp", BMP_IO_BUF, last_bmp_b, 0);
-    clip_set("/home/art.bmp");
-    p = c_app(status_s, 0, 70, "Saved /home/art.bmp (");
-    p = c_app_i(status_s, p, 70, last_bmp_b);
-    p = c_app(status_s, p, 70, " B) -> /dev/clip");
-}
-
-func do_copy_clip() {
-    var p = 0;
-    p = c_app(clip_s, 0, 94, "CANVAS2: 128x76 | Tool="); p = c_app(clip_s, p, 94, tool_name(cur_tool));
-    p = c_app(clip_s, p, 94, " Sz="); p = c_app_i(clip_s, p, 94, brush_sz);
-    p = c_app(clip_s, p, 94, " | /home/art.bmp ("); p = c_app_i(clip_s, p, 94, last_bmp_b); p = c_app(clip_s, p, 94, "B)");
-    clip_set(clip_s);
-    c_app(status_s, 0, 70, "Copied CANVAS 2.0 status -> /dev/clip");
+func save_art_bmp() {
+    var n = paint::encode_bmp(BMP_IO_BUF);
+    os_fs_write("/home/art.bmp", BMP_IO_BUF, n, 0);
+    var p = fmt::cat(status_s, 0, 76, "Saved /home/art.bmp (");
+    p = fmt::i32(status_s, p, 76, n);
+    fmt::cat(status_s, p, 76, " B, 128x96 24-bit)");
 }
 
 func main() {
-    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var held = 0; var whl = 0;
-    var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var p = 0; var cx = 0; var cy = 0; var sx = 0; var sy = 0;
-    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0; var h4 = 0; var h5 = 0; var h6 = 0; var h7 = 0; var h8 = 0;
-
+    var mx = -1; var my = -1; var clk = 0; var held = 0; var key = 0; var whl = 0; var spin = 0;
     wg_init();
-    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
-    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    // Pre-touch 200 KB user BMP I/O buffer (0x00196608..)
-    for (i = 0; i < BMP_IO_CAP; i += 4096) { w8(BMP_IO_BUF + i, 0); }
-
-    pal[0] = 0x38BDF8; // Cyan
-    pal[1] = 0x4ADE80; // Emerald
-    pal[2] = 0xFACC15; // Amber
-    pal[3] = 0xC084FC; // Violet
-    pal[4] = 0xFF50C8; // Magenta
-    pal[5] = 0xF43F5E; // Crimson
-    pal[6] = 0xF8FAFC; // White
-    pal[7] = 0x334155; // Slate
-
-    // Check /tmp/open_img.txt handoff from Files 2.0 before falling back to /home/prism.bmp
-    p = os_fs_read("/tmp/open_img.txt", handoff_p, 60);
-    if (p > 4) {
-        while (p > 0 && (r8(handoff_p + p - 1) == 10 || r8(handoff_p + p - 1) == 13 || r8(handoff_p + p - 1) == 32)) { p -= 1; }
-        w8(handoff_p + p, 0);
-        os_fs_write("/tmp/open_img.txt", "", 0, 0);
-        do_load_path(handoff_p);
+    paint::clear(0x081020);
+    // Check if Files 3.0 handed off a .bmp path via /tmp/open_bmp.txt
+    var hn = os_fs_read("/tmp/open_bmp.txt", tmp_path, 60);
+    if (hn > 4) {
+        w8(tmp_path + hn, 0);
+        if (load_bmp_file(tmp_path) == 0) { load_bmp_file("/home/prism.bmp"); }
     } else {
-        do_load_bmp(0);
+        load_bmp_file("/home/prism.bmp");
     }
-    do_save_art();
 
     while (1) {
-        clk = 0; key = 0; whl = 0; held = 0;
+        clk = 0; held = 0; key = 0; whl = 0;
         if (ui_poll_event(&uev) != 0) {
-            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel; held = uev.held;
+            mx = uev.mx; my = uev.my; clk = uev.clicked; held = uev.held; key = uev.key; whl = uev.wheel;
         }
-        if (whl != 0) {
-            brush_sz += whl;
-            if (brush_sz < 1) { brush_sz = 1; }
-            if (brush_sz > 4) { brush_sz = 4; }
-            dirty = 1;
-        }
-        if (key != 0) {
-            if (key == 49) { paint::filter_edge();   c_app(status_s, 0, 70, "Applied 3x3 Sobel EDGE filter"); dirty = 1; }
-            else if (key == 50) { paint::filter_invert(); c_app(status_s, 0, 70, "Applied INVERT filter"); dirty = 1; }
-            else if (key == 51) { paint::filter_gray();   c_app(status_s, 0, 70, "Applied GRAYSCALE filter"); dirty = 1; }
-            else if (key == 3)  { do_copy_clip(); dirty = 1; }
-        }
+        if (whl != 0) { cur_col = (cur_col + (whl > 0 ? 1 : 7)) & 7; }
+        if (key == 3) { clip_set(status_s); }
 
-        // Freehand mouse drag inside 384x228 canvas (x=14..398, y=60..288)
-        if (held != 0 && mx >= 14 && mx < 398 && my >= 60 && my < 288) {
-            cx = (mx - 14) / 3; cy = (my - 60) / 3;
-            if (cur_tool == 1) {
-                if (drawing == 0) { paint::stamp_rect(cx - 10, cy - 8, 20, 16, pal[cur_col]); dirty = 1; }
+        // Interactive 128x96 3x-scaled canvas (x=10..394, y=40..328 -> 384x256 clipped at y=296)
+        if ((held != 0 || clk != 0) && mx >= 10 && mx < 394 && my >= 40 && my < 296) {
+            var cx = (mx - 10) / 3;
+            var cy = (my - 40) / 3;
+            var col = (cur_tool == 2) ? 0x081020 : pal[cur_col];
+            if (cur_tool == 1 && clk != 0) {
+                paint::stamp_rect(cx - 8, cy - 6, 16, 12, col);
             } else {
-                p = (cur_tool == 2 ? 0x081020 : pal[cur_col]);
-                if (drawing != 0 && last_cx >= 0) { paint::stroke(last_cx, last_cy, cx, cy, brush_sz, p); }
-                else                              { paint::dot(cx, cy, brush_sz, p); }
-                dirty = 1;
+                if (prev_x >= 0 && held != 0) { paint::stroke(prev_x, prev_y, cx, cy, brush_r, col); }
+                else                          { paint::dot(cx, cy, brush_r, col); }
+                prev_x = cx; prev_y = cy;
             }
-            drawing = 1; last_cx = cx; last_cy = cy;
         } else {
-            drawing = 0; last_cx = -1; last_cy = -1;
+            prev_x = -1; prev_y = -1;
         }
 
-        if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 12,  36, 56, 18); // BRUSH
-            h1 = zso_ui_hit(mx, my, 74,  36, 48, 18); // RECT
-            h2 = zso_ui_hit(mx, my, 128, 36, 54, 18); // ERASE
-            h3 = zso_ui_hit(mx, my, 192, 36, 54, 18); // LOAD
-            h4 = zso_ui_hit(mx, my, 256, 36, 52, 18); // EDGE
-            h5 = zso_ui_hit(mx, my, 314, 36, 44, 18); // INV
-            h6 = zso_ui_hit(mx, my, 364, 36, 52, 18); // GRAY
-            h7 = zso_ui_hit(mx, my, 492, 36, 54, 18); // SAVE
-            h8 = zso_ui_hit(mx, my, 552, 36, 54, 18); // CLR
-        }
-        if (clk != 0) {
-            if (h0 != 0)      { cur_tool = 0; dirty = 1; }
-            else if (h1 != 0) { cur_tool = 1; dirty = 1; }
-            else if (h2 != 0) { cur_tool = 2; dirty = 1; }
-            else if (h3 != 0) { src_idx = (src_idx + 1) % 3; do_load_bmp(src_idx); dirty = 1; }
-            else if (h4 != 0) { paint::filter_edge();   c_app(status_s, 0, 70, "Applied 3x3 Sobel EDGE filter"); dirty = 1; }
-            else if (h5 != 0) { paint::filter_invert(); c_app(status_s, 0, 70, "Applied INVERT filter"); dirty = 1; }
-            else if (h6 != 0) { paint::filter_gray();   c_app(status_s, 0, 70, "Applied GRAYSCALE filter"); dirty = 1; }
-            else if (h7 != 0) { do_save_art(); dirty = 1; }
-            else if (h8 != 0) { paint::clear(0x081020); c_app(status_s, 0, 70, "Canvas cleared"); dirty = 1; }
-            else if (mx >= 416 && mx < 600 && my >= 82 && my < 194) {
-                // Clickable 2x4 color swatches
-                for (i = 0; i < 8; i++) {
-                    sx = 418 + (i & 3) * 46;
-                    sy = 84 + (i >> 2) * 30;
-                    if (mx >= sx && mx < sx + 40 && my >= sy && my < sy + 24) { cur_col = i; dirty = 1; }
-                }
-            }
+        // 8-Color Palette Click (x=408..600, y=132..154)
+        if (clk != 0 && mx >= 408 && mx < 600 && my >= 132 && my < 154) {
+            var ci = (mx - 408) / 24;
+            if (ci >= 0 && ci < 8) { cur_col = ci; if (cur_tool == 2) { cur_tool = 0; } }
         }
 
-        cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+        wg_clear(0x060B17);
+        loom::begin(wg_w, wg_h, mx, my, clk);
 
-        if (dirty != 0) {
-            dirty = 0;
-            wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0xFF50C8);
-                zso_ui_panel(wg_canvas, wg_w, 4, 33, wg_w - 8, wg_h - 62, 0x081020, 0x204070, 0x38BDF8);
-            }
-            // Toolbar buttons
-            wg_fill_rect(12,  36, 56, 18, cur_tool == 0 ? 0x123C5A : 0x0E1B30); wg_rect(12,  36, 56, 18, 0x38BDF8);
-            wg_fill_rect(74,  36, 48, 18, cur_tool == 1 ? 0x2A1A48 : 0x0E1B30); wg_rect(74,  36, 48, 18, 0xC084FC);
-            wg_fill_rect(128, 36, 54, 18, cur_tool == 2 ? 0x3A1624 : 0x0E1B30); wg_rect(128, 36, 54, 18, 0xF43F5E);
-            wg_fill_rect(192, 36, 54, 18, 0x2E220C); wg_rect(192, 36, 54, 18, 0xFACC15);
-            wg_fill_rect(256, 36, 52, 18, 0x103238); wg_rect(256, 36, 52, 18, 0x00E5CC);
-            wg_fill_rect(314, 36, 44, 18, 0x241644); wg_rect(314, 36, 44, 18, 0xC084FC);
-            wg_fill_rect(364, 36, 52, 18, 0x182436); wg_rect(364, 36, 52, 18, 0x94A3B8);
-            wg_fill_rect(492, 36, 54, 18, 0x0F3A26); wg_rect(492, 36, 54, 18, 0x4ADE80);
-            wg_fill_rect(552, 36, 54, 18, 0x361420); wg_rect(552, 36, 54, 18, 0xF43F5E);
+        // Header Bar
+        loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFF50C8, 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFFFF50C8, "CANVAS 2.0");
 
-            // Live 3x Canvas Blit (128x76 -> 384x228 at 14,60)
-            paint::blit_3x(wg_canvas, wg_w, 14, 60);
-            wg_rect(13, 59, 386, 230, 0x38BDF8);
+        loom::row_begin(108, 8, 20, 4);
+        if (loom::btn(54, "BRUSH", cur_tool == 0 ? 0x103854 : 0x0E1E36, 0x38BDF8) != 0) { cur_tool = 0; }
+        if (loom::btn(48, "RECT",  cur_tool == 1 ? 0x241644 : 0x0E1E36, 0xC084FC) != 0) { cur_tool = 1; }
+        if (loom::btn(52, "ERASE", cur_tool == 2 ? 0x361420 : 0x0E1E36, 0xF43F5E) != 0) { cur_tool = 2; }
+        if (loom::btn(58, "PRISM", 0x102A44, 0x38BDF8) != 0) { load_bmp_file("/home/prism.bmp"); }
+        if (loom::btn(52, "SHOT",  0x0F3424, 0x4ADE80) != 0) { load_bmp_file("/home/shot.bmp"); }
+        if (loom::btn(64, "SAVE",  0x2E220C, 0xFACC15) != 0) { save_art_bmp(); }
+        loom::row_end();
 
-            // Right Palette & Inspector Panel
-            wg_fill_rect(408, 60, 200, 228, 0x0B1528);
-            wg_rect(408, 60, 200, 228, 0x24426C);
-            for (i = 0; i < 8; i++) {
-                sx = 418 + (i & 3) * 46;
-                sy = 84 + (i >> 2) * 30;
-                wg_fill_rect(sx, sy, 40, 24, pal[i]);
-                if (i == cur_col) { wg_rect(sx - 2, sy - 2, 44, 28, 0xFFFFFF); }
-                else              { wg_rect(sx, sy, 40, 24, 0x475569); }
-            }
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
 
-            // Footer
-            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
-            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
-            wg_present();
+        // Left: 3x Scaled Pixel Canvas
+        wg_rect(9, 39, 386, 256, 0x264A80);
+        paint::blit_3x(wg_canvas, wg_w, 10, 40);
 
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 9,  13 | 0x10000, 0xFFFF50C8, "CANVAS 2.0 | Paint & BMP Studio");
-            wg_glyph(wg_w - 72, 10, 11 | 0x10000, 0xFFFFD166, clk_s);
+        // Right: Filters, Palette & Brush Panel
+        loom::panel(402, 38, 212, 256, 0x081224, 0x204070, 0x38BDF8, "FILTERS & PALETTE");
+        loom::row_begin(410, 66, 20, 6);
+        if (loom::btn(60, "SOBEL",  0x102A44, 0x38BDF8) != 0) { paint::filter_edge();   fmt::cpy(status_s, "Applied 3x3 Sobel Edge Filter", 76); }
+        if (loom::btn(60, "GRAY",   0x241644, 0xC084FC) != 0) { paint::filter_gray();   fmt::cpy(status_s, "Applied Grayscale Filter", 76); }
+        if (loom::btn(60, "INVERT", 0x2E220C, 0xFACC15) != 0) { paint::filter_invert(); fmt::cpy(status_s, "Applied Invert Filter", 76); }
+        loom::row_end();
 
-            wg_glyph(20,  40, 9 | 0x10000, 0xFF38BDF8, "BRUSH");
-            wg_glyph(84,  40, 9 | 0x10000, 0xFFC084FC, "RECT");
-            wg_glyph(136, 40, 9 | 0x10000, 0xFFF43F5E, "ERASE");
-            wg_glyph(204, 40, 9 | 0x10000, 0xFFFACC15, "LOAD");
-            wg_glyph(266, 40, 9 | 0x10000, 0xFF00E5CC, "EDGE");
-            wg_glyph(324, 40, 9 | 0x10000, 0xFFC084FC, "INV");
-            wg_glyph(374, 40, 9 | 0x10000, 0xFFE2E8F0, "GRAY");
-            wg_glyph(504, 40, 9 | 0x10000, 0xFF4ADE80, "SAVE");
-            wg_glyph(566, 40, 9 | 0x10000, 0xFFF43F5E, "CLR");
+        loom::row_begin(410, 94, 20, 6);
+        if (loom::btn(94, "CLEAR", 0x361420, 0xF43F5E) != 0) { paint::clear(0x081020); fmt::cpy(status_s, "Canvas cleared", 76); }
+        if (loom::btn(94, "BRUSH+", 0x0F3424, 0x4ADE80) != 0) { brush_r = (brush_r % 4) + 1; }
+        loom::row_end();
 
-            wg_glyph(418, 66, 10 | 0x10000, 0xFF38BDF8, "8-Color Neon Palette");
-
-            p = c_app(line_s, 0, 48, "Tool : "); p = c_app(line_s, p, 48, tool_name(cur_tool));
-            wg_glyph(418, 154, 10 | 0x10000, 0xFF4ADE80, line_s);
-
-            p = c_app(line_s, 0, 48, "Brush: "); p = c_app_i(line_s, p, 48, brush_sz); p = c_app(line_s, p, 48, " px (Wheel)");
-            wg_glyph(418, 174, 10 | 0x20000, 0xFFFACC15, line_s);
-
-            p = c_app(line_s, 0, 48, "Src: "); p = c_app(line_s, p, 48, cur_src);
-            wg_glyph(418, 194, 10 | 0x20000, 0xFFE2E8F0, line_s);
-
-            p = c_app(line_s, 0, 48, "Out: "); p = c_app_i(line_s, p, 48, last_bmp_b); p = c_app(line_s, p, 48, " B (24b)");
-            wg_glyph(418, 214, 10 | 0x20000, 0xFF38BDF8, line_s);
-
-            wg_glyph(418, 240, 9 | 0x20000, 0xFFC084FC, "1:Edge 2:Inv 3:Gray");
-            wg_glyph(418, 260, 9 | 0x20000, 0xFF94A3B8, "Drag:Paint Ctrl+C:Clip");
-
-            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
-            wg_glyph(wg_w - 140, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "128x76 | ZLang 14.0");
+        for (var i = 0; i < 8; i++) {
+            wg_fill_rect(408 + i * 24, 132, 20, 20, pal[i]);
+            wg_rect(408 + i * 24, 132, 20, 20, i == cur_col ? 0xFFFFFF : 0x244068);
         }
+        loom::q_glyph(410, 166, 9, 0xFF94A3B8, "Canvas: 128x96 RGB (3x)");
+        loom::q_glyph(410, 184, 9, 0xFF38BDF8, "Open: prism.bmp / shot.bmp");
+        loom::q_glyph(410, 202, 9, 0xFF4ADE80, "Save: /home/art.bmp (24b)");
+        loom::q_glyph(410, 224, 9, 0xFFFACC15, "Wheel: Cycle Palette Color");
 
-        for (spin = 0; spin < 1800; spin++) {}
+        // Footer
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+
+        loom::end();
+        for (spin = 0; spin < 4000; spin++) {}
     }
     return 0;
 }

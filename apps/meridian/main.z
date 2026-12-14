@@ -1,382 +1,213 @@
 // =============================================================================
-// /src/apps/meridian/main.z - MERIDIAN 3.0 Interactive HTTP Client & LB Studio
-// ZLang 13.0 + AURA 5.1 UiEvent + Editable URL + Presets + /tmp/http_resp.txt
+// /src/apps/meridian/main.z - MERIDIAN 3.0 HTTP Client & LB Studio (R123)
+// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/meridian.app)
 // =============================================================================
 
-#define MERIDIAN_VER 30
+#define MERIDIAN_VER 31
+import fmt;
+import loom;
 import meridian;
 import lb;
+func mrd_io_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func mrd_io_write(path, src, len) { return os_fs_write(path, src, len, 0); }
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
-
-var ui_ok = 0; var core_ok = 0;
-var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
-byte clk_s[16];
-byte m_num[24];
-byte m_line[96];
-byte url_buf[80];
-var  url_len = 0;
-var  url_focus = 1;
-var  cur_tab = 0;     // 0=HTTP CLIENT, 1=LB / GATEWAY
-var  cur_meth = 0;    // 0=GET, 1=POST
-var  last_code = 200;
-var  last_ms   = 1;
-var  last_blen = 0;
-var  resp_scr  = 0;
-var  resp_lcnt = 0;
+byte clk_s[12];
+byte url_buf[72];
 byte raw_req[256];
 byte resp_full[1024];
-byte resp_lines[16 * 72];
-byte status_s[64];
+byte resp_lines[1152]; // 16 * 72
+byte line_s[78];
+byte status_s[78];
 byte clip_tmp[96];
 
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-
-func mrd_io_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
-
-func mr_app(dst, pos, cap, s) {
-    var i = 0; var c = 0;
-    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
-    w8(dst + pos, 0);
-    return pos;
-}
-
-func mr_app_i(dst, pos, cap, n) {
-    int_to_str(n, m_num);
-    return mr_app(dst, pos, cap, m_num);
-}
+var cur_tab   = 0; // 0=HTTP CLIENT, 1=API GATEWAY, 2=LB + BREAKER
+var cur_meth  = 0; // 0=GET, 1=POST
+var url_len   = 0;
+var last_code = 200;
+var last_ms   = 1;
+var last_blen = 0;
+var resp_lcnt = 0;
 
 func mr_has(hay, ndl) {
-    var i = 0; var j = 0; var c = 0;
+    var i = 0;
     while (r8(hay + i) != 0) {
-        j = 0;
-        while (1) {
-            c = r8(ndl + j);
-            if (c == 0) { return 1; }
-            if (r8(hay + i + j) != c) { break; }
-            j += 1;
-        }
+        var j = 0;
+        while (r8(ndl + j) != 0 && r8(hay + i + j) == r8(ndl + j)) { j += 1; }
+        if (r8(ndl + j) == 0) { return 1; }
         i += 1;
     }
     return 0;
 }
 
-func set_url(s) {
-    url_len = mr_app(url_buf, 0, 76, s);
-}
+func set_url(s) { url_len = fmt::cpy(url_buf, s, 68); }
 
-func split_resp_lines() {
-    var i = 0; var row = 0; var col = 0; var c = 0; var base = 0;
-    resp_lcnt = 0; resp_scr = 0;
-    while (row < 16) {
-        base = resp_lines + row * 72; col = 0;
+func split_resp() {
+    var i = 0; var row = 0;
+    while (row < 12 && i < last_blen) {
+        var base = resp_lines + row * 72; var col = 0;
         while (i < last_blen && col < 70) {
-            c = r8(resp_full + i); i += 1;
+            var c = r8(resp_full + i); i += 1;
             if (c == 13) { continue; }
             if (c == 10) { break; }
             w8(base + col, c); col += 1;
         }
         w8(base + col, 0);
-        if (col > 0 || i < last_blen) { row += 1; }
-        if (i >= last_blen) { break; }
+        row += 1;
     }
     resp_lcnt = row;
 }
 
-func do_send_request() {
-    var t0 = 0; var t1 = 0; var p = 0; var rc = 0; var rn = 0;
-    t0 = os_time_ms();
+func do_send() {
+    var t0 = os_time_ms();
+    var p = 0;
     if (mr_has(url_buf, "/lb") != 0) {
         lb::run_suite();
-        p = mr_app(resp_full, 0, 1020, "HTTP/1.1 200 OK\nServer: MERIDIAN-3.0-LB\nContent-Type: application/json\n\n{\n  \"ring_vnodes\": 128,\n  \"consist_churn_pct\": ");
-        p = mr_app_i(resp_full, p, 1020, lb::get_chp());
-        p = mr_app(resp_full, p, 1020, ",\n  \"modulo_churn_pct\": ");
-        p = mr_app_i(resp_full, p, 1020, lb::get_modp());
-        p = mr_app(resp_full, p, 1020, ",\n  \"cb_state\": \"OPEN\",\n  \"cb_blocked_err61\": ");
-        p = mr_app_i(resp_full, p, 1020, lb::get_cbblk());
-        p = mr_app(resp_full, p, 1020, "\n}\n");
+        p = fmt::cat(resp_full, 0, 1020, "HTTP/1.1 200 OK\nServer: MERIDIAN-3.0-LB\n\n{\n  \"ring_vnodes\": 128,\n  \"consist_churn_pct\": ");
+        p = fmt::i32(resp_full, p, 1020, lb::get_chp());
+        p = fmt::cat(resp_full, p, 1020, ",\n  \"modulo_churn_pct\": ");
+        p = fmt::i32(resp_full, p, 1020, lb::get_modp());
+        p = fmt::cat(resp_full, p, 1020, ",\n  \"cb_blocked_err61\": ");
+        p = fmt::i32(resp_full, p, 1020, lb::get_cbblk());
+        p = fmt::cat(resp_full, p, 1020, "\n}\n");
         last_code = 200; last_blen = p;
     } else if (mr_has(url_buf, "zeroos.local") != 0 || mr_has(url_buf, "/api/") != 0) {
-        p = 0;
-        if (cur_meth == 0) { p = mr_app(raw_req, p, 250, "GET "); }
-        else               { p = mr_app(raw_req, p, 250, "POST "); }
-        if (mr_has(url_buf, "/trace") != 0)      { p = mr_app(raw_req, p, 250, "/api/v1/trace"); }
-        else if (mr_has(url_buf, "/sql") != 0)   { p = mr_app(raw_req, p, 250, "/api/v1/sql"); }
-        else if (mr_has(url_buf, "/health") != 0){ p = mr_app(raw_req, p, 250, "/health"); }
-        else                                     { p = mr_app(raw_req, p, 250, "/api/v1/sys"); }
-        p = mr_app(raw_req, p, 250, " HTTP/1.1\r\nHost: zeroos.local\r\nAuthorization: Bearer zero-r43-token\r\n\r\n");
-        if (cur_meth != 0) { p = mr_app(raw_req, p, 250, "{\"min\":50}"); }
+        p = fmt::cat(raw_req, 0, 250, cur_meth == 0 ? "GET " : "POST ");
+        if (mr_has(url_buf, "/trace") != 0)      { p = fmt::cat(raw_req, p, 250, "/api/v1/trace"); }
+        else if (mr_has(url_buf, "/sql") != 0)   { p = fmt::cat(raw_req, p, 250, "/api/v1/sql"); }
+        else if (mr_has(url_buf, "/health") != 0){ p = fmt::cat(raw_req, p, 250, "/health"); }
+        else                                     { p = fmt::cat(raw_req, p, 250, "/api/v1/sys"); }
+        p = fmt::cat(raw_req, p, 250, " HTTP/1.1\r\nHost: zeroos.local\r\nAuthorization: Bearer zero-r43-token\r\n\r\n");
+        if (cur_meth != 0) { fmt::cat(raw_req, p, 250, "{\"min\":50}"); }
         meridian::handle(raw_req);
         last_code = meridian::resp_code();
-        last_blen = mr_app(resp_full, 0, 1020, meridian::resp_ptr());
+        last_blen = fmt::cpy(resp_full, meridian::resp_ptr(), 1020);
     } else {
-        // Real Ring3 TCP Client attempt (93.184.216.34:80 for example.com) with instant safe offline fallback
-        rc = os_tcpc_connect(0x5DB8D822, 80);
+        var rc = os_tcpc_connect(0x5DB8D822, 80);
         if (rc >= 0) {
-            p = mr_app(raw_req, 0, 250, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+            p = fmt::cat(raw_req, 0, 250, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
             os_tcpc_send(raw_req, p);
-            rn = os_tcpc_recv(resp_full, 1000);
+            var rn = os_tcpc_recv(resp_full, 1000);
             os_tcpc_close();
             if (rn > 0) { w8(resp_full + rn, 0); last_code = 200; last_blen = rn; }
-            else {
-                last_code = 504;
-                last_blen = mr_app(resp_full, 0, 1020, "HTTP/1.1 504 Gateway Timeout\nX-ZeroOS-Net: Offline Sandbox\n\n{\"info\":\"No external route; try local/sys or local/lb\"}\n");
-            }
+            else { last_code = 504; last_blen = fmt::cpy(resp_full, "HTTP/1.1 504 Gateway Timeout\nOffline Sandbox\n", 1020); }
         } else {
             last_code = 503;
-            last_blen = mr_app(resp_full, 0, 1020, "HTTP/1.1 503 Offline Sandbox\nX-ZeroOS-Net: TCP Connect Unavailable\n\n{\"url\":\"");
-            last_blen = mr_app(resp_full, last_blen, 1020, url_buf);
-            last_blen = mr_app(resp_full, last_blen, 1020, "\",\n \"hint\":\"Use 1:local/sys or 2:local/lb for in-OS API\"}\n");
+            last_blen = fmt::cpy(resp_full, "HTTP/1.1 503 Offline Sandbox\nTry local/sys or local/lb\n", 1020);
         }
     }
-    t1 = os_time_ms();
-    last_ms = t1 - t0;
-    if (last_ms <= 0) { last_ms = 1; }
-    split_resp_lines();
-    p = mr_app(status_s, 0, 62, "HTTP ");
-    p = mr_app_i(status_s, p, 62, last_code);
-    p = mr_app(status_s, p, 62, " | ");
-    p = mr_app_i(status_s, p, 62, last_ms);
-    p = mr_app(status_s, p, 62, "ms | ");
-    p = mr_app_i(status_s, p, 62, last_blen);
-    p = mr_app(status_s, p, 62, " B");
+    var t1 = os_time_ms();
+    last_ms = (t1 - t0) > 0 ? (t1 - t0) : 1;
+    split_resp();
+    p = fmt::cat(status_s, 0, 76, "HTTP "); p = fmt::i32(status_s, p, 76, last_code);
+    p = fmt::cat(status_s, p, 76, " | "); p = fmt::i32(status_s, p, 76, last_ms);
+    p = fmt::cat(status_s, p, 76, "ms | "); p = fmt::i32(status_s, p, 76, last_blen);
+    fmt::cat(status_s, p, 76, " B");
 }
 
-func do_save_resp() {
-    var p = 0;
-    os_fs_write("/tmp/http_resp.txt", resp_full, last_blen, 0);
-    p = mr_app(status_s, 0, 62, "Saved ");
-    p = mr_app_i(status_s, p, 62, last_blen);
-    p = mr_app(status_s, p, 62, " B -> /tmp/http_resp.txt");
-}
-
-func do_copy_resp() {
-    var p = 0;
-    p = mr_app(clip_tmp, 0, 94, "MERIDIAN3: HTTP ");
-    p = mr_app_i(clip_tmp, p, 94, last_code);
-    p = mr_app(clip_tmp, p, 94, " ");
-    p = mr_app(clip_tmp, p, 94, url_buf);
-    p = mr_app(clip_tmp, p, 94, " (");
-    p = mr_app_i(clip_tmp, p, 94, last_blen);
-    p = mr_app(clip_tmp, p, 94, "B)");
+func do_copy() {
+    var p = fmt::cat(clip_tmp, 0, 94, "MERIDIAN3: HTTP ");
+    p = fmt::i32(clip_tmp, p, 94, last_code);
+    p = fmt::cat(clip_tmp, p, 94, " ");
+    fmt::cat(clip_tmp, p, 94, url_buf);
     clip_set(clip_tmp);
-    mr_app(status_s, 0, 62, "Copied HTTP summary -> /dev/clip");
-}
-
-func do_paste_url() {
-    var n = clip_get(clip_tmp, 72);
-    if (n > 0) { set_url(clip_tmp); }
-}
-
-func run_init_suite() {
-    meridian::init();
-    meridian::handle("GET /health HTTP/1.1\r\nHost: zeroos\r\n\r\n");
-    meridian::handle("GET /api/v1/sys HTTP/1.1\r\nHost: zeroos\r\n\r\n");
-    meridian::handle("GET /api/v1/sys HTTP/1.1\r\nAuthorization: Bearer zero-r43-token\r\n\r\n");
-    meridian::handle("GET /api/v1/nope HTTP/1.1\r\nAuthorization: Bearer zero-r43-token\r\n\r\n");
-    lb::run_suite();
-    set_url("http://zeroos.local/api/v1/sys");
-    do_send_request();
-    do_save_resp();
+    fmt::cpy(status_s, "Copied HTTP telemetry -> /dev/clip", 76);
 }
 
 func main() {
-    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
-    var last_t = -1; var cur_t = 0; var dirty = 1; var i = 0; var y = 0; var p = 0;
-    var bw_m = 0; var bw_c = 0; var nlog = 0; var ridx = 0; var code = 0;
-    var h_t0 = 0; var h_t1 = 0; var h_meth = 0; var h_send = 0;
-    var h_p1 = 0; var h_p2 = 0; var h_p3 = 0; var h_save = 0; var h_copy = 0;
-
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
     wg_init();
-    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
-    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    run_init_suite();
+    meridian::init();
+    lb::run_suite();
+    set_url("http://zeroos.local/api/v1/sys");
+    do_send();
 
     while (1) {
         clk = 0; key = 0; whl = 0;
         if (ui_poll_event(&uev) != 0) {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
         }
-        if (whl != 0 && cur_tab == 0) {
-            resp_scr += whl;
-            if (resp_scr < 0) { resp_scr = 0; }
-            if (resp_lcnt > 9 && resp_scr > resp_lcnt - 9) { resp_scr = resp_lcnt - 9; }
-            if (resp_lcnt <= 9) { resp_scr = 0; }
-            dirty = 1;
-        }
+        if (whl != 0) { cur_tab = (cur_tab + (whl > 0 ? 1 : 2)) % 3; }
         if (key != 0) {
-            if (key == 3) { do_copy_resp(); dirty = 1; }
-            else if (key == 22 && cur_tab == 0) { do_paste_url(); dirty = 1; }
-            else if ((key == 10 || key == 13) && cur_tab == 0) { do_send_request(); dirty = 1; }
-            else if ((key == 8 || key == 127) && cur_tab == 0 && url_focus != 0) {
-                if (url_len > 0) { url_len -= 1; w8(url_buf + url_len, 0); dirty = 1; }
-            } else if (key >= 32 && key < 127 && cur_tab == 0 && url_focus != 0 && url_len < 72) {
-                w8(url_buf + url_len, key); url_len += 1; w8(url_buf + url_len, 0); dirty = 1;
-            }
+            if (key == 3) { do_copy(); }
+            else if (key == 10 || key == 13) { do_send(); }
+            else if ((key == 8 || key == 127) && url_len > 0) { url_len -= 1; w8(url_buf + url_len, 0); }
+            else if (key >= 32 && key < 127 && url_len < 64) { w8(url_buf + url_len, key); url_len += 1; w8(url_buf + url_len, 0); }
         }
 
-        if (ui_ok != 0) {
-            h_t0   = zso_ui_hit(mx, my, 278, 10, 96, 18);
-            h_t1   = zso_ui_hit(mx, my, 380, 10, 96, 18);
-            h_meth = zso_ui_hit(mx, my, 12,  42, 54, 22);
-            h_send = zso_ui_hit(mx, my, 540, 42, 66, 22);
-            h_p1   = zso_ui_hit(mx, my, 12,  70, 96, 18);
-            h_p2   = zso_ui_hit(mx, my, 114, 70, 96, 18);
-            h_p3   = zso_ui_hit(mx, my, 216, 70, 116, 18);
-            h_save = zso_ui_hit(mx, my, 470, 70, 62, 18);
-            h_copy = zso_ui_hit(mx, my, 538, 70, 68, 18);
-        }
-        if (clk != 0) {
-            if (h_t0 != 0) { cur_tab = 0; dirty = 1; }
-            else if (h_t1 != 0) { cur_tab = 1; lb::run_suite(); dirty = 1; }
-            else if (cur_tab == 0) {
-                if (h_meth != 0) { cur_meth ^= 1; dirty = 1; }
-                else if (h_send != 0) { do_send_request(); dirty = 1; }
-                else if (h_p1 != 0) { set_url("http://zeroos.local/api/v1/sys"); do_send_request(); dirty = 1; }
-                else if (h_p2 != 0) { set_url("http://zeroos.local/api/v1/lb");  do_send_request(); dirty = 1; }
-                else if (h_p3 != 0) { set_url("http://example.com/");            do_send_request(); dirty = 1; }
-                else if (h_save != 0) { do_save_resp(); dirty = 1; }
-                else if (h_copy != 0) { do_copy_resp(); dirty = 1; }
-                else if (mx >= 72 && mx < 534 && my >= 42 && my < 64) { url_focus = 1; dirty = 1; }
+        wg_clear(0x060B17);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Top Header + LOOM UI 2.0 Tabs
+        loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "MERIDIAN 3.0");
+        var th = loom::tabs(126, 8, 92, 20, cur_tab, "HTTP CLIENT", "API GATEWAY", "LB + BREAKER", 0);
+        if (th >= 0) { cur_tab = th; }
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        // URL Bar & Controls
+        loom::row_begin(8, 36, 20, 4);
+        if (loom::btn(42, cur_meth == 0 ? "GET" : "POST", cur_meth == 0 ? 0x0F3A26 : 0x241644, cur_meth == 0 ? 0x4ADE80 : 0xC084FC) != 0) { cur_meth ^= 1; }
+        loom::textbox(364, url_buf, 1, 0x38BDF8);
+        if (loom::btn(48, "SEND", 0x0F3A26, 0x4ADE80) != 0) { do_send(); }
+        if (loom::btn(44, "SAVE", 0x102A44, 0x38BDF8) != 0) { os_fs_write("/tmp/http_resp.txt", resp_full, last_blen, 0); fmt::cpy(status_s, "Saved -> /tmp/http_resp.txt", 76); }
+        if (loom::btn(44, "COPY", 0x2E220C, 0xFACC15) != 0) { do_copy(); }
+        loom::row_end();
+
+        // Preset Quick-URL Row
+        loom::row_begin(8, 60, 16, 6);
+        if (loom::btn(92,  "1:local/sys",    0x0E223A, 0x38BDF8) != 0) { set_url("http://zeroos.local/api/v1/sys"); do_send(); }
+        if (loom::btn(84,  "2:local/lb",     0x142A24, 0x4ADE80) != 0) { set_url("http://zeroos.local/lb"); do_send(); }
+        if (loom::btn(92,  "3:local/sql",    0x241644, 0xC084FC) != 0) { cur_meth = 1; set_url("http://zeroos.local/api/v1/sql"); do_send(); }
+        if (loom::btn(102, "4:example.com",  0x2E220C, 0xFACC15) != 0) { cur_meth = 0; set_url("http://example.com/"); do_send(); }
+        loom::row_end();
+
+        if (cur_tab == 0) {
+            loom::panel(6, 80, wg_w - 12, 214, 0x071020, 0x204070, 0x4ADE80, "HTTP/1.1 RESPONSE PAYLOAD");
+            for (var i = 0; i < resp_lcnt && i < 10; i++) {
+                loom::q_glyph(14, 104 + i * 18, 9, i == 0 ? 0xFF4ADE80 : 0xFFE2E8F0, resp_lines + i * 72);
             }
-        }
-
-        cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
-
-        if (dirty != 0) {
-            dirty = 0;
-            wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 30, 0x0C1A32, 0x2A5490, 0x38BDF8);
-                zso_ui_btn(wg_canvas, wg_w, 278, 10, 96, 18, cur_tab == 0 ? 0x123C5A : 0x0E1B30, 0x38BDF8, h_t0);
-                zso_ui_btn(wg_canvas, wg_w, 380, 10, 96, 18, cur_tab == 1 ? 0x2A1A48 : 0x0E1B30, 0xC084FC, h_t1);
-                zso_ui_panel(wg_canvas, wg_w, 4, 38, wg_w - 8, wg_h - 68, 0x081020, 0x204070, 0x00E5CC);
+        } else if (cur_tab == 1) {
+            loom::panel(6, 80, wg_w - 12, 214, 0x071020, 0x204070, 0x38BDF8, "EMBEDDED API GATEWAY ACCESS LOG");
+            var p = fmt::cat(line_s, 0, 74, "Total Req: "); p = fmt::i32(line_s, p, 74, meridian::req_cnt());
+            p = fmt::cat(line_s, p, 74, " | 200 OK: "); p = fmt::i32(line_s, p, 74, meridian::ok_cnt());
+            p = fmt::cat(line_s, p, 74, " | 401: "); p = fmt::i32(line_s, p, 74, meridian::deny_cnt());
+            p = fmt::cat(line_s, p, 74, " | 404: "); fmt::i32(line_s, p, 74, meridian::nf_cnt());
+            loom::q_glyph(16, 106, 10 | 0x10000, 0xFFFACC15, line_s);
+            for (var i = 0; i < meridian::get_lcnt() && i < 8; i++) {
+                p = fmt::cat(line_s, 0, 74, meridian::get_lmeth(i));
+                p = fmt::cat(line_s, p, 74, " ");
+                p = fmt::cat(line_s, p, 74, meridian::get_lpath(i));
+                p = fmt::cat(line_s, p, 74, " -> ");
+                fmt::i32(line_s, p, 74, meridian::get_lcode(i));
+                loom::q_glyph(16, 130 + i * 18, 9, 0xFF38BDF8, line_s);
             }
-            if (cur_tab == 0) {
-                // Method, URL Bar, SEND
-                wg_fill_rect(12, 42, 54, 22, cur_meth == 0 ? 0x0E3224 : 0x32220C);
-                wg_rect(12, 42, 54, 22, cur_meth == 0 ? 0x4ADE80 : 0xFACC15);
-                wg_fill_rect(72, 42, 462, 22, 0x050A14);
-                wg_rect(72, 42, 462, 22, url_focus != 0 ? 0x38BDF8 : 0x264470);
-                wg_fill_rect(540, 42, 66, 22, 0x0F3A26); wg_rect(540, 42, 66, 22, 0x4ADE80);
-                // Presets + SAVE + COPY
-                wg_fill_rect(12,  70, 96,  18, 0x102640); wg_rect(12,  70, 96,  18, 0x38BDF8);
-                wg_fill_rect(114, 70, 96,  18, 0x1E1842); wg_rect(114, 70, 96,  18, 0xC084FC);
-                wg_fill_rect(216, 70, 116, 18, 0x261E10); wg_rect(216, 70, 116, 18, 0xFACC15);
-                wg_fill_rect(470, 70, 62,  18, 0x103224); wg_rect(470, 70, 62,  18, 0x4ADE80);
-                wg_fill_rect(538, 70, 68,  18, 0x102848); wg_rect(538, 70, 68,  18, 0x38BDF8);
-                // Response Viewer Panel
-                wg_fill_rect(12, 94, wg_w - 24, 194, 0x050914);
-                wg_rect(12, 94, wg_w - 24, 194, 0x223E66);
-                wg_fill_rect(12, 94, wg_w - 24, 20, 0x0D1A30);
-            } else {
-                // Tab 1: LB / GATEWAY visual bars
-                wg_fill_rect(14, 48, 290, 238, 0x0B1528); wg_rect(14, 48, 290, 238, 0x24426C);
-                wg_fill_rect(314, 48, 292, 238, 0x0B1528); wg_rect(314, 48, 292, 238, 0x24426C);
-                bw_m = (lb::get_modp() * 220) / 100; if (bw_m < 8) { bw_m = 8; }
-                bw_c = (lb::get_chp()  * 220) / 100; if (bw_c < 8) { bw_c = 8; }
-                wg_fill_rect(328, 120, bw_m, 16, 0xF43F5E);
-                wg_fill_rect(328, 160, bw_c, 16, 0x4ADE80);
+        } else {
+            loom::panel(6, 80, 300, 214, 0x071020, 0x204070, 0xC084FC, "128-VNODE CONSISTENT HASH RING");
+            loom::col_begin(20, 110, 270, 12);
+            for (var s = 0; s < 4; s++) {
+                var p = fmt::cat(line_s, 0, 40, "srv"); p = fmt::i32(line_s, p, 40, s);
+                p = fmt::cat(line_s, p, 40, " load: "); p = fmt::i32(line_s, p, 40, lb::get_load(s));
+                fmt::cat(line_s, p, 40, "%");
+                loom::progress(270, lb::get_load(s) * 3, (s & 1) == 0 ? 0x38BDF8 : 0x4ADE80, line_s);
             }
-            // Footer
-            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
-            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
-            wg_present();
-
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 11, 14 | 0x10000, 0xFF38BDF8, "MERIDIAN 3.0 | HTTP & LB");
-            wg_glyph(288, 13, 10 | 0x10000, 0xFF38BDF8, "HTTP CLIENT");
-            wg_glyph(390, 13, 10 | 0x10000, 0xFFC084FC, "LB / GATEWAY");
-            wg_glyph(wg_w - 72, 12, 12 | 0x10000, 0xFFFFD166, clk_s);
-
-            if (cur_tab == 0) {
-                if (cur_meth == 0) { wg_glyph(24, 47, 11 | 0x10000, 0xFF4ADE80, "GET"); }
-                else               { wg_glyph(20, 47, 11 | 0x10000, 0xFFFACC15, "POST"); }
-                p = mr_app(m_line, 0, 78, url_buf);
-                if (url_focus != 0) { p = mr_app(m_line, p, 78, "_"); }
-                wg_glyph(80, 47, 11 | 0x20000, 0xFFF1F5F9, m_line);
-                wg_glyph(554, 47, 11 | 0x10000, 0xFF4ADE80, "SEND");
-
-                wg_glyph(20,  73, 10 | 0x10000, 0xFF38BDF8, "1: local/sys");
-                wg_glyph(124, 73, 10 | 0x10000, 0xFFC084FC, "2: local/lb");
-                wg_glyph(224, 73, 10 | 0x10000, 0xFFFACC15, "3: example.com");
-                wg_glyph(484, 73, 10 | 0x10000, 0xFF4ADE80, "SAVE");
-                wg_glyph(554, 73, 10 | 0x10000, 0xFF38BDF8, "COPY");
-
-                p = mr_app(m_line, 0, 92, "Response: HTTP ");
-                p = mr_app_i(m_line, p, 92, last_code);
-                p = mr_app(m_line, p, 92, " | ");
-                p = mr_app_i(m_line, p, 92, last_ms);
-                p = mr_app(m_line, p, 92, " ms | ");
-                p = mr_app_i(m_line, p, 92, last_blen);
-                p = mr_app(m_line, p, 92, " B | Wheel:Scroll");
-                wg_glyph(20, 98, 10 | 0x10000, last_code == 200 ? 0xFF4ADE80 : 0xFFFACC15, m_line);
-
-                y = 120; i = 0;
-                while (i < 10 && resp_scr + i < resp_lcnt) {
-                    wg_glyph(20, y, 10 | 0x20000, i == 0 ? 0xFF38BDF8 : 0xFFE2E8F0, resp_lines + (resp_scr + i) * 72);
-                    y += 16; i += 1;
-                }
-            } else {
-                wg_glyph(24, 56, 12 | 0x10000, 0xFF38BDF8, "HTTP/1.1 Gateway Log");
-                nlog = meridian::get_lcnt(); y = 80;
-                for (ridx = 0; ridx < nlog && ridx < 8; ridx++) {
-                    code = meridian::get_lcode(ridx);
-                    wg_glyph(24,  y, 10 | 0x20000, 0xFF93C5FD, meridian::get_lmeth(ridx));
-                    wg_glyph(72,  y, 10 | 0x20000, 0xFFE2E8F0, meridian::get_lpath(ridx));
-                    p = mr_app_i(m_line, 0, 24, code);
-                    wg_glyph(240, y, 10 | 0x10000, code == 200 ? 0xFF4ADE80 : 0xFFF43F5E, m_line);
-                    y += 18;
-                }
-                p = mr_app(m_line, 0, 90, "Reqs: "); p = mr_app_i(m_line, p, 90, meridian::req_cnt());
-                p = mr_app(m_line, p, 90, " | 200:"); p = mr_app_i(m_line, p, 90, meridian::ok_cnt());
-                p = mr_app(m_line, p, 90, " 401:"); p = mr_app_i(m_line, p, 90, meridian::deny_cnt());
-                wg_glyph(24, 256, 10 | 0x20000, 0xFFFFD166, m_line);
-
-                wg_glyph(326, 56, 12 | 0x10000, 0xFFC084FC, "128-VNode Consist Hash & CB");
-                p = mr_app(m_line, 0, 64, "Modulo Churn : "); p = mr_app_i(m_line, p, 64, lb::get_modp()); p = mr_app(m_line, p, 64, "%");
-                wg_glyph(328, 102, 10 | 0x20000, 0xFFF43F5E, m_line);
-                p = mr_app(m_line, 0, 64, "Consist Churn: "); p = mr_app_i(m_line, p, 64, lb::get_chp()); p = mr_app(m_line, p, 64, "%");
-                wg_glyph(328, 142, 10 | 0x20000, 0xFF4ADE80, m_line);
-                p = mr_app(m_line, 0, 64, "Circuit Breaker: OPEN (Blocked="); p = mr_app_i(m_line, p, 64, lb::get_cbblk()); p = mr_app(m_line, p, 64, ")");
-                wg_glyph(328, 200, 10 | 0x10000, 0xFFFACC15, m_line);
-            }
-
-            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
-            wg_glyph(wg_w - 190, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 13.0 | Ctrl+C/V Clip");
+            loom::col_end();
+            loom::panel(314, 80, 300, 214, 0x071020, 0x204070, 0xFACC15, "CIRCUIT BREAKER & CHURN");
+            var p = fmt::cat(line_s, 0, 64, "Consistent Churn: "); p = fmt::i32(line_s, p, 64, lb::get_chp()); fmt::cat(line_s, p, 64, "%");
+            loom::q_glyph(326, 114, 10 | 0x10000, 0xFF4ADE80, line_s);
+            p = fmt::cat(line_s, 0, 64, "Modulo Churn    : "); p = fmt::i32(line_s, p, 64, lb::get_modp()); fmt::cat(line_s, p, 64, "%");
+            loom::q_glyph(326, 140, 10, 0xFFF43F5E, line_s);
+            p = fmt::cat(line_s, 0, 64, "Breaker Blocked : "); fmt::i32(line_s, p, 64, lb::get_cbblk());
+            loom::q_glyph(326, 166, 10 | 0x10000, 0xFFFACC15, line_s);
         }
 
-        for (spin = 0; spin < 2200; spin++) {}
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+
+        loom::end();
+        for (spin = 0; spin < 4000; spin++) {}
     }
     return 0;
 }

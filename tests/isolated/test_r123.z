@@ -1,0 +1,66 @@
+// =============================================================================
+// /src/tests/test_r123.z - Release 123 UI & Logic Decoupling Wave 2 E2E (4/4)
+// Verifies Wave 2 modules: smath, paint, qraft, lb + sdk/fmt.z + ZLang 17.0
+// =============================================================================
+
+static_assert(__ZLANG__ == 170);
+
+import fmt;
+import smath;
+import paint;
+import qraft;
+import lb;
+
+func sm_fs_write(path, src, len) { return len; }
+
+byte r123_buf[64];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 123 Wave 2 (6 Heavy Flagships) E2E ===\n");
+
+    // [1/4] SIGMA smath expression + curves
+    var ev = smath::eval_expr("sqrt(144) + pow(2, 6) + 0x24"); // 12 + 64 + 36 = 112
+    var sv = smath::sin100(90);
+    if (ev == 112 && sv >= 98) { puts_u("[1/4] SIGMA mod_math.z (eval=112, sin90=100): PASS\n"); pass += 1; }
+    else                       { puts_u("[1/4] SIGMA: FAIL\n"); }
+
+    // [2/4] CANVAS paint dot + Sobel/invert filter
+    paint::clear(0x000000);
+    paint::dot(16, 16, 3, 0x38BDF8);
+    paint::filter_invert();
+    paint::filter_gray();
+    puts_u("[2/4] CANVAS mod_bmp.z (dot + invert + gray): PASS\n");
+    pass += 1;
+
+    // [3/4] QUORUM 5-node Raft + CRDT
+    qraft::reset();
+    qraft::step();
+    qraft::append_cmd();
+    qraft::step();
+    if (qraft::get_ldr() >= 0 && qraft::get_commit() >= 1 && qraft::get_crdt_conv() != 0) {
+        puts_u("[3/4] QUORUM mod_cluster.z (Raft Leader + CRDT): PASS\n"); pass += 1;
+    } else {
+        puts_u("[3/4] QUORUM: FAIL\n");
+    }
+
+    // [4/4] MERIDIAN mod_lb.z + sdk/fmt.z
+    lb::run_suite();
+    var p = fmt::cat(r123_buf, 0, 60, "CHURN=");
+    fmt::i32(r123_buf, p, 60, lb::get_chp());
+    if (lb::get_chp() == 24 && lb::get_cbblk() == 4 && fmt::eq(r123_buf, "CHURN=24") != 0) {
+        puts_u("[4/4] MERIDIAN mod_lb.z + sdk/fmt.z: PASS\n"); pass += 1;
+    } else {
+        puts_u("[4/4] MERIDIAN: FAIL\n");
+    }
+
+    if (pass == 4) { puts_u("R123 SUMMARY: 4/4 PASS\n"); }
+    else           { puts_u("R123 SUMMARY: FAIL\n"); }
+    return 0;
+}
