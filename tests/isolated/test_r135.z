@@ -1,0 +1,59 @@
+// =============================================================================
+// /src/tests/test_r135.z - Release 135 Verification (BEACON + ALCHEMIST 40/40)
+// =============================================================================
+
+#pragma once
+import fmt;
+import bcn;
+import alc;
+
+u8 rep_b[80];
+
+func put_s(s) { i32 i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+func main() {
+    i32 pass = 0; i32 r0 = 0; i32 r1 = 0;
+    put_s("=== Release 135 Verification (BEACON + ALCHEMIST 40/40) ==="); put_nl();
+
+    // 1. BEACON 6-port scan, jitter stats & report
+    bcn::seed_init();
+    bcn::fmt_report(rep_b, 78);
+    if (bcn::get_stat(0) == 1 && bcn::get_jn() == 30 && bcn::get_avg() > 0 && fmt::len(rep_b) > 20) {
+        pass += 1; put_s("[PASS 1/4] BEACON 6-port scan, jitter stats & report OK"); put_nl();
+    } else { put_s("[FAIL 1/4] BEACON"); put_nl(); }
+
+    // 2. ALCHEMIST gravity falling sand (20, 10 -> 20, 11)
+    alc::clear_grid();
+    alc::set_c(20, 10, 1); // SAND
+    alc::step_sim();
+    if (alc::get_c(20, 10) == 0 && alc::get_c(20, 11) == 1) {
+        pass += 1; put_s("[PASS 2/4] ALCHEMIST gravity falling sand OK"); put_nl();
+    } else { put_s("[FAIL 2/4] ALCHEMIST sand"); put_nl(); }
+
+    // 3. ALCHEMIST Fire + Water -> Steam chemistry reaction
+    alc::clear_grid();
+    alc::set_c(30, 20, 2); // WATER above
+    alc::set_c(30, 21, 3); // FIRE below
+    alc::set_c(29, 20, 5); alc::set_c(31, 20, 5);
+    alc::set_c(30, 22, 5); // STONE test tube
+    alc::step_sim();
+    r0 = alc::get_rxns();
+    if (r0 >= 1 && (alc::get_c(30, 20) == 7 || alc::get_c(30, 21) == 7)) {
+        pass += 1; put_s("[PASS 3/4] ALCHEMIST Fire + Water -> Steam reaction OK"); put_nl();
+    } else { put_s("[FAIL 3/4] ALCHEMIST Fire+Water"); put_nl(); }
+
+    // 4. ALCHEMIST Acid + Wood corrosion reaction
+    alc::clear_grid();
+    alc::set_c(40, 30, 4); // ACID above
+    alc::set_c(40, 31, 6); // WOOD below
+    alc::step_sim();
+    r1 = alc::get_rxns();
+    if (r1 >= 1 && alc::get_c(40, 31) != 6) {
+        pass += 1; put_s("[PASS 4/4] ALCHEMIST Acid + Wood corrosion reaction OK"); put_nl();
+    } else { put_s("[FAIL 4/4] ALCHEMIST Acid+Wood"); put_nl(); }
+
+    if (pass == 4) { put_s("R135 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R135 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

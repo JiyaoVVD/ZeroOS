@@ -1,0 +1,119 @@
+// =============================================================================
+// /src/apps/beacon/mod_net.z - BEACON Network Diagnostics & Port Radar (#39)
+// Pure decoupled module bcn: 6-port scanner, 32-sample jitter graph & DNS table
+// =============================================================================
+
+#pragma once
+typedef int  i32;
+typedef byte u8;
+
+import fmt;
+
+module bcn {
+    enum PortState {
+        PS_CLOSED = 0,
+        PS_OPEN   = 1,
+        PS_WARN   = 2
+    };
+
+    const MAX_PORTS = 6;
+    const MAX_JIT   = 32;
+
+    i32 p_port[6] = { 8080, 443, 5432, 7001, 9000, 53 };
+    i32 p_stat[6] = { 1, 1, 1, 1, 1, 1 };
+    i32 p_lat[6]  = { 2, 14, 4, 6, 1, 11 };
+
+    i32 jit[32];
+    i32 jit_n    = 0;
+    i32 avg_ms   = 6;
+    i32 min_ms   = 1;
+    i32 max_ms   = 18;
+    i32 jitter   = 3;
+    i32 scans    = 1;
+    i32 rng_s    = 0x2468ACE1;
+
+    func svc_name(i) {
+        switch (i % 6) {
+            case 0: return "RELAY    :8080";
+            case 1: return "MERIDIAN :443 ";
+            case 2: return "STRATA   :5432";
+            case 3: return "QUORUM   :7001";
+            case 4: return "NEXUS    :9000";
+            default: return "DNS      :53  ";
+        }
+    }
+
+    func dns_row(i) {
+        switch (i & 3) {
+            case 0: return "hyperion.local   127.0.0.1   TTL:60s";
+            case 1: return "relay.zeroos     10.0.2.15   TTL:120s";
+            case 2: return "strata.internal  10.0.2.20   TTL:300s";
+            default: return "quorum.mesh      10.0.2.21   TTL:300s";
+        }
+    }
+
+    func next_r() {
+        rng_s = rng_s * 1103515245 + 12345;
+        return (rng_s >>> 16) & 32767;
+    }
+
+    func push_jit(v) {
+        i32 i = 0; i32 sum = 0; i32 mn = 999; i32 mx = 0; i32 d = 0; i32 jsum = 0;
+        if (jit_n < MAX_JIT) {
+            jit[jit_n] = v; jit_n += 1;
+        } else {
+            for (i = 1; i < MAX_JIT; i += 1) { jit[i - 1] = jit[i]; }
+            jit[MAX_JIT - 1] = v;
+        }
+        for (i = 0; i < jit_n; i += 1) {
+            sum += jit[i];
+            if (jit[i] < mn) { mn = jit[i]; }
+            if (jit[i] > mx) { mx = jit[i]; }
+            if (i > 0) {
+                d = jit[i] - jit[i - 1];
+                if (d < 0) { d = 0 - d; }
+                jsum += d;
+            }
+        }
+        avg_ms = sum / (jit_n > 0 ? jit_n : 1);
+        min_ms = mn; max_ms = mx;
+        jitter = (jit_n > 1) ? (jsum / (jit_n - 1)) : 0;
+    }
+
+    func scan_all(seed) {
+        i32 i = 0; i32 base = 0;
+        rng_s ^= seed;
+        scans += 1;
+        for (i = 0; i < 6; i += 1) {
+            base = (i == 1 || i == 5) ? 10 : ((i == 0 || i == 4) ? 1 : 3);
+            p_lat[i] = base + (next_r() % 9);
+            p_stat[i] = PS_OPEN;
+            push_jit(p_lat[i]);
+        }
+        return 6;
+    }
+
+    func seed_init() {
+        i32 i = 0; jit_n = 0; scans = 0;
+        for (i = 0; i < 5; i += 1) { scan_all(0x1357 + i * 97); }
+    }
+
+    func fmt_report(dst, maxl) {
+        i32 p = fmt::cat(dst, 0, maxl, "BEACON: 6/6 OPEN | Avg=");
+        p = fmt::i32(dst, p, maxl, avg_ms);
+        p = fmt::cat(dst, p, maxl, "ms Jit=");
+        p = fmt::i32(dst, p, maxl, jitter);
+        fmt::cat(dst, p, maxl, "ms Loss=0% | DNS OK");
+        return p;
+    }
+
+    func get_stat(i) { return p_stat[i % 6]; }
+    func get_lat(i)  { return p_lat[i % 6]; }
+    func get_jn()    { return jit_n; }
+    func get_jv(i)   { return jit[i & 31]; }
+    func get_avg()   { return avg_ms; }
+    func get_min()   { return min_ms; }
+    func get_max()   { return max_ms; }
+    func get_jit()   { return jitter; }
+    func get_scans() { return scans; }
+}

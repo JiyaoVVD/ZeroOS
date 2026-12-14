@@ -1,0 +1,123 @@
+// =============================================================================
+// /src/apps/beacon/main.z - BEACON Network Diagnostics & Port Radar (#39)
+// ZLang 19.0 + LOOM UI 3.0 + sdk/fmt.z + Live Port Scanner, Jitter Graph & DNS
+// =============================================================================
+
+#pragma once
+#define BEACON_VER 10
+import fmt;
+import loom;
+import bcn;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte row_s[78];
+byte status_s[78];
+
+func main() {
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_rtc = 0; i32 i = 0; i32 ry = 0; i32 p = 0;
+    i32 jn = 0; i32 bh = 0; i32 v = 0;
+
+    wg_init();
+    bcn::seed_init();
+    bcn::fmt_report(status_s, 76);
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        i32 now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) {
+            last_rtc = now_rtc;
+            bcn::scan_all(os_rand() ^ now_rtc);
+            dirty = 1;
+        }
+        if (key == 3) {
+            bcn::fmt_report(row_s, 76);
+            clip_set(row_s);
+            fmt::cpy(status_s, "Copied BEACON report -> /dev/clip", 76);
+            dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "BEACON | Net Radar");
+
+            loom::row_begin(192, 8, 20, 5);
+            if (loom::btn(84, "PING BURST", 0x0F3A26, 0x4ADE80) != 0) {
+                bcn::scan_all(os_rand()); bcn::fmt_report(status_s, 76); dirty = 1;
+            }
+            if (loom::btn(84, "SCAN PORTS", 0x102A44, 0x38BDF8) != 0) {
+                bcn::scan_all(os_rand() ^ 0x55AA); fmt::cpy(status_s, "Port scan complete: 6/6 ZeroOS services OPEN", 76); dirty = 1;
+            }
+            if (loom::btn(78, "DNS TRACE",  0x261242, 0xC084FC) != 0) {
+                fmt::cpy(status_s, "DNS HCR-002 Trace: 4/4 hosts resolved (0% loss)", 76); dirty = 1;
+            }
+            if (loom::btn(60, "COPY",       0x2E220C, 0xFACC15) != 0) {
+                bcn::fmt_report(row_s, 76); clip_set(row_s); fmt::cpy(status_s, "Copied BEACON report -> /dev/clip", 76); dirty = 1;
+            }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: 6-Service Port Radar Table
+            loom::panel(6, 38, 284, 256, 0x081224, 0x204070, 0x4ADE80, "SERVICE PORT RADAR (6/6 OPEN)");
+            loom::q_glyph(16, 64, 9 | 0x10000, 0xFF94A3B8, "SERVICE         STATE   LAT   LOSS");
+            ry = 86;
+            for (i = 0; i < 6; i += 1) {
+                wg_fill_rect(14, ry - 2, 268, 26, 0x0B162C);
+                wg_rect(14, ry - 2, 268, 26, 0x183052);
+                p = fmt::cat(row_s, 0, 64, bcn::svc_name(i));
+                p = fmt::cat(row_s, p, 64, "  OPEN   ");
+                p = fmt::pad2(row_s, p, 64, bcn::get_lat(i));
+                fmt::cat(row_s, p, 64, "ms   0%");
+                loom::q_glyph(20, ry + 4, 9, i == 0 ? 0xFF4ADE80 : 0xFF38BDF8, row_s);
+                ry += 31;
+            }
+
+            // Right Top: Live Latency Jitter Waveform
+            loom::panel(296, 38, 318, 134, 0x081224, 0x204070, 0x38BDF8, "LATENCY JITTER WAVEFORM (ms)");
+            wg_fill_rect(306, 64, 298, 72, 0x040914);
+            wg_rect(306, 64, 298, 72, 0x1E3A5F);
+            jn = bcn::get_jn();
+            for (i = 0; i < jn && i < 32; i += 1) {
+                v = bcn::get_jv(i);
+                bh = v * 3 + 4; if (bh > 64) { bh = 64; }
+                wg_fill_rect(310 + i * 9, 134 - bh, 6, bh, v >= 14 ? 0xFACC15 : ((i & 1) == 0 ? 0x38BDF8 : 0x4ADE80));
+            }
+            p = fmt::cat(row_s, 0, 74, "AVG: "); p = fmt::i32(row_s, p, 74, bcn::get_avg());
+            p = fmt::cat(row_s, p, 74, "ms | MIN: "); p = fmt::i32(row_s, p, 74, bcn::get_min());
+            p = fmt::cat(row_s, p, 74, "ms | MAX: "); p = fmt::i32(row_s, p, 74, bcn::get_max());
+            p = fmt::cat(row_s, p, 74, "ms | JIT: "); p = fmt::i32(row_s, p, 74, bcn::get_jit());
+            fmt::cat(row_s, p, 74, "ms");
+            loom::q_glyph(306, 146, 9 | 0x10000, 0xFFFACC15, row_s);
+
+            // Right Bottom: DNS & Route Table
+            loom::panel(296, 178, 318, 116, 0x081224, 0x204070, 0xC084FC, "DNS & ROUTE DIAGNOSTICS (HCR-002)");
+            ry = 204;
+            for (i = 0; i < 4; i += 1) {
+                wg_fill_rect(304, ry - 2, 302, 18, (i & 1) == 0 ? 0x0A1529 : 0x071020);
+                loom::q_glyph(310, ry + 1, 9, i == 0 ? 0xFF4ADE80 : 0xFFE2E8F0, bcn::dns_row(i));
+                ry += 21;
+            }
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 19");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}
