@@ -1,298 +1,107 @@
 // =============================================================================
-// /src/apps/files/main.z - Files 2.0 Retina File Manager (/bin/zfiles.app)
-// ZLang 12.0 + AURA 5.2 UiEvent + Wheel Scroll + NEW/DEL/COPY/OPEN + /dev/clip!
+// /src/apps/files/main.z - Files 3.0 Responsive Split-Pane Explorer (/bin/zfiles.app)
+// Powered by LOOM UI (/src/sdk/ui_kit.z) + ZLang 16.0 + AURA 5.7 + BMP Preview!
 // =============================================================================
 
-import files;
+#define FILES_VER 30
+import loom;
+import fm3;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
+// Ring3 ZeroFS hooks for module fm3
+func fm_fs_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
+func fm_fs_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
+func fm_fs_del(path)              { return os_fs_delete(path); }
 
-const FM_MAX_ENT = 48;
-const FM_VIS     = 12;
-const FM_BMP_BUF = 0x00200000;
-const FM_BMP_CAP = 196608;
-var   bmp_hdr[4];
-var   bmp_ok     = 0;
-
-var ui_ok = 0; var core_ok = 0;
-var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
-byte clk_s[16];
-byte ent_tmp[64];
-byte names[1152]; // 48 * 24
-var  sizes[48];
-var  flags[48];
-var  ent_n    = 0;
-var  cur_dir  = 0; // 0=/home, 1=/docs, 2=/bin, 3=/etc, 4=/src, 5=/tmp
-var  sel_idx  = 0;
-var  scroll_y = 0;
-byte full_p[96];
-byte new_p[96];
-byte prev_buf[512];
-var  prev_sz  = 0;
-byte f_num[24];
-byte f_line[96];
-byte p_line[44];
-byte st_msg[80];
-var  st_err   = 0;
+var core_ok = 0; var core_inf[4];
+var ren_mode = 0; var ren_len = 0;
+byte ren_buf[32]; byte ren_disp[44];
+byte clk_s[16]; byte info_s[64]; byte status_s[80];
 
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+func zso_core_fmt_clock(t, dst) { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
 
-// Ring3 hooks for module files
-func fm_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
-func fm_fs_del(path)             { return os_fs_delete(path); }
-func fm_clip_set(src, len)       { return clip_set(src, len); }
-func fm_spawn(app)               { return os_spawn(app, app); }
-
-func dir_path(d) {
-    if (d == 0) { return "/home"; }
-    if (d == 1) { return "/docs"; }
-    if (d == 2) { return "/bin"; }
-    if (d == 3) { return "/etc"; }
-    if (d == 4) { return "/src"; }
-    return "/tmp";
-}
-
-func fm_app(dst, pos, s, mx) {
-    var i = 0; var c = 0;
-    while (pos < mx - 1) {
-        c = r8(s + i); if (c == 0) { break; }
-        w8(dst + pos, c); pos += 1; i += 1;
-    }
-    w8(dst + pos, 0);
-    return pos;
-}
-
-func fm_app_i(dst, pos, n, mx) {
-    int_to_str(n, f_num);
-    return fm_app(dst, pos, f_num, mx);
-}
-
-func set_status(s, is_e) {
-    fm_app(st_msg, 0, s, 78);
-    st_err = is_e;
-}
-
-func build_sel_path() {
-    var p = 0;
-    w8(full_p, 0);
-    if (sel_idx < 0 || sel_idx >= ent_n) { return; }
-    p = fm_app(full_p, 0, dir_path(cur_dir), 92);
-    p = fm_app(full_p, p, "/", 92);
-    fm_app(full_p, p, names + sel_idx * 24, 92);
-}
-
-func draw_bmp_thumb(dx, dy, dw, dh) {
-    var sw = bmp_hdr[0]; var sh = bmp_hdr[1]; var off = bmp_hdr[3];
-    var top_dn = 0; var ah = sh; var stride = 0;
-    var y = 0; var x = 0; var sy = 0; var sx = 0; var src_row = 0; var sp = 0;
-    var b = 0; var g = 0; var r = 0; var col = 0; var dst_row = 0;
-    if (bmp_ok == 0 || sw <= 0 || sh == 0) { return; }
-    if (sh < 0) { top_dn = 1; ah = 0 - sh; }
-    stride = (sw * 3 + 3) & -4;
-    wg_fill_rect(dx - 2, dy - 2, dw + 4, dh + 4, 0x050914);
-    wg_rect(dx - 2, dy - 2, dw + 4, dh + 4, 0x38BDF8);
-    for (y = 0; y < dh; y += 1) {
-        sy = (y * ah) / dh;
-        if (top_dn == 0) { sy = ah - 1 - sy; }
-        src_row = FM_BMP_BUF + off + sy * stride;
-        dst_row = wg_canvas + (((dy + y) * wg_w + dx) << 2);
-        for (x = 0; x < dw; x += 1) {
-            sx = (x * sw) / dw;
-            sp = src_row + sx * 3;
-            b = r8(sp) & 255; g = r8(sp + 1) & 255; r = r8(sp + 2) & 255;
-            col = (r << 16) | (g << 8) | b;
-            w32(dst_row + (x << 2), col);
-        }
+func open_selected() {
+    var s = fm3::get_sel();
+    if (s < 0 || s >= fm3::get_cnt()) { return; }
+    var p = fm3::get_path(s);
+    var b = fm3::get_bdg(s);
+    if (r8(b) == 'B') {
+        os_fs_write("/tmp/open_img.txt", p, rt_s_app(info_s, 0, p, 60), 0);
+        os_spawn("/bin/canvas.app");
+        rt_s_app(status_s, 0, "Opened BMP in CANVAS 2.0!", 78);
+    } else if (r8(b) == 'W') {
+        clip_set(p);
+        os_spawn("/bin/vortex.app");
+        rt_s_app(status_s, 0, "Opened HTML in VORTEX 2.0!", 78);
+    } else if (r8(b) == 'M') {
+        os_spawn("/bin/chronicle.app");
+        rt_s_app(status_s, 0, "Opened Markdown in CHRONICLE!", 78);
+    } else {
+        os_fs_write("/tmp/open_file.txt", p, rt_s_app(info_s, 0, p, 60), 0);
+        os_spawn("/bin/zide.app");
+        rt_s_app(status_s, 0, "Opened source in CODEX IDE 5.0!", 78);
     }
 }
 
-func load_preview() {
-    var n = 0;
-    prev_sz = 0;
-    bmp_ok  = 0;
-    w8(prev_buf, 0);
-    build_sel_path();
-    if (r8(full_p) == 0) { return; }
-    if (files::ext_kind(full_p) == 3) {
-        n = os_fs_read(full_p, FM_BMP_BUF, FM_BMP_CAP);
-        if (n > 54 && files::parse_bmp_hdr(FM_BMP_BUF, n, bmp_hdr) != 0) {
-            bmp_ok = 1;
-        }
-        return;
-    }
-    if (flags[sel_idx] == FS_FLAG_APP || files::ext_kind(full_p) == 2) {
-        return;
-    }
-    prev_sz = os_fs_read(full_p, prev_buf, 480);
-    if (prev_sz < 0) { prev_sz = 0; }
-    w8(prev_buf + prev_sz, 0);
-}
-
-func load_dir(d) {
-    var i = 0; var rc = 0; var dp = dir_path(d); var p = 0;
-    var dl = 0; var k = 0; var ok = 0; var sub = 0;
-    while (r8(dp + dl) != 0) { dl += 1; }
-    cur_dir = d;
-    ent_n = 0; sel_idx = 0; scroll_y = 0;
-    while (i < 720 && ent_n < FM_MAX_ENT) {
-        rc = os_fs_entry(i, ent_tmp);
-        if (rc > 0) {
-            ok = 1; k = 0;
-            while (k < dl) { if (r8(ent_tmp + k) != r8(dp + k)) { ok = 0; break; } k += 1; }
-            if (ok != 0 && r8(ent_tmp + dl) == 47 && r8(ent_tmp + dl + 1) != 0) {
-                sub = ent_tmp + dl + 1;
-                fm_app(names + ent_n * 24, 0, sub, 23);
-                flags[ent_n] = r32(ent_tmp + 32);
-                sizes[ent_n] = r32(ent_tmp + 36);
-                ent_n += 1;
-            }
-        }
-        i += 1;
-    }
-    // Prefer selecting a .bmp in /home (instant True-Color thumbnail!), else first .z/.md
-    i = 0;
-    while (i < ent_n) {
-        if (d == 0 && files::ext_kind(names + i * 24) == 3) { sel_idx = i; break; }
-        if (d != 0 && files::ext_kind(names + i * 24) == 1) { sel_idx = i; break; }
-        i += 1;
-    }
-    if (sel_idx >= FM_VIS) { scroll_y = sel_idx - 2; }
-    load_preview();
-    p = fm_app(st_msg, 0, "READY | ", 78);
-    p = fm_app(st_msg, p, dp, 78);
-    p = fm_app(st_msg, p, " (", 78);
-    p = fm_app_i(st_msg, p, ent_n, 78);
-    fm_app(st_msg, p, " items) | Wheel/Click/Enter", 78);
-    st_err = 0;
+func update_info() {
+    var s = fm3::get_sel();
+    if (s < 0 || s >= fm3::get_cnt()) { rt_s_app(info_s, 0, "No file selected", 60); return; }
+    var p = rt_s_app(info_s, 0, fm3::get_path(s), 60);
+    p = rt_s_app(info_s, p, " (", 60);
+    p = rt_i_app(info_s, p, fm3::get_sz(s), 60);
+    rt_s_app(info_s, p, " B)", 60);
 }
 
 func main() {
-    var spin = 0; var mx = 0; var my = 0; var clk = 0; var key = 0;
-    var hn = 0; var hd = 0; var hc = 0; var ho = 0; var hr = 0;
-    var d0 = 0; var d1 = 0; var d2 = 0; var d3 = 0; var d4 = 0; var d5 = 0;
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
     var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var r = 0; var y = 0; var p = 0; var col = 0; var k = 0;
-    var pi = 0; var pl = 0; var c = 0; var clicked_row = 0;
 
     wg_init();
-    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
     if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    load_dir(0); // Default: /home
+
+    fm3::load_dir_home();
+    fm3::load_preview(0); // Default: /home/prism.bmp true-color inline preview!
+    update_info();
+    rt_s_app(status_s, 0, "Files 3.0 (LOOM UI) | Click row or toolbar | Ctrl+C: Copy", 78);
 
     while (1) {
-        clk = 0; key = 0;
+        clk = 0; key = 0; whl = 0;
         if (ui_poll_event(&uev) != 0) {
-            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
-            if (uev.wheel != 0) {
-                scroll_y -= uev.wheel * 2;
-                if (scroll_y < 0) { scroll_y = 0; }
-                if (ent_n > FM_VIS && scroll_y > ent_n - FM_VIS) { scroll_y = ent_n - FM_VIS; }
-                if (ent_n <= FM_VIS) { scroll_y = 0; }
+            if (uev.mx != mx || uev.my != my || uev.clicked != 0 || uev.key != 0 || uev.wheel != 0 || uev.resized != 0) {
+                mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
                 dirty = 1;
             }
         }
-        if (ui_ok != 0) {
-            // Top action buttons (y=8, h=16)
-            hn = zso_ui_hit(mx, my, 128, 8, 42, 16); // NEW
-            hd = zso_ui_hit(mx, my, 174, 8, 42, 16); // DEL
-            hc = zso_ui_hit(mx, my, 220, 8, 48, 16); // COPY
-            ho = zso_ui_hit(mx, my, 272, 8, 48, 16); // OPEN
-            hr = zso_ui_hit(mx, my, 324, 8, 48, 16); // REFR
-            // Directory pills (y=28, h=16)
-            d0 = zso_ui_hit(mx, my, 12,  28, 56, 16); // /home
-            d1 = zso_ui_hit(mx, my, 72,  28, 56, 16); // /docs
-            d2 = zso_ui_hit(mx, my, 132, 28, 48, 16); // /bin
-            d3 = zso_ui_hit(mx, my, 184, 28, 48, 16); // /etc
-            d4 = zso_ui_hit(mx, my, 236, 28, 48, 16); // /src
-            d5 = zso_ui_hit(mx, my, 288, 28, 48, 16); // /tmp
+
+        if (whl != 0 && fm3::get_cnt() > 0) {
+            var ns = fm3::get_sel() - whl;
+            if (ns < 0) { ns = 0; }
+            if (ns >= fm3::get_cnt()) { ns = fm3::get_cnt() - 1; }
+            fm3::load_preview(ns); update_info(); dirty = 1;
         }
-        if (clk != 0) {
-            if (d0 != 0) { load_dir(0); dirty = 1; }
-            else if (d1 != 0) { load_dir(1); dirty = 1; }
-            else if (d2 != 0) { load_dir(2); dirty = 1; }
-            else if (d3 != 0) { load_dir(3); dirty = 1; }
-            else if (d4 != 0) { load_dir(4); dirty = 1; }
-            else if (d5 != 0) { load_dir(5); dirty = 1; }
-            else if (hn != 0) {
-                files::new_file(dir_path(cur_dir), new_p);
-                load_dir(cur_dir);
-                set_status(files::get_stat(), 0);
-                dirty = 1;
-            } else if (hd != 0 && ent_n > 0) {
-                build_sel_path();
-                if (files::del_safe(full_p) < 0) { set_status(files::get_stat(), 1); }
-                else { load_dir(cur_dir); set_status(files::get_stat(), 0); }
-                dirty = 1;
-            } else if (hc != 0 && ent_n > 0) {
-                build_sel_path();
-                files::copy_clip(full_p);
-                set_status(files::get_stat(), 0);
-                dirty = 1;
-            } else if (ho != 0 && ent_n > 0) {
-                build_sel_path();
-                files::open_assoc(full_p);
-                set_status(files::get_stat(), 0);
-                dirty = 1;
-            } else if (hr != 0) {
-                load_dir(cur_dir); dirty = 1;
-            } else if (mx >= 14 && mx < 326 && my >= 74 && my < 284) {
-                clicked_row = scroll_y + ((my - 74) / 17);
-                if (clicked_row >= 0 && clicked_row < ent_n) {
-                    if (clicked_row == sel_idx) {
-                        // Second click on selected row -> OPEN!
-                        build_sel_path();
-                        files::open_assoc(full_p);
-                        set_status(files::get_stat(), 0);
-                    } else {
-                        sel_idx = clicked_row;
-                        load_preview();
-                    }
-                    dirty = 1;
-                }
-            }
-        }
+
         if (key != 0) {
-            if ((key == 'w' || key == 'W' || key == 128) && sel_idx > 0) {
-                sel_idx -= 1;
-                if (sel_idx < scroll_y) { scroll_y = sel_idx; }
-                load_preview(); dirty = 1;
-            } else if ((key == 's' || key == 'S' || key == 129) && sel_idx + 1 < ent_n) {
-                sel_idx += 1;
-                if (sel_idx >= scroll_y + FM_VIS) { scroll_y = sel_idx - FM_VIS + 1; }
-                load_preview(); dirty = 1;
-            } else if ((key == 10 || key == 13) && ent_n > 0) {
-                build_sel_path();
-                files::open_assoc(full_p);
-                set_status(files::get_stat(), 0);
+            if (ren_mode != 0) {
+                if (key == 10 || key == 13) {
+                    if (ren_len > 0) {
+                        fm3::rename_sel(ren_buf);
+                        rt_s_app(status_s, 0, "Renamed file cleanly!", 78);
+                        update_info();
+                    }
+                    ren_mode = 0; dirty = 1;
+                } else if (key == 27) {
+                    ren_mode = 0; dirty = 1;
+                } else if ((key == 8 || key == 127) && ren_len > 0) {
+                    ren_len -= 1; w8(ren_buf + ren_len, 0); dirty = 1;
+                } else if (key >= 32 && key < 127 && ren_len < 24) {
+                    w8(ren_buf + ren_len, key); ren_len += 1; w8(ren_buf + ren_len, 0); dirty = 1;
+                }
+            } else if (key == 3) {
+                clip_set(fm3::get_path(fm3::get_sel()));
+                rt_s_app(status_s, 0, "Copied file path to /dev/clip!", 78);
                 dirty = 1;
+            } else if (key == 10 || key == 13) {
+                open_selected(); dirty = 1;
             }
         }
 
@@ -301,125 +110,82 @@ func main() {
 
         if (dirty != 0) {
             dirty = 0;
-            wg_clear(0x070D1A);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8);
-                zso_ui_btn(wg_canvas, wg_w, 128, 8, 42, 16, 0x0E3A2F, 0x4ADE80, hn);
-                zso_ui_btn(wg_canvas, wg_w, 174, 8, 42, 16, 0x3A1624, 0xF43F5E, hd);
-                zso_ui_btn(wg_canvas, wg_w, 220, 8, 48, 16, 0x2A1A48, 0xC084FC, hc);
-                zso_ui_btn(wg_canvas, wg_w, 272, 8, 48, 16, 0x12324A, 0x38BDF8, ho);
-                zso_ui_btn(wg_canvas, wg_w, 324, 8, 48, 16, 0x152238, 0x64748B, hr);
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
 
-                zso_ui_btn(wg_canvas, wg_w, 12,  28, 56, 16, (cur_dir == 0) ? 0x12324A : 0x0B1528, (cur_dir == 0) ? 0x38BDF8 : 0x243B5E, d0);
-                zso_ui_btn(wg_canvas, wg_w, 72,  28, 56, 16, (cur_dir == 1) ? 0x12324A : 0x0B1528, (cur_dir == 1) ? 0x38BDF8 : 0x243B5E, d1);
-                zso_ui_btn(wg_canvas, wg_w, 132, 28, 48, 16, (cur_dir == 2) ? 0x12324A : 0x0B1528, (cur_dir == 2) ? 0x38BDF8 : 0x243B5E, d2);
-                zso_ui_btn(wg_canvas, wg_w, 184, 28, 48, 16, (cur_dir == 3) ? 0x12324A : 0x0B1528, (cur_dir == 3) ? 0x38BDF8 : 0x243B5E, d3);
-                zso_ui_btn(wg_canvas, wg_w, 236, 28, 48, 16, (cur_dir == 4) ? 0x12324A : 0x0B1528, (cur_dir == 4) ? 0x38BDF8 : 0x243B5E, d4);
-                zso_ui_btn(wg_canvas, wg_w, 288, 28, 48, 16, (cur_dir == 5) ? 0x12324A : 0x0B1528, (cur_dir == 5) ? 0x38BDF8 : 0x243B5E, d5);
+            // Responsive split-pane dimensions (adapts to 8-way resize!)
+            var left_w  = (wg_w * 45) / 100;
+            var right_x = left_w + 12;
+            var right_w = wg_w - right_x - 6;
+            var body_h  = wg_h - 68;
+
+            // Top Toolbar Panel (Single-call LOOM UI buttons!)
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::row_begin(10, 9, 18, 4);
+            loom::label(76, "Files 3.0", 12 | 0x10000, 0xFF38BDF8);
+            if (loom::btn(44, "HOME", 0x102E44, 0x38BDF8)) { fm3::load_dir_home(); fm3::load_preview(0); update_info(); dirty = 1; }
+            if (loom::btn(44, "DOCS", 0x102E44, 0x38BDF8)) { fm3::load_dir_docs(); fm3::load_preview(0); update_info(); dirty = 1; }
+            if (loom::btn(40, "NEW",  0x0E3622, 0x4ADE80)) { fm3::create_new(); update_info(); rt_s_app(status_s, 0, "Created new file in /home!", 78); dirty = 1; }
+            if (loom::btn(40, "REN",  0x2E220C, 0xFACC15)) { ren_mode = 1; ren_len = rt_s_app(ren_buf, 0, fm3::get_name(fm3::get_sel()), 26); dirty = 1; }
+            if (loom::btn(38, "SEL",  0x241644, 0xC084FC)) { fm3::toggle_chk(fm3::get_sel()); dirty = 1; }
+            if (loom::btn(38, "DEL",  0x3A1624, 0xF43F5E)) {
+                var dn = fm3::batch_delete(); update_info();
+                var sp = rt_s_app(status_s, 0, "Deleted ", 78); sp = rt_i_app(status_s, sp, dn, 78);
+                rt_s_app(status_s, sp, " file(s) cleanly!", 78); dirty = 1;
             }
+            if (loom::btn(44, "OPEN", 0x0E3622, 0x4ADE80)) { open_selected(); dirty = 1; }
+            if (loom::btn(42, "COPY", 0x102A48, 0x38BDF8)) { clip_set(fm3::get_path(fm3::get_sel())); rt_s_app(status_s, 0, "Copied path -> /dev/clip!", 78); dirty = 1; }
+            loom::row_end();
 
-            // Left Pane: Directory List (x=10..330, y=54..286)
-            wg_fill_rect(10, 54, 320, 232, 0x0A1222);
-            wg_rect(10, 54, 320, 232, 0x2A4870);
-            wg_fill_rect(14, 72, 312, 1, 0x1E3554);
-
-            // Highlight selected row
-            if (sel_idx >= scroll_y && sel_idx < scroll_y + FM_VIS && ent_n > 0) {
-                wg_fill_rect(14, 74 + (sel_idx - scroll_y) * 17, 312, 16, 0x153052);
-            }
-
-            // Right Pane: Inspector & Live Preview (x=338..610, y=54..286)
-            wg_fill_rect(338, 54, 272, 232, 0x0A1222);
-            wg_rect(338, 54, 272, 232, 0x2A4870);
-            wg_fill_rect(344, 114, 260, 1, 0x1E3554);
-            if (bmp_ok != 0) { draw_bmp_thumb(374, 124, 200, 120); }
-
-            // Bottom Status Bar (x=10..610, y=292..318)
-            wg_fill_rect(10, 292, 600, 26, (st_err != 0) ? 0x2A0F18 : 0x091A16);
-            wg_rect(10, 292, 600, 26, (st_err != 0) ? 0xF43F5E : 0x4ADE80);
-
-            wg_present();
-
-            // Header Typography
             if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12,  8,  14 | 0x10000, 0xFF38BDF8, "Files 2.0");
-            wg_glyph(136, 10, 9  | 0x10000, 0xFF4ADE80, "NEW");
-            wg_glyph(183, 10, 9  | 0x10000, 0xFFF43F5E, "DEL");
-            wg_glyph(228, 10, 9  | 0x10000, 0xFFC084FC, "COPY");
-            wg_glyph(280, 10, 9  | 0x10000, 0xFF38BDF8, "OPEN");
-            wg_glyph(331, 10, 9  | 0x10000, 0xFF94A3B8, "REFR");
-            wg_glyph(450, 10, 10 | 0x10000, 0xFF4ADE80, "ZLang 14.0");
-            wg_glyph(wg_w - 72, 9, 12 | 0x10000, 0xFF38BDF8, clk_s);
+            loom::q_glyph(wg_w - 66, 11, 11 | 0x10000, 0xFFFFD166, clk_s);
 
-            wg_glyph(20,  30, 9 | 0x10000, (cur_dir == 0) ? 0xFF38BDF8 : 0xFF94A3B8, "/home");
-            wg_glyph(80,  30, 9 | 0x10000, (cur_dir == 1) ? 0xFF38BDF8 : 0xFF94A3B8, "/docs");
-            wg_glyph(141, 30, 9 | 0x10000, (cur_dir == 2) ? 0xFF38BDF8 : 0xFF94A3B8, "/bin");
-            wg_glyph(193, 30, 9 | 0x10000, (cur_dir == 3) ? 0xFF38BDF8 : 0xFF94A3B8, "/etc");
-            wg_glyph(245, 30, 9 | 0x10000, (cur_dir == 4) ? 0xFF38BDF8 : 0xFF94A3B8, "/src");
-            wg_glyph(297, 30, 9 | 0x10000, (cur_dir == 5) ? 0xFF38BDF8 : 0xFF94A3B8, "/tmp");
-            wg_glyph(356, 30, 9 | 0x20000, 0xFF94A3B8, "AURA 5.4 | /dev/clip + CANVAS/CODEX");
-
-            // Left Pane Header & Entries
-            wg_glyph(18,  58, 9 | 0x10000, 0xFFFACC15, "NAME");
-            wg_glyph(244, 58, 9 | 0x10000, 0xFFFACC15, "SIZE");
-            r = 0;
-            while (r < FM_VIS && scroll_y + r < ent_n) {
-                i = scroll_y + r;
-                y = 76 + r * 17;
-                k = files::ext_kind(names + i * 24);
-                col = 0xFFE2E8F0;
-                if (k == 1) { col = 0xFF4ADE80; }
-                else if (k == 2 || flags[i] == FS_FLAG_APP) { col = 0xFF38BDF8; }
-                else if (k == 3) { col = 0xFFC084FC; }
-                wg_glyph(18, y, 10 | 0x20000, col, names + i * 24);
-                p = fm_app_i(f_line, 0, sizes[i], 24);
-                fm_app(f_line, p, " B", 24);
-                wg_glyph(244, y, 9 | 0x20000, 0xFF94A3B8, f_line);
-                r += 1;
+            // Left Pane: File List (LOOM UI declarative column!)
+            loom::panel(6, 36, left_w, body_h, 0x081020, 0x24426C, 0, fm3::get_dir());
+            loom::col_begin(12, 60, left_w - 12, 3);
+            for (var i = 0; i < fm3::get_cnt() && i < 10; i += 1) {
+                if (loom::list_item(19, fm3::get_name(i), fm3::get_bdg(i), i == fm3::get_sel(), fm3::get_chk(i), 0x38BDF8)) {
+                    if (mx < 36) { fm3::toggle_chk(i); }
+                    else         { fm3::load_preview(i); update_info(); }
+                    dirty = 1;
+                }
             }
+            loom::col_end();
 
-            // Right Pane Inspector & Live Preview
-            wg_glyph(346, 58, 10 | 0x10000, 0xFF38BDF8, "INSPECTOR & PREVIEW");
-            if (ent_n > 0) {
-                wg_glyph(346, 76, 9 | 0x20000, 0xFF4ADE80, full_p);
-                p = fm_app(f_line, 0, "Size: ", 64); p = fm_app_i(f_line, p, sizes[sel_idx], 64);
-                p = fm_app(f_line, p, " B | Assoc: ", 64);
-                k = files::ext_kind(full_p);
-                if (k == 1)      { fm_app(f_line, p, "CODEX IDE", 64); }
-                else if (k == 2) { fm_app(f_line, p, "Run App",   64); }
-                else if (k == 3) { fm_app(f_line, p, "CANVAS 2.0", 64); }
-                else             { fm_app(f_line, p, "Binary",    64); }
-                wg_glyph(346, 94, 9 | 0x20000, 0xFFFACC15, f_line);
+            // Right Pane: Inline Preview (.bmp true-color thumbnail OR text lines)
+            loom::panel(right_x, 36, right_w, body_h, 0x081020, 0x2A5490, 0, "INLINE PREVIEW (LOOM UI)");
+            loom::q_glyph(right_x + 10, 60, 9 | 0x10000, 0xFF38BDF8, info_s);
 
-                if (bmp_ok != 0) {
-                    p = fm_app(f_line, 0, "BMP ", 64);
-                    p = fm_app_i(f_line, p, bmp_hdr[0], 64);
-                    p = fm_app(f_line, p, "x", 64);
-                    p = fm_app_i(f_line, p, (bmp_hdr[1] < 0 ? 0 - bmp_hdr[1] : bmp_hdr[1]), 64);
-                    fm_app(f_line, p, " 24-bit | OPEN -> CANVAS 2.0", 64);
-                    wg_glyph(346, 256, 9 | 0x10000, 0xFF4ADE80, f_line);
-                } else if (prev_sz > 0) {
-                    pi = 0; r = 0;
-                    while (r < 10 && pi < prev_sz) {
-                        pl = 0;
-                        while (pi < prev_sz && pl < 38) {
-                            c = r8(prev_buf + pi); pi += 1;
-                            if (c == 10) { break; }
-                            if (c >= 32 && c <= 126) { w8(p_line + pl, c); pl += 1; }
-                        }
-                        w8(p_line + pl, 0);
-                        wg_glyph(346, 122 + r * 16, 9 | 0x20000, 0xFFCBD5E1, p_line);
-                        r += 1;
-                    }
-                } else {
-                    wg_glyph(346, 126, 9 | 0x20000, 0xFF94A3B8, "(Binary/App - click OPEN to launch)");
+            if (ren_mode != 0) {
+                wg_fill_rect(right_x + 10, 78, right_w - 20, 22, 0x050A14);
+                wg_rect(right_x + 10, 78, right_w - 20, 22, 0xFACC15);
+                var rp = rt_s_app(ren_disp, 0, "Rename> ", 42);
+                rp = rt_s_app(ren_disp, rp, ren_buf, 42);
+                rt_s_app(ren_disp, rp, "_", 42);
+                loom::q_glyph(right_x + 16, 84, 9 | 0x20000, 0xFFFACC15, ren_disp);
+            } else if (fm3::is_bmp() != 0) {
+                var tw = right_w - 28;
+                var th = body_h - 68;
+                if (tw > 240) { tw = 240; }
+                if (th > 168) { th = 168; }
+                var tx = right_x + ((right_w - tw) >> 1);
+                var ty = 80;
+                img_blit_bmp(wg_canvas, wg_w, wg_h, tx, ty, tw, th, fm3::get_pv_raw(), fm3::get_pv_bi());
+                wg_rect(tx - 1, ty - 1, tw + 2, th + 2, 0x38BDF8);
+                loom::q_glyph(tx, ty + th + 6, 9 | 0x20000, 0xFF4ADE80, "True-Color 24-bit BMP Thumbnail | Click OPEN -> CANVAS");
+            } else {
+                for (var li = 0; li < fm3::get_pv_nl() && li < 10; li += 1) {
+                    loom::q_glyph(right_x + 10, 80 + li * 18, 9 | 0x20000, 0xFFE2E8F0, fm3::get_pv_ln(li));
                 }
             }
 
-            // Bottom Status Bar
-            wg_glyph(18, 299, 10 | 0x10000, (st_err != 0) ? 0xFFF43F5E : 0xFF4ADE80, st_msg);
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 134, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "LOOM UI | ZLang 16.0");
+
+            loom::end();
         }
-        for (spin = 0; spin < 2400; spin++) {}
     }
     return 0;
 }

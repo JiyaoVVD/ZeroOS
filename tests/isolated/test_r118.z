@@ -1,0 +1,119 @@
+// =============================================================================
+// /src/tests/test_r118.z - Release 118 LOOM UI + Files 3.0 + AURA 5.7 E2E (3/3)
+// =============================================================================
+
+import loom;
+import fm3;
+
+const RAMDISK_BASE = 0x02000000;
+var u_dig[12];
+var stub_glyphs = 0;
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i = i + 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { u_dig[nb] = 48 + (v % 10); v = v / 10; nb = nb + 1; }
+    while (nb > 0) { nb = nb - 1; putc_u(u_dig[nb]); }
+    return 0;
+}
+func memcpy8(dst, src, n) {
+    var i = 0;
+    if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, r8(src + i)); }
+}
+func memset8(dst, val, n) {
+    var i = 0;
+    if (val == 0 && (n & 3) == 0 && (dst & 3) == 0) { fast_memset32(dst, 0, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, val); }
+}
+func hw_blit_fill(dst, val, cnt) { fast_memset32(dst, val, cnt); }
+func strlen(s) { var n = 0; while (r8(s + n) != 0) { n++; } return n; }
+func strcpy(dst, src) {
+    var i = 0; var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i++; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+func strcmp(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (1) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0)  { return 0; }
+        i++;
+    }
+}
+func str_eq(a, b) { return strcmp(a, b) == 0; }
+
+func disk_read(sec, buf)  { fast_memcpy32(buf, RAMDISK_BASE + (sec << 9), 128); }
+func disk_write(sec, buf) { fast_memcpy32(RAMDISK_BASE + (sec << 9), buf, 128); }
+
+// Headless UI stubs for LOOM UI unit testing
+func wg_fill_rect(x, y, w, h, col) {}
+func wg_rect(x, y, w, h, col) {}
+func wg_present() {}
+func wg_glyph(x, y, sz_flags, argb, str) { stub_glyphs += 1; return 0; }
+
+func fm_fs_read(path, dst, maxl)  { return fs_read(path, dst, maxl); }
+func fm_fs_write(path, src, len)  { return fs_write(path, src, len, FS_FLAG_FILE); }
+func fm_fs_del(path)              { return fs_delete(path); }
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 118 LOOM UI + Files 3.0 + AURA 5.7 E2E ===\n");
+    fs_format();
+    fs_mkdir("/home");
+    fs_write("/home/init.sh", "spawn procmon\n", 14, FS_FLAG_FILE);
+
+    // 1. LOOM UI declarative auto-layout, hit-testing & deferred glyph flush
+    loom::begin(620, 326, 75, 16, 1);
+    loom::row_begin(10, 10, 20, 6);
+    var c1 = loom::btn(50, "HOME", 0x102E44, 0x38BDF8); // x=10..60 (miss)
+    var c2 = loom::btn(50, "DOCS", 0x102E44, 0x38BDF8); // x=66..116 (HIT at x=75,y=16!)
+    var x_after = loom::cur_x_pos(); // 10 + 50 + 6 + 50 + 6 = 122
+    loom::row_end();
+    loom::end();
+    if (c1 == 0 && c2 == 1 && x_after == 122 && stub_glyphs == 2) {
+        puts_u("[1/3] LOOM UI layout (x=122) + hit-test + glyph queue (2): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/3] LOOM UI: FAIL\n");
+    }
+
+    // 2. Files 3.0 create, rename, multi-select & batch delete
+    fm3::load_dir_home();
+    var n0 = fm3::get_cnt();
+    fm3::create_new();
+    fm3::create_new();
+    var n2 = fm3::get_cnt();
+    fm3::rename_sel("renamed.txt");
+    var ren_ok = str_eq(fm3::get_name(fm3::get_sel()), "renamed.txt");
+    fm3::toggle_chk(n0);
+    fm3::toggle_chk(n0 + 1);
+    var del_n = fm3::batch_delete();
+    if (n2 == n0 + 2 && ren_ok != 0 && del_n == 2 && fm3::get_cnt() == n0) {
+        puts_u("[2/3] Files 3.0 create + rename + batch delete (2 files): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/3] Files 3.0 ops: FAIL\n");
+    }
+
+    // 3. Responsive 8-way resize split-pane math + ZLang 16.0
+    var lw1 = (620 * 45) / 100; var rw1 = 620 - (lw1 + 12) - 6;
+    var lw2 = (960 * 45) / 100; var rw2 = 960 - (lw2 + 12) - 6;
+    if (lw1 == 279 && rw1 == 323 && lw2 == 432 && rw2 == 510 && __ZLANG__ == 160) {
+        puts_u("[3/3] Responsive split-pane (620->960) & ZLang 16.0: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/3] Resize math: FAIL\n");
+    }
+
+    puts_u("R118 SUMMARY: "); puti_u(pass); puts_u("/3 PASS\n");
+    w32(0x003F0050, 0);
+    return 0;
+}

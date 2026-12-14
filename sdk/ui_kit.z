@@ -1,0 +1,136 @@
+// =============================================================================
+// /src/sdk/ui_kit.z - LOOM UI Declarative Auto-Layout Framework (Release 118)
+// Single-call widgets: auto-layout + hover + hit-test + deferred Retina glyphs!
+// =============================================================================
+
+module loom {
+    const MAX_GLYPHS = 96;
+
+    var win_w = 620;
+    var win_h = 326;
+    var mx    = -1;
+    var my    = -1;
+    var clk   = 0;
+
+    // Layout cursor state (0=free, 1=row, 2=col)
+    var mode  = 0;
+    var cur_x = 0;
+    var cur_y = 0;
+    var cur_w = 0;
+    var cur_h = 0;
+    var gap   = 4;
+
+    // Deferred Retina glyph queue (flushed automatically by loom::end()!)
+    var  gn = 0;
+    var  gx[96];
+    var  gy[96];
+    var  gsz[96];
+    var  gcol[96];
+    byte gtxt[3840]; // 96 * 40
+
+    func s_cpy(dst, src, mx_l) {
+        var i = 0;
+        while (r8(src + i) != 0 && i < mx_l - 1) { w8(dst + i, r8(src + i)); i += 1; }
+        w8(dst + i, 0);
+        return i;
+    }
+
+    func q_glyph(x, y, sz_flags, argb, str) {
+        if (gn >= MAX_GLYPHS || str == 0 || r8(str) == 0) { return; }
+        gx[gn] = x; gy[gn] = y; gsz[gn] = sz_flags; gcol[gn] = argb;
+        s_cpy(gtxt + gn * 40, str, 40);
+        gn += 1;
+    }
+
+    func hit(x, y, w, h) {
+        return mx >= x && mx < x + w && my >= y && my < y + h;
+    }
+
+    func begin(w, h, mouse_x, mouse_y, clicked) {
+        win_w = w; win_h = h;
+        mx = mouse_x; my = mouse_y; clk = clicked;
+        mode = 0; cur_x = 0; cur_y = 0; cur_w = 0; cur_h = 0; gap = 4;
+        gn = 0;
+    }
+
+    func row_begin(x, y, h, g) {
+        mode = 1; cur_x = x; cur_y = y; cur_h = h; gap = g;
+    }
+    func row_end() { mode = 0; }
+
+    func col_begin(x, y, w, g) {
+        mode = 2; cur_x = x; cur_y = y; cur_w = w; gap = g;
+    }
+    func col_end() { mode = 0; }
+
+    func panel(x, y, w, h, bg, bd, acc, title) {
+        wg_fill_rect(x, y, w, h, bg);
+        wg_rect(x, y, w, h, bd);
+        if (acc != 0) { wg_fill_rect(x + 1, y + 1, w - 2, 2, acc); }
+        if (title != 0 && r8(title) != 0) {
+            wg_fill_rect(x + 1, y + 3, w - 2, 16, 0x0C1B33);
+            q_glyph(x + 8, y + 6, 9 | 0x10000, 0xFFFFD166, title);
+        }
+    }
+
+    // Single-call declarative button: auto-layout + hover + hit-test + centered Retina glyph!
+    func btn(w, label, bg, acc) {
+        var x = cur_x; var y = cur_y; var h = cur_h;
+        var hov = hit(x, y, w, h);
+        var fill = hov != 0 ? ((bg & 0xFEFEFE) + 0x101824) : bg;
+        wg_fill_rect(x, y, w, h, fill);
+        wg_rect(x, y, w, h, hov != 0 ? 0xFFFACC15 : acc);
+        // Approximate horizontal centering for 9px bold glyph
+        var l = 0; while (r8(label + l) != 0) { l += 1; }
+        var tx = x + ((w - l * 6) >> 1);
+        if (tx < x + 3) { tx = x + 3; }
+        q_glyph(tx, y + ((h - 10) >> 1), 9 | 0x10000, 0xFF000000 | acc, label);
+        if (mode == 1)      { cur_x += w + gap; }
+        else if (mode == 2) { cur_y += h + gap; }
+        return (hov != 0 && clk != 0) ? 1 : 0;
+    }
+
+    func label(w, text, sz_flags, argb) {
+        var x = cur_x; var y = cur_y;
+        q_glyph(x, y + 2, sz_flags, argb, text);
+        if (mode == 1)      { cur_x += w + gap; }
+        else if (mode == 2) { cur_y += 16 + gap; }
+    }
+
+    func badge(w, text, bg, fg) {
+        var x = cur_x; var y = cur_y; var h = cur_h;
+        wg_fill_rect(x, y, w, h, bg);
+        wg_rect(x, y, w, h, fg & 0x00FFFFFF);
+        q_glyph(x + 5, y + ((h - 10) >> 1), 9 | 0x10000, fg, text);
+        if (mode == 1)      { cur_x += w + gap; }
+        else if (mode == 2) { cur_y += h + gap; }
+    }
+
+    // Declarative list row: checkbox + label + right-aligned badge + click hit-test!
+    func list_item(h, text, bdg, selected, checked, acc) {
+        var x = cur_x; var y = cur_y; var w = cur_w;
+        var hov = hit(x, y, w, h);
+        var bg = selected != 0 ? 0x122A46 : (hov != 0 ? 0x0D1E34 : 0x081224);
+        var bd = selected != 0 ? acc : (checked != 0 ? 0x4ADE80 : 0x1B3152);
+        wg_fill_rect(x, y, w, h, bg);
+        wg_rect(x, y, w, h, bd);
+        q_glyph(x + 5,  y + 3, 9 | 0x10000, checked != 0 ? 0xFF4ADE80 : 0xFF64748B, checked != 0 ? "[v]" : "[ ]");
+        q_glyph(x + 28, y + 3, 9 | (selected != 0 ? 0x10000 : 0x20000), selected != 0 ? 0xFFF8FAFC : 0xFFE2E8F0, text);
+        if (bdg != 0 && r8(bdg) != 0) {
+            q_glyph(x + w - 38, y + 3, 8 | 0x10000, 0xFF000000 | acc, bdg);
+        }
+        cur_y += h + gap;
+        return (hov != 0 && clk != 0) ? 1 : 0;
+    }
+
+    func end() {
+        wg_present();
+        for (var i = 0; i < gn; i += 1) {
+            wg_glyph(gx[i], gy[i], gsz[i], gcol[i], gtxt + i * 40);
+        }
+    }
+
+    func cur_x_pos() { return cur_x; }
+    func cur_y_pos() { return cur_y; }
+    func glyph_cnt() { return gn; }
+}
