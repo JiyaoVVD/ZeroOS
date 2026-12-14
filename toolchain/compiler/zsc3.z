@@ -139,6 +139,7 @@ var line_no     = 1;
 var loop_sp     = 0;
 var had_err     = 0;
 var expr_type   = 0;
+var expr_is_f   = 0;
 var last_was_ret = 0; // struct_id of last evaluated primary/expr (0 if plain int)
 var field_next_sid = 0; // target struct_id for chained p->next->val / s.inner.x
 
@@ -1451,6 +1452,16 @@ func prescan_fn_regs() {
                 z_strcpy(fn_at_names + (fn_at_n << 6), tok_str);
                 fn_at_n += 1;
             }
+        } else if (cur_tok == TK_FOR) {
+            next_tok();
+            if (cur_tok == '(') {
+                pd = 1; next_tok();
+                while (cur_tok != TK_EOF && pd > 0) {
+                    if (cur_tok == '(') { pd += 1; }
+                    else if (cur_tok == ')') { pd -= 1; }
+                    next_tok();
+                }
+            }
         } else if ((cur_tok == TK_VAR || cur_tok == TK_FLOAT) && depth == 1) {
             next_tok();
             if (cur_tok == TK_IDENT && fn_cand_n < 16) {
@@ -1761,22 +1772,22 @@ func parse_call_after(name) {
     if (z_streq(name, "fadd")) {
         next_tok(); parse_expr(); emit_s("  PUSH R1\n");
         expect(','); parse_expr(); expect(')');
-        emit_s("  POP R2\n  FADD R1, R2, R1\n"); return;
+        emit_s("  POP R2\n  FADD R1, R2, R1\n"); expr_is_f = 1; return;
     }
     if (z_streq(name, "fsub")) {
         next_tok(); parse_expr(); emit_s("  PUSH R1\n");
         expect(','); parse_expr(); expect(')');
-        emit_s("  POP R2\n  FSUB R1, R2, R1\n"); return;
+        emit_s("  POP R2\n  FSUB R1, R2, R1\n"); expr_is_f = 1; return;
     }
     if (z_streq(name, "fmul")) {
         next_tok(); parse_expr(); emit_s("  PUSH R1\n");
         expect(','); parse_expr(); expect(')');
-        emit_s("  POP R2\n  FMUL R1, R2, R1\n"); return;
+        emit_s("  POP R2\n  FMUL R1, R2, R1\n"); expr_is_f = 1; return;
     }
     if (z_streq(name, "fdiv")) {
         next_tok(); parse_expr(); emit_s("  PUSH R1\n");
         expect(','); parse_expr(); expect(')');
-        emit_s("  POP R2\n  FDIV R1, R2, R1\n"); return;
+        emit_s("  POP R2\n  FDIV R1, R2, R1\n"); expr_is_f = 1; return;
     }
     if (z_streq(name, "flt")) {
         next_tok(); parse_expr(); emit_s("  PUSH R1\n");
@@ -1785,19 +1796,19 @@ func parse_call_after(name) {
     }
     if (z_streq(name, "fsqrt")) {
         next_tok(); parse_expr(); expect(')');
-        emit_s("  FSQRT R1, R1, R0\n"); return;
+        emit_s("  FSQRT R1, R1, R0\n"); expr_is_f = 1; return;
     }
     if (z_streq(name, "itof")) {
         next_tok(); parse_expr(); expect(')');
-        emit_s("  ITOF R1, R1, R0\n"); return;
+        emit_s("  ITOF R1, R1, R0\n"); expr_is_f = 1; return;
     }
     if (z_streq(name, "ftoi")) {
         next_tok(); parse_expr(); expect(')');
-        emit_s("  FTOI R1, R1, R0\n"); return;
+        emit_s("  FTOI R1, R1, R0\n"); expr_is_f = 0; return;
     }
     if (z_streq(name, "fneg")) {
         next_tok(); parse_expr(); expect(')');
-        emit_s("  FSUB R1, R0, R1\n"); return;
+        emit_s("  FSUB R1, R0, R1\n"); expr_is_f = 1; return;
     }
     // HCR-003 128-bit 4-Wide IEEE-754 SIMD Vector Builtins (zero-overhead!)
     if (z_streq(name, "vadd4") || z_streq(name, "vsub4") || z_streq(name, "vmul4") || z_streq(name, "vscale4")) {
@@ -1850,10 +1861,13 @@ func parse_primary() {
     var sid = 0;
     var elem_sz = 4;
     var ssz = 0;
+    var d2_cols = 0;
 
     expr_type = 0;
+    expr_is_f = 0;
 
     if (cur_tok == TK_NUM || cur_tok == TK_FNUM) {
+        if (cur_tok == TK_FNUM) { expr_is_f = 1; }
         emit_li_r1(tok_val);
         next_tok();
     } else if (cur_tok == TK_SIZEOF) {
@@ -1880,6 +1894,8 @@ func parse_primary() {
                 tinfo = r32(e + 72);
                 sid = tinfo & 255;
                 if ((tinfo & 0x20000000) != 0) { elem_sz = 1; }
+                if ((tinfo & 0x10000000) != 0) { d2_cols = (tinfo >>> 8) & 4095; }
+                if ((tinfo & 0x08000000) != 0) { expr_is_f = 1; }
                 if (r32(e + 64) == 2) {
                     emit_s("  MOV R1, "); emit_reg(r32(e + 68)); emit_nl();
                 } else {
@@ -1892,6 +1908,8 @@ func parse_primary() {
                 k = r32(e + 64);
                 tinfo = r32(e + 72);
                 sid = tinfo & 255;
+                if ((tinfo & 0x10000000) != 0) { d2_cols = (tinfo >>> 8) & 4095; }
+                if ((tinfo & 0x08000000) != 0) { expr_is_f = 1; }
                 if (k == GK_CONST) {
                     emit_li_r1(r32(e + 68));
                 } else if (k == GK_VAR) {
@@ -1920,7 +1938,10 @@ func parse_primary() {
             next_tok();
             parse_expr();
             expect(']');
-            if (elem_sz == 0 && sid > 0) {
+            if (d2_cols > 0) {
+                emit_li_r1_mul_add(d2_cols * elem_sz);
+                d2_cols = 0;
+            } else if (elem_sz == 0 && sid > 0) {
                 // Struct array element address: base + idx * sizeof(struct)
                 ssz = struct_size(sid);
                 emit_li_r1_mul_add(ssz);
@@ -1974,12 +1995,16 @@ func parse_unary() {
         next_tok();
         if (cur_tok == TK_FNUM) {
             emit_li_r1(tok_val ^ 0x80000000);
+            expr_is_f = 1;
             next_tok();
         } else if (cur_tok == TK_NUM) {
             emit_li_r1(-tok_val);
+            expr_is_f = 0;
             next_tok();
         } else {
-            parse_unary(); emit_s("  SUB R1, R0, R1\n");
+            parse_unary();
+            if (expr_is_f != 0) { emit_s("  FSUB R1, R0, R1\n"); }
+            else                { emit_s("  SUB R1, R0, R1\n"); }
         }
     } else if (cur_tok == '!') {
         next_tok();
@@ -2042,11 +2067,12 @@ func parse_unary() {
 }
 
 func parse_mul() {
-    var op = 0;
+    var op = 0; var lf = 0; var rf = 0;
     parse_unary();
     while (cur_tok == '*' || cur_tok == '/' || cur_tok == '%') {
+        lf = expr_is_f;
         op = cur_tok; next_tok();
-        if (op == '*' && try_imm_rhs(-8192, 8191, 2)) {
+        if (lf == 0 && op == '*' && try_imm_rhs(-8192, 8191, 2)) {
             if (imm_opt_val == 0)         { emit_s("  MOV R1, R0\n"); }
             else if (imm_opt_val == 1)    { }
             else if (imm_opt_val == 2)    { emit_s("  SHLI R1, R1, 1\n"); }
@@ -2065,7 +2091,7 @@ func parse_mul() {
             else {
                 emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  MUL R1, R1, R2\n");
             }
-        } else if (op == '/' && try_imm_rhs(-8192, 8191, 2)) {
+        } else if (lf == 0 && op == '/' && try_imm_rhs(-8192, 8191, 2)) {
             if (imm_opt_val == 1) { }
             else {
                 emit_s("  ADDI R2, R0, "); emit_num(imm_opt_val); emit_s("\n  DIV R1, R1, R2\n");
@@ -2076,27 +2102,44 @@ func parse_mul() {
         } else {
             emit_s("  PUSH R1\n");
             parse_unary();
-            if (op == '*') { emit_s("  POP R2\n  MUL R1, R2, R1\n"); }
-            else if (op == '/') { emit_s("  POP R2\n  DIV R1, R2, R1\n"); }
-            else { emit_s("  POP R2\n  MOD R1, R2, R1\n"); }
+            rf = expr_is_f;
+            if (lf != 0 || rf != 0) {
+                if (op == '*') { emit_s("  POP R2\n  FMUL R1, R2, R1\n"); }
+                else           { emit_s("  POP R2\n  FDIV R1, R2, R1\n"); }
+                expr_is_f = 1;
+            } else {
+                if (op == '*') { emit_s("  POP R2\n  MUL R1, R2, R1\n"); }
+                else if (op == '/') { emit_s("  POP R2\n  DIV R1, R2, R1\n"); }
+                else { emit_s("  POP R2\n  MOD R1, R2, R1\n"); }
+                expr_is_f = 0;
+            }
         }
     }
 }
 
 func parse_add() {
-    var op = 0;
+    var op = 0; var lf = 0; var rf = 0;
     parse_mul();
     while (cur_tok == '+' || cur_tok == '-') {
+        lf = expr_is_f;
         op = cur_tok; next_tok();
-        if (op == '+' && try_imm_rhs(-8192, 8191, 1)) {
+        if (lf == 0 && op == '+' && try_imm_rhs(-8192, 8191, 1)) {
             if (imm_opt_val != 0) { emit_s("  ADDI R1, R1, "); emit_num(imm_opt_val); emit_nl(); }
-        } else if (op == '-' && try_imm_rhs(-8191, 8192, 1)) {
+        } else if (lf == 0 && op == '-' && try_imm_rhs(-8191, 8192, 1)) {
             if (imm_opt_val != 0) { emit_s("  ADDI R1, R1, "); emit_num(-imm_opt_val); emit_nl(); }
         } else {
             emit_s("  PUSH R1\n");
             parse_mul();
-            if (op == '+') { emit_s("  POP R2\n  ADD R1, R2, R1\n"); }
-            else { emit_s("  POP R2\n  SUB R1, R2, R1\n"); }
+            rf = expr_is_f;
+            if (lf != 0 || rf != 0) {
+                if (op == '+') { emit_s("  POP R2\n  FADD R1, R2, R1\n"); }
+                else           { emit_s("  POP R2\n  FSUB R1, R2, R1\n"); }
+                expr_is_f = 1;
+            } else {
+                if (op == '+') { emit_s("  POP R2\n  ADD R1, R2, R1\n"); }
+                else           { emit_s("  POP R2\n  SUB R1, R2, R1\n"); }
+                expr_is_f = 0;
+            }
         }
     }
 }
@@ -2124,11 +2167,12 @@ func parse_shift() {
 }
 
 func parse_rel() {
-    var op = 0;
+    var op = 0; var lf = 0; var rf = 0;
     parse_shift();
     while (cur_tok == '<' || cur_tok == '>' || cur_tok == TK_LE || cur_tok == TK_GE) {
+        lf = expr_is_f;
         op = cur_tok; next_tok();
-        if (try_imm_rhs(-8192, 8191, 0)) {
+        if (lf == 0 && try_imm_rhs(-8192, 8191, 0)) {
             if (op == '<') {
                 if (imm_opt_val == 0) { emit_s("  SLT R1, R1, R0\n"); }
                 else                  { emit_s("  SLTI R1, R1, "); emit_num(imm_opt_val); emit_nl(); }
@@ -2145,20 +2189,30 @@ func parse_rel() {
         } else {
             emit_s("  PUSH R1\n");
             parse_shift();
-            if (op == '<')         { emit_s("  POP R2\n  SLT R1, R2, R1\n"); }
-            else if (op == '>')    { emit_s("  POP R2\n  SLT R1, R1, R2\n"); }
-            else if (op == TK_LE)  { emit_s("  POP R2\n  SLT R1, R1, R2\n  XORI R1, R1, 1\n"); }
-            else                   { emit_s("  POP R2\n  SLT R1, R2, R1\n  XORI R1, R1, 1\n"); }
+            rf = expr_is_f;
+            if (lf != 0 || rf != 0) {
+                if (op == '<')        { emit_s("  POP R2\n  FLT R1, R2, R1\n"); }
+                else if (op == '>')   { emit_s("  POP R2\n  FLT R1, R1, R2\n"); }
+                else if (op == TK_LE) { emit_s("  POP R2\n  FLT R1, R1, R2\n  XORI R1, R1, 1\n"); }
+                else                  { emit_s("  POP R2\n  FLT R1, R2, R1\n  XORI R1, R1, 1\n"); }
+            } else {
+                if (op == '<')        { emit_s("  POP R2\n  SLT R1, R2, R1\n"); }
+                else if (op == '>')   { emit_s("  POP R2\n  SLT R1, R1, R2\n"); }
+                else if (op == TK_LE) { emit_s("  POP R2\n  SLT R1, R1, R2\n  XORI R1, R1, 1\n"); }
+                else                  { emit_s("  POP R2\n  SLT R1, R2, R1\n  XORI R1, R1, 1\n"); }
+            }
+            expr_is_f = 0;
         }
     }
 }
 
 func parse_eq() {
-    var op = 0;
+    var op = 0; var lf = 0;
     parse_rel();
     while (cur_tok == TK_EQ || cur_tok == TK_NE) {
+        lf = expr_is_f;
         op = cur_tok; next_tok();
-        if (try_imm_rhs(-8192, 8191, 0)) {
+        if (lf == 0 && try_imm_rhs(-8192, 8191, 0)) {
             if (imm_opt_val == 0) {
                 if (op == TK_EQ) { emit_s("  SEQ R1, R1, R0\n"); }
                 else             { emit_s("  SNE R1, R1, R0\n"); }
@@ -2312,6 +2366,7 @@ func parse_simple_stmt() {
     var k = 0;
     var sid = 0;
     var width = 4;
+    var d2_cols = 0;
 
     if (cur_tok != TK_IDENT) {
         parse_expr();
@@ -2334,6 +2389,7 @@ func parse_simple_stmt() {
             k = r32(e + 72);
             sid = k & 255;
             if ((k & 0x20000000) != 0) { width = 1; }
+            if ((k & 0x10000000) != 0) { d2_cols = (k >>> 8) & 4095; }
             if (r32(e + 64) == 2) {
                 emit_s("  MOV R1, "); emit_reg(r32(e + 68)); emit_nl();
             } else {
@@ -2345,6 +2401,7 @@ func parse_simple_stmt() {
             if (e == 0) { fatal("undefined var"); free_name(); return; }
             k = r32(e + 64);
             sid = r32(e + 72) & 255;
+            if ((r32(e + 72) & 0x10000000) != 0) { d2_cols = (r32(e + 72) >>> 8) & 4095; }
             emit_s("  LA R1, _G_"); emit_s(name); emit_nl();
             if (k == GK_VAR)  { emit_s("  LDW R1, R1, 0\n"); }
             if (k == GK_BARR) { width = 1; }
@@ -2355,7 +2412,10 @@ func parse_simple_stmt() {
             if (cur_tok == '[') {
                 emit_s("  PUSH R1\n");
                 next_tok(); parse_expr(); expect(']');
-                if (width == 0 && sid > 0) {
+                if (d2_cols > 0) {
+                    emit_li_r1_mul_add(d2_cols * width);
+                    d2_cols = 0;
+                } else if (width == 0 && sid > 0) {
                     emit_li_r1_mul_add(struct_size(sid));
                     width = 4;
                 } else if (width == 1) {
@@ -2492,6 +2552,8 @@ func count_init_elems() {
 func parse_local_var() {
     var name = alloc_name();
     var rn = 0; var sz = 0; var aligned = 0; var arr_off = 0; var idx = 0; var inf = 0;
+    var is_fl = (cur_tok == TK_FLOAT) ? 0x08000000 : 0;
+    var c2 = 0; var ti_arr = 0;
     next_tok();
     while (1) {
         if (cur_tok != TK_IDENT) { fatal("expected ident"); free_name(); return; }
@@ -2500,8 +2562,12 @@ func parse_local_var() {
         if (cur_tok == '[') {
             next_tok();
             inf = 0; sz = 0;
+            c2 = 0;
             if (cur_tok == ']') { inf = 1; next_tok(); }
-            else { sz = parse_const_val(); expect(']'); }
+            else {
+                sz = parse_const_val(); expect(']');
+                if (cur_tok == '[') { next_tok(); c2 = parse_const_val(); expect(']'); sz = sz * c2; }
+            }
             if (inf != 0) {
                 sz = count_init_elems();
                 if (sz <= 0) { fatal("array size missing"); free_name(); return; }
@@ -2512,7 +2578,8 @@ func parse_local_var() {
             emit_s("  MOV R1, SP\n  PUSH R1\n");
             loc_off -= aligned;
             arr_off = loc_off;
-            lsym_add(name, arr_off, 0x40000000 | ((sz << 2) << 8));
+            ti_arr = (c2 > 0) ? (0x50000000 | (c2 << 8) | is_fl) : (0x40000000 | ((sz << 2) << 8) | is_fl);
+            lsym_add(name, arr_off, ti_arr);
             loc_off -= 4;
             if (cur_tok == '=') {
                 next_tok(); expect('{');
@@ -2535,7 +2602,7 @@ func parse_local_var() {
         } else {
             rn = fn_reg_slot(name);
             if (rn > 0) {
-                lsym_add_kind(name, 2, rn, 0);
+                lsym_add_kind(name, 2, rn, is_fl);
                 if (cur_tok == '=') {
                     next_tok(); parse_expr();
                     emit_s("  MOV "); emit_reg(rn); emit_s(", R1\n");
@@ -2543,7 +2610,7 @@ func parse_local_var() {
                     emit_s("  MOV "); emit_reg(rn); emit_s(", R0\n");
                 }
             } else {
-                lsym_add(name, loc_off, 0);
+                lsym_add(name, loc_off, is_fl);
                 loc_off -= 4;
                 if (cur_tok == '=') { next_tok(); parse_expr(); emit_s("  PUSH R1\n"); }
                 else { emit_s("  PUSH R0\n"); }
@@ -2620,8 +2687,12 @@ func parse_local_byte() {
     z_strcpy(name, tok_str);
     next_tok();
     expect('[');
+    var c2 = 0;
     if (cur_tok == ']') { inf = 1; next_tok(); }
-    else { sz = parse_const_val(); expect(']'); }
+    else {
+        sz = parse_const_val(); expect(']');
+        if (cur_tok == '[') { next_tok(); c2 = parse_const_val(); expect(']'); sz = sz * c2; }
+    }
     if (inf != 0) {
         sz = count_init_elems();
         if (sz <= 0) { fatal("array size missing"); free_name(); return; }
@@ -2632,7 +2703,7 @@ func parse_local_byte() {
     emit_s("  MOV R1, SP\n  PUSH R1\n");
     loc_off -= aligned;
     arr_off = loc_off;
-    lsym_add(name, arr_off, 0x60000000 | (sz << 8));
+    lsym_add(name, arr_off, (c2 > 0) ? (0x70000000 | (c2 << 8)) : (0x60000000 | (sz << 8)));
     loc_off -= 4;
     if (cur_tok == '=') {
         next_tok(); expect('{');
@@ -2838,9 +2909,15 @@ func parse_stmt() {
     }
 
     if (cur_tok == TK_FOR) {
+        var sv_lsym = lsym_n;
+        var sv_loc  = loc_off;
         next_tok(); expect('(');
-        if (cur_tok != ';') { parse_simple_stmt(); }
-        expect(';');
+        if (cur_tok == TK_VAR || cur_tok == TK_FLOAT) {
+            parse_local_var();
+        } else {
+            if (cur_tok != ';') { parse_simple_stmt(); }
+            expect(';');
+        }
         l1 = new_lbl(); l2 = new_lbl(); l3 = new_lbl(); l4 = new_lbl();
         loop_cnt[loop_sp] = l2; loop_brk[loop_sp] = l4; loop_sp += 1;
         emit_lbl_def(l1);
@@ -2858,6 +2935,11 @@ func parse_stmt() {
         emit_s("  JMP "); emit_lbl(l2); emit_nl();
         emit_lbl_def(l4);
         loop_sp -= 1;
+        if (loc_off != sv_loc) {
+            emit_s("  ADDI SP, SP, "); emit_num(sv_loc - loc_off); emit_nl();
+        }
+        loc_off = sv_loc;
+        lsym_n = sv_lsym;
         last_was_ret = 0;
         return;
     }
@@ -3104,6 +3186,8 @@ func parse_program() {
             gsym_add(name, GK_CONST, v, 0);
             expect(';');
         } else if (cur_tok == TK_VAR || cur_tok == TK_FLOAT) {
+            var g_fl = (cur_tok == TK_FLOAT) ? 0x08000000 : 0;
+            var g_c2 = 0;
             next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
             out_mode = 1;
             emit_s(".algn\n_G_"); emit_s(name); emit_s(":\n");
@@ -3111,7 +3195,10 @@ func parse_program() {
                 next_tok();
                 i = 0; n = 0;
                 if (cur_tok == ']') { i = 1; next_tok(); }
-                else { n = parse_const_val(); expect(']'); }
+                else {
+                    n = parse_const_val(); expect(']');
+                    if (cur_tok == '[') { next_tok(); g_c2 = parse_const_val(); expect(']'); n = n * g_c2; }
+                }
                 if (cur_tok == '=') {
                     next_tok(); expect('{');
                     pt = 0;
@@ -3129,13 +3216,13 @@ func parse_program() {
                     if (i != 0) { out_mode = 0; fatal("array size missing"); free_name(); return; }
                     emit_s("  .zero "); emit_num(n << 2); emit_nl();
                 }
-                gsym_add(name, GK_IARR, n << 2, 0);
+                gsym_add(name, GK_IARR, n << 2, (g_c2 > 0) ? (0x10000000 | (g_c2 << 8) | g_fl) : g_fl);
             } else if (cur_tok == '=') {
                 next_tok(); v = parse_const_val();
-                gsym_add(name, GK_VAR, 0, 0);
+                gsym_add(name, GK_VAR, 0, g_fl);
                 emit_s("  .word "); emit_num(v); emit_nl();
             } else {
-                gsym_add(name, GK_VAR, 0, 0);
+                gsym_add(name, GK_VAR, 0, g_fl);
                 emit_s("  .word 0\n");
             }
             out_mode = 0;
@@ -3143,9 +3230,12 @@ func parse_program() {
         } else if (cur_tok == TK_BYTE) {
             next_tok(); z_strcpy(name, tok_str); mod_apply(name); next_tok();
             expect('[');
-            i = 0; n = 0;
+            i = 0; n = 0; var gb_c2 = 0;
             if (cur_tok == ']') { i = 1; next_tok(); }
-            else { n = parse_const_val(); expect(']'); }
+            else {
+                n = parse_const_val(); expect(']');
+                if (cur_tok == '[') { next_tok(); gb_c2 = parse_const_val(); expect(']'); n = n * gb_c2; }
+            }
             out_mode = 1;
             emit_s("_G_"); emit_s(name); emit_s(":\n");
             if (cur_tok == '=') {
@@ -3165,7 +3255,7 @@ func parse_program() {
                 if (i != 0) { out_mode = 0; fatal("array size missing"); free_name(); return; }
                 emit_s("  .zero "); emit_num(n); emit_nl();
             }
-            gsym_add(name, GK_BARR, n, 0);
+            gsym_add(name, GK_BARR, n, (gb_c2 > 0) ? (0x10000000 | (gb_c2 << 8)) : 0);
             out_mode = 0;
             expect(';');
         } else if (cur_tok == TK_TABLE || cur_tok == TK_BYTES) {
@@ -3198,6 +3288,7 @@ func parse_program() {
                     next_tok();
                     if (cur_tok == '*') { next_tok(); }
                 } else if (cur_tok == TK_FLOAT) {
+                    pt = 0x08000000;
                     next_tok();
                 }
                 z_strcpy(param_names + (n << 6), tok_str);
@@ -3243,7 +3334,7 @@ func main() {
     var i = 0;
 
     gsym_n = 0; lsym_n = 0; stab_n = 0; ftab_n = 0;
-    gsym_add("__ZLANG__", GK_CONST, 150, 0);
+    gsym_add("__ZLANG__", GK_CONST, 160, 0);
     lbl_id = 0; str_id = 0;
     data_p = Z3_DATA_BUF;
     out_mode = 0; line_no = 1; loop_sp = 0; had_err = 0; pp_sp = 0;
@@ -3265,7 +3356,7 @@ func main() {
         c = (c ^ (r8(i) & 255)) * 16777619;
         i += 1;
     }
-    emit_s("; Generated by ZeroStack ZLang 15.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
+    emit_s("; Generated by ZeroStack ZLang 16.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
     i = 28;
     while (i >= 0) {
         p = (c >>> i) & 15;

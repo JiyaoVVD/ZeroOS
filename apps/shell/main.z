@@ -131,7 +131,7 @@ func paste_clip() {
 func run_boot_demo() {
     polaris::init();
     run_cmd_interactive("free");
-    run_cmd_interactive("selfhost");
+    run_cmd_interactive("selfhost kernel");
 }
 
 func main() {
@@ -228,7 +228,7 @@ func main() {
             wg_glyph(322, 12, 9  | 0x10000, 0xFF4ADE80, "TAB");
             wg_glyph(364, 12, 9  | 0x10000, 0xFFC084FC, "PASTE");
             wg_glyph(419, 12, 9  | 0x10000, 0xFFF43F5E, "CLR");
-            wg_glyph(462, 12, 9  | 0x10000, 0xFF4ADE80, "ZLang 15.0");
+            wg_glyph(462, 12, 9  | 0x10000, 0xFF4ADE80, "ZLang 16.0");
             wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFF38BDF8, clk_s);
 
             // Render visible window of 32-line scrollback (12 rows max)

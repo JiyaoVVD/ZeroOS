@@ -1,0 +1,12 @@
+// /src/kernel/k_selfhost.z - Declarative In-OS Full Kernel Self-Host Manifest (R117)
+#include "/src/sdk/sys.z"
+#include "/src/sdk/gfx.z"
+#include "/src/sdk/fs.z"
+#include "/src/sdk/ui.z"
+#include "/src/sdk/aura_ui.z"
+#include "/src/sdk/audio.z"
+#include "/src/kernel/k_mm.z"
+#include "/src/kernel/k_sched.z"
+#include "/src/kernel/k_syscall.z"
+#include "/src/kernel/k_auth_ecall.z"
+#include "/src/kernel/k_desktop.z"

@@ -436,7 +436,7 @@ func kernel_build_z(src_name, out_path) {
                     w8(inc_p + il, r8(BUILD_PIPE_B + ip)); il++; ip++;
                 }
                 w8(inc_p + il, 0);
-                il = k_read_any(inc_p, BUILD_PIPE_A + bo, 65536);
+                il = k_read_any(inc_p, BUILD_PIPE_A + bo, 131072);
                 if (il > 0) { bo += il; w8(BUILD_PIPE_A + bo, 10); bo++; }
                 continue;
             }
@@ -446,7 +446,9 @@ func kernel_build_z(src_name, out_path) {
     slen = bo;
     last_bld_src = slen;
 
-    if (str_eq(src_name, "/src/toolchain/zsc3.z")) {
+    if (str_eq(src_name, "/src/kernel/k_selfhost.z")) {
+        crt_len = fs_read("/src/kernel/boot.s", BUILD_PIPE_B, 65536);
+    } else if (str_eq(src_name, "/src/toolchain/zsc3.z")) {
         crt_len = fs_read("/src/crt/crt0.s", BUILD_PIPE_B, 4096);
     } else {
         crt_len = fs_read("/src/crt/tool_crt0.s", BUILD_PIPE_B, 4096);

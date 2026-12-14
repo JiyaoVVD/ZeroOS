@@ -20,7 +20,7 @@ var a_sym_n  = 0;
 var a_err    = 0;
 
 byte a_tok[512];
-byte a_tmp[64];
+byte a_tmp[128];
 
 func a_streq(a, b) {
     var i = 0;
@@ -89,9 +89,9 @@ func emit_w(w) {
 }
 
 func sym_add(name, val) {
-    var e = A2_SYMTAB + a_sym_n * 40;
+    var e = A2_SYMTAB + a_sym_n * 72;
     a_strcpy(e, name);
-    w32(e + 36, val);
+    w32(e + 68, val);
     a_sym_n += 1;
 }
 
@@ -100,7 +100,7 @@ func sym_find(name) {
     var e = A2_SYMTAB;
     for (i = 0; i < a_sym_n; i += 1) {
         if (a_streq(e, name)) { return e; }
-        e += 40;
+        e += 72;
     }
     return 0;
 }
@@ -208,7 +208,7 @@ func parse_val() {
         return val;
     }
     e = sym_find(a_tok);
-    if (e != 0) { return r32(e + 36); }
+    if (e != 0) { return r32(e + 68); }
     if (a_pass != 0) { a_fail("undef sym"); }
     return 0;
 }

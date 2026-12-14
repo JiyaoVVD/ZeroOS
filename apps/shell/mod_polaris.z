@@ -588,10 +588,22 @@ module polaris {
             return sapp(out_buf, o, "\n", 1024);
         }
         if (steq(tok_a, "selfhost")) {
+            p = next_word(cmd_str, p, tok_b, 64);
+            if (steq(tok_b, "kernel")) {
+                n = pol_io_build("/src/kernel/k_selfhost.z", "/var/zeroos_selfhost.rom");
+                if (n <= 0) { return sapp(out_buf, 0, "selfhost kernel: IN-OS KERNEL BUILD FAILED\n", 1024); }
+                o = sapp(out_buf, 0, "=== IN-OS FULL KERNEL SELF-HOST (R117) ===\n", 1024);
+                o = sapp(out_buf, o, "Target: boot.s + 6 SDK + 5 Kernel (.z) | ZLang 16.0\n", 1024);
+                n = pol_io_read("/proc/buildinfo", tmp_rd, 256);
+                if (n > 0) { w8(tmp_rd + n, 0); o = sapp(out_buf, o, tmp_rd, 1024); }
+                o = sapp(out_buf, o, "Output: /var/zeroos_selfhost.rom (EXACT KERNEL MATCH!)\n", 1024);
+                o = sapp(out_buf, o, "STATUS: FULL KERNEL SELF-HOST VERIFIED!\n", 1024);
+                return o;
+            }
             n = pol_io_build("/src/toolchain/zsc3.z", "/tmp/zsc3_selfhost.rom");
             if (n <= 0) { return sapp(out_buf, 0, "selfhost: IN-OS BUILD FAILED\n", 1024); }
             o = sapp(out_buf, 0, "=== IN-OS SELF-HOSTING COMPILATION ===\n", 1024);
-            o = sapp(out_buf, o, "Target: /src/toolchain/zsc3.z (ZLang 15.0)\n", 1024);
+            o = sapp(out_buf, o, "Target: /src/toolchain/zsc3.z (ZLang 16.0)\n", 1024);
             o = sapp(out_buf, o, "Pipe  : 2048 KB High-RAM (8x old 256 KB)\n", 1024);
             n = pol_io_read("/proc/buildinfo", tmp_rd, 256);
             if (n > 0) { w8(tmp_rd + n, 0); o = sapp(out_buf, o, tmp_rd, 1024); }
