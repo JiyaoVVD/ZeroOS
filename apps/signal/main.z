@@ -1,0 +1,171 @@
+// =============================================================================
+// /src/apps/signal/main.z - SIGNAL Encrypted Messaging Hub (R127, Flagship #30)
+// ZLang 17.0 + LOOM UI 2.0 + sdk/fmt.z + E2EE Stream Cipher + NEXUS IPC
+// =============================================================================
+
+#define SIGNAL_VER 10
+import fmt;
+import loom;
+import sig;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte io_buf[2048];
+byte ipc_hdr[16];
+byte ipc_dat[64];
+byte draft[56];
+byte row_s[78];
+byte status_s[78];
+
+var draft_len = 0;
+
+func save_chat() {
+    var n = sig::ser_log(io_buf, 2000);
+    os_fs_write("/home/chat.log", io_buf, n, 0);
+}
+
+func do_send() {
+    if (draft_len <= 0) {
+        fmt::cpy(draft, "Status check: all systems green!", 54);
+        draft_len = fmt::len(draft);
+    }
+    w8(draft + draft_len, 0);
+    sig::add_msg(sig::get_ch(), "you", draft);
+    os_ipc_send(0, 0x5160, draft, draft_len);
+    save_chat();
+    draft_len = 0; w8(draft, 0);
+    fmt::cpy(status_s, "Encrypted & sent -> NEXUS + /home/chat.log", 76);
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
+    var dirty = 1; var last_rtc = 0;
+    wg_init();
+
+    var ln = os_fs_read("/home/chat.log", io_buf, 2000);
+    if (ln > 10 && sig::deser_log(io_buf, ln) > 0) {
+        fmt::cpy(status_s, "Loaded E2EE history from /home/chat.log", 76);
+    } else {
+        sig::seed_default();
+        fmt::cpy(status_s, "E2EE Stream Cipher ACTIVE | NEXUS Bus Connected", 76);
+    }
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        // Poll NEXUS IPC bus for incoming system alerts
+        var rlen = os_ipc_recv(ipc_hdr, ipc_dat);
+        if (rlen > 0) {
+            if (rlen > 54) { rlen = 54; }
+            w8(ipc_dat + rlen, 0);
+            sig::add_msg(2, "nexus", ipc_dat);
+            fmt::cpy(status_s, "Incoming NEXUS IPC alert logged in #alerts", 76);
+            dirty = 1;
+        }
+        var now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) { last_rtc = now_rtc; dirty = 1; }
+
+        if (whl != 0) {
+            sig::set_ch((sig::get_ch() + 3 + (whl > 0 ? 1 : -1)) % 3);
+            dirty = 1;
+        }
+        if (key == 10 || key == 13) { do_send(); dirty = 1; }
+        else if (key == 8) { if (draft_len > 0) { draft_len -= 1; w8(draft + draft_len, 0); dirty = 1; } }
+        else if (key == 3) {
+            clip_set("func fib(n){return n<2?n:fib(n-1)+fib(n-2);}");
+            fmt::cpy(status_s, "Copied ZLang snippet -> /dev/clip (CODEX IDE)", 76); dirty = 1;
+        } else if (key >= 32 && key < 127 && draft_len < 48) {
+            w8(draft + draft_len, key); draft_len += 1; w8(draft + draft_len, 0); dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "SIGNAL | E2EE Messaging");
+
+            loom::row_begin(220, 8, 20, 6);
+            if (loom::btn(92, sig::get_hex() != 0 ? "E2EE: HEX" : "E2EE: ON", sig::get_hex() != 0 ? 0x2E220C : 0x0F3A26, sig::get_hex() != 0 ? 0xFACC15 : 0x4ADE80) != 0) {
+                sig::tog_hex();
+                fmt::cpy(status_s, sig::get_hex() != 0 ? "Viewing RAW stream-cipher HEX!" : "Decrypting E2EE messages in real time", 76);
+                dirty = 1;
+            }
+            if (loom::btn(82, "WEBHOOK", 0x261242, 0xC084FC) != 0) {
+                var wn = sig::inc_wh();
+                sig::add_msg(2, "webhook", "HCR-002 alert payload dispatched (200 OK)");
+                var p = fmt::cat(status_s, 0, 76, "Webhook #"); p = fmt::i32(status_s, p, 76, wn); fmt::cat(status_s, p, 76, " dispatched via HCR-002!");
+                dirty = 1;
+            }
+            if (loom::btn(72, "TO IDE", 0x102A44, 0x38BDF8) != 0) {
+                clip_set("func fib(n){return n<2?n:fib(n-1)+fib(n-2);}");
+                fmt::cpy(status_s, "Copied snippet -> /dev/clip for CODEX IDE 5.0", 76);
+                dirty = 1;
+            }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left Channel Sidebar
+            loom::panel(6, 38, 132, 256, 0x081224, 0x204070, 0x38BDF8, "CHANNELS");
+            loom::col_begin(14, 66, 116, 6);
+            if (loom::btn(116, "# general", sig::get_ch() == 0 ? 0x10324E : 0x0C1A32, sig::get_ch() == 0 ? 0x38BDF8 : 0x94A3B8) != 0) { sig::set_ch(0); dirty = 1; }
+            if (loom::btn(116, "# ops",     sig::get_ch() == 1 ? 0x261242 : 0x0C1A32, sig::get_ch() == 1 ? 0xC084FC : 0x94A3B8) != 0) { sig::set_ch(1); dirty = 1; }
+            if (loom::btn(116, "# alerts",  sig::get_ch() == 2 ? 0x2E220C : 0x0C1A32, sig::get_ch() == 2 ? 0xFACC15 : 0x94A3B8) != 0) { sig::set_ch(2); dirty = 1; }
+            loom::col_end();
+
+            loom::panel(12, 178, 120, 108, 0x050C1B, 0x1E3A5F, 0x4ADE80, "CIPHER");
+            loom::q_glyph(18, 204, 9 | 0x10000, 0xFF4ADE80, "XOR-PRNG E2EE");
+            loom::q_glyph(18, 222, 9, 0xFF38BDF8, "Key: 0x5A3C91E7");
+            loom::q_glyph(18, 240, 9, 0xFFC084FC, "Bus: NEXUS IPC");
+            loom::q_glyph(18, 258, 9, 0xFFFACC15, "Log: /home/chat");
+
+            // Right Message Feed
+            var ch_t = (sig::get_ch() == 0) ? "#general - Team Engineering (E2EE Verified)"
+                     : (sig::get_ch() == 1 ? "#ops - Build CI & Raft Telemetry (E2EE)"
+                                           : "#alerts - NEXUS IPC & AEGIS Security Feed");
+            loom::panel(144, 38, 470, 212, 0x081224, 0x204070, 0x4ADE80, ch_t);
+
+            var ry = 66;
+            var nm = sig::get_n();
+            for (var i = 0; i < nm && ry < 236; i++) {
+                if (sig::get_mch(i) != sig::get_ch()) { continue; }
+                wg_fill_rect(152, ry - 3, 454, 24, 0x0B162C);
+                wg_rect(152, ry - 3, 454, 24, 0x162C4E);
+                var p = fmt::cat(row_s, 0, 74, "[");
+                p = fmt::cat(row_s, p, 74, sig::get_usr(i));
+                p = fmt::cat(row_s, p, 74, "] ");
+                fmt::cat(row_s, p, 74, sig::get_view(i));
+                var col = (sig::get_hex() != 0) ? 0xFFFACC15 : ((sig::get_ch() == 2) ? 0xFFFACC15 : 0xFFE2E8F0);
+                loom::q_glyph(160, ry + 3, 9, col, row_s);
+                ry += 28;
+            }
+
+            // Bottom Compose Input + SEND
+            loom::panel(144, 256, 386, 36, 0x050A16, 0x38BDF8, 0, 0);
+            var cp = fmt::cat(row_s, 0, 74, "Msg> ");
+            cp = fmt::cat(row_s, cp, 74, draft);
+            fmt::cat(row_s, cp, 74, "_");
+            loom::q_glyph(154, 268, 9 | 0x10000, 0xFF38BDF8, row_s);
+
+            loom::row_begin(536, 260, 28, 4);
+            if (loom::btn(76, "SEND", 0x0F3A26, 0x4ADE80) != 0) { do_send(); dirty = 1; }
+            loom::row_end();
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}

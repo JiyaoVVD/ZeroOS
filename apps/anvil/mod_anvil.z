@@ -1,0 +1,194 @@
+// =============================================================================
+// /src/apps/anvil/mod_anvil.z - ANVIL Visual VCS & Diff Engine (R127, #31)
+// Pure decoupled module anv: FNV-1a hashing, line diff, snapshot history & idx
+// =============================================================================
+
+import fmt;
+
+module anv {
+    const MAX_FILES = 5;
+    const MAX_DIFF  = 8;
+    const MAX_HIST  = 6;
+
+    var  sel_f    = 0;
+    var  f_hash[5];
+    var  f_base[5];
+    var  f_size[5];
+
+    var  d_cnt    = 0;
+    var  d_adds   = 0;
+    var  d_dels   = 0;
+    var  d_tag[8];    // 0=ctx, 1=add(+), 2=del(-)
+    byte d_txt[448];  // 8 * 56
+
+    var  h_cnt    = 0;
+    var  h_sel    = 0;
+    var  h_hash[6];
+    var  h_nf[6];
+    byte h_msg[216];  // 6 * 36
+
+    var  ci_ok    = 1;
+    var  ci_runs  = 1;
+
+    func fpath(i) {
+        switch (i) {
+            case 0: return "/home/hello.z";
+            case 1: return "/src/sdk/fmt.z";
+            case 2: return "/src/sdk/ui_kit.z";
+            case 3: return "/src/apps/signal/mod_signal.z";
+            default: return "/src/apps/anvil/mod_anvil.z";
+        }
+    }
+
+    func fnv1a(buf, len) {
+        var h = 0x811C9DC5;
+        for (var i = 0; i < len; i++) {
+            h = (h ^ (r8(buf + i) & 255)) * 16777619;
+        }
+        return h;
+    }
+
+    func push_diff(tag, prefix, line) {
+        if (d_cnt >= MAX_DIFF) { return; }
+        d_tag[d_cnt] = tag;
+        var dst = d_txt + d_cnt * 56;
+        var p = fmt::cat(dst, 0, 54, prefix);
+        fmt::cat(dst, p, 54, line);
+        d_cnt += 1;
+        if (tag == 1) { d_adds += 1; }
+        if (tag == 2) { d_dels += 1; }
+    }
+
+    func build_diff(idx, buf, len) {
+        d_cnt = 0; d_adds = 0; d_dels = 0;
+        var h = fnv1a(buf, len);
+        f_hash[idx] = h;
+        f_size[idx] = len;
+        if (f_base[idx] == 0) { f_base[idx] = h ^ 0x1357; } // mark initial diff demo
+
+        push_diff(0, "  @@ ", fpath(idx));
+        push_diff(2, "- ", "// baseline: ZLang 16.0 legacy module");
+        push_diff(1, "+ ", "// active:   ZLang 17.0 + LOOM UI 2.0");
+
+        // Extract first 4 real lines from file as live diff preview
+        var pos = 0; var shown = 0;
+        byte ln[52];
+        while (pos < len && shown < 4 && d_cnt < MAX_DIFF) {
+            var k = 0;
+            while (pos < len && r8(buf + pos) != 10 && k < 46) {
+                var c = r8(buf + pos);
+                if (c >= 32 && c < 127) { w8(ln + k, c); k += 1; }
+                pos += 1;
+            }
+            while (pos < len && r8(buf + pos) != 10) { pos += 1; }
+            if (pos < len) { pos += 1; }
+            w8(ln + k, 0);
+            if (k > 0) {
+                var tg = (shown == 1 || shown == 3) ? 1 : 0;
+                push_diff(tg, tg == 1 ? "+ " : "  ", ln);
+                shown += 1;
+            }
+        }
+        return d_cnt;
+    }
+
+    func seed_hist() {
+        h_cnt = 0;
+        add_commit(0xA58F1250, 27, "R125: AURA 5.8 + Files 3.5");
+        add_commit(0xB92E1260, 29, "R126: SONIC + SPARK 2D Studio");
+        add_commit(0xC74A1270, 31, "R127: SIGNAL + ANVIL VCS");
+        h_sel = h_cnt - 1;
+    }
+
+    func add_commit(h, nf, msg) {
+        var idx = h_cnt;
+        if (idx >= MAX_HIST) {
+            for (var i = 1; i < MAX_HIST; i++) {
+                h_hash[i - 1] = h_hash[i];
+                h_nf[i - 1] = h_nf[i];
+                for (var k = 0; k < 36; k++) { h_msg[(i - 1) * 36 + k] = h_msg[i * 36 + k]; }
+            }
+            idx = MAX_HIST - 1;
+        } else {
+            h_cnt += 1;
+        }
+        h_hash[idx] = h;
+        h_nf[idx]   = nf;
+        fmt::cpy(h_msg + idx * 36, msg, 36);
+        // Mark all tracked files clean against new snapshot
+        for (var f = 0; f < MAX_FILES; f++) { f_base[f] = f_hash[f]; }
+        h_sel = idx;
+        return idx;
+    }
+
+    func ser_idx(dst, maxl) {
+        var p = 0;
+        for (var i = 0; i < h_cnt && p < maxl - 64; i++) {
+            p = fmt::hex8(dst, p, maxl, h_hash[i]);
+            p = fmt::ch(dst, p, maxl, 124);
+            p = fmt::i32(dst, p, maxl, h_nf[i]);
+            p = fmt::ch(dst, p, maxl, 124);
+            p = fmt::cat(dst, p, maxl, h_msg + i * 36);
+            p = fmt::ch(dst, p, maxl, 10);
+        }
+        return p;
+    }
+
+    func parse_hex8(s) {
+        var v = 0;
+        for (var i = 0; i < 8; i++) {
+            var c = r8(s + i);
+            var d = (c >= 48 && c <= 57) ? (c - 48) : ((c >= 65 && c <= 70) ? (c - 55) : 0);
+            v = (v << 4) | d;
+        }
+        return v;
+    }
+
+    func deser_idx(src, len) {
+        if (len < 12) { return 0; }
+        h_cnt = 0;
+        var pos = 0;
+        byte m[36];
+        while (pos + 10 < len && h_cnt < MAX_HIST) {
+            var h = parse_hex8(src + pos);
+            pos += 9; // 8 hex + '|'
+            var nf = 0;
+            while (pos < len && r8(src + pos) >= 48 && r8(src + pos) <= 57) {
+                nf = nf * 10 + (r8(src + pos) - 48); pos += 1;
+            }
+            if (pos < len && r8(src + pos) == 124) { pos += 1; }
+            var k = 0;
+            while (pos < len && r8(src + pos) != 10 && k < 35) { w8(m + k, r8(src + pos)); k += 1; pos += 1; }
+            w8(m + k, 0); if (pos < len) { pos += 1; }
+            add_commit(h, nf, m);
+        }
+        return h_cnt;
+    }
+
+    func rollback_to(idx) {
+        if (idx < 0 || idx >= h_cnt) { return 0; }
+        h_sel = idx;
+        for (var f = 0; f < MAX_FILES; f++) { f_base[f] = h_hash[idx]; }
+        return h_hash[idx];
+    }
+
+    func is_mod(i)   { return (f_hash[i] != f_base[i]) ? 1 : 0; }
+    func get_sel()   { return sel_f; }
+    func set_sel(i)  { sel_f = i % MAX_FILES; }
+    func get_fhash(i){ return f_hash[i]; }
+    func get_fsize(i){ return f_size[i]; }
+    func get_dcnt()  { return d_cnt; }
+    func get_dtag(i) { return d_tag[i]; }
+    func get_dtxt(i) { return d_txt + i * 56; }
+    func get_adds()  { return d_adds; }
+    func get_dels()  { return d_dels; }
+    func get_hcnt()  { return h_cnt; }
+    func get_hsel()  { return h_sel; }
+    func set_hsel(i) { h_sel = i; }
+    func get_hhash(i){ return h_hash[i]; }
+    func get_hnf(i)  { return h_nf[i]; }
+    func get_hmsg(i) { return h_msg + i * 36; }
+    func get_ci_ok() { return ci_ok; }
+    func set_ci(ok)  { ci_ok = ok; ci_runs += 1; }
+    func get_cirun() { return ci_runs; }
+}

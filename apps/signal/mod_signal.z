@@ -1,0 +1,139 @@
+// =============================================================================
+// /src/apps/signal/mod_signal.z - SIGNAL E2EE Messaging Engine (R127, #30)
+// Pure decoupled module sig: 3 channels, XOR/PRNG stream cipher & chat.log I/O
+// =============================================================================
+
+import fmt;
+
+module sig {
+    const MAX_MSG = 12;
+    const E2EE_KEY = 0x5A3C91E7;
+
+    var  n_msg   = 0;
+    var  cur_ch  = 0; // 0=#general, 1=#ops, 2=#alerts
+    var  show_hex= 0; // 0=decrypted plaintext, 1=raw ciphertext hex
+    var  wh_sent = 0;
+
+    var  m_ch[12];
+    byte m_usr[192];  // 12 * 16
+    byte m_txt[768];  // 12 * 64 (stored encrypted in memory!)
+    var  m_len[12];
+    byte tmp_dec[64];
+    byte tmp_hex[64];
+
+    func crypt_buf(src, dst, len, key) {
+        var st = key;
+        for (var i = 0; i < len; i++) {
+            st = st * 1103515245 + 12345;
+            var ks = (st >> 16) & 255;
+            w8(dst + i, (r8(src + i) ^ ks) & 255);
+        }
+        w8(dst + len, 0);
+        return len;
+    }
+
+    func add_msg(ch, usr, plain) {
+        var idx = n_msg;
+        if (idx >= MAX_MSG) {
+            // Shift oldest out
+            for (var i = 1; i < MAX_MSG; i++) {
+                m_ch[i - 1] = m_ch[i];
+                m_len[i - 1] = m_len[i];
+                for (var u = 0; u < 16; u++) { m_usr[(i - 1) * 16 + u] = m_usr[i * 16 + u]; }
+                for (var t = 0; t < 64; t++) { m_txt[(i - 1) * 64 + t] = m_txt[i * 64 + t]; }
+            }
+            idx = MAX_MSG - 1;
+        } else {
+            n_msg += 1;
+        }
+        m_ch[idx] = ch;
+        fmt::cpy(m_usr + idx * 16, usr, 16);
+        var l = fmt::len(plain);
+        if (l > 58) { l = 58; }
+        m_len[idx] = l;
+        // Store encrypted with per-slot salted stream key!
+        crypt_buf(plain, m_txt + idx * 64, l, E2EE_KEY + idx * 131);
+        return idx;
+    }
+
+    func seed_default() {
+        n_msg = 0;
+        add_msg(0, "nova",   "Welcome to SIGNAL E2EE! All msgs stream-encrypted.");
+        add_msg(0, "codex",  "func fib(n){return n<2?n:fib(n-1)+fib(n-2);}");
+        add_msg(0, "aura",   "AURA 5.8 TILE + 4-quadrant snap online (F:0).");
+        add_msg(0, "sonic",  "Exported /home/track.wav & /home/hero.zspr!");
+        add_msg(1, "anvil",  "ZLang 17.0 + zld 2.0 CI pipeline: 8/8 PASS.");
+        add_msg(1, "quorum", "5-node Raft cluster healthy (Term 4, Leader N0).");
+        add_msg(1, "strata", "LSM compaction complete: -50% SSTable footprint.");
+        add_msg(2, "aegis",  "[NEXUS] Sandbox capability audit: 0 violations.");
+        add_msg(2, "orch",   "[NEXUS] Flow nightly_backup completed in 12 ms.");
+    }
+
+    func get_view(idx) {
+        if (idx < 0 || idx >= n_msg) { w8(tmp_dec, 0); return tmp_dec; }
+        var l = m_len[idx];
+        var src = m_txt + idx * 64;
+        if (show_hex != 0) {
+            var p = fmt::cat(tmp_hex, 0, 62, "E2EE:");
+            var n = l < 18 ? l : 18;
+            for (var i = 0; i < n && p < 58; i++) {
+                var b = r8(src + i) & 255;
+                var hi = (b >> 4) & 15; var lo = b & 15;
+                p = fmt::ch(tmp_hex, p, 62, hi < 10 ? 48 + hi : 55 + hi);
+                p = fmt::ch(tmp_hex, p, 62, lo < 10 ? 48 + lo : 55 + lo);
+            }
+            return tmp_hex;
+        }
+        crypt_buf(src, tmp_dec, l, E2EE_KEY + idx * 131);
+        return tmp_dec;
+    }
+
+    func ser_log(dst, maxl) {
+        var p = 0;
+        for (var i = 0; i < n_msg && p < maxl - 80; i++) {
+            p = fmt::ch(dst, p, maxl, 48 + (m_ch[i] & 3));
+            p = fmt::ch(dst, p, maxl, 124); // '|'
+            p = fmt::cat(dst, p, maxl, m_usr + i * 16);
+            p = fmt::ch(dst, p, maxl, 124);
+            var dec = get_view_plain(i);
+            p = fmt::cat(dst, p, maxl, dec);
+            p = fmt::ch(dst, p, maxl, 10);
+        }
+        return p;
+    }
+
+    func get_view_plain(idx) {
+        crypt_buf(m_txt + idx * 64, tmp_dec, m_len[idx], E2EE_KEY + idx * 131);
+        return tmp_dec;
+    }
+
+    func deser_log(src, len) {
+        if (len < 6) { return 0; }
+        n_msg = 0;
+        var pos = 0;
+        byte u[16]; byte t[64];
+        while (pos < len && n_msg < MAX_MSG) {
+            var ch = r8(src + pos) - 48;
+            if (ch < 0 || ch > 2) { break; }
+            pos += 2; // skip ch and '|'
+            var k = 0;
+            while (pos < len && r8(src + pos) != 124 && k < 15) { w8(u + k, r8(src + pos)); k += 1; pos += 1; }
+            w8(u + k, 0); if (pos < len) { pos += 1; }
+            var j = 0;
+            while (pos < len && r8(src + pos) != 10 && j < 58) { w8(t + j, r8(src + pos)); j += 1; pos += 1; }
+            w8(t + j, 0); if (pos < len) { pos += 1; }
+            add_msg(ch, u, t);
+        }
+        return n_msg;
+    }
+
+    func get_n()       { return n_msg; }
+    func get_ch()      { return cur_ch; }
+    func set_ch(c)     { cur_ch = c % 3; }
+    func get_mch(i)    { return m_ch[i]; }
+    func get_usr(i)    { return m_usr + i * 16; }
+    func get_hex()     { return show_hex; }
+    func tog_hex()     { show_hex = show_hex == 0 ? 1 : 0; return show_hex; }
+    func inc_wh()      { wh_sent += 1; return wh_sent; }
+    func get_wh()      { return wh_sent; }
+}

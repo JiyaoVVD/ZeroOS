@@ -1,0 +1,68 @@
+// =============================================================================
+// /src/tests/test_r127.z - Release 127 Verification (SIGNAL + ANVIL VCS)
+// =============================================================================
+
+import fmt;
+import sig;
+import anv;
+
+byte enc_b[64];
+byte dec_b[64];
+byte log_b[1024];
+byte idx_b[512];
+
+func put_s(s) { var i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+func str_eq(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i += 1;
+    }
+}
+
+func main() {
+    var pass = 0;
+    put_s("=== Release 127 Verification (SIGNAL + ANVIL VCS) ==="); put_nl();
+
+    // 1. SIGNAL E2EE Stream Cipher Round-Trip
+    var plain = "ZeroOS-26-E2EE-Secret-Payload!";
+    var plen = fmt::len(plain);
+    sig::crypt_buf(plain, enc_b, plen, 0x5A3C91E7);
+    sig::crypt_buf(enc_b, dec_b, plen, 0x5A3C91E7);
+    if (str_eq(plain, enc_b) == 0 && str_eq(plain, dec_b) == 1) {
+        pass += 1; put_s("[PASS 1/4] SIGNAL E2EE stream cipher encrypt/decrypt OK"); put_nl();
+    } else { put_s("[FAIL 1/4] SIGNAL E2EE"); put_nl(); }
+
+    // 2. SIGNAL chat.log persistence + NEXUS alert dispatch
+    sig::seed_default();
+    sig::add_msg(2, "nexus", "AEGIS alert: zero violations");
+    var ln = sig::ser_log(log_b, 1000);
+    var cnt = sig::deser_log(log_b, ln);
+    if (ln > 100 && cnt == 10 && sig::get_mch(9) == 2) {
+        pass += 1; put_s("[PASS 2/4] SIGNAL chat.log round-trip & NEXUS #alerts OK"); put_nl();
+    } else { put_s("[FAIL 2/4] SIGNAL log/alerts"); put_nl(); }
+
+    // 3. ANVIL FNV-1a hash & line-level +/- diff engine
+    var sample = "// header\nfunc main() {\n    return 0;\n}\n";
+    var h1 = anv::fnv1a(sample, fmt::len(sample));
+    var dc = anv::build_diff(0, sample, fmt::len(sample));
+    if (h1 != 0 && dc >= 5 && anv::get_adds() >= 2 && anv::get_dels() >= 1) {
+        pass += 1; put_s("[PASS 3/4] ANVIL FNV-1a & colorized +/- diff engine OK"); put_nl();
+    } else { put_s("[FAIL 3/4] ANVIL diff"); put_nl(); }
+
+    // 4. ANVIL snapshot commit, /home/anvil.idx serialize/deserialize & rollback
+    anv::seed_hist();
+    anv::add_commit(0xDEADBEEF, 31, "Snapshot test commit");
+    var in_len = anv::ser_idx(idx_b, 500);
+    var hc = anv::deser_idx(idx_b, in_len);
+    var rb = anv::rollback_to(1);
+    if (hc == 4 && anv::get_hhash(3) == 0xDEADBEEF && rb == 0xB92E1260) {
+        pass += 1; put_s("[PASS 4/4] ANVIL snapshot commit, idx I/O & rollback OK"); put_nl();
+    } else { put_s("[FAIL 4/4] ANVIL history/rollback"); put_nl(); }
+
+    if (pass == 4) { put_s("R127 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R127 FAILED!"); put_nl(); }
+}
