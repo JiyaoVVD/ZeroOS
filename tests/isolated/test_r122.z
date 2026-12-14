@@ -1,0 +1,85 @@
+// =============================================================================
+// /src/tests/test_r122.z - Release 122 UI & Logic Decoupling Wave 1 E2E (4/4)
+// Tests pure decoupled modules: pmon, scfg, cai, obs + sdk/fmt.z
+// =============================================================================
+
+import fmt;
+import pmon;
+import scfg;
+import cai;
+import obs;
+
+var mock_stats[6];
+var mock_smp[20];
+var mock_pmm[4];
+var mock_cores[16];
+byte cfg_s[128];
+byte rpt_s[256];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 122 UI & Logic Decoupling Wave 1 E2E ===\n");
+
+    // [1/4] procmon/mod_proc.z (module pmon)
+    pmon::init(1);
+    mock_stats[0] = 42; mock_stats[1] = 0;
+    mock_pmm[0] = 114688; mock_pmm[2] = 512; mock_pmm[3] = 400;
+    mock_smp[6] = 0xFFFF;
+    pmon::update_sys(mock_stats, mock_smp, mock_pmm);
+    pmon::begin_procs();
+    pmon::add_proc(0, 1, 100, 0, "desktop");
+    pmon::add_proc(1, 1, 200, 1, "Monitor");
+    pmon::add_proc(2, 1, 300, 2, "prism");
+    pmon::finish_procs();
+    var p1_ok = (pmon::get_row_cnt() == 3 && pmon::get_mem_used() == 512 &&
+                 pmon::get_cpu_pct(2) == 50 && pmon::can_signal_sel() == 1 &&
+                 fmt::len(pmon::format_clip()) > 20);
+    if (p1_ok != 0) { puts_u("[1/4] procmon/mod_proc.z (pmon): PASS\n"); pass += 1; }
+    else            { puts_u("[1/4] pmon: FAIL\n"); }
+
+    // [2/4] settings/mod_cfg.z (module scfg)
+    scfg::init();
+    scfg::set_theme(2);
+    scfg::tog_sound();
+    var cn = scfg::serialize_cfg(cfg_s, 120);
+    scfg::init();
+    scfg::parse_cfg(cfg_s, cn);
+    var p2_ok = (scfg::get_theme() == 2 && scfg::get_sound() == 0 &&
+                 fmt::eq(scfg::theme_name(2), "Amber Retro") != 0 &&
+                 fmt::len(scfg::format_clip()) > 20);
+    if (p2_ok != 0) { puts_u("[2/4] settings/mod_cfg.z (scfg): PASS\n"); pass += 1; }
+    else            { puts_u("[2/4] scfg: FAIL\n"); }
+
+    // [3/4] cortex/mod_ai.z (module cai)
+    cai::init();
+    var acc = cai::get_acc();
+    var pr0 = cai::get_pred();
+    cai::next_sample(1);
+    var pr1 = cai::get_pred();
+    var p3_ok = (acc == 4 && pr0 == 0 && pr1 == 1 &&
+                 cai::get_epochs() == 24 && fmt::len(cai::format_clip()) > 20);
+    if (p3_ok != 0) { puts_u("[3/4] cortex/mod_ai.z (cai 64->12->4 MLP): PASS\n"); pass += 1; }
+    else            { puts_u("[3/4] cai: FAIL\n"); }
+
+    // [4/4] lumen/mod_obs.z (module obs)
+    obs::init();
+    obs::set_pmm(520, 114688, 450);
+    for (var c = 0; c < 16; c++) { mock_cores[c] = 50 + c; }
+    obs::push_cores(mock_cores);
+    obs::run_simd_bench(0, 14, 18);
+    var rn = obs::build_report(rpt_s, 240);
+    var p4_ok = (obs::get_heat(5, 15) == 55 && obs::get_dot_res() > 0 &&
+                 rn > 40 && fmt::len(obs::format_clip()) > 20);
+    if (p4_ok != 0) { puts_u("[4/4] lumen/mod_obs.z (obs 16C+SIMD): PASS\n"); pass += 1; }
+    else            { puts_u("[4/4] obs: FAIL\n"); }
+
+    if (pass == 4) { puts_u("R122 SUMMARY: 4/4 PASS\n"); }
+    else           { puts_u("R122 SUMMARY: FAIL\n"); }
+    return 0;
+}

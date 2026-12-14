@@ -1,0 +1,217 @@
+// =============================================================================
+// /src/apps/cortex/mod_ai.z - CORTEX 2.0 Self-Contained 64->12->4 Q8 MLP Engine
+// Pure decoupled module cai: dataset, forward pass, backprop, 8x8 grid & clip
+// =============================================================================
+
+import fmt;
+
+byte cai_ds[4][64];
+var  cai_w1[12][64];
+var  cai_w2[4][12];
+
+module cai {
+    var b1[12];
+    var b2[4];
+    var hid[12];
+    var out_v[4];
+    var prob[4];
+    var loss_h[24];
+    var hcnt   = 0;
+    var epochs = 0;
+    var last_l = 0;
+    var pred   = 0;
+    var rng    = 0x1234567;
+
+    byte draw_g[64];
+    byte status_s[76];
+    byte clip_s[96];
+    var sample_id = 0;
+    var cur_acc   = 4;
+
+    func rnd_w() {
+        rng = (rng * 1103515245 + 12345) & 0x7FFFFFFF;
+        return ((rng >>> 16) % 97) - 48;
+    }
+
+    func cls_name(id) {
+        switch (id) {
+            case 0: return "ZERO (0)";
+            case 1: return "ONE  (1)";
+            case 2: return "PLUS (+)";
+            default: return "CROSS(X)";
+        }
+    }
+
+    func heat_col(v) {
+        if (v < 40)  { return 0x0B1528; }
+        if (v < 120) { return 0x164E63; }
+        if (v < 240) { return 0x0284C7; }
+        if (v < 380) { return 0x22C55E; }
+        return 0xFACC15;
+    }
+
+    func init_dataset() {
+        for (var c = 0; c < 4; c++) {
+            for (var i = 0; i < 64; i++) { cai_ds[c][i] = 0; }
+        }
+        // Class 0: ZERO (O)
+        for (var k = 2; k <= 5; k++) {
+            cai_ds[0][1 * 8 + k] = 1; cai_ds[0][6 * 8 + k] = 1;
+            cai_ds[0][k * 8 + 1] = 1; cai_ds[0][k * 8 + 6] = 1;
+        }
+        // Class 1: ONE (1)
+        for (var r = 1; r <= 6; r++) { cai_ds[1][r * 8 + 4] = 1; cai_ds[1][r * 8 + 3] = 1; }
+        cai_ds[1][2 * 8 + 2] = 1; cai_ds[1][6 * 8 + 2] = 1; cai_ds[1][6 * 8 + 5] = 1;
+        // Class 2: PLUS (+)
+        for (var k = 1; k <= 6; k++) { cai_ds[2][3 * 8 + k] = 1; cai_ds[2][k * 8 + 3] = 1; }
+        // Class 3: CROSS (X)
+        for (var k = 1; k <= 6; k++) { cai_ds[3][k * 8 + k] = 1; cai_ds[3][k * 8 + (7 - k)] = 1; }
+    }
+
+    func reset_weights() {
+        rng = 0x13579BD;
+        for (var h = 0; h < 12; h++) {
+            b1[h] = 0;
+            for (var i = 0; i < 64; i++) { cai_w1[h][i] = rnd_w(); }
+        }
+        for (var o = 0; o < 4; o++) {
+            b2[o] = 0;
+            for (var h = 0; h < 12; h++) { cai_w2[o][h] = rnd_w(); }
+        }
+        epochs = 0; hcnt = 0; last_l = 0;
+    }
+
+    func infer_ptr(inp) {
+        for (var h = 0; h < 12; h++) {
+            var s = b1[h];
+            for (var i = 0; i < 64; i++) {
+                if (r8(inp + i) != 0) { s += cai_w1[h][i]; }
+            }
+            if (s < 0) { s = 0; }
+            if (s > 512) { s = 512; }
+            hid[h] = s;
+        }
+        var best = 0; var bv = -999999; var psum = 0;
+        for (var o = 0; o < 4; o++) {
+            var s = b2[o];
+            for (var h = 0; h < 12; h++) { s += (hid[h] * cai_w2[o][h]) >> 8; }
+            out_v[o] = s;
+            if (s > bv) { bv = s; best = o; }
+        }
+        pred = best;
+        for (var o = 0; o < 4; o++) {
+            var pv = out_v[o] - (bv - 120);
+            if (pv < 4) { pv = 4; }
+            prob[o] = pv;
+            psum += pv;
+        }
+        if (psum <= 0) { psum = 1; }
+        for (var o = 0; o < 4; o++) { prob[o] = (prob[o] * 100) / psum; }
+        return pred;
+    }
+
+    func train_epochs(n_ep) {
+        byte tmp_in[64];
+        for (var e = 0; e < n_ep; e++) {
+            var ep_loss = 0;
+            for (var c = 0; c < 4; c++) {
+                for (var i = 0; i < 64; i++) { w8(tmp_in + i, cai_ds[c][i]); }
+                infer_ptr(tmp_in);
+                var d2[4];
+                for (var o = 0; o < 4; o++) {
+                    var tgt = (o == c) ? 256 : 0;
+                    var err = tgt - out_v[o];
+                    d2[o] = err;
+                    ep_loss += (err < 0 ? (0 - err) : err);
+                    b2[o] += (err >> 4);
+                    for (var h = 0; h < 12; h++) {
+                        cai_w2[o][h] += (err * hid[h]) >> 12;
+                    }
+                }
+                for (var h = 0; h < 12; h++) {
+                    if (hid[h] <= 0) { continue; }
+                    var dh = 0;
+                    for (var o = 0; o < 4; o++) { dh += (d2[o] * cai_w2[o][h]) >> 8; }
+                    b1[h] += (dh >> 5);
+                    for (var i = 0; i < 64; i++) {
+                        if (cai_ds[c][i] != 0) { cai_w1[h][i] += (dh >> 5); }
+                    }
+                }
+            }
+            epochs += 1;
+            last_l = ep_loss >> 2;
+            if (hcnt < 24) {
+                loss_h[hcnt] = last_l; hcnt += 1;
+            } else {
+                for (var k = 0; k < 23; k++) { loss_h[k] = loss_h[k + 1]; }
+                loss_h[23] = last_l;
+            }
+        }
+    }
+
+    func eval_acc() {
+        byte tmp_in[64];
+        var ok = 0;
+        for (var c = 0; c < 4; c++) {
+            for (var i = 0; i < 64; i++) { w8(tmp_in + i, cai_ds[c][i]); }
+            if (infer_ptr(tmp_in) == c) { ok += 1; }
+        }
+        return ok;
+    }
+
+    func copy_sample(id) {
+        var c = id & 3;
+        for (var i = 0; i < 64; i++) { w8(draw_g + i, cai_ds[c][i]); }
+    }
+
+    func init() {
+        init_dataset();
+        reset_weights();
+        train_epochs(24);
+        cur_acc = eval_acc();
+        sample_id = 0;
+        copy_sample(sample_id);
+        infer_ptr(draw_g);
+        fmt::cpy(status_s, "CORTEX 2.0 Ready | Draw 8x8 or click TRAIN +10", 76);
+    }
+
+    func paint(r, c) {
+        if (r < 0 || r >= 8 || c < 0 || c >= 8) { return 0; }
+        if (r8(draw_g + r * 8 + c) == 0) {
+            w8(draw_g + r * 8 + c, 1);
+            infer_ptr(draw_g);
+            fmt::cpy(status_s, "Live forward inference updated!", 76);
+            return 1;
+        }
+        return 0;
+    }
+
+    func get_cell(r, c)  { return r8(draw_g + r * 8 + c); }
+    func train_more(ep)  { train_epochs(ep); cur_acc = eval_acc(); infer_ptr(draw_g); fmt::cpy(status_s, "Trained +10 backprop epochs!", 76); }
+    func next_sample(st) { sample_id = (sample_id + (st >= 0 ? 1 : 3)) & 3; copy_sample(sample_id); infer_ptr(draw_g); }
+    func clear_grid()    { for (var i = 0; i < 64; i++) { w8(draw_g + i, 0); } infer_ptr(draw_g); fmt::cpy(status_s, "Grid cleared - draw a pattern!", 76); }
+    func reset_net()     { reset_weights(); cur_acc = eval_acc(); infer_ptr(draw_g); fmt::cpy(status_s, "Weights randomized - click TRAIN +10", 76); }
+
+    func format_clip() {
+        var p = fmt::cat(clip_s, 0, 94, "CORTEX2: pred=");
+        p = fmt::cat(clip_s, p, 94, cls_name(pred));
+        p = fmt::cat(clip_s, p, 94, " acc=");
+        p = fmt::i32(clip_s, p, 94, cur_acc * 25);
+        p = fmt::cat(clip_s, p, 94, "% epochs=");
+        p = fmt::i32(clip_s, p, 94, epochs);
+        p = fmt::cat(clip_s, p, 94, " loss=");
+        fmt::i32(clip_s, p, 94, last_l);
+        fmt::cpy(status_s, "Copied CORTEX 2.0 telemetry -> /dev/clip", 76);
+        return clip_s;
+    }
+
+    func get_pred()   { return pred; }
+    func get_hid(i)   { return (i >= 0 && i < 12) ? hid[i] : 0; }
+    func get_prob(i)  { return (i >= 0 && i < 4) ? prob[i] : 0; }
+    func get_hcnt()   { return hcnt; }
+    func get_hval(i)  { return (i >= 0 && i < hcnt) ? loss_h[i] : 0; }
+    func get_epochs() { return epochs; }
+    func get_loss()   { return last_l; }
+    func get_acc()    { return cur_acc; }
+    func status_ptr() { return status_s; }
+}

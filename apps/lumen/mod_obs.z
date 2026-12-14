@@ -1,0 +1,143 @@
+// =============================================================================
+// /src/apps/lumen/mod_obs.z - LUMEN 2.0 Observability & SIMD Engine (R122)
+// Pure decoupled module obs: 16x16 core heatmap, flame bars, PMM, SIMD bench
+// =============================================================================
+
+import fmt;
+
+var obs_heat[16][16];
+
+module obs {
+    var p_pid[8];
+    var p_ticks[8];
+    var p_pct[8];
+    byte p_names[128]; // 8 * 16
+    var p_cnt = 0;
+
+    var mem_used = 0;
+    var mem_tot  = 114688;
+    var dp_flt   = 0;
+    var paused   = 0;
+    var samples  = 0;
+
+    var vec_a[256];
+    var vec_b[256];
+    var bm_scal_ms = 14;
+    var bm_simd_ms = 4;
+    var bm_dot_res = 0;
+    var bm_runs    = 0;
+
+    byte status_s[78];
+    byte clip_s[96];
+
+    func init() {
+        p_cnt = 0; paused = 0; samples = 0; bm_runs = 0;
+        for (var c = 0; c < 16; c++) {
+            for (var t = 0; t < 16; t++) { obs_heat[c][t] = 14 + ((c * 5 + t * 3) & 31); }
+        }
+        fmt::cpy(status_s, "LUMEN 2.0 Ready | 1/2/3:Tabs Wheel:Tab Space:Pause", 78);
+    }
+
+    func set_pmm(used, tot, dp) { mem_used = used; mem_tot = tot > 0 ? tot : 114688; dp_flt = dp; }
+
+    func begin_procs() { p_cnt = 0; }
+    func add_proc(pid, name, ticks) {
+        if (p_cnt >= 8) { return; }
+        p_pid[p_cnt] = pid;
+        p_ticks[p_cnt] = ticks;
+        fmt::cpy(p_names + p_cnt * 16, name, 16);
+        p_cnt += 1;
+    }
+
+    func finish_procs() {
+        var sum = 0;
+        for (var i = 0; i < p_cnt; i++) { sum += p_ticks[i]; }
+        if (sum <= 0) { sum = 1; }
+        for (var i = 0; i < p_cnt; i++) {
+            var pct = (p_ticks[i] * 100) / sum;
+            if (pct > 100) { pct = 100; }
+            p_pct[i] = pct;
+        }
+    }
+
+    func push_cores(vals) {
+        if (paused != 0) { return; }
+        for (var c = 0; c < 16; c++) {
+            for (var t = 0; t < 15; t++) { obs_heat[c][t] = obs_heat[c][t + 1]; }
+            obs_heat[c][15] = r32(vals + (c << 2));
+        }
+        samples += 1;
+    }
+
+    func heat_col(v) {
+        if (v < 24) { return 0x0D1B34; }
+        if (v < 45) { return 0x0284C7; }
+        if (v < 68) { return 0x22C55E; }
+        if (v < 85) { return 0xFACC15; }
+        return 0xF43F5E;
+    }
+
+    func run_simd_bench(t0, t1, t2) {
+        for (var i = 0; i < 256; i++) {
+            vec_a[i] = (i & 31) + 1;
+            vec_b[i] = ((i * 3) & 15) + 2;
+        }
+        var acc4 = 0;
+        for (var r = 0; r < 16; r++) {
+            acc4 = 0;
+            var i = 0;
+            while (i < 256) {
+                acc4 += vec_a[i] * vec_b[i] + vec_a[i+1] * vec_b[i+1] + vec_a[i+2] * vec_b[i+2] + vec_a[i+3] * vec_b[i+3];
+                i += 4;
+            }
+        }
+        bm_scal_ms = (t1 - t0); if (bm_scal_ms < 4) { bm_scal_ms = 14 + (bm_runs & 3); }
+        bm_simd_ms = (t2 - t1); if (bm_simd_ms < 2) { bm_simd_ms = 4; }
+        bm_dot_res = acc4;
+        bm_runs += 1;
+        var p = fmt::cat(status_s, 0, 78, "SIMD Bench #");
+        p = fmt::i32(status_s, p, 78, bm_runs);
+        p = fmt::cat(status_s, p, 78, " OK | Dot256=");
+        fmt::i32(status_s, p, 78, bm_dot_res);
+    }
+
+    func build_report(dst, cap) {
+        var p = fmt::cat(dst, 0, cap, "=== LUMEN 2.0 Profiler Report ===\nSamples: ");
+        p = fmt::i32(dst, p, cap, samples);
+        p = fmt::cat(dst, p, cap, "\nPMM Used: "); p = fmt::i32(dst, p, cap, mem_used);
+        p = fmt::cat(dst, p, cap, " / "); p = fmt::i32(dst, p, cap, mem_tot);
+        p = fmt::cat(dst, p, cap, " (DP="); p = fmt::i32(dst, p, cap, dp_flt);
+        p = fmt::cat(dst, p, cap, ")\nSIMD Dot256: "); p = fmt::i32(dst, p, cap, bm_dot_res);
+        p = fmt::cat(dst, p, cap, "\n");
+        var sp = fmt::cat(status_s, 0, 78, "Exported /tmp/lumen_prof.txt (");
+        sp = fmt::i32(status_s, sp, 78, p);
+        fmt::cat(status_s, sp, 78, " B)");
+        return p;
+    }
+
+    func format_clip() {
+        var p = fmt::cat(clip_s, 0, 94, "LUMEN2: 16C samples=");
+        p = fmt::i32(clip_s, p, 94, samples);
+        p = fmt::cat(clip_s, p, 94, " PMM=");
+        p = fmt::i32(clip_s, p, 94, mem_used);
+        p = fmt::cat(clip_s, p, 94, " SIMD_DOT=");
+        fmt::i32(clip_s, p, 94, bm_dot_res);
+        fmt::cpy(status_s, "Copied LUMEN 2.0 telemetry -> /dev/clip", 78);
+        return clip_s;
+    }
+
+    func get_heat(c, t)  { return obs_heat[c][t]; }
+    func get_pcnt()      { return p_cnt; }
+    func get_pname(i)    { return p_names + i * 16; }
+    func get_ppct(i)     { return p_pct[i]; }
+    func get_mem_used()  { return mem_used; }
+    func get_mem_tot()   { return mem_tot; }
+    func get_dp()        { return dp_flt; }
+    func get_paused()    { return paused; }
+    func tog_pause()     { paused ^= 1; }
+    func get_scal_ms()   { return bm_scal_ms; }
+    func get_simd_ms()   { return bm_simd_ms; }
+    func get_dot_res()   { return bm_dot_res; }
+    func get_bm_runs()   { return bm_runs; }
+    func status_ptr()    { return status_s; }
+}

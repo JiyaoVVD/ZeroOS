@@ -1,0 +1,106 @@
+// =============================================================================
+// /src/apps/settings/mod_cfg.z - Settings 2.0 Config & AppHub Engine (R122)
+// Pure decoupled module scfg: /etc/aura.cfg parse/serialize + 4 Themes + 27/27
+// =============================================================================
+
+import fmt;
+
+module scfg {
+    const THEME_CNT = 4;
+
+    var cur_theme = 0;
+    var cur_sound = 1;
+    var cur_tab   = 0;
+    var zsc_ok    = 1;
+
+    byte status_s[76];
+    byte clip_s[96];
+
+    func init() {
+        cur_theme = 0; cur_sound = 1; cur_tab = 0; zsc_ok = 1;
+        fmt::cpy(status_s, "Settings 2.0 Ready | 1/2:Tabs Wheel:Theme S:Save", 76);
+    }
+
+    func theme_name(t) {
+        switch (t) {
+            case 1: return "Emerald Matrix";
+            case 2: return "Amber Retro";
+            case 3: return "Frost Slate";
+            default: return "Cyber Neon";
+        }
+    }
+
+    func theme_hex(t) {
+        switch (t) {
+            case 1: return "0x4ADE80";
+            case 2: return "0xFACC15";
+            case 3: return "0x7DD3FC";
+            default: return "0x38BDF8";
+        }
+    }
+
+    func theme_accent(t) {
+        switch (t) {
+            case 1: return 0x4ADE80;
+            case 2: return 0xFACC15;
+            case 3: return 0x7DD3FC;
+            default: return 0x38BDF8;
+        }
+    }
+
+    func parse_cfg(buf, n) {
+        var i = 0;
+        while (i + 6 < n) {
+            if (r8(buf + i) == 116 && r8(buf + i + 1) == 104 && r8(buf + i + 2) == 101 &&
+                r8(buf + i + 3) == 109 && r8(buf + i + 4) == 101 && r8(buf + i + 5) == 61) {
+                var c = r8(buf + i + 6) - 48;
+                if (c >= 0 && c < THEME_CNT) { cur_theme = c; }
+            }
+            if (r8(buf + i) == 115 && r8(buf + i + 1) == 111 && r8(buf + i + 2) == 117 &&
+                r8(buf + i + 3) == 110 && r8(buf + i + 4) == 100 && r8(buf + i + 5) == 61) {
+                var c = r8(buf + i + 6) - 48;
+                if (c == 0 || c == 1) { cur_sound = c; }
+            }
+            i += 1;
+        }
+        fmt::cpy(status_s, "Loaded /etc/aura.cfg | Wheel:Theme S:Save", 76);
+    }
+
+    func serialize_cfg(dst, cap) {
+        var p = fmt::cat(dst, 0, cap, "theme=");
+        p = fmt::i32(dst, p, cap, cur_theme);
+        p = fmt::cat(dst, p, cap, "\nsound=");
+        p = fmt::i32(dst, p, cap, cur_sound);
+        p = fmt::cat(dst, p, cap, "\naccent=");
+        p = fmt::cat(dst, p, cap, theme_hex(cur_theme));
+        p = fmt::cat(dst, p, cap, "\n");
+        var sp = fmt::cat(status_s, 0, 76, "SAVED /etc/aura.cfg (Theme: ");
+        sp = fmt::cat(status_s, sp, 76, theme_name(cur_theme));
+        fmt::cat(status_s, sp, 76, ")");
+        return p;
+    }
+
+    func format_clip() {
+        var p = fmt::cat(clip_s, 0, 94, "SETTINGS2: theme=");
+        p = fmt::cat(clip_s, p, 94, theme_name(cur_theme));
+        p = fmt::cat(clip_s, p, 94, " sound=");
+        p = fmt::i32(clip_s, p, 94, cur_sound);
+        fmt::cat(clip_s, p, 94, " | 27/27 Flagships | ZLang 17.0");
+        fmt::cpy(status_s, "Copied Settings 2.0 summary -> /dev/clip", 76);
+        return clip_s;
+    }
+
+    func step_theme(dir) {
+        cur_theme = (cur_theme + THEME_CNT + (dir > 0 ? -1 : 1)) % THEME_CNT;
+    }
+
+    func get_theme()  { return cur_theme; }
+    func set_theme(t) { cur_theme = t % THEME_CNT; }
+    func get_sound()  { return cur_sound; }
+    func tog_sound()  { cur_sound ^= 1; }
+    func get_tab()    { return cur_tab; }
+    func set_tab(t)   { cur_tab = t & 1; }
+    func set_zsc(ok)  { zsc_ok = ok; }
+    func get_zsc()    { return zsc_ok; }
+    func status_ptr() { return status_s; }
+}

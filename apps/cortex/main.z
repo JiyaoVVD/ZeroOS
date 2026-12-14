@@ -1,271 +1,111 @@
 // =============================================================================
-// /src/apps/cortex/main.z - CORTEX 2.0 Interactive 8x8 Neural Network Lab
-// ZLang 13.0 + AURA 5.1 UiEvent + Live Hand-Draw MLP + Backprop Loss Curve
+// /src/apps/cortex/main.z - CORTEX 2.0 MLP Lab (LOOM UI 2.0 + mod_ai + fmt)
+// Clean decoupled presentation layer for /bin/cortex.app (620x326)
 // =============================================================================
 
-#define CORTEX_VER 20
-import nn;
+import fmt;
+import loom;
+import cai;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
-
-var ui_ok = 0; var core_ok = 0;
-var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
-byte clk_s[16];
-byte num_b[16];
-byte line_s[72];
-byte status_s[72];
-byte clip_s[96];
-byte draw_g[64];
-var  sample_id = 3; // start with 3: CROSS
-var  cur_acc   = 4;
-
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-
-func x_app(dst, pos, cap, s) {
-    var i = 0; var c = 0;
-    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
-    w8(dst + pos, 0);
-    return pos;
-}
-
-func x_app_i(dst, pos, cap, n) {
-    int_to_str(n, num_b);
-    return x_app(dst, pos, cap, num_b);
-}
-
-func cls_name(c) {
-    if (c == 0) { return "0: ZERO"; }
-    if (c == 1) { return "1: ONE "; }
-    if (c == 2) { return "2: PLUS"; }
-    return "3: CROSS";
-}
-
-func heat_col(v) {
-    var g = v; var b = v;
-    if (g > 255) { g = 255; }
-    if (b > 255) { b = 255; }
-    if (v < 30) { return 0x0B1528; }
-    return ((v >> 2) << 16) | (g << 8) | b;
-}
-
-func do_copy_clip() {
-    var p = 0;
-    p = x_app(clip_s, 0, 94, "CORTEX2: Pred="); p = x_app(clip_s, p, 94, cls_name(nn::get_pred()));
-    p = x_app(clip_s, p, 94, " ("); p = x_app_i(clip_s, p, 94, nn::get_prob(nn::get_pred())); p = x_app(clip_s, p, 94, "%)");
-    p = x_app(clip_s, p, 94, " | Ep="); p = x_app_i(clip_s, p, 94, nn::get_epochs());
-    p = x_app(clip_s, p, 94, " Loss="); p = x_app_i(clip_s, p, 94, nn::get_loss());
-    p = x_app(clip_s, p, 94, " Acc="); p = x_app_i(clip_s, p, 94, cur_acc); p = x_app(clip_s, p, 94, "/4");
-    clip_set(clip_s);
-    x_app(status_s, 0, 70, "Copied CORTEX 2.0 telemetry -> /dev/clip");
-}
+byte clk_s[12];
+byte line_s[64];
 
 func main() {
-    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var held = 0; var whl = 0;
-    var h_tr = 0; var h_sm = 0; var h_cl = 0; var h_rs = 0; var h_cp = 0;
-    var last_t = -1; var cur_t = 0; var dirty = 1;
-    var i = 0; var r = 0; var c = 0; var p = 0; var gx = 0; var gy = 0;
-    var bw = 0; var bh = 0; var max_l = 1; var nh = 0;
-
+    var mx = -1; var my = -1; var clk = 0; var held = 0; var key = 0; var whl = 0; var spin = 0;
     wg_init();
-    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
-    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-
-    nn::init_dataset();
-    nn::reset_weights();
-    nn::train_epochs(20);
-    cur_acc = nn::eval_acc();
-    nn::copy_sample(sample_id, draw_g);
-    nn::infer(draw_g);
-    x_app(status_s, 0, 70, "Drag 8x8 grid to draw | Wheel:Sample | TRAIN +10");
+    cai::init();
 
     while (1) {
-        clk = 0; key = 0; whl = 0; held = 0;
+        clk = 0; held = 0; key = 0; whl = 0;
         if (ui_poll_event(&uev) != 0) {
-            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel; held = uev.held;
+            mx = uev.mx; my = uev.my; clk = uev.clicked; held = uev.held; key = uev.key; whl = uev.wheel;
         }
-        if (whl != 0) {
-            sample_id = (sample_id + (whl > 0 ? 1 : 3)) & 3;
-            nn::copy_sample(sample_id, draw_g);
-            nn::infer(draw_g);
-            dirty = 1;
-        }
-        if (key == 3) { do_copy_clip(); dirty = 1; }
+        if (whl != 0) { cai::next_sample(whl); }
+        if (key == 3) { clip_set(cai::format_clip()); }
 
-        // Interactive 8x8 Grid Paint (x=16..208, y=62..254, 24x24 cells)
-        if (held != 0 && mx >= 16 && mx < 208 && my >= 62 && my < 254) {
-            c = (mx - 16) / 24; r = (my - 62) / 24;
-            if (r8(draw_g + r * 8 + c) == 0) {
-                w8(draw_g + r * 8 + c, 1);
-                nn::infer(draw_g);
-                x_app(status_s, 0, 70, "Live forward inference updated!");
-                dirty = 1;
-            }
+        // Interactive 8x8 Grid Paint (x=16..208, y=64..256, 24x24 cells)
+        if ((held != 0 || clk != 0) && mx >= 16 && mx < 208 && my >= 64 && my < 256) {
+            cai::paint((my - 64) / 24, (mx - 16) / 24);
         }
 
-        if (ui_ok != 0) {
-            h_tr = zso_ui_hit(mx, my, 214, 9, 76, 18); // TRAIN +10
-            h_sm = zso_ui_hit(mx, my, 296, 9, 60, 18); // SAMPLE
-            h_cl = zso_ui_hit(mx, my, 362, 9, 52, 18); // CLEAR
-            h_rs = zso_ui_hit(mx, my, 420, 9, 52, 18); // RESET
-            h_cp = zso_ui_hit(mx, my, 478, 9, 48, 18); // COPY
-        }
-        if (clk != 0) {
-            if (h_tr != 0) {
-                nn::train_epochs(10);
-                cur_acc = nn::eval_acc();
-                nn::infer(draw_g);
-                x_app(status_s, 0, 70, "Trained +10 backprop epochs!");
-                dirty = 1;
-            } else if (h_sm != 0) {
-                sample_id = (sample_id + 1) & 3;
-                nn::copy_sample(sample_id, draw_g);
-                nn::infer(draw_g);
-                dirty = 1;
-            } else if (h_cl != 0) {
-                for (i = 0; i < 64; i++) { w8(draw_g + i, 0); }
-                nn::infer(draw_g);
-                x_app(status_s, 0, 70, "Grid cleared - draw a pattern!");
-                dirty = 1;
-            } else if (h_rs != 0) {
-                nn::reset_weights();
-                cur_acc = nn::eval_acc();
-                nn::infer(draw_g);
-                x_app(status_s, 0, 70, "Weights randomized - click TRAIN +10");
-                dirty = 1;
-            } else if (h_cp != 0) {
-                do_copy_clip(); dirty = 1;
+        wg_clear(0x060B17);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Top Toolbar
+        loom::panel(4, 4, wg_w - 8, 30, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+        loom::q_glyph(12, 11, 12 | 0x10000, 0xFF38BDF8, "CORTEX 2.0 | MLP Lab");
+
+        loom::row_begin(206, 9, 20, 5);
+        if (loom::btn(74, "TRAIN +10", 0x0F3A26, 0x4ADE80) != 0) { cai::train_more(10); }
+        if (loom::btn(58, "SAMPLE",    0x102A48, 0x38BDF8) != 0) { cai::next_sample(1); }
+        if (loom::btn(52, "CLEAR",     0x241644, 0xC084FC) != 0) { cai::clear_grid(); }
+        if (loom::btn(52, "RESET",     0x32220C, 0xFACC15) != 0) { cai::reset_net(); }
+        if (loom::btn(48, "COPY",      0x102640, 0x00E5CC) != 0) { clip_set(cai::format_clip()); }
+        loom::row_end();
+
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 64, 13, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        // Left Pane: 8x8 Interactive Draw Grid
+        loom::panel(6, 40, 208, 254, 0x081224, 0x24426C, 0x38BDF8, "8x8 INPUT GRID (DRAW)");
+        for (var r = 0; r < 8; r++) {
+            for (var c = 0; c < 8; c++) {
+                var gx = 16 + c * 24; var gy = 64 + r * 24;
+                wg_fill_rect(gx, gy, 22, 22, cai::get_cell(r, c) != 0 ? 0x38BDF8 : 0x060D1C);
+                wg_rect(gx, gy, 22, 22, 0x1E3A5F);
             }
         }
+        var p = fmt::cat(line_s, 0, 60, "Pred: "); fmt::cat(line_s, p, 60, cai::cls_name(cai::get_pred()));
+        loom::q_glyph(16, 266, 11 | 0x10000, 0xFF4ADE80, line_s);
 
-        cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
-
-        if (dirty != 0) {
-            dirty = 0;
-            wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8);
-                zso_ui_btn(wg_canvas, wg_w, 214, 9, 76, 18, 0x0F3A26, 0x4ADE80, h_tr);
-                zso_ui_btn(wg_canvas, wg_w, 296, 9, 60, 18, 0x102A48, 0x38BDF8, h_sm);
-                zso_ui_btn(wg_canvas, wg_w, 362, 9, 52, 18, 0x241644, 0xC084FC, h_cl);
-                zso_ui_btn(wg_canvas, wg_w, 420, 9, 52, 18, 0x32220C, 0xFACC15, h_rs);
-                zso_ui_btn(wg_canvas, wg_w, 478, 9, 48, 18, 0x102640, 0x00E5CC, h_cp);
-                zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 66, 0x081020, 0x204070, 0xC084FC);
-            }
-
-            // 3 Panes: Left (8x8 Draw), Middle (Hidden Heatmap + Confidence), Right (Loss Curve)
-            wg_fill_rect(10,  42, 204, 250, 0x0A1426); wg_rect(10,  42, 204, 250, 0x24426C);
-            wg_fill_rect(222, 42, 194, 250, 0x0A1426); wg_rect(222, 42, 194, 250, 0x24426C);
-            wg_fill_rect(424, 42, 186, 250, 0x0A1426); wg_rect(424, 42, 186, 250, 0x24426C);
-
-            // Draw 8x8 Interactive Grid (x=16..208, y=62..254)
-            for (r = 0; r < 8; r++) {
-                for (c = 0; c < 8; c++) {
-                    gx = 16 + c * 24; gy = 62 + r * 24;
-                    if (r8(draw_g + r * 8 + c) != 0) { wg_fill_rect(gx, gy, 22, 22, 0x38BDF8); }
-                    else                             { wg_fill_rect(gx, gy, 22, 22, 0x060D1C); }
-                    wg_rect(gx, gy, 22, 22, 0x1E3A5F);
-                }
-            }
-
-            // Middle Top: 12-Neuron Hidden Heatmap (4x3 tiles at x=234, y=68)
-            for (i = 0; i < 12; i++) {
-                gx = 234 + (i & 3) * 44;
-                gy = 68 + (i >> 2) * 26;
-                wg_fill_rect(gx, gy, 38, 20, heat_col(nn::get_hid(i)));
-                wg_rect(gx, gy, 38, 20, 0x38BDF8);
-            }
-
-            // Middle Bottom: 4 Output Confidence Bars (y=178..274)
-            for (i = 0; i < 4; i++) {
-                bw = (nn::get_prob(i) * 90) / 100;
-                if (bw < 4) { bw = 4; }
-                wg_fill_rect(294, 180 + i * 24, 92, 14, 0x060D1C);
-                wg_fill_rect(294, 180 + i * 24, bw, 14, i == nn::get_pred() ? 0x4ADE80 : 0x38BDF8);
-                wg_rect(294, 180 + i * 24, 92, 14, i == nn::get_pred() ? 0x4ADE80 : 0x24426C);
-            }
-
-            // Right: Training Loss Descent Curve (x=434..600, y=72..196)
-            wg_fill_rect(432, 70, 170, 128, 0x050914);
-            wg_rect(432, 70, 170, 128, 0x24426C);
-            nh = nn::get_hcnt();
-            max_l = 1;
-            for (i = 0; i < nh; i++) { if (nn::get_hval(i) > max_l) { max_l = nn::get_hval(i); } }
-            for (i = 0; i < nh; i++) {
-                bh = (nn::get_hval(i) * 114) / max_l;
-                if (bh < 3) { bh = 3; }
-                wg_fill_rect(438 + i * 7, 194 - bh, 5, bh, i == nh - 1 ? 0x4ADE80 : 0xFACC15);
-            }
-
-            // Footer
-            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
-            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
-            wg_present();
-
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 10, 13 | 0x10000, 0xFF38BDF8, "CORTEX 2.0 | MLP Lab");
-            wg_glyph(220, 12, 9 | 0x10000, 0xFF4ADE80, "TRAIN +10");
-            wg_glyph(304, 12, 9 | 0x10000, 0xFF38BDF8, "SAMPLE");
-            wg_glyph(370, 12, 9 | 0x10000, 0xFFC084FC, "CLEAR");
-            wg_glyph(428, 12, 9 | 0x10000, 0xFFFACC15, "RESET");
-            wg_glyph(486, 12, 9 | 0x10000, 0xFF00E5CC, "COPY");
-            wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFFFFD166, clk_s);
-
-            wg_glyph(16, 48, 10 | 0x10000, 0xFF38BDF8, "8x8 Input Grid (Draw)");
-            p = x_app(line_s, 0, 48, "Pred: "); p = x_app(line_s, p, 48, cls_name(nn::get_pred()));
-            wg_glyph(16, 266, 11 | 0x10000, 0xFF4ADE80, line_s);
-
-            wg_glyph(232, 48,  10 | 0x10000, 0xFFC084FC, "Hidden Layer (12 ReLU)");
-            wg_glyph(232, 158, 10 | 0x10000, 0xFFFFD166, "Output Confidence:");
-            for (i = 0; i < 4; i++) {
-                wg_glyph(230, 181 + i * 24, 9 | 0x20000, i == nn::get_pred() ? 0xFF4ADE80 : 0xFFE2E8F0, cls_name(i));
-                p = x_app_i(line_s, 0, 12, nn::get_prob(i)); p = x_app(line_s, p, 12, "%");
-                wg_glyph(390, 181 + i * 24, 9 | 0x10000, 0xFFFFD166, line_s);
-            }
-
-            wg_glyph(432, 48, 10 | 0x10000, 0xFFFACC15, "Backprop Loss Curve");
-            p = x_app(line_s, 0, 48, "Epochs: "); p = x_app_i(line_s, p, 48, nn::get_epochs());
-            wg_glyph(432, 208, 10 | 0x20000, 0xFF38BDF8, line_s);
-            p = x_app(line_s, 0, 48, "Loss  : "); p = x_app_i(line_s, p, 48, nn::get_loss());
-            wg_glyph(432, 228, 10 | 0x20000, 0xFFFACC15, line_s);
-            p = x_app(line_s, 0, 48, "Acc   : "); p = x_app_i(line_s, p, 48, cur_acc); p = x_app(line_s, p, 48, "/4 (");
-            p = x_app_i(line_s, p, 48, cur_acc * 25); p = x_app(line_s, p, 48, "%)");
-            wg_glyph(432, 248, 10 | 0x10000, 0xFF4ADE80, line_s);
-            wg_glyph(432, 270, 9  | 0x20000, 0xFF94A3B8, "64->12->4 Q8 MLP");
-
-            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
-            wg_glyph(wg_w - 150, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 13.0 | Ctrl+C");
+        // Middle Pane: 12-Neuron Hidden Heatmap + LOOM UI 2.0 Confidence Progress Bars
+        loom::panel(220, 40, 198, 254, 0x081224, 0x24426C, 0xC084FC, "HIDDEN (12 ReLU) & PROBS");
+        for (var i = 0; i < 12; i++) {
+            var hx = 232 + (i & 3) * 44; var hy = 66 + (i >> 2) * 26;
+            wg_fill_rect(hx, hy, 38, 20, cai::heat_col(cai::get_hid(i)));
+            wg_rect(hx, hy, 38, 20, 0x38BDF8);
         }
+        loom::q_glyph(230, 152, 10 | 0x10000, 0xFFFFD166, "Output Confidence:");
+        loom::col_begin(230, 174, 176, 8);
+        for (var i = 0; i < 4; i++) {
+            var pr = cai::get_prob(i);
+            p = fmt::cat(line_s, 0, 40, cai::cls_name(i));
+            p = fmt::cat(line_s, p, 40, "  ");
+            p = fmt::i32(line_s, p, 40, pr);
+            fmt::cat(line_s, p, 40, "%");
+            loom::progress(176, pr, i == cai::get_pred() ? 0x4ADE80 : 0x38BDF8, line_s);
+        }
+        loom::col_end();
 
+        // Right Pane: Backprop Loss Descent Curve
+        loom::panel(424, 40, 190, 254, 0x081224, 0x24426C, 0xFACC15, "BACKPROP LOSS CURVE");
+        wg_fill_rect(432, 66, 174, 128, 0x050914);
+        wg_rect(432, 66, 174, 128, 0x24426C);
+        var nh = cai::get_hcnt();
+        var max_l = 1;
+        for (var i = 0; i < nh; i++) { if (cai::get_hval(i) > max_l) { max_l = cai::get_hval(i); } }
+        for (var i = 0; i < nh; i++) {
+            var bh = (cai::get_hval(i) * 114) / max_l;
+            if (bh < 3) { bh = 3; }
+            wg_fill_rect(438 + i * 7, 190 - bh, 5, bh, i == nh - 1 ? 0x4ADE80 : 0xFACC15);
+        }
+        p = fmt::cat(line_s, 0, 48, "Epochs: "); fmt::i32(line_s, p, 48, cai::get_epochs());
+        loom::q_glyph(434, 204, 10, 0xFF38BDF8, line_s);
+        p = fmt::cat(line_s, 0, 48, "Loss  : "); fmt::i32(line_s, p, 48, cai::get_loss());
+        loom::q_glyph(434, 224, 10, 0xFFFACC15, line_s);
+        p = fmt::cat(line_s, 0, 48, "Acc   : "); p = fmt::i32(line_s, p, 48, cai::get_acc());
+        p = fmt::cat(line_s, p, 48, "/4 ("); p = fmt::i32(line_s, p, 48, cai::get_acc() * 25);
+        fmt::cat(line_s, p, 48, "%)");
+        loom::q_glyph(434, 244, 10 | 0x10000, 0xFF4ADE80, line_s);
+        loom::q_glyph(434, 268, 9, 0xFF94A3B8, "64->12->4 Q8 MLP");
+
+        // Footer
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, cai::status_ptr());
+        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+
+        loom::end();
         for (spin = 0; spin < 2200; spin++) {}
     }
     return 0;

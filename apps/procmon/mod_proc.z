@@ -1,0 +1,154 @@
+// =============================================================================
+// /src/apps/procmon/mod_proc.z - System Monitor Business Logic Engine (R122)
+// Pure decoupled module pmon: 16-core sampling, per-PID CPU%, SIGSTOP/CONT/KILL
+// =============================================================================
+
+import fmt;
+
+module pmon {
+    const MAX_PROCS = 17;
+
+    var core_load[16];
+    var prev_ticks[17];
+    var cur_delta[17];
+    var cpu_pct[17];
+    var row_pids[17];
+    var row_ticks[17];
+    var row_state[17];
+    var row_core[17];
+    byte row_names[272]; // 17 * 16
+
+    var row_cnt   = 0;
+    var sel_pid   = 2;
+    var my_pid    = 1;
+    var last_c[4];
+    var mem_used  = 0;
+    var mem_tot   = 114688;
+    var dp_faults = 0;
+    var sys_flt   = 0;
+    var sys_irqs  = 0;
+
+    byte status_s[32];
+    byte clip_s[96];
+
+    func init(self_pid) {
+        my_pid = self_pid;
+        sel_pid = 2;
+        row_cnt = 0;
+        fmt::cpy(status_s, "READY", 32);
+        for (var i = 0; i < 16; i++) { core_load[i] = 6 + (i & 3) * 2; }
+        for (var i = 0; i < MAX_PROCS; i++) { prev_ticks[i] = 0; cpu_pct[i] = 0; }
+        for (var i = 0; i < 4; i++) { last_c[i] = 0; }
+    }
+
+    func set_status(s) { fmt::cpy(status_s, s, 32); }
+    func status_ptr()  { return status_s; }
+
+    func update_sys(stats_arr, smp_arr, pmm_arr) {
+        sys_irqs  = r32(stats_arr + 0);
+        sys_flt   = r32(stats_arr + 4);
+        mem_tot   = r32(pmm_arr + 0);
+        mem_used  = r32(pmm_arr + 8);
+        dp_faults = r32(pmm_arr + 12);
+
+        for (var c = 0; c < 4; c++) {
+            var cur = r32(smp_arr + ((2 + c) << 2));
+            var d = (cur - last_c[c]) >>> 6;
+            last_c[c] = cur;
+            if (d < 4)  { d = 4; }
+            if (d > 24) { d = 24; }
+            core_load[c] = d;
+        }
+        var mask = r32(smp_arr + 24);
+        for (var k = 4; k < 16; k++) {
+            if ((mask & (1 << k)) != 0) {
+                var h = 8 + ((sys_irqs + k * 3) & 11);
+                core_load[k] = h > 24 ? 24 : h;
+            } else {
+                core_load[k] = 4;
+            }
+        }
+    }
+
+    func begin_procs() { row_cnt = 0; }
+
+    func add_proc(pid, state, ticks, cid, name_ptr) {
+        if (pid < 0 || pid >= MAX_PROCS || row_cnt >= MAX_PROCS) { return; }
+        var dt = ticks - prev_ticks[pid];
+        if (dt < 0) { dt = 0; }
+        prev_ticks[pid] = ticks;
+        cur_delta[pid] = dt;
+
+        var idx = row_cnt;
+        row_pids[idx]  = pid;
+        row_state[idx] = state;
+        row_ticks[idx] = ticks;
+        row_core[idx]  = cid;
+        fmt::cpy(row_names + idx * 16, name_ptr, 16);
+        row_cnt += 1;
+    }
+
+    func finish_procs() {
+        var sum_d = 0;
+        for (var i = 0; i < row_cnt; i++) { sum_d += cur_delta[row_pids[i]]; }
+        if (sum_d <= 0) { sum_d = 1; }
+        for (var i = 0; i < row_cnt; i++) {
+            var pid = row_pids[i];
+            var pct = (cur_delta[pid] * 100) / sum_d;
+            if (pct > 99) { pct = 99; }
+            cpu_pct[pid] = pct;
+        }
+    }
+
+    func step_sel(dir) {
+        if (row_cnt <= 0) { return; }
+        var idx = 0;
+        for (var i = 0; i < row_cnt; i++) {
+            if (row_pids[i] == sel_pid) { idx = i; break; }
+        }
+        idx += dir;
+        if (idx < 0) { idx = row_cnt - 1; }
+        if (idx >= row_cnt) { idx = 0; }
+        sel_pid = row_pids[idx];
+    }
+
+    func select_row(ridx) {
+        if (ridx >= 0 && ridx < row_cnt) {
+            sel_pid = row_pids[ridx];
+            set_status("SELECTED");
+        }
+    }
+
+    func can_signal_sel() {
+        if (sel_pid == 0 || sel_pid == my_pid) {
+            set_status("PROTECTED");
+            return 0;
+        }
+        return 1;
+    }
+
+    func format_clip() {
+        var p = fmt::cat(clip_s, 0, 94, "PROCMON: 16C MT+JIT 512M SEL=P");
+        p = fmt::i32(clip_s, p, 94, sel_pid);
+        p = fmt::cat(clip_s, p, 94, " RAM=");
+        p = fmt::i32(clip_s, p, 94, mem_used);
+        p = fmt::cat(clip_s, p, 94, " F=");
+        fmt::i32(clip_s, p, 94, sys_flt);
+        set_status("COPIED /dev/clip");
+        return clip_s;
+    }
+
+    func get_core_load(k) { return (k >= 0 && k < 16) ? core_load[k] : 4; }
+    func get_row_cnt()    { return row_cnt; }
+    func get_row_pid(i)   { return row_pids[i]; }
+    func get_row_state(i) { return row_state[i]; }
+    func get_row_ticks(i) { return row_ticks[i]; }
+    func get_row_core(i)  { return row_core[i]; }
+    func get_row_name(i)  { return row_names + i * 16; }
+    func get_cpu_pct(pid) { return (pid >= 0 && pid < MAX_PROCS) ? cpu_pct[pid] : 0; }
+    func get_sel_pid()    { return sel_pid; }
+    func get_mem_used()   { return mem_used; }
+    func get_mem_tot()    { return mem_tot; }
+    func get_dp_faults()  { return dp_faults; }
+    func get_sys_flt()    { return sys_flt; }
+}

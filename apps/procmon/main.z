@@ -1,22 +1,14 @@
 // =============================================================================
-// ZeroOS 26.0 System Monitor 2.0 - Interactive Process Control Center (/bin/wprocmon.app)
-// ZLang 13.0 + AURA 5.2 UiEvent + Per-Process CPU% + SIGSTOP/SIGCONT/SIGKILL!
+// /src/apps/procmon/main.z - System Monitor 3.0 (LOOM UI 2.0 + mod_proc + fmt)
+// Clean decoupled presentation layer for /bin/wprocmon.app (460x240)
 // =============================================================================
 
-#define PM_MAX_PROCS 17
+import fmt;
+import loom;
+import pmon;
 
 struct PCB {
-    regs[16];
-    pc;
-    ptbr;
-    priv;
-    pid;
-    state;
-    ticks;
-    win_slot;
-    task_kind;
-    arena_phys;
-    byte name[16];
+    regs[16]; pc; ptbr; priv; pid; state; ticks; win_slot; task_kind; arena_phys; byte name[16];
 };
 
 struct PCB pm_pcb;
@@ -24,287 +16,143 @@ struct UiEvent uev;
 var stats[6];
 var smp_st[20];
 var pmm_st[4];
-var c0_hist[13];
-var c1_hist[10];
-var c2_hist[10];
-var c3_hist[10];
-var last_c[4];
-var prev_ticks[17];
-var cur_delta[17];
-var cpu_pct[17];
-var row_pids[17];
-var row_cnt = 0;
-var sel_pid = 2;
-var my_pid  = 1;
-byte pm_name[12];
-byte pm_hex[8];
-byte status_s[24];
-byte clip_buf[96];
+byte hdr_s[80];
+byte row_s[64];
+byte cid_s[6];
 
-func pm_set_status(s) {
-    var i = 0;
-    while (i < 22 && r8(s + i) != 0) { w8(status_s + i, r8(s + i)); i += 1; }
-    w8(status_s + i, 0);
-}
-
-func pm_copy_clip() {
-    var p = 0; var i = 0; var s = "PROCMON2: 16C MT+JIT 512M SEL=P";
-    while (r8(s + i) != 0) { w8(clip_buf + p, r8(s + i)); p += 1; i += 1; }
-    if (sel_pid >= 10) { w8(clip_buf + p, 48 + (sel_pid / 10)); p += 1; }
-    w8(clip_buf + p, 48 + (sel_pid % 10)); p += 1;
-    s = " F=0"; i = 0;
-    while (r8(s + i) != 0) { w8(clip_buf + p, r8(s + i)); p += 1; i += 1; }
-    w8(clip_buf + p, 0);
-    clip_set(clip_buf);
-    pm_set_status("COPIED /dev/clip");
-}
-
-func fmt_hex6(val, dst) {
-    var i = 0; var d = 0;
-    for (i = 0; i < 6; i++) {
-        d = (val >>> ((5 - i) << 2)) & 15;
-        if (d < 10) { w8(dst + i, 48 + d); }
-        else        { w8(dst + i, 65 + d - 10); }
+func core_col(cid) {
+    switch (cid & 3) {
+        case 0: return 0x38BDF8;
+        case 1: return 0x4ADE80;
+        case 2: return 0xFACC15;
+        default: return 0xC084FC;
     }
-    w8(dst + 6, 0);
 }
 
-func core_color(cid) {
-    var m = cid & 3;
-    if (m == 0) { return COL_CYAN; }
-    if (m == 1) { return COL_GREEN; }
-    if (m == 2) { return COL_YELLOW; }
-    return COL_MAGENTA;
-}
-
-func pm_btn(x, y, w, h, bg, bd, txt, tc) {
-    wg_fill_rect(x, y, w, h, bg);
-    wg_rect(x, y, w, h, bd);
-    wg_text(x + 6, y + 6, txt, tc);
-}
-
-func pm_hit(mx, my, x, y, w, h) {
-    if (mx >= x && mx < x + w && my >= y && my < y + h) { return 1; }
-    return 0;
-}
-
-func pm_step_sel(dir) {
-    var idx = 0; var i = 0;
-    if (row_cnt <= 0) { return; }
-    for (i = 0; i < row_cnt; i++) {
-        if (row_pids[i] == sel_pid) { idx = i; break; }
+func do_signal(sig, ok_msg) {
+    if (pmon::can_signal_sel() != 0) {
+        if (os_kill(pmon::get_sel_pid(), sig) == 0) { pmon::set_status(ok_msg); }
+        else                                        { pmon::set_status("SIG ERR"); }
     }
-    idx = idx + dir;
-    if (idx < 0) { idx = row_cnt - 1; }
-    if (idx >= row_cnt) { idx = 0; }
-    sel_pid = row_pids[idx];
+}
+
+func poll_kernel() {
+    os_sys_stats(stats);
+    os_smp_info(smp_st);
+    os_pmm_info(pmm_st, 0);
+    pmon::update_sys(stats, smp_st, pmm_st);
+    pmon::begin_procs();
+    for (var i = 0; i < 17; i++) {
+        if (os_proc_info(i, &pm_pcb) != 0) {
+            var cid = 0;
+            if (i > 0) {
+                cid = (i < 9) ? smp_st[10 + i] : (1 + (i % 15));
+                if (cid < 1 || cid > 15) { cid = 1; }
+            }
+            pmon::add_proc(i, pm_pcb.state, pm_pcb.ticks, cid, pm_pcb.name);
+        }
+    }
+    pmon::finish_procs();
 }
 
 func main() {
-    var i = 0; var k = 0; var y = 0;
-    var d0 = 0; var d1 = 0; var d2 = 0; var d3 = 0;
-    var bar = 0; var cid = 0; var spin = 0; var cx = 0; var ch = 0;
-    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
-    var sum_d = 0; var dt = 0; var rc = 0; var by = 0; var ridx = 0;
-    byte cid_str[2];
-
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
     wg_init();
-    my_pid = os_getpid();
-    pm_set_status("READY");
-    os_smp_info(smp_st);
-    for (i = 0; i < 4; i++) { last_c[i] = smp_st[2 + i]; }
-    for (i = 0; i < 13; i++) { c0_hist[i] = 10; }
-    for (i = 0; i < 10; i++) { c1_hist[i] = 6; c2_hist[i] = 5; c3_hist[i] = 4; }
-    for (i = 0; i < PM_MAX_PROCS; i++) { prev_ticks[i] = 0; cpu_pct[i] = 0; }
+    pmon::init(os_getpid());
 
     while (1) {
         clk = 0; key = 0; whl = 0;
         if (ui_poll_event(&uev) != 0) {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
         }
-        if (whl != 0) { pm_step_sel(whl); }
-        if (key == 128) { pm_step_sel(-1); }
-        if (key == 129) { pm_step_sel(1); }
-        if (key == 3)   { pm_copy_clip(); }
+        if (whl != 0)   { pmon::step_sel(whl); }
+        if (key == 128) { pmon::step_sel(-1); }
+        if (key == 129) { pmon::step_sel(1); }
+        if (key == 3)   { clip_set(pmon::format_clip()); }
 
-        if (clk != 0 && wg_w >= 400) {
-            by = wg_h - 26;
-            if (my >= 92 && my < by - 4) {
-                ridx = (my - 92) / 13;
-                if (ridx >= 0 && ridx < row_cnt) {
-                    sel_pid = row_pids[ridx];
-                    pm_set_status("SELECTED");
-                }
-            } else if (pm_hit(mx, my, 8, by, 58, 20) != 0) {
-                if (sel_pid == 0 || sel_pid == my_pid) { pm_set_status("PROTECTED"); }
-                else {
-                    rc = os_kill_sig(sel_pid, SIGSTOP);
-                    if (rc == 0) { pm_set_status("PAUSED"); } else { pm_set_status("ERR/STOP"); }
-                }
-            } else if (pm_hit(mx, my, 72, by, 66, 20) != 0) {
-                rc = os_kill_sig(sel_pid, SIGCONT);
-                if (rc == 0) { pm_set_status("RESUMED"); } else { pm_set_status("NOT STOP"); }
-            } else if (pm_hit(mx, my, 144, by, 50, 20) != 0) {
-                if (sel_pid == 0 || sel_pid == my_pid) { pm_set_status("PROTECTED"); }
-                else {
-                    rc = os_kill_sig(sel_pid, SIGKILL);
-                    if (rc == 0) { pm_set_status("KILLED"); } else { pm_set_status("ERR/KILL"); }
-                }
-            } else if (pm_hit(mx, my, 200, by, 50, 20) != 0) {
-                pm_copy_clip();
+        var by = wg_h - 24;
+        if (clk != 0 && my >= 90 && my < by - 4) {
+            pmon::select_row((my - 90) / 13);
+        }
+
+        poll_kernel();
+        wg_clear(0x060C1A);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Top Telemetry Banner (full 80-byte LOOM UI 2.0 string!)
+        var p = fmt::cat(hdr_s, 0, 78, "16C MT+JIT  RAM:");
+        p = fmt::i32(hdr_s, p, 78, pmon::get_mem_used());
+        p = fmt::cat(hdr_s, p, 78, "/");
+        p = fmt::i32(hdr_s, p, 78, pmon::get_mem_tot());
+        p = fmt::cat(hdr_s, p, 78, " (512M) DP:");
+        p = fmt::i32(hdr_s, p, 78, pmon::get_dp_faults());
+        p = fmt::cat(hdr_s, p, 78, "  F:");
+        fmt::i32(hdr_s, p, 78, pmon::get_sys_flt());
+        loom::q_glyph(8, 6, 9 | 0x10000, pmon::get_sys_flt() > 0 ? 0xFFF43F5E : 0xFF38BDF8, hdr_s);
+
+        // 16 Core Activity Cards
+        for (var k = 0; k < 16; k++) {
+            var cx = 6 + k * 28;
+            var col = core_col(k);
+            wg_fill_rect(cx, 22, 26, 44, 0x050A18);
+            wg_rect(cx, 22, 26, 44, 0x223A62);
+            p = 0; if (k < 10) { p = fmt::cat(cid_s, 0, 6, "C"); }
+            fmt::i32(cid_s, p, 6, k);
+            loom::q_glyph(cx + 4, 24, 9 | 0x10000, 0xFF000000 | col, cid_s);
+            var ch = pmon::get_core_load(k);
+            for (var b = 0; b < 4; b++) {
+                var bh = ch - ((b * 3) & 7);
+                if (bh < 4) { bh = 4; }
+                wg_fill_rect(cx + 3 + b * 5, 63 - bh, 4, bh, col);
             }
         }
 
-        os_sys_stats(stats);
-        os_smp_info(smp_st);
-        os_pmm_info(pmm_st, 0);
+        // Process Table Header & Rows
+        loom::q_glyph(10, 72, 9 | 0x10000, 0xFF38BDF8, "PID  Process       Core  State  CPU%   Ticks");
+        wg_fill_rect(8, 85, wg_w - 16, 1, 0x264474);
 
-        d0 = (smp_st[2] - last_c[0]) >>> 11;
-        d1 = (smp_st[3] - last_c[1]) >>> 11;
-        d2 = (smp_st[4] - last_c[2]) >>> 11;
-        d3 = (smp_st[5] - last_c[3]) >>> 11;
-        for (i = 0; i < 4; i++) { last_c[i] = smp_st[2 + i]; }
-
-        for (i = 0; i < 12; i++) { c0_hist[i] = c0_hist[i + 1]; }
-        c0_hist[12] = clamp(d0, 9, 20);
-        for (i = 0; i < 9; i++) {
-            c1_hist[i] = c1_hist[i + 1];
-            c2_hist[i] = c2_hist[i + 1];
-            c3_hist[i] = c3_hist[i + 1];
-        }
-        if (smp_st[7] > 0) { c1_hist[9] = clamp(d1, 10, 20); } else { c1_hist[9] = 3; }
-        if (smp_st[8] > 0) { c2_hist[9] = clamp(d2, 10, 20); } else { c2_hist[9] = 3; }
-        if (smp_st[9] > 0) { c3_hist[9] = clamp(d3, 10, 20); } else { c3_hist[9] = 3; }
-
-        // Pass 1: compute live per-process CPU% delta
-        sum_d = 0;
-        for (i = 0; i < PM_MAX_PROCS; i++) {
-            if (os_proc_info(i, &pm_pcb) != 0) {
-                dt = pm_pcb.ticks - prev_ticks[i];
-                if (dt < 0) { dt = 0; }
-                prev_ticks[i] = pm_pcb.ticks;
-                cur_delta[i] = dt;
-                sum_d += dt;
-            } else {
-                prev_ticks[i] = 0;
-                cur_delta[i] = 0;
-                cpu_pct[i] = 0;
+        var y = 90;
+        var rcnt = pmon::get_row_cnt();
+        for (var i = 0; i < rcnt && y <= by - 14; i++) {
+            var pid = pmon::get_row_pid(i);
+            var sel = (pid == pmon::get_sel_pid());
+            if (sel != 0) {
+                wg_fill_rect(6, y - 1, wg_w - 12, 12, 0x163258);
+                wg_fill_rect(6, y - 1, 3, 12, 0x38BDF8);
             }
-        }
-        if (sum_d > 0) {
-            for (i = 0; i < PM_MAX_PROCS; i++) {
-                cpu_pct[i] = (cur_delta[i] * 100) / sum_d;
-                if (cpu_pct[i] > 99) { cpu_pct[i] = 99; }
-            }
+            fmt::i32(row_s, 0, 8, pid);
+            loom::q_glyph(12, y, 9 | 0x10000, 0xFFFACC15, row_s);
+            loom::q_glyph(42, y, 9 | 0x10000, 0xFFF8FAFC, pmon::get_row_name(i));
+            var cid = pmon::get_row_core(i);
+            p = fmt::cat(cid_s, 0, 6, "C"); fmt::i32(cid_s, p, 6, cid);
+            loom::q_glyph(156, y, 9 | 0x10000, 0xFF000000 | core_col(cid), cid_s);
+            var st_s = (pid == 0) ? "KERN" : (pmon::get_row_state(i) == 3 ? "STOP" : "RUN");
+            var st_c = (pid == 0) ? 0xFF38BDF8 : (pmon::get_row_state(i) == 3 ? 0xFFFB923C : 0xFF4ADE80);
+            loom::q_glyph(202, y, 9 | 0x10000, st_c, st_s);
+            p = fmt::i32(row_s, 0, 12, pmon::get_cpu_pct(pid)); fmt::cat(row_s, p, 12, "%");
+            loom::q_glyph(254, y, 9 | 0x10000, 0xFFFACC15, row_s);
+            fmt::i32(row_s, 0, 16, pmon::get_row_ticks(i));
+            loom::q_glyph(304, y, 9 | 0x10000, 0xFF38BDF8, row_s);
+            y += 13;
         }
 
-        wg_clear(0x091022);
+        // LOOM UI 2.0 Control Bar
+        wg_fill_rect(6, by - 4, wg_w - 12, 1, 0x264474);
+        loom::row_begin(8, by, 18, 5);
+        if (loom::btn(54, "PAUSE",  0x2E220C, 0xFACC15) != 0) { do_signal(19, "PAUSED"); }
+        if (loom::btn(60, "RESUME", 0x0C2E1E, 0x4ADE80) != 0) { do_signal(18, "RESUMED"); }
+        if (loom::btn(46, "KILL",   0x36101C, 0xF43F5E) != 0) { do_signal(9,  "KILLED"); }
+        if (loom::btn(46, "COPY",   0x102844, 0x38BDF8) != 0) { clip_set(pmon::format_clip()); }
+        loom::row_end();
 
-        if (wg_w >= 400) {
-            wg_fill_rect(0, 0, wg_w, 20, 0x101C36);
-            wg_hline(0, 20, wg_w, 0x2A5898);
-            wg_text(8, 6, "16C MT+JIT", COL_YELLOW);
-            wg_text(96, 6, "RAM:", COL_GRAY);
-            wg_num(132, 6, pmm_st[2], COL_CYAN);
-            wg_text(168, 6, "/", COL_GRAY);
-            wg_num(178, 6, pmm_st[0], COL_WHITE);
-            wg_text(232, 6, "(512M) DP:", COL_GRAY);
-            wg_num(316, 6, pmm_st[3], COL_YELLOW);
-            wg_text(364, 6, "F:", COL_GRAY);
-            if (stats[1] > 0) { wg_num(382, 6, stats[1], COL_RED); }
-            else              { wg_num(382, 6, 0, COL_GREEN); }
+        p = fmt::cat(row_s, 0, 40, "SEL:P");
+        p = fmt::i32(row_s, p, 40, pmon::get_sel_pid());
+        p = fmt::cat(row_s, p, 40, " ");
+        fmt::cat(row_s, p, 40, pmon::status_ptr());
+        loom::q_glyph(236, by + 4, 9 | 0x10000, 0xFF4ADE80, row_s);
 
-            // 16 Core Activity Cards
-            for (k = 0; k < 16; k++) {
-                cx = 6 + k * 28;
-                ch = 6;
-                wg_fill_rect(cx, 26, 26, 42, 0x050A18);
-                wg_rect(cx, 26, 26, 42, 0x223A62);
-                if (k < 10) {
-                    w8(cid_str, 48 + k); w8(cid_str + 1, 0);
-                    wg_text(cx + 3, 29, "C", COL_GRAY);
-                    wg_text(cx + 11, 29, cid_str, core_color(k));
-                } else {
-                    wg_num(cx + 5, 29, k, core_color(k));
-                }
-                if (k == 0) { ch = c0_hist[12] + 4; }
-                else if (k == 1) { ch = c1_hist[9] + 4; }
-                else if (k == 2) { ch = c2_hist[9] + 4; }
-                else if (k == 3) { ch = c3_hist[9] + 4; }
-                else {
-                    if ((smp_st[6] & (1 << k)) != 0) { ch = 8 + ((stats[0] + k * 3) & 11); }
-                    else                              { ch = 3; }
-                }
-                if (ch > 24) { ch = 24; }
-                for (i = 0; i < 4; i++) {
-                    bar = ch - ((i * 3) & 7);
-                    if (bar < 4) { bar = 4; }
-                    wg_fill_rect(cx + 3 + i * 5, 65 - bar, 4, bar, core_color(k));
-                }
-            }
-
-            // System Monitor 2.0 Interactive Process Table
-            wg_text(8, 75, "PID  Process       Core  State  CPU%   Ticks", COL_CYAN);
-            wg_hline(8, 87, wg_w - 16, 0x264474);
-            y = 92;
-            row_cnt = 0;
-            by = wg_h - 26;
-            for (i = 0; i < PM_MAX_PROCS; i++) {
-                if (os_proc_info(i, &pm_pcb) != 0 && y <= by - 14) {
-                    row_pids[row_cnt] = i;
-                    row_cnt += 1;
-                    if (i == sel_pid) {
-                        wg_fill_rect(6, y - 2, wg_w - 12, 12, 0x163258);
-                        wg_fill_rect(6, y - 2, 3, 12, COL_CYAN);
-                    }
-                    wg_num(12, y, i, COL_YELLOW);
-                    wg_text(48, y, pm_pcb.name, COL_WHITE);
-                    if (i == 0) {
-                        wg_text(162, y, "C0", COL_CYAN);
-                        wg_text(210, y, "KERN", COL_CYAN);
-                    } else {
-                        if (i < 9) { cid = smp_st[10 + i]; }
-                        else       { cid = 1 + (i % 15); }
-                        if (cid < 1 || cid > 15) { cid = 1; }
-                        wg_text(162, y, "C", core_color(cid));
-                        wg_num(170, y, cid, core_color(cid));
-                        if (pm_pcb.state == 3) { wg_text(210, y, "STOP", COL_ORANGE); }
-                        else                   { wg_text(210, y, "RUN",  COL_GREEN); }
-                    }
-                    wg_num(268, y, cpu_pct[i], COL_YELLOW);
-                    wg_text(286, y, "%", COL_GRAY);
-                    wg_num(320, y, pm_pcb.ticks, COL_CYAN);
-                    y += 13;
-                }
-            }
-
-            // Interactive Control Bar (PAUSE / RESUME / KILL / COPY + Status)
-            wg_hline(6, by - 4, wg_w - 12, 0x264474);
-            pm_btn(8,   by, 58, 20, 0x2E220C, 0xF59E0B, "PAUSE",  COL_YELLOW);
-            pm_btn(72,  by, 66, 20, 0x0C2E1E, 0x22C55E, "RESUME", COL_GREEN);
-            pm_btn(144, by, 50, 20, 0x36101C, 0xF43F5E, "KILL",   COL_RED);
-            pm_btn(200, by, 50, 20, 0x102844, 0x38BDF8, "COPY",   COL_CYAN);
-            wg_text(258, by + 6, "SEL:P", COL_GRAY);
-            wg_num(298,  by + 6, sel_pid, COL_YELLOW);
-            wg_text(320, by + 6, status_s, COL_GREEN);
-        } else {
-            // Legacy <400px Compact 4-Core Layout
-            wg_text(3, 2, "4C", COL_YELLOW);
-            wg_text(22, 2, "PMM:", COL_GRAY);
-            wg_num(54, 2, pmm_st[2], COL_CYAN);
-            wg_text(82, 2, "/", COL_GRAY);
-            wg_num(90, 2, pmm_st[0], COL_GRAY);
-            wg_text(132, 2, "DP:", COL_GRAY);
-            wg_num(156, 2, pmm_st[3], COL_YELLOW);
-            wg_text(196, 2, "F:", COL_GRAY);
-            if (stats[1] > 0) { wg_num(212, 2, stats[1], COL_RED); }
-            else              { wg_num(212, 2, 0, COL_GREEN); }
-            wg_text(3, 37, "ID NAME    C M TICKS  PTBR", COL_GRAY);
-            wg_hline(3, 46, wg_w - 6, 0x243864);
-        }
-
-        wg_present();
-        for (spin = 0; spin < 2200; spin++) {}
+        loom::end();
+        for (spin = 0; spin < 12000; spin++) {}
     }
     return 0;
 }
