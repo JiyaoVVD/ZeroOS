@@ -1,0 +1,215 @@
+// =============================================================================
+// /src/apps/tempo/mod_tempo.z - TEMPO Calendar & Schedule Engine (R130, #33)
+// Pure decoupled module tmp: ZLang 18.0 enum/typedef + Gregorian math + cal.cfg
+// =============================================================================
+
+import fmt;
+
+#ifndef Z_STD_TYPES
+#define Z_STD_TYPES 1
+typedef int  i32;
+typedef byte u8;
+#endif
+
+module tmp {
+    enum EvKind {
+        EV_WORK = 0,
+        EV_MEET = 1,
+        EV_MILE = 2
+    };
+
+    const MAX_EV = 16;
+
+    i32 cur_y = 2026;
+    i32 cur_m = 12;
+    i32 cur_d = 14;
+    i32 tod_y = 2026;
+    i32 tod_m = 12;
+    i32 tod_d = 14;
+
+    i32 n_ev = 0;
+    i32 ev_y[16];
+    i32 ev_m[16];
+    i32 ev_d[16];
+    i32 ev_k[16];
+    u8  ev_txt[640]; // 16 * 40
+
+    func is_leap(y) {
+        if ((y % 400) == 0) { return 1; }
+        if ((y % 100) == 0) { return 0; }
+        if ((y % 4) == 0)   { return 1; }
+        return 0;
+    }
+
+    func days_in_m(y, m) {
+        switch (m) {
+            case 2: return is_leap(y) != 0 ? 29 : 28;
+            case 4: return 30;
+            case 6: return 30;
+            case 9: return 30;
+            case 11: return 30;
+            default: return 31;
+        }
+    }
+
+    // Sakamoto's day-of-week algorithm (0=Sun .. 6=Sat)
+    func dow(y, m, d) {
+        i32 yy = y;
+        i32 t = 0;
+        if (m < 3) { yy -= 1; }
+        switch (m) {
+            case 1: t = 0; break;
+            case 2: t = 3; break;
+            case 3: t = 2; break;
+            case 4: t = 5; break;
+            case 5: t = 0; break;
+            case 6: t = 3; break;
+            case 7: t = 5; break;
+            case 8: t = 1; break;
+            case 9: t = 4; break;
+            case 10: t = 6; break;
+            case 11: t = 2; break;
+            default: t = 4; break;
+        }
+        return (yy + yy / 4 - yy / 100 + yy / 400 + t + d) % 7;
+    }
+
+    func mo_name(m) {
+        switch (m) {
+            case 1: return "JANUARY";
+            case 2: return "FEBRUARY";
+            case 3: return "MARCH";
+            case 4: return "APRIL";
+            case 5: return "MAY";
+            case 6: return "JUNE";
+            case 7: return "JULY";
+            case 8: return "AUGUST";
+            case 9: return "SEPTEMBER";
+            case 10: return "OCTOBER";
+            case 11: return "NOVEMBER";
+            default: return "DECEMBER";
+        }
+    }
+
+    func init_today(y, m, d) {
+        if (y >= 2020 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+            tod_y = y; tod_m = m; tod_d = d;
+            cur_y = y; cur_m = m; cur_d = d;
+        }
+    }
+
+    func add_ev(y, m, d, k, txt) {
+        if (n_ev >= MAX_EV) { return -1; }
+        i32 i = n_ev;
+        ev_y[i] = y; ev_m[i] = m; ev_d[i] = d; ev_k[i] = k;
+        fmt::cpy(ev_txt + i * 40, txt, 40);
+        n_ev += 1;
+        return i;
+    }
+
+    func del_day_ev(y, m, d) {
+        i32 i = 0; i32 j = 0; i32 k = 0;
+        for (i = n_ev - 1; i >= 0; i -= 1) {
+            if (ev_y[i] == y && ev_m[i] == m && ev_d[i] == d) {
+                for (j = i + 1; j < n_ev; j += 1) {
+                    ev_y[j - 1] = ev_y[j]; ev_m[j - 1] = ev_m[j];
+                    ev_d[j - 1] = ev_d[j]; ev_k[j - 1] = ev_k[j];
+                    for (k = 0; k < 40; k += 1) { ev_txt[(j - 1) * 40 + k] = ev_txt[j * 40 + k]; }
+                }
+                n_ev -= 1;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    func seed_default() {
+        n_ev = 0;
+        add_ev(tod_y, tod_m, tod_d, EV_MILE, "AURA 6.0 16C SMP Launch!");
+        add_ev(tod_y, tod_m, tod_d, EV_WORK, "TEMPO & COMPASS Release 130");
+        add_ev(tod_y, tod_m, tod_d, EV_MEET, "18:00 Architecture Sync");
+        add_ev(tod_y, tod_m, 10,    EV_WORK, "ZLang 18.0 3-Stage Fixed-Point");
+        add_ev(tod_y, tod_m, 18,    EV_MILE, "KEYSTONE + RELAY Security Audit");
+        add_ev(tod_y, tod_m, 25,    EV_MEET, "ZeroOS 26.0 Holiday Summit");
+    }
+
+    func has_ev(y, m, d) {
+        i32 i = 0; i32 cnt = 0;
+        for (i = 0; i < n_ev; i += 1) {
+            if (ev_y[i] == y && ev_m[i] == m && ev_d[i] == d) { cnt += 1; }
+        }
+        return cnt;
+    }
+
+    func ser_cal(dst, maxl) {
+        i32 p = 0; i32 i = 0;
+        for (i = 0; i < n_ev && p < maxl - 64; i += 1) {
+            p = fmt::i32(dst, p, maxl, ev_y[i]); p = fmt::ch(dst, p, maxl, 124);
+            p = fmt::i32(dst, p, maxl, ev_m[i]); p = fmt::ch(dst, p, maxl, 124);
+            p = fmt::i32(dst, p, maxl, ev_d[i]); p = fmt::ch(dst, p, maxl, 124);
+            p = fmt::i32(dst, p, maxl, ev_k[i]); p = fmt::ch(dst, p, maxl, 124);
+            p = fmt::cat(dst, p, maxl, ev_txt + i * 40);
+            p = fmt::ch(dst, p, maxl, 10);
+        }
+        return p;
+    }
+
+    func rd_int(src, len, p_pos) {
+        i32 pos = r32(p_pos); i32 v = 0; i32 c = 0;
+        while (pos < len) {
+            c = r8(src + pos);
+            if (c < 48 || c > 57) { break; }
+            v = v * 10 + (c - 48); pos += 1;
+        }
+        if (pos < len && r8(src + pos) == 124) { pos += 1; }
+        w32(p_pos, pos);
+        return v;
+    }
+
+    func deser_cal(src, len) {
+        i32 pos = 0; i32 y = 0; i32 m = 0; i32 d = 0; i32 k = 0; i32 j = 0;
+        u8 tb[40];
+        if (len < 10) { return 0; }
+        n_ev = 0;
+        while (pos < len && n_ev < MAX_EV) {
+            y = rd_int(src, len, &pos);
+            m = rd_int(src, len, &pos);
+            d = rd_int(src, len, &pos);
+            k = rd_int(src, len, &pos);
+            j = 0;
+            while (pos < len && r8(src + pos) != 10 && j < 39) {
+                w8(tb + j, r8(src + pos)); j += 1; pos += 1;
+            }
+            w8(tb + j, 0);
+            if (pos < len) { pos += 1; }
+            if (y >= 2020 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+                add_ev(y, m, d, k, tb);
+            }
+        }
+        return n_ev;
+    }
+
+    func prev_mo() {
+        cur_m -= 1; if (cur_m < 1) { cur_m = 12; cur_y -= 1; }
+        i32 dm = days_in_m(cur_y, cur_m); if (cur_d > dm) { cur_d = dm; }
+    }
+    func next_mo() {
+        cur_m += 1; if (cur_m > 12) { cur_m = 1; cur_y += 1; }
+        i32 dm = days_in_m(cur_y, cur_m); if (cur_d > dm) { cur_d = dm; }
+    }
+    func go_tod() { cur_y = tod_y; cur_m = tod_m; cur_d = tod_d; }
+
+    func get_y()  { return cur_y; }
+    func get_m()  { return cur_m; }
+    func get_d()  { return cur_d; }
+    func set_d(d) { cur_d = d; }
+    func get_ty() { return tod_y; }
+    func get_tm() { return tod_m; }
+    func get_td() { return tod_d; }
+    func get_n()  { return n_ev; }
+    func get_ey(i){ return ev_y[i]; }
+    func get_em(i){ return ev_m[i]; }
+    func get_ed(i){ return ev_d[i]; }
+    func get_ek(i){ return ev_k[i]; }
+    func get_et(i){ return ev_txt + i * 40; }
+}

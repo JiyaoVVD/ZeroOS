@@ -1,0 +1,51 @@
+// =============================================================================
+// /src/tests/test_r130.z - Release 130 Verification (TEMPO + COMPASS A*)
+// =============================================================================
+
+import fmt;
+import tmp;
+import cmap;
+
+u8 cal_b[1024];
+
+func put_s(s) { i32 i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+func main() {
+    i32 pass = 0; i32 ln = 0; i32 cnt = 0;
+    i32 p1 = 0; i32 d1 = 0; i32 p2 = 0; i32 d2 = 0;
+    put_s("=== Release 130 Verification (TEMPO + COMPASS A*) ==="); put_nl();
+
+    // 1. TEMPO Gregorian Calendar Math (2026-12-14 is Monday=1, 2024 leap, 2026 non-leap)
+    if (tmp::is_leap(2024) == 1 && tmp::is_leap(2026) == 0 && tmp::days_in_m(2024, 2) == 29 && tmp::dow(2026, 12, 14) == 1) {
+        pass += 1; put_s("[PASS 1/4] TEMPO Gregorian calendar & Sakamoto DOW OK"); put_nl();
+    } else { put_s("[FAIL 1/4] TEMPO calendar math"); put_nl(); }
+
+    // 2. TEMPO calendar.cfg serialize / deserialize round-trip
+    tmp::init_today(2026, 12, 14);
+    tmp::seed_default();
+    tmp::add_ev(2026, 12, 20, 0, "Custom Test Event");
+    ln = tmp::ser_cal(cal_b, 1000);
+    cnt = tmp::deser_cal(cal_b, ln);
+    if (ln > 100 && cnt == 7 && tmp::has_ev(2026, 12, 14) == 3) {
+        pass += 1; put_s("[PASS 2/4] TEMPO /home/calendar.cfg round-trip OK"); put_nl();
+    } else { put_s("[FAIL 2/4] TEMPO round-trip"); put_nl(); }
+
+    // 3. COMPASS A* Shortest Path 0 -> 19 (uses diagonal shortcut 6->12!)
+    p1 = cmap::run_astar(0, 19);
+    d1 = cmap::get_dist();
+    if (p1 >= 5 && p1 <= 7 && cmap::get_pn(0) == 0 && cmap::get_pn(p1 - 1) == 19 && d1 > 3000 && d1 < 5500) {
+        pass += 1; put_s("[PASS 3/4] COMPASS A* shortest-path 0->19 optimal OK"); put_nl();
+    } else { put_s("[FAIL 3/4] COMPASS A* 0->19"); put_nl(); }
+
+    // 4. COMPASS A* Reverse Symmetry (19 -> 0 exact same distance!)
+    p2 = cmap::run_astar(19, 0);
+    d2 = cmap::get_dist();
+    if (p2 == p1 && d2 == d1) {
+        pass += 1; put_s("[PASS 4/4] COMPASS A* reverse symmetry (19->0 == 0->19) OK"); put_nl();
+    } else { put_s("[FAIL 4/4] COMPASS symmetry"); put_nl(); }
+
+    if (pass == 4) { put_s("R130 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R130 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

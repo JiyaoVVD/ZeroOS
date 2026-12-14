@@ -1,0 +1,199 @@
+// =============================================================================
+// /src/apps/tempo/main.z - TEMPO Calendar & Schedule Hub (R130, Flagship #33)
+// ZLang 18.0 + LOOM UI 3.0 + sdk/fmt.z + HCR-001 RTC + /home/calendar.cfg
+// =============================================================================
+
+#define TEMPO_VER 10
+import fmt;
+import loom;
+import tmp;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte io_buf[2048];
+byte todo_buf[512];
+byte todo_l1[48];
+byte todo_l2[48];
+byte row_s[78];
+byte num_s[8];
+byte status_s[78];
+
+var todo_cnt = 0;
+
+func save_cal() {
+    i32 n = tmp::ser_cal(io_buf, 2000);
+    os_fs_write("/home/calendar.cfg", io_buf, n, 0);
+}
+
+func load_pulse_todos() {
+    i32 n = 0; i32 pos = 0; i32 r = 0; i32 k = 0; i32 c = 0; i32 dst = 0;
+    todo_cnt = 0;
+    fmt::cpy(todo_l1, "[ ] Sync with PULSE Focus Center", 46);
+    fmt::cpy(todo_l2, "[v] AURA 6.0 16C SMP Ready", 46);
+    n = os_fs_read("/home/todos.cfg", todo_buf, 500);
+    if (n <= 4) { return; }
+    w8(todo_buf + n, 0);
+    while (pos < n) {
+        if (r8(todo_buf + pos) == 10) { todo_cnt += 1; }
+        pos += 1;
+    }
+    if (todo_cnt == 0) { todo_cnt = 1; }
+    pos = 0;
+    for (r = 0; r < 2 && pos < n; r += 1) {
+        dst = (r == 0) ? todo_l1 : todo_l2;
+        k = 0;
+        while (pos < n && r8(todo_buf + pos) != 10 && k < 34) {
+            c = r8(todo_buf + pos);
+            if (c >= 32 && c < 127) { w8(dst + k, c); k += 1; }
+            pos += 1;
+        }
+        while (pos < n && r8(todo_buf + pos) != 10) { pos += 1; }
+        if (pos < n) { pos += 1; }
+        if (k > 0) { w8(dst + k, 0); }
+    }
+}
+
+func main() {
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_rtc = 0; i32 dt = 0; i32 ln = 0;
+    i32 cy = 0; i32 cm = 0; i32 cd = 0; i32 first_d = 0; i32 dim = 0;
+    i32 cell = 0; i32 r = 0; i32 c = 0; i32 day = 0; i32 cx = 0; i32 cy0 = 0;
+    i32 is_tod = 0; i32 is_sel = 0; i32 has_e = 0; i32 bg = 0; i32 bd = 0;
+    i32 ay = 0; i32 i = 0; i32 p = 0; i32 ek = 0; i32 shown = 0;
+
+    wg_init();
+    dt = os_rtc_date();
+    tmp::init_today((dt >> 16) & 65535, (dt >> 8) & 255, dt & 255);
+    ln = os_fs_read("/home/calendar.cfg", io_buf, 2000);
+    if (ln > 10 && tmp::deser_cal(io_buf, ln) > 0) {
+        fmt::cpy(status_s, "Loaded schedule from /home/calendar.cfg", 76);
+    } else {
+        tmp::seed_default();
+        save_cal();
+        fmt::cpy(status_s, "TEMPO synced with HCR-001 RTC & PULSE Focus", 76);
+    }
+    load_pulse_todos();
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        i32 now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) { last_rtc = now_rtc; dirty = 1; }
+        if (whl != 0) {
+            if (whl > 0) { tmp::next_mo(); } else { tmp::prev_mo(); }
+            dirty = 1;
+        }
+        if (key == 3) { clip_set(status_s); fmt::cpy(status_s, "Copied agenda -> /dev/clip", 76); dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "TEMPO | Calendar Hub");
+
+            loom::row_begin(200, 8, 20, 6);
+            if (loom::btn(56, "< PREV", 0x102A44, 0x38BDF8) != 0) { tmp::prev_mo(); dirty = 1; }
+            if (loom::btn(58, "TODAY",  0x0F3A26, 0x4ADE80) != 0) { tmp::go_tod(); dirty = 1; }
+            if (loom::btn(56, "NEXT >", 0x102A44, 0x38BDF8) != 0) { tmp::next_mo(); dirty = 1; }
+            if (loom::btn(72, "REMIND", 0x2E220C, 0xFACC15) != 0) {
+                os_ipc_send(0, 0x7E00, "TEMPO Reminder: Check today's agenda!", 37);
+                fmt::cpy(status_s, "Dispatched AURA/NEXUS reminder alert!", 76);
+                dirty = 1;
+            }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: Monthly Calendar Grid
+            cy = tmp::get_y(); cm = tmp::get_m(); cd = tmp::get_d();
+            p = fmt::cat(row_s, 0, 74, tmp::mo_name(cm));
+            p = fmt::ch(row_s, p, 74, 32);
+            fmt::i32(row_s, p, 74, cy);
+            loom::panel(6, 38, 332, 256, 0x081224, 0x204070, 0x38BDF8, row_s);
+            loom::q_glyph(18, 64, 9 | 0x10000, 0xFF94A3B8, "SUN    MON    TUE    WED    THU    FRI    SAT");
+
+            first_d = tmp::dow(cy, cm, 1);
+            dim = tmp::days_in_m(cy, cm);
+            for (cell = 0; cell < 42; cell += 1) {
+                r = cell / 7; c = cell % 7;
+                cx = 14 + c * 45; cy0 = 82 + r * 34;
+                day = cell - first_d + 1;
+                if (day >= 1 && day <= dim) {
+                    is_tod = (cy == tmp::get_ty() && cm == tmp::get_tm() && day == tmp::get_td()) ? 1 : 0;
+                    is_sel = (day == cd) ? 1 : 0;
+                    has_e  = tmp::has_ev(cy, cm, day);
+                    bg = is_sel != 0 ? 0x16385C : (is_tod != 0 ? 0x0E2E3A : 0x0B152A);
+                    bd = is_sel != 0 ? 0xFACC15 : (is_tod != 0 ? 0x38BDF8 : 0x1A2E4C);
+                    wg_fill_rect(cx, cy0, 41, 30, bg);
+                    wg_rect(cx, cy0, 41, 30, bd);
+                    if (has_e > 0) { wg_fill_rect(cx + 31, cy0 + 4, 6, 6, 0x4ADE80); }
+                    fmt::i32(num_s, 0, 6, day);
+                    loom::q_glyph(cx + 6, cy0 + 8, 9 | (is_sel != 0 ? 0x10000 : 0), is_sel != 0 ? 0xFFFACC15 : (is_tod != 0 ? 0xFF38BDF8 : 0xFFE2E8F0), num_s);
+                    if (clk != 0 && mx >= cx && mx < cx + 41 && my >= cy0 && my < cy0 + 30) {
+                        tmp::set_d(day); dirty = 1;
+                    }
+                } else {
+                    wg_fill_rect(cx, cy0, 41, 30, 0x060C1A);
+                }
+            }
+
+            // Right: Selected Day Agenda + PULSE Sync
+            p = fmt::cat(row_s, 0, 74, "AGENDA: ");
+            p = fmt::i32(row_s, p, 74, cy); p = fmt::ch(row_s, p, 74, 45);
+            p = fmt::pad2(row_s, p, 74, cm); p = fmt::ch(row_s, p, 74, 45);
+            fmt::pad2(row_s, p, 74, cd);
+            loom::panel(344, 38, 270, 152, 0x081224, 0x204070, 0x4ADE80, row_s);
+
+            ay = 66; shown = 0;
+            for (i = 0; i < tmp::get_n() && shown < 3; i += 1) {
+                if (tmp::get_ey(i) == cy && tmp::get_em(i) == cm && tmp::get_ed(i) == cd) {
+                    ek = tmp::get_ek(i);
+                    wg_fill_rect(352, ay - 2, 254, 24, 0x0C1A32);
+                    wg_rect(352, ay - 2, 254, 24, ek == 2 ? 0x4ADE80 : (ek == 1 ? 0xC084FC : 0x38BDF8));
+                    loom::q_glyph(358, ay + 4, 9, ek == 2 ? 0xFF4ADE80 : (ek == 1 ? 0xFFC084FC : 0xFF38BDF8), tmp::get_et(i));
+                    ay += 28; shown += 1;
+                }
+            }
+            if (shown == 0) {
+                loom::q_glyph(356, 78, 9, 0xFF64748B, "No events on this date. Click +ADD!");
+            }
+
+            loom::row_begin(352, 158, 24, 8);
+            if (loom::btn(84, "+ ADD EV", 0x0F3A26, 0x4ADE80) != 0) {
+                tmp::add_ev(cy, cm, cd, 0, "Deep Work: ZeroOS Sprint");
+                save_cal();
+                fmt::cpy(status_s, "Added event & saved -> /home/calendar.cfg", 76);
+                dirty = 1;
+            }
+            if (loom::btn(78, "DEL EV", 0x3A1620, 0xF87171) != 0) {
+                if (tmp::del_day_ev(cy, cm, cd) != 0) { save_cal(); fmt::cpy(status_s, "Removed event from /home/calendar.cfg", 76); }
+                dirty = 1;
+            }
+            loom::row_end();
+
+            // Right Bottom: PULSE Focus Tasks Sync
+            loom::panel(344, 196, 270, 98, 0x081224, 0x204070, 0xC084FC, "PULSE FOCUS SYNC (/home/todos.cfg)");
+            loom::q_glyph(354, 224, 9, 0xFF38BDF8, todo_l1);
+            loom::q_glyph(354, 244, 9, 0xFF4ADE80, todo_l2);
+            p = fmt::cat(row_s, 0, 74, "Synced Tasks: "); p = fmt::i32(row_s, p, 74, todo_cnt);
+            fmt::cat(row_s, p, 74, " | HCR-001 RTC Live");
+            loom::q_glyph(354, 268, 9, 0xFF94A3B8, row_s);
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 18");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}

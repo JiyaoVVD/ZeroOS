@@ -1,0 +1,200 @@
+// =============================================================================
+// /src/apps/compass/main.z - COMPASS Vector Map & A* Navigator (R130, #34)
+// ZLang 18.0 + LOOM UI 3.0 + sdk/fmt.z + Interactive 2D Vector Map & A* Routing
+// =============================================================================
+
+#define COMPASS_VER 10
+import fmt;
+import loom;
+import cmap;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte row_s[78];
+byte status_s[78];
+
+const MX0 = 10;
+const MY0 = 62;
+
+func draw_line(x0, y0, x1, y1, col, thick) {
+    i32 dx = x1 - x0; i32 dy = y1 - y0;
+    i32 adx = dx < 0 ? (0 - dx) : dx;
+    i32 ady = dy < 0 ? (0 - dy) : dy;
+    i32 sx = dx >= 0 ? 1 : -1;
+    i32 sy = dy >= 0 ? 1 : -1;
+    i32 err = adx - ady;
+    i32 e2 = 0; i32 step = 0;
+    while (step < 500) {
+        if (x0 >= MX0 && x0 < MX0 + 362 && y0 >= MY0 && y0 < MY0 + 224) {
+            wg_fill_rect(x0, y0, thick, thick, col);
+        }
+        if (x0 == x1 && y0 == y1) { break; }
+        e2 = err << 1;
+        if (e2 > (0 - ady)) { err -= ady; x0 += sx; }
+        if (e2 < adx)       { err += adx; y0 += sy; }
+        step += 1;
+    }
+}
+
+func map_x(i) {
+    i32 z = cmap::get_zm();
+    return MX0 + 180 + (((cmap::get_nx(i) - 180) * z) / 100);
+}
+
+func map_y(i) {
+    i32 z = cmap::get_zm();
+    return MY0 + 112 + (((cmap::get_ny(i) - 112) * z) / 100);
+}
+
+func format_status() {
+    i32 p = fmt::cat(status_s, 0, 76, "A* Route: ");
+    p = fmt::cat(status_s, p, 76, cmap::node_name(cmap::get_s()));
+    p = fmt::cat(status_s, p, 76, " -> ");
+    p = fmt::cat(status_s, p, 76, cmap::node_name(cmap::get_g()));
+    p = fmt::cat(status_s, p, 76, " (");
+    p = fmt::i32(status_s, p, 76, cmap::get_dist());
+    fmt::cat(status_s, p, 76, " m)");
+}
+
+func main() {
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_rtc = 0; i32 route_i = 0;
+    i32 e = 0; i32 u = 0; i32 v = 0; i32 i = 0; i32 px = 0; i32 py = 0;
+    i32 col = 0; i32 p = 0; i32 wy = 0; i32 n_s = 0; i32 n_g = 0;
+
+    wg_init();
+    cmap::run_astar(0, 19);
+    format_status();
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        i32 now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) { last_rtc = now_rtc; dirty = 1; }
+        if (whl != 0) {
+            if (whl > 0) { cmap::zoom_in(); } else { cmap::zoom_out(); }
+            dirty = 1;
+        }
+        if (key == 3) { clip_set(status_s); fmt::cpy(status_s, "Copied A* route -> /dev/clip", 76); dirty = 1; }
+
+        // Click any map landmark node to re-route Goal via A*!
+        if (clk != 0 && mx >= MX0 && mx < MX0 + 362 && my >= MY0 && my < MY0 + 224) {
+            for (i = 0; i < 20; i += 1) {
+                px = map_x(i); py = map_y(i);
+                if (mx >= px - 10 && mx <= px + 10 && my >= py - 10 && my <= py + 10) {
+                    cmap::run_astar(cmap::get_s(), i);
+                    format_status();
+                    dirty = 1;
+                    break;
+                }
+            }
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "COMPASS | Vector A* Map");
+
+            loom::row_begin(206, 8, 20, 5);
+            if (loom::btn(76, "NEXT RTE", 0x0F3A26, 0x4ADE80) != 0) {
+                route_i = (route_i + 1) & 3;
+                if (route_i == 0) { cmap::run_astar(0, 19); }
+                else if (route_i == 1) { cmap::run_astar(15, 4); }
+                else if (route_i == 2) { cmap::run_astar(2, 17); }
+                else { cmap::run_astar(10, 8); }
+                format_status(); dirty = 1;
+            }
+            if (loom::btn(50, "SWAP", 0x261242, 0xC084FC) != 0) {
+                n_s = cmap::get_s(); n_g = cmap::get_g();
+                cmap::run_astar(n_g, n_s);
+                format_status(); dirty = 1;
+            }
+            if (loom::btn(48, "ZM+", 0x102A44, 0x38BDF8) != 0) { cmap::zoom_in(); dirty = 1; }
+            if (loom::btn(48, "ZM-", 0x102A44, 0x38BDF8) != 0) { cmap::zoom_out(); dirty = 1; }
+            if (loom::btn(52, "COPY", 0x2E220C, 0xFACC15) != 0) { clip_set(status_s); fmt::cpy(status_s, "Copied A* route -> /dev/clip", 76); dirty = 1; }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: Interactive 2D Vector City Map
+            loom::panel(6, 38, 372, 256, 0x060D1E, 0x204070, 0x38BDF8, "HYPERION METRO VECTOR MAP (CLICK NODE)");
+            // Decorative Vector Park & River
+            wg_fill_rect(MX0 + 148, MY0 + 114, 78, 56, 0x09241D);
+            wg_rect(MX0 + 148, MY0 + 114, 78, 56, 0x14533B);
+            wg_fill_rect(MX0 + 2, MY0 + 56, 360, 10, 0x09213E);
+
+            // Draw All 32 Roads (non-path first, then glowing A* path on top!)
+            for (e = 0; e < 32; e += 1) {
+                if (cmap::edge_on_path(e) == 0) {
+                    u = cmap::get_eu(e); v = cmap::get_ev(e);
+                    draw_line(map_x(u), map_y(u), map_x(v), map_y(v), 0x1C3558, 1);
+                }
+            }
+            for (e = 0; e < 32; e += 1) {
+                if (cmap::edge_on_path(e) != 0) {
+                    u = cmap::get_eu(e); v = cmap::get_ev(e);
+                    draw_line(map_x(u) - 1, map_y(u) - 1, map_x(v) - 1, map_y(v) - 1, 0x38BDF8, 3);
+                    draw_line(map_x(u), map_y(u), map_x(v), map_y(v), 0xFACC15, 1);
+                }
+            }
+
+            // Draw All 20 Landmark Nodes
+            for (i = 0; i < 20; i += 1) {
+                px = map_x(i); py = map_y(i);
+                col = (i == cmap::get_s()) ? 0x4ADE80
+                    : (i == cmap::get_g() ? 0xFACC15
+                    : (cmap::get_onp(i) != 0 ? 0x38BDF8 : 0x475569));
+                wg_fill_rect(px - 4, py - 4, 9, 9, col);
+                wg_rect(px - 5, py - 5, 11, 11, 0x040914);
+            }
+            // Key Map Landmark Labels
+            loom::q_glyph(map_x(0) + 6,  map_y(0) - 12, 8 | 0x10000, 0xFF4ADE80, "HYPERION");
+            loom::q_glyph(map_x(6) + 6,  map_y(6) - 12, 8, 0xFF38BDF8, "PRISM LAB");
+            loom::q_glyph(map_x(12) + 6, map_y(12) - 12,8, 0xFF4ADE80, "CENTRAL PARK");
+            loom::q_glyph(map_x(19) - 52,map_y(19) - 14,8 | 0x10000, 0xFFFACC15, "ORBITAL");
+
+            // Right: A* Route Telemetry & Waypoints
+            loom::panel(384, 38, 230, 256, 0x081224, 0x204070, 0x4ADE80, "A* SHORTEST PATH");
+            p = fmt::cat(row_s, 0, 74, "START: "); fmt::cat(row_s, p, 74, cmap::node_name(cmap::get_s()));
+            loom::q_glyph(394, 66, 9 | 0x10000, 0xFF4ADE80, row_s);
+            p = fmt::cat(row_s, 0, 74, "GOAL : "); fmt::cat(row_s, p, 74, cmap::node_name(cmap::get_g()));
+            loom::q_glyph(394, 84, 9 | 0x10000, 0xFFFACC15, row_s);
+
+            p = fmt::cat(row_s, 0, 74, "DIST : "); p = fmt::i32(row_s, p, 74, cmap::get_dist());
+            p = fmt::cat(row_s, p, 74, " m ("); p = fmt::i32(row_s, p, 74, (cmap::get_dist() / 400) + 1);
+            fmt::cat(row_s, p, 74, " min)");
+            loom::q_glyph(394, 104, 9, 0xFF38BDF8, row_s);
+
+            p = fmt::cat(row_s, 0, 74, "HOPS : "); p = fmt::i32(row_s, p, 74, cmap::get_plen());
+            p = fmt::cat(row_s, p, 74, " | EXPANDED: "); fmt::i32(row_s, p, 74, cmap::get_exp());
+            loom::q_glyph(394, 122, 9, 0xFFC084FC, row_s);
+
+            wg_fill_rect(394, 140, 210, 1, 0x1E3A5F);
+            wy = 148;
+            for (i = 0; i < cmap::get_plen() && i < 7; i += 1) {
+                p = fmt::i32(row_s, 0, 74, i + 1);
+                p = fmt::cat(row_s, p, 74, ". ");
+                fmt::cat(row_s, p, 74, cmap::node_name(cmap::get_pn(i)));
+                loom::q_glyph(396, wy, 9, i == 0 ? 0xFF4ADE80 : (i == cmap::get_plen() - 1 ? 0xFFFACC15 : 0xFFE2E8F0), row_s);
+                wy += 19;
+            }
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 18");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}
