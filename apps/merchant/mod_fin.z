@@ -1,0 +1,145 @@
+// =============================================================================
+// /src/apps/merchant/mod_fin.z - MERCHANT Personal Finance Engine (R134, #37)
+// Pure decoupled module fin: ZLang 19.0 + CSV persistence + budget analytics
+// =============================================================================
+
+#pragma once
+typedef int  i32;
+typedef byte u8;
+
+import fmt;
+
+module fin {
+    enum FinCat {
+        FC_INC    = 0,
+        FC_HOUSE  = 1,
+        FC_FOOD   = 2,
+        FC_TECH   = 3,
+        FC_TRAVEL = 4
+    };
+
+    const MAX_TX = 16;
+
+    i32 n_tx = 0;
+    i32 tx_cat[16];
+    i32 tx_amt[16];
+    u8  tx_desc[448]; // 16 * 28
+
+    i32 cat_bud[5] = { 0, 1800, 600, 800, 500 };
+    i32 cat_sum[5];
+    i32 tot_inc = 0;
+    i32 tot_exp = 0;
+    i32 net_sav = 0;
+    i32 bud_pct = 0;
+
+    func cat_name(c) {
+        switch (c) {
+            case 0: return "Income";
+            case 1: return "Housing";
+            case 2: return "Food";
+            case 3: return "Tech";
+            default: return "Travel";
+        }
+    }
+
+    func recalc() {
+        i32 i = 0; i32 c = 0; i32 tot_bud = 0;
+        for (i = 0; i < 5; i += 1) { cat_sum[i] = 0; }
+        tot_inc = 0; tot_exp = 0;
+        for (i = 0; i < n_tx; i += 1) {
+            c = tx_cat[i] % 5;
+            cat_sum[c] += tx_amt[i];
+            if (c == FC_INC) { tot_inc += tx_amt[i]; }
+            else             { tot_exp += tx_amt[i]; }
+        }
+        net_sav = tot_inc - tot_exp;
+        tot_bud = cat_bud[1] + cat_bud[2] + cat_bud[3] + cat_bud[4];
+        bud_pct = (tot_bud > 0) ? ((tot_exp * 100) / tot_bud) : 0;
+        if (bud_pct > 100) { bud_pct = 100; }
+    }
+
+    func add_tx(cat, amt, desc) {
+        i32 i = 0; i32 k = 0;
+        if (n_tx >= MAX_TX) {
+            for (i = 1; i < MAX_TX; i += 1) {
+                tx_cat[i - 1] = tx_cat[i];
+                tx_amt[i - 1] = tx_amt[i];
+                for (k = 0; k < 28; k += 1) { tx_desc[(i - 1) * 28 + k] = tx_desc[i * 28 + k]; }
+            }
+            n_tx = MAX_TX - 1;
+        }
+        tx_cat[n_tx] = cat % 5;
+        tx_amt[n_tx] = amt;
+        fmt::cpy(tx_desc + n_tx * 28, desc, 28);
+        n_tx += 1;
+        recalc();
+        return n_tx;
+    }
+
+    func seed_default() {
+        n_tx = 0;
+        add_tx(FC_INC,    6500, "ZeroOS Core Salary");
+        add_tx(FC_INC,    1200, "Compiler Consulting");
+        add_tx(FC_HOUSE,  1650, "Apartment Rent");
+        add_tx(FC_FOOD,    420, "Weekly Groceries");
+        add_tx(FC_TECH,    540, "ZS-32 Dev Board");
+        add_tx(FC_TRAVEL,  310, "Hyperion Rail Pass");
+        add_tx(FC_TECH,    140, "Cloud Compute Pack");
+    }
+
+    func ser_csv(dst, maxl) {
+        i32 p = 0; i32 i = 0;
+        p = fmt::cat(dst, 0, maxl, "Cat,Amount,Description\n");
+        for (i = 0; i < n_tx && p < maxl - 48; i += 1) {
+            p = fmt::i32(dst, p, maxl, tx_cat[i]); p = fmt::ch(dst, p, maxl, 44);
+            p = fmt::i32(dst, p, maxl, tx_amt[i]); p = fmt::ch(dst, p, maxl, 44);
+            p = fmt::cat(dst, p, maxl, tx_desc + i * 28);
+            p = fmt::ch(dst, p, maxl, 10);
+        }
+        return p;
+    }
+
+    func rd_csv_i(src, len, p_pos) {
+        i32 pos = r32(p_pos); i32 v = 0; i32 c = 0;
+        while (pos < len) {
+            c = r8(src + pos);
+            if (c < 48 || c > 57) { break; }
+            v = v * 10 + (c - 48); pos += 1;
+        }
+        if (pos < len && r8(src + pos) == 44) { pos += 1; }
+        w32(p_pos, pos);
+        return v;
+    }
+
+    func deser_csv(src, len) {
+        i32 pos = 0; i32 cat = 0; i32 amt = 0; i32 k = 0;
+        u8 db[28];
+        if (len < 20) { return 0; }
+        // Skip header line
+        while (pos < len && r8(src + pos) != 10) { pos += 1; }
+        if (pos < len) { pos += 1; }
+        n_tx = 0;
+        while (pos < len && n_tx < MAX_TX) {
+            cat = rd_csv_i(src, len, &pos);
+            amt = rd_csv_i(src, len, &pos);
+            k = 0;
+            while (pos < len && r8(src + pos) != 10 && k < 27) { w8(db + k, r8(src + pos)); k += 1; pos += 1; }
+            w8(db + k, 0);
+            if (pos < len) { pos += 1; }
+            if (amt > 0) { add_tx(cat, amt, db); }
+        }
+        recalc();
+        return n_tx;
+    }
+
+    func get_n()     { return n_tx; }
+    func get_inc()   { return tot_inc; }
+    func get_exp()   { return tot_exp; }
+    func get_sav()   { return net_sav; }
+    func get_bpct()  { return bud_pct; }
+    func get_csum(c) { return cat_sum[c % 5]; }
+    func get_cbud(c) { return cat_bud[c % 5]; }
+    func get_tcat(i) { return tx_cat[i]; }
+    func get_tamt(i) { return tx_amt[i]; }
+    func get_tdsc(i) { return tx_desc + i * 28; }
+}

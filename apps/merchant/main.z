@@ -1,0 +1,148 @@
+// =============================================================================
+// /src/apps/merchant/main.z - MERCHANT Finance & Budget Studio (R134, #37)
+// ZLang 19.0 + LOOM UI 3.0 + sdk/fmt.z + /home/finance.csv Interop with LEDGER
+// =============================================================================
+
+#pragma once
+#define MERCHANT_VER 10
+import fmt;
+import loom;
+import fin;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte io_buf[2048];
+byte row_s[78];
+byte status_s[78];
+
+var add_cyc = 0;
+
+func save_csv() {
+    i32 n = fin::ser_csv(io_buf, 2000);
+    os_fs_write("/home/finance.csv", io_buf, n, 0);
+}
+
+func main() {
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_rtc = 0; i32 ln = 0; i32 p = 0; i32 c = 0; i32 i = 0;
+    i32 cs = 0; i32 cb = 0; i32 pct = 0; i32 bw = 0; i32 ty = 0; i32 col = 0;
+
+    wg_init();
+    ln = os_fs_read("/home/finance.csv", io_buf, 2000);
+    if (ln > 24 && fin::deser_csv(io_buf, ln) > 0) {
+        fmt::cpy(status_s, "Loaded /home/finance.csv (LEDGER CSV Compatible)", 76);
+    } else {
+        fin::seed_default();
+        save_csv();
+        fmt::cpy(status_s, "Seeded monthly budget -> /home/finance.csv", 76);
+    }
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        i32 now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) { last_rtc = now_rtc; dirty = 1; }
+        if (key == 3) { clip_set(status_s); fmt::cpy(status_s, "Copied finance summary -> /dev/clip", 76); dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x4ADE80, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF4ADE80, "MERCHANT | Finance Studio");
+
+            loom::row_begin(226, 8, 20, 5);
+            if (loom::btn(74, "+ EXPENSE", 0x3A1620, 0xF87171) != 0) {
+                add_cyc = (add_cyc + 1) & 3;
+                fin::add_tx(1 + add_cyc, 85 + add_cyc * 30, "Quick Expense Entry");
+                save_csv();
+                fmt::cpy(status_s, "Added expense & saved -> /home/finance.csv", 76);
+                dirty = 1;
+            }
+            if (loom::btn(74, "+ INCOME",  0x0F3A26, 0x4ADE80) != 0) {
+                fin::add_tx(0, 500, "Freelance Bonus");
+                save_csv();
+                fmt::cpy(status_s, "Added +$500 income -> /home/finance.csv", 76);
+                dirty = 1;
+            }
+            if (loom::btn(72, "SAVE CSV",  0x102A44, 0x38BDF8) != 0) { save_csv(); fmt::cpy(status_s, "Exported /home/finance.csv!", 76); dirty = 1; }
+            if (loom::btn(56, "COPY",      0x2E220C, 0xFACC15) != 0) {
+                p = fmt::cat(row_s, 0, 74, "MERCHANT: Inc=$"); p = fmt::i32(row_s, p, 74, fin::get_inc());
+                p = fmt::cat(row_s, p, 74, " Exp=$"); p = fmt::i32(row_s, p, 74, fin::get_exp());
+                p = fmt::cat(row_s, p, 74, " Sav=$"); fmt::i32(row_s, p, 74, fin::get_sav());
+                clip_set(row_s); fmt::cpy(status_s, "Copied KPI summary -> /dev/clip", 76); dirty = 1;
+            }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Top KPI Strip (4 Metric Cards)
+            loom::panel(6, 38, 148, 46, 0x081B18, 0x166534, 0x4ADE80, 0);
+            loom::q_glyph(14, 44, 8, 0xFF94A3B8, "TOTAL INCOME");
+            p = fmt::cat(row_s, 0, 32, "+$"); fmt::i32(row_s, p, 32, fin::get_inc());
+            loom::q_glyph(14, 60, 12 | 0x10000, 0xFF4ADE80, row_s);
+
+            loom::panel(160, 38, 148, 46, 0x1F0D14, 0x7F1D1D, 0xF87171, 0);
+            loom::q_glyph(168, 44, 8, 0xFF94A3B8, "TOTAL EXPENSE");
+            p = fmt::cat(row_s, 0, 32, "-$"); fmt::i32(row_s, p, 32, fin::get_exp());
+            loom::q_glyph(168, 60, 12 | 0x10000, 0xFFF87171, row_s);
+
+            loom::panel(314, 38, 148, 46, 0x081628, 0x1E3A8A, 0x38BDF8, 0);
+            loom::q_glyph(322, 44, 8, 0xFF94A3B8, "NET SAVINGS");
+            p = fmt::cat(row_s, 0, 32, "+$"); fmt::i32(row_s, p, 32, fin::get_sav());
+            loom::q_glyph(322, 60, 12 | 0x10000, 0xFF38BDF8, row_s);
+
+            loom::panel(468, 38, 146, 46, 0x1F1808, 0x854D0E, 0xFACC15, 0);
+            loom::q_glyph(476, 44, 8, 0xFF94A3B8, "BUDGET USED");
+            p = fmt::i32(row_s, 0, 32, fin::get_bpct()); fmt::cat(row_s, p, 32, "% of $3700");
+            loom::q_glyph(476, 60, 12 | 0x10000, 0xFFFACC15, row_s);
+
+            // Left: Category Budget Progress Bars (y=90..294)
+            loom::panel(6, 90, 294, 204, 0x081224, 0x204070, 0x38BDF8, "CATEGORY BUDGET UTILIZATION");
+            for (c = 1; c <= 4; c += 1) {
+                cs = fin::get_csum(c); cb = fin::get_cbud(c);
+                pct = (cb > 0) ? ((cs * 100) / cb) : 0; if (pct > 100) { pct = 100; }
+                ty = 118 + (c - 1) * 42;
+                p = fmt::cat(row_s, 0, 64, fin::cat_name(c));
+                p = fmt::cat(row_s, p, 64, ": $"); p = fmt::i32(row_s, p, 64, cs);
+                p = fmt::cat(row_s, p, 64, " / $"); p = fmt::i32(row_s, p, 64, cb);
+                p = fmt::cat(row_s, p, 64, " ("); p = fmt::i32(row_s, p, 64, pct); fmt::cat(row_s, p, 64, "%)");
+                col = (c == 1) ? 0x38BDF8 : (c == 2 ? 0x4ADE80 : (c == 3 ? 0xC084FC : 0xFACC15));
+                loom::q_glyph(16, ty, 9 | 0x10000, 0xFF000000 | col, row_s);
+                wg_fill_rect(16, ty + 16, 272, 14, 0x050A16);
+                wg_rect(16, ty + 16, 272, 14, 0x1E3A5F);
+                bw = (268 * pct) / 100;
+                if (bw > 0) { wg_fill_rect(18, ty + 18, bw, 10, pct >= 90 ? 0xF87171 : col); }
+            }
+
+            // Right: Recent Transactions Ledger
+            loom::panel(306, 90, 308, 204, 0x081224, 0x204070, 0x4ADE80, "TRANSACTIONS (/home/finance.csv)");
+            ty = 116;
+            for (i = fin::get_n() - 1; i >= 0 && ty < 276; i -= 1) {
+                wg_fill_rect(314, ty - 2, 292, 20, 0x0B162C);
+                c = fin::get_tcat(i);
+                p = fmt::cat(row_s, 0, 64, c == 0 ? "[+] $" : "[-] $");
+                p = fmt::i32(row_s, p, 64, fin::get_tamt(i));
+                p = fmt::cat(row_s, p, 64, "  ");
+                fmt::cat(row_s, p, 64, fin::get_tdsc(i));
+                loom::q_glyph(320, ty + 2, 9, c == 0 ? 0xFF4ADE80 : 0xFFE2E8F0, row_s);
+                ty += 23;
+            }
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 19");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}

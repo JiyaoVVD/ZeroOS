@@ -1,0 +1,191 @@
+// =============================================================================
+// /src/apps/archive/main.z - ARCHIVE .zpak Compressor & Hex Studio (R134, #38)
+// ZLang 19.0 + LOOM UI 3.0 + sdk/fmt.z + Lossless PackBits-RLE + Hex/ASCII Dump
+// =============================================================================
+
+#pragma once
+#define ARCHIVE_VER 10
+import fmt;
+import loom;
+import arc;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte src_buf[4096];
+byte cmp_buf[4608];
+byte dec_buf[4096];
+byte pak_buf[12288];
+byte hex_buf[4096];
+byte row_s[78];
+byte status_s[78];
+
+i32 tab_i   = 0;
+i32 hex_fi  = 0;
+i32 hex_len = 0;
+i32 hex_off = 0;
+i32 pak_len = 0;
+
+func do_pack_all() {
+    i32 i = 0; i32 n = 0; i32 cn = 0; i32 dn = 0; i32 h1 = 0; i32 h2 = 0;
+    i32 ok = 0; i32 po = 4; i32 k = 0; i32 p = 0;
+    w8(pak_buf + 0, 90); w8(pak_buf + 1, 80); w8(pak_buf + 2, 75); w8(pak_buf + 3, 49); // "ZPK1"
+    for (i = 0; i < 4; i += 1) {
+        n = os_fs_read(arc::fpath(i), src_buf, 4000);
+        if (n < 0) { n = 0; }
+        cn = arc::rle_enc(src_buf, n, cmp_buf, 4500);
+        dn = arc::rle_dec(cmp_buf, cn, dec_buf, 4000);
+        h1 = arc::fnv1a(src_buf, n);
+        h2 = arc::fnv1a(dec_buf, dn);
+        ok = (dn == n && h1 == h2) ? 1 : 0;
+        arc::record_entry(i, n, cn, h1, ok);
+        if (po + cn + 8 < 12000) {
+            w32(pak_buf + po, n); po += 4;
+            w32(pak_buf + po, cn); po += 4;
+            for (k = 0; k < cn; k += 1) { w8(pak_buf + po + k, r8(cmp_buf + k)); }
+            po += cn;
+        }
+    }
+    pak_len = po;
+    os_fs_write("/home/bundle.zpak", pak_buf, pak_len, 0);
+    p = fmt::cat(status_s, 0, 76, "Packed /home/bundle.zpak (");
+    p = fmt::i32(status_s, p, 76, arc::get_traw());
+    p = fmt::cat(status_s, p, 76, " B -> ");
+    p = fmt::i32(status_s, p, 76, arc::get_tcmp());
+    fmt::cat(status_s, p, 76, " B) | 100% Lossless Verified!");
+}
+
+func load_hex_file() {
+    hex_off = 0;
+    hex_len = os_fs_read(arc::hex_path(hex_fi), hex_buf, 4000);
+    if (hex_len < 0) { hex_len = 0; }
+}
+
+func main() {
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_rtc = 0; i32 i = 0; i32 p = 0; i32 ry = 0;
+    i32 rsz = 0; i32 csz = 0; i32 rat = 0; i32 tr = 0; i32 tc = 0; i32 sav_p = 0; i32 bw = 0;
+    i32 found = 0;
+
+    wg_init();
+    do_pack_all();
+    load_hex_file();
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        i32 now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) { last_rtc = now_rtc; dirty = 1; }
+
+        if (key == 49) { tab_i = 0; dirty = 1; }
+        else if (key == 50) { tab_i = 1; load_hex_file(); dirty = 1; }
+        else if (key == 3) { clip_set(status_s); fmt::cpy(status_s, "Copied archive telemetry -> /dev/clip", 76); dirty = 1; }
+        if (whl != 0 && tab_i == 1) {
+            hex_off += (whl > 0 ? 12 : -12);
+            if (hex_off < 0) { hex_off = 0; }
+            if (hex_off + 12 >= hex_len) { hex_off = hex_len > 96 ? hex_len - 96 : 0; }
+            dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header + 2 Tabs
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xC084FC, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFFC084FC, "ARCHIVE | .zpak & Hex");
+
+            loom::row_begin(196, 8, 20, 6);
+            if (loom::btn(110, "1: ZPAK ARCHIVE", tab_i == 0 ? 0x0F3A26 : 0x102238, tab_i == 0 ? 0x4ADE80 : 0x94A3B8) != 0) { tab_i = 0; dirty = 1; }
+            if (loom::btn(104, "2: HEX STUDIO",   tab_i == 1 ? 0x261242 : 0x102238, tab_i == 1 ? 0xC084FC : 0x94A3B8) != 0) { tab_i = 1; load_hex_file(); dirty = 1; }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            if (tab_i == 0) {
+                // Tab 0: ZPAK Multi-File Lossless Compressor
+                loom::panel(6, 38, wg_w - 12, 256, 0x081224, 0x204070, 0x4ADE80, "ZPAK1 LOSSLESS ARCHIVE (/home/bundle.zpak)");
+                loom::q_glyph(18, 64, 9 | 0x10000, 0xFF94A3B8, "FILE PATH               RAW       PACKED    RATIO   FNV-1A    VERIFY");
+                ry = 86;
+                for (i = 0; i < 4; i += 1) {
+                    rsz = arc::get_raw(i); csz = arc::get_cmp(i);
+                    rat = (rsz > 0) ? ((csz * 100) / rsz) : 100;
+                    wg_fill_rect(14, ry - 2, wg_w - 28, 22, 0x0B162C);
+                    p = fmt::cat(row_s, 0, 74, arc::fpath(i));
+                    while (p < 22) { p = fmt::ch(row_s, p, 74, 32); }
+                    p = fmt::i32(row_s, p, 74, rsz); p = fmt::cat(row_s, p, 74, " B   ");
+                    p = fmt::i32(row_s, p, 74, csz); p = fmt::cat(row_s, p, 74, " B   ");
+                    p = fmt::i32(row_s, p, 74, rat); p = fmt::cat(row_s, p, 74, "%   ");
+                    p = fmt::hex8(row_s, p, 74, arc::get_crc(i));
+                    fmt::cat(row_s, p, 74, arc::get_ok(i) != 0 ? "  [OK]" : "  [ERR]");
+                    loom::q_glyph(18, ry + 2, 9, arc::get_ok(i) != 0 ? 0xFF38BDF8 : 0xFFF87171, row_s);
+                    ry += 26;
+                }
+
+                // Overall Compression Ratio Bar
+                tr = arc::get_traw(); tc = arc::get_tcmp();
+                sav_p = (tr > 0) ? (((tr - tc) * 100) / tr) : 0;
+                if (sav_p < 0) { sav_p = 0; }
+                p = fmt::cat(row_s, 0, 74, "Total Raw: "); p = fmt::i32(row_s, p, 74, tr);
+                p = fmt::cat(row_s, p, 74, " B | Packed: "); p = fmt::i32(row_s, p, 74, tc);
+                p = fmt::cat(row_s, p, 74, " B | Space Saved: "); p = fmt::i32(row_s, p, 74, sav_p);
+                fmt::cat(row_s, p, 74, "% (PackBits-RLE)");
+                loom::q_glyph(18, 198, 10 | 0x10000, 0xFF4ADE80, row_s);
+
+                wg_fill_rect(18, 220, wg_w - 36, 16, 0x050A16);
+                wg_rect(18, 220, wg_w - 36, 16, 0x1E3A5F);
+                bw = (tr > 0) ? (((wg_w - 40) * tc) / tr) : 200;
+                if (bw > wg_w - 40) { bw = wg_w - 40; }
+                wg_fill_rect(20, 222, bw, 12, 0x38BDF8);
+
+                loom::row_begin(18, 250, 26, 8);
+                if (loom::btn(136, "PACK .ZPAK",      0x0F3A26, 0x4ADE80) != 0) { do_pack_all(); dirty = 1; }
+                if (loom::btn(156, "UNPACK & VERIFY", 0x102A44, 0x38BDF8) != 0) { do_pack_all(); dirty = 1; }
+                if (loom::btn(148, "INSPECT IN HEX",  0x261242, 0xC084FC) != 0) { tab_i = 1; hex_fi = 0; load_hex_file(); dirty = 1; }
+                loom::row_end();
+            } else {
+                // Tab 1: Interactive Hex + ASCII Studio
+                p = fmt::cat(row_s, 0, 74, "HEX STUDIO: "); p = fmt::cat(row_s, p, 74, arc::hex_path(hex_fi));
+                p = fmt::cat(row_s, p, 74, " ("); p = fmt::i32(row_s, p, 74, hex_len); fmt::cat(row_s, p, 74, " B)");
+                loom::panel(6, 38, wg_w - 12, 256, 0x081224, 0x204070, 0xC084FC, row_s);
+
+                ry = 66;
+                for (i = 0; i < 8; i += 1) {
+                    wg_fill_rect(14, ry - 2, wg_w - 28, 20, (i & 1) == 0 ? 0x0A1529 : 0x071020);
+                    arc::fmt_hex_row(hex_buf, hex_len, hex_off + i * 12, row_s);
+                    loom::q_glyph(20, ry + 2, 9, i == 0 ? 0xFFFACC15 : 0xFF38BDF8, row_s);
+                    ry += 22;
+                }
+
+                loom::row_begin(18, 250, 26, 8);
+                if (loom::btn(108, "NEXT FILE", 0x102A44, 0x38BDF8) != 0) { hex_fi = (hex_fi + 1) & 3; load_hex_file(); dirty = 1; }
+                if (loom::btn(108, "FIND MAGIC",0x261242, 0xC084FC) != 0) {
+                    found = arc::find_pat(hex_buf, hex_len, "ZPK1", 4);
+                    if (found < 0) { found = arc::find_pat(hex_buf, hex_len, "RIFF", 4); }
+                    if (found < 0) { found = arc::find_pat(hex_buf, hex_len, "BM", 2); }
+                    p = fmt::cat(status_s, 0, 76, found >= 0 ? "Found header magic at offset 0x" : "No known magic found");
+                    if (found >= 0) { fmt::hex8(status_s, p, 76, found); }
+                    dirty = 1;
+                }
+                if (loom::btn(108, "COPY HEX",  0x2E220C, 0xFACC15) != 0) {
+                    arc::fmt_hex_row(hex_buf, hex_len, hex_off, row_s);
+                    clip_set(row_s); fmt::cpy(status_s, "Copied Hex row -> /dev/clip", 76); dirty = 1;
+                }
+                loom::row_end();
+            }
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 19");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}

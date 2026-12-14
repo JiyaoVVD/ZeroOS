@@ -1,12 +1,12 @@
 // =============================================================================
-// /src/tests/zverify_all.z - ZeroOS 26.0 Release 131 Full-Stack Verification
+// /src/tests/zverify_all.z - ZeroOS 26.0 Release 134 Full-Stack Verification
 // Compiled with ZLang 17.0 (/sys/zsc3.rom) | Audits all 8 architectural pillars
 // 19/19 All-Flagship Fleet + ZLang 17.0 Array Initializer Lists
 // =============================================================================
 
 #define R102_MAGIC 102
 #define R102_EXPECT_ZLANG 160
-#define FLAGSHIP_CNT 36
+#define FLAGSHIP_CNT 38
 
 import snap;
 
@@ -136,7 +136,9 @@ func app_path(i) {
     if (i == 32) { return "/bin/tempo.app"; }
     if (i == 33) { return "/bin/compass.app"; }
     if (i == 34) { return "/bin/keystone.app"; }
-    return "/bin/relay.app";
+    if (i == 35) { return "/bin/relay.app"; }
+    if (i == 36) { return "/bin/merchant.app"; }
+    return "/bin/archive.app";
 }
 
 func desk_path(i) {
@@ -175,7 +177,9 @@ func desk_path(i) {
     if (i == 32) { return "/etc/apps/tempo.desktop"; }
     if (i == 33) { return "/etc/apps/compass.desktop"; }
     if (i == 34) { return "/etc/apps/keystone.desktop"; }
-    return "/etc/apps/relay.desktop";
+    if (i == 35) { return "/etc/apps/relay.desktop"; }
+    if (i == 36) { return "/etc/apps/merchant.desktop"; }
+    return "/etc/apps/archive.desktop";
 }
 
 func seed_ramdisk_fs() {
@@ -237,7 +241,7 @@ func main() {
     mnt = fs_mount();
     if (mnt == 0) { seed_ramdisk_fs(); }
 
-    puts_u("=== ZeroOS 26.0 Release 131 Full-Stack Verification ===\n");
+    puts_u("=== ZeroOS 26.0 Release 134 Full-Stack Verification ===\n");
 
     // [1/8] ZLang 17.0 Language, Preprocessor & Initializer Lists
     ok = 0;
@@ -282,7 +286,7 @@ func main() {
         if (fsize(app_path(i)) > 0 && fsize(desk_path(i)) > 0) { cnt = cnt + 1; }
     }
     ok = (cnt == FLAGSHIP_CNT && fsize("/bin/lumen.app") > 20000 && fsize("/bin/zsettings.app") > 15000);
-    puts_u("[4/8] 36/36 All-Flagship Fleet (+KEYSTONE,+RELAY)   ... ");
+    puts_u("[4/8] 38/38 All-Flagship Fleet (+MERCHANT,+ARCHIVE)   ... ");
     passed += print_res(ok);
 
     // [5/8] ZSO 2.0 Shared Libraries
@@ -318,7 +322,7 @@ func main() {
 
     puts_u("RESULT: "); puti_u(passed); puts_u("/8 PASS");
     if (passed == 8) {
-        puts_u(" -- ZEROOS 26.0 RELEASE 131 VERIFIED!\n");
+        puts_u(" -- ZEROOS 26.0 RELEASE 134 VERIFIED!\n");
     } else {
         puts_u(" -- VERIFICATION INCOMPLETE!\n");
     }

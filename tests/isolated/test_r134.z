@@ -1,0 +1,56 @@
+// =============================================================================
+// /src/tests/test_r134.z - Release 134 Verification (MERCHANT + ARCHIVE)
+// =============================================================================
+
+#pragma once
+import fmt;
+import fin;
+import arc;
+
+u8 csv_b[1024];
+u8 raw_b[256];
+u8 cmp_b[300];
+u8 dec_b[256];
+
+func put_s(s) { i32 i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+func main() {
+    i32 pass = 0; i32 ln = 0; i32 cnt = 0; i32 i = 0;
+    i32 cn = 0; i32 dn = 0; i32 h1 = 0; i32 h2 = 0; i32 pos = 0;
+    put_s("=== Release 134 Verification (MERCHANT + ARCHIVE) ==="); put_nl();
+
+    // 1. MERCHANT budget totals & net savings math
+    fin::seed_default();
+    if (fin::get_inc() == 7700 && fin::get_exp() == 3060 && fin::get_sav() == 4640 && fin::get_bpct() == 82) {
+        pass += 1; put_s("[PASS 1/4] MERCHANT KPI math (Inc=7700 Exp=3060 Sav=4640 82%) OK"); put_nl();
+    } else { put_s("[FAIL 1/4] MERCHANT KPI"); put_nl(); }
+
+    // 2. MERCHANT CSV serialize / deserialize round-trip
+    ln = fin::ser_csv(csv_b, 1000);
+    cnt = fin::deser_csv(csv_b, ln);
+    if (ln > 120 && cnt == 7 && fin::get_sav() == 4640) {
+        pass += 1; put_s("[PASS 2/4] MERCHANT /home/finance.csv round-trip OK"); put_nl();
+    } else { put_s("[FAIL 2/4] MERCHANT CSV"); put_nl(); }
+
+    // 3. ARCHIVE lossless PackBits-RLE compress/decompress + compression ratio
+    for (i = 0; i < 120; i += 1) { w8(raw_b + i, (i < 80) ? 65 : (48 + (i & 7))); }
+    w8(raw_b + 120, 90); w8(raw_b + 121, 80); w8(raw_b + 122, 75); w8(raw_b + 123, 49); // "ZPK1"
+    cn = arc::rle_enc(raw_b, 124, cmp_b, 280);
+    dn = arc::rle_dec(cmp_b, cn, dec_b, 250);
+    h1 = arc::fnv1a(raw_b, 124);
+    h2 = arc::fnv1a(dec_b, dn);
+    if (cn < 60 && dn == 124 && h1 == h2) {
+        pass += 1; put_s("[PASS 3/4] ARCHIVE lossless PackBits-RLE (<50% size, FNV match) OK"); put_nl();
+    } else { put_s("[FAIL 3/4] ARCHIVE RLE"); put_nl(); }
+
+    // 4. ARCHIVE Hex Studio pattern search
+    pos = arc::find_pat(raw_b, 124, "ZPK1", 4);
+    if (pos == 120) {
+        pass += 1; put_s("[PASS 4/4] ARCHIVE Hex Studio pattern search (off=120) OK"); put_nl();
+    } else { put_s("[FAIL 4/4] ARCHIVE Hex search"); put_nl(); }
+
+    if (pass == 4) { put_s("R134 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R134 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}
