@@ -1,0 +1,172 @@
+// =============================================================================
+// /src/tests/test_r121.z - Release 121 HYPERION TOOLCHAIN 2.0 Verification (5/5)
+// Tests: ZLang 17.0 3-Stage Fixed-Point + zld 2.0 + Module 2D Arrays
+//        + switch/case Range + sdk/fmt.z + LOOM UI 2.0 (80B + 4 widgets)
+// =============================================================================
+
+static_assert(__ZLANG__ == 170);
+
+import fmt;
+import loom;
+
+// Lightweight headless stubs for testing LOOM UI 2.0 widgets in standalone ROM
+var mock_draws = 0;
+func wg_fill_rect(x, y, w, h, col) { mock_draws += 1; }
+func wg_rect(x, y, w, h, col)      { mock_draws += 1; }
+func wg_present()                  { mock_draws += 1; }
+func wg_glyph(x, y, sz, col, s)    { mock_draws += 1; }
+
+// Pillar 2: Module-scoped 2D var/byte arrays
+module r121_mod {
+    var  mat[3][4];
+    byte grid[3][4];
+
+    func calc_2d(r, c, v) {
+        mat[r][c] = v * 10;
+        grid[r][c] = (v + 3) & 255;
+        return mat[r][c] + grid[r][c];
+    }
+
+    func sum_mod_2d() {
+        var s = 0;
+        for (var r = 0; r < 3; r++) {
+            for (var c = 0; c < 4; c++) {
+                s += mat[r][c] + grid[r][c];
+            }
+        }
+        return s;
+    }
+}
+
+func classify_char(ch) {
+    var res = 0;
+    switch (ch) {
+        case '0' .. '9':
+            res = 1;
+            break;
+        case 'a' .. 'z':
+        case 'A' .. 'Z':
+            res = 2;
+            break;
+        case 10:
+        case 13:
+            res = 3;
+            break;
+        default:
+            res = 9;
+            break;
+    }
+    return res;
+}
+
+byte t_buf[128];
+const F_BUF1 = 0x00420000;
+const F_BUF2 = 0x00460000;
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+
+func fnv1a_u(buf, len) {
+    var h = 0x811C9DC5;
+    for (var i = 0; i < len; i++) {
+        h = (h ^ (r8(buf + i) & 255)) * 16777619;
+    }
+    return h;
+}
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 121 HYPERION TOOLCHAIN 2.0 Verification ===\n");
+    var mnt = fs_mount();
+
+    // [1/5] ZLang 17.0 Compiler Version + Fixed-Point / zld 2.0 Check
+    var p1_ok = 0;
+    if (mnt != 0) {
+        var n2 = fs_read("/home/zsc3_s2.rom", F_BUF1, 120000);
+        var n3 = fs_read("/home/zsc3_s3.rom", F_BUF2, 120000);
+        var h2 = fnv1a_u(F_BUF1, n2);
+        var h3 = fnv1a_u(F_BUF2, n3);
+        var ino_zld = fs_resolve("/sys/zld.rom");
+        var zld_sz = ino_zld > 0 ? r32(fs_inode_ptr(ino_zld) + 4) : 0;
+        p1_ok = (n2 > 100000 && n2 == n3 && h2 == h3 && zld_sz > 20000);
+    } else {
+        float fa = 4.25; float fb = 2.0; float fc = fa * fb;
+        p1_ok = (__ZLANG__ == 170 && fc == 8.5);
+    }
+    if (p1_ok != 0) {
+        puts_u("[1/5] ZLang 17.0 (__ZLANG__=170) + Fixed-Point / FPU: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/5] ZLang 17.0 / Fixed-Point: FAIL\n");
+    }
+
+    // [2/5] Module-scoped 2D arrays
+    var v1 = r121_mod::calc_2d(1, 2, 7); // 70 + 10 = 80
+    var v2 = r121_mod::calc_2d(2, 3, 5); // 50 + 8 = 58
+    var tot = r121_mod::sum_mod_2d();    // 80 + 58 = 138
+    if (v1 == 80 && v2 == 58 && tot == 138) {
+        puts_u("[2/5] ZLang 17.0 64B Module Sym + Module 2D Arrays: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/5] Module 2D / 64B Sym: FAIL\n");
+    }
+
+    // [3/5] switch / case / default + ZLang 17.0 Range Cases (case '0'..'9':)
+    var sw_ok = (classify_char('5') == 1 && classify_char('0') == 1 &&
+                 classify_char('m') == 2 && classify_char('Z') == 2 &&
+                 classify_char(10)  == 3 && classify_char(13)  == 3 &&
+                 classify_char('!') == 9);
+    if (sw_ok != 0) {
+        puts_u("[3/5] ZLang 17.0 switch/case/default + Range Cases: PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[3/5] switch/case Range: FAIL\n");
+    }
+
+    // [4/5] sdk/fmt.z (fmt::cat, fmt::i32, fmt::hex32, fmt::clock)
+    var p = fmt::cat(t_buf, 0, 120, "VAL=");
+    p = fmt::i32(t_buf, p, 120, -42);
+    p = fmt::cat(t_buf, p, 120, " HEX=0x");
+    p = fmt::hex32(t_buf, p, 120, 0x0008BEEF);
+    var fmt_ok1 = fmt::eq(t_buf, "VAL=-42 HEX=0x0008BEEF");
+    fmt::clock(t_buf, (12 << 16) | (34 << 8) | 56);
+    var fmt_ok2 = fmt::eq(t_buf, "12:34:56");
+    if (fmt_ok1 != 0 && fmt_ok2 != 0) {
+        puts_u("[4/5] sdk/fmt.z (cat/i32/hex32/clock): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[4/5] sdk/fmt.z: FAIL\n");
+    }
+
+    // [5/5] LOOM UI 2.0 (80B Retina glyph + tabs + slider + progress + textbox)
+    var long_s = "LOOM UI 2.0 Supports Full 80-Byte Status Strings Without Any Truncation!";
+    loom::begin(620, 326, 80, 15, 1);
+    loom::q_glyph(10, 10, 9, 0xFFFFFFFF, long_s);
+    var len_ok = (fmt::len(loom::glyph_txt(0)) == fmt::len(long_s));
+    var tab_hit = loom::tabs(10, 10, 60, 20, 0, "TAB0", "TAB1", "TAB2", 0);
+
+    loom::begin(620, 326, 60, 50, 1);
+    loom::row_begin(10, 44, 18, 4);
+    var sl_v = loom::slider(100, "VOL", 20, 0, 100, 0x38BDF8);
+    loom::progress(100, 75, 0x4ADE80, "75%");
+    loom::row_end();
+
+    loom::begin(620, 326, 30, 80, 1);
+    loom::row_begin(10, 72, 18, 4);
+    var tb_hit = loom::textbox(120, "hello", 1, 0x38BDF8);
+    loom::row_end();
+
+    if (len_ok != 0 && tab_hit == 1 && sl_v == 50 && tb_hit == 1 && mock_draws > 10) {
+        puts_u("[5/5] LOOM UI 2.0 (80B Glyph + tabs/slider/progress/textbox): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[5/5] LOOM UI 2.0: FAIL\n");
+    }
+
+    if (pass == 5) { puts_u("R121 SUMMARY: 5/5 PASS\n"); }
+    else           { puts_u("R121 SUMMARY: FAIL\n"); }
+    return 0;
+}

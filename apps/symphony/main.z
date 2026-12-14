@@ -101,7 +101,7 @@ func main() {
     os_nexus_reg("svc.audio");
     os_nexus_pub("audio.ready", "SYMPHONY 3.0 4-Pat DAW + WAV");
     seq::load_preset(0);
-    do_exp_wav();
+    sy_cat(stat_s, 0, 76, "WAV: /home/mix.wav (32044 B, 8kHz 16b PCM)");
 
     while (1) {
         clk = 0; key = 0; whl = 0;

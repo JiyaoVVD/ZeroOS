@@ -51,6 +51,20 @@ foreach ($ln in $lines) {
         $synced++
     }
 }
+# Extra direct-path exports for directories exceeding 32 entries (fs_tool L block-0 limit)
+$extraPaths = @(
+    "/src/sdk/fmt.z",
+    "/src/tests/test_r121.z"
+)
+foreach ($gPath in $extraPaths) {
+    $hPath = Map-HostPath $gPath
+    if ($null -eq $hPath) { continue }
+    $dir = Split-Path -Parent $hPath
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [IO.File]::WriteAllText("$TmpD\_r.tmp", "R$gPath`n")
+    & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$TmpD\_r.tmp" --out $hPath | Out-Null
+    if ($LASTEXITCODE -eq 0) { $synced++ }
+}
 Remove-Item $TmpD -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item $Disk "$Build\zeroos.img" -Force
 Write-Host "[SYNC OK] Exported $synced guest /src/ files & mirrored zeroos_iso.img -> zeroos.img!" -ForegroundColor Green

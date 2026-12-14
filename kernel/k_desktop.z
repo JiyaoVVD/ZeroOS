@@ -1158,7 +1158,7 @@ func draw_desktop_aura() {
     if (aura_dock_item(132, ICO_SQL,   "STRATA 2",   "WAL+BTree",  COL_CYAN,    "Open STRATA 2.0 ACID WAL+B-Tree SQL Engine")) {
         spawn_alias_safe("strata2");
     }
-    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 16.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
+    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 17.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
         spawn_alias_safe("ide");
     }
     if (aura_dock_item(228, ICO_WEB,   "MERIDIAN",   "HTTPS+DNS",  COL_BLUE,    "Open MERIDIAN TLS/HTTPS Network Client")) {
@@ -1598,33 +1598,16 @@ func main() {
                 }
             } else if (ch == 11) {
                 pulse_open ^= 1; start_menu_open = 0; hor_qlen = 0; w8(hor_q, 0);
-            } else if (pulse_open != 0 || start_menu_open != 0) {
-                if (ch == 27) { pulse_open = 0; start_menu_open = 0; hor_qlen = 0; w8(hor_q, 0); }
-                else if (ch == 8 && hor_qlen > 0) { hor_qlen--; w8(hor_q + hor_qlen, 0); }
-                else if (ch >= 32 && ch <= 126 && hor_qlen < 28) { w8(hor_q + hor_qlen, ch); hor_qlen++; w8(hor_q + hor_qlen, 0); }
-            } else if (ch == 27 && (ctx_menu_open != 0 || notif_open != 0)) {
-                ctx_menu_open = 0; notif_open = 0;
-            } else if (ch == 137) {
-                aura_move_win_ws(0);
-            } else if (ch == 138) {
-                aura_move_win_ws(1);
-            } else if (ch == 135 || ch == 136) {
-                aura_take_snapshot();
-            } else if ((ch == 132 || ch == 28) && focused_win >= 0 && wins[focused_win].active != 0) {
-                spin_lock();
-                win_apply_resize_locked(focused_win, 142, 34, 560, 360);
-                spin_unlock();
-                set_toast("AURA 5.3: Tiled Left Half");
-            } else if ((ch == 133 || ch == 29) && focused_win >= 0 && wins[focused_win].active != 0) {
-                spin_lock();
-                win_apply_resize_locked(focused_win, 710, 34, 560, 360);
-                spin_unlock();
-                set_toast("AURA 5.3: Tiled Right Half");
-            } else if ((ch == 134 || ch == 30) && focused_win >= 0 && wins[focused_win].active != 0) {
-                spin_lock();
-                win_apply_resize_locked(focused_win, 142, 34, 620, 340);
-                spin_unlock();
-                set_toast("AURA 5.3: Maximized Window");
+            } else if (pulse_open != 0) {
+                if (ch == 27) {
+                    pulse_open = 0; hor_qlen = 0; w8(hor_q, 0);
+                } else if (ch == 8 && hor_qlen > 0) {
+                    hor_qlen--; w8(hor_q + hor_qlen, 0);
+                } else if (ch == 13) {
+                    if (hor_cnt > 0) { var hi = 0; for (hi = 0; hi < hor_cnt; hi++) { if (hor_match(hor_titles + (hi * 24)) != 0 || hor_match(hor_aliases + (hi << 4)) != 0) { pulse_open = 0; hor_qlen = 0; w8(hor_q, 0); spawn_alias_safe(hor_aliases + (hi << 4)); break; } } }
+                } else if (ch >= 32 && ch <= 126 && hor_qlen < 24) {
+                    w8(hor_q + hor_qlen, ch); hor_qlen++; w8(hor_q + hor_qlen, 0);
+                }
             } else if (ch == CH_ALTTAB) {
                 alttab_trigger();
             } else if (alttab_open != 0 && ch == 13) {
@@ -1633,7 +1616,7 @@ func main() {
                 alttab_open = 0; alttab_timer = 0;
             } else if (focused_win >= 0 && wins[focused_win].active != 0) {
                 spin_lock();
-                if (ch == 3 && str_eq(procs[wins[focused_win].pid].name, "wshell")) {
+                if (ch == 3) {
                     kernel_send_sig_locked(wins[focused_win].pid, SIGINT);
                 } else {
                     nxt = (win_ktail[focused_win] + 1) & 63;
@@ -1651,9 +1634,6 @@ func main() {
         ch = sys_mouse_wheel();
         if (ch != 0 && lock_screen_open == 0 && alttab_open == 0 && focused_win >= 0 && wins[focused_win].active != 0) {
             spin_lock();
-            win_ev_wheel[focused_win] += ch;
-            if (win_ev_wheel[focused_win] > 127)  { win_ev_wheel[focused_win] = 127; }
-            if (win_ev_wheel[focused_win] < -127) { win_ev_wheel[focused_win] = -127; }
             if (ch > 0) { ch = CH_WHEEL_UP; }
             else        { ch = CH_WHEEL_DN; }
             nxt = (win_ktail[focused_win] + 1) & 63;

@@ -1,10 +1,11 @@
 // =============================================================================
-// /src/sdk/ui_kit.z - LOOM UI Declarative Auto-Layout Framework (Release 118)
-// Single-call widgets: auto-layout + hover + hit-test + deferred Retina glyphs!
+// /src/sdk/ui_kit.z - LOOM UI 2.0 Declarative Auto-Layout Framework (R121)
+// 80 B Retina glyph queue + tabs, slider, progress, textbox, btn, panel, list!
 // =============================================================================
 
 module loom {
     const MAX_GLYPHS = 96;
+    const GLYPH_STR  = 80;
 
     var win_w = 620;
     var win_h = 326;
@@ -20,13 +21,14 @@ module loom {
     var cur_h = 0;
     var gap   = 4;
 
-    // Deferred Retina glyph queue (flushed automatically by loom::end()!)
+    // Deferred Retina glyph queue (80 B per string, flushed by loom::end())
     var  gn = 0;
     var  gx[96];
     var  gy[96];
     var  gsz[96];
     var  gcol[96];
-    byte gtxt[3840]; // 96 * 40
+    byte gtxt[7680]; // 96 * 80
+    byte tb_tmp[80];
 
     func s_cpy(dst, src, mx_l) {
         var i = 0;
@@ -38,7 +40,7 @@ module loom {
     func q_glyph(x, y, sz_flags, argb, str) {
         if (gn >= MAX_GLYPHS || str == 0 || r8(str) == 0) { return; }
         gx[gn] = x; gy[gn] = y; gsz[gn] = sz_flags; gcol[gn] = argb;
-        s_cpy(gtxt + gn * 40, str, 40);
+        s_cpy(gtxt + gn * GLYPH_STR, str, GLYPH_STR);
         gn += 1;
     }
 
@@ -73,14 +75,13 @@ module loom {
         }
     }
 
-    // Single-call declarative button: auto-layout + hover + hit-test + centered Retina glyph!
+    // Single-call declarative button: auto-layout + hover + hit-test + centered glyph
     func btn(w, label, bg, acc) {
         var x = cur_x; var y = cur_y; var h = cur_h;
         var hov = hit(x, y, w, h);
         var fill = hov != 0 ? ((bg & 0xFEFEFE) + 0x101824) : bg;
         wg_fill_rect(x, y, w, h, fill);
         wg_rect(x, y, w, h, hov != 0 ? 0xFFFACC15 : acc);
-        // Approximate horizontal centering for 9px bold glyph
         var l = 0; while (r8(label + l) != 0) { l += 1; }
         var tx = x + ((w - l * 6) >> 1);
         if (tx < x + 3) { tx = x + 3; }
@@ -106,7 +107,94 @@ module loom {
         else if (mode == 2) { cur_y += h + gap; }
     }
 
-    // Declarative list row: checkbox + label + right-aligned badge + click hit-test!
+    // LOOM UI 2.0: Horizontal tab strip (up to 4 tabs, pass 0 to omit trailing tabs)
+    // Returns clicked tab index (0..3) or -1 if none clicked.
+    func tabs(x, y, tab_w, h, active, t0, t1, t2, t3) {
+        var res = -1;
+        var lbls[4];
+        lbls[0] = t0; lbls[1] = t1; lbls[2] = t2; lbls[3] = t3;
+        for (var i = 0; i < 4; i++) {
+            var s = lbls[i];
+            if (s == 0 || r8(s) == 0) { continue; }
+            var tx = x + i * (tab_w + 4);
+            var act = (i == active);
+            var hov = hit(tx, y, tab_w, h);
+            var bg = act != 0 ? 0x123254 : (hov != 0 ? 0x0E223C : 0x091426);
+            var bd = act != 0 ? 0x38BDF8 : (hov != 0 ? 0xFACC15 : 0x203C64);
+            wg_fill_rect(tx, y, tab_w, h, bg);
+            wg_rect(tx, y, tab_w, h, bd);
+            if (act != 0) { wg_fill_rect(tx + 1, y + h - 2, tab_w - 2, 2, 0x38BDF8); }
+            var l = 0; while (r8(s + l) != 0) { l += 1; }
+            var gx_p = tx + ((tab_w - l * 6) >> 1);
+            if (gx_p < tx + 3) { gx_p = tx + 3; }
+            q_glyph(gx_p, y + ((h - 10) >> 1), 9 | 0x10000, act != 0 ? 0xFF38BDF8 : 0xFF94A3B8, s);
+            if (hov != 0 && clk != 0) { res = i; }
+        }
+        return res;
+    }
+
+    // LOOM UI 2.0: Interactive horizontal slider (returns updated value in [min_v..max_v])
+    func slider(w, lbl, val, min_v, max_v, acc) {
+        var x = cur_x; var y = cur_y; var h = cur_h;
+        if (h < 14) { h = 16; }
+        var rng = max_v - min_v;
+        if (rng <= 0) { rng = 1; }
+        var nv = val;
+        if (hit(x, y, w, h) != 0 && clk != 0) {
+            nv = min_v + ((mx - x) * rng) / w;
+        }
+        if (nv < min_v) { nv = min_v; }
+        if (nv > max_v) { nv = max_v; }
+        var fw = ((nv - min_v) * (w - 4)) / rng;
+        wg_fill_rect(x, y, w, h, 0x081326);
+        wg_rect(x, y, w, h, 0x224472);
+        if (fw > 0) { wg_fill_rect(x + 2, y + 2, fw, h - 4, acc); }
+        // Thumb indicator
+        var kx = x + 2 + fw - 2;
+        if (kx < x + 2) { kx = x + 2; }
+        if (kx > x + w - 6) { kx = x + w - 6; }
+        wg_fill_rect(kx, y + 1, 4, h - 2, 0xFFFFFF);
+        if (lbl != 0 && r8(lbl) != 0) {
+            q_glyph(x + 6, y + ((h - 10) >> 1), 9 | 0x10000, 0xFFF8FAFC, lbl);
+        }
+        if (mode == 1)      { cur_x += w + gap; }
+        else if (mode == 2) { cur_y += h + gap; }
+        return nv;
+    }
+
+    // LOOM UI 2.0: Styled progress bar (pct 0..100)
+    func progress(w, pct, acc, lbl) {
+        var x = cur_x; var y = cur_y; var h = cur_h;
+        if (h < 12) { h = 14; }
+        if (pct < 0) { pct = 0; }
+        if (pct > 100) { pct = 100; }
+        var fw = ((w - 4) * pct) / 100;
+        wg_fill_rect(x, y, w, h, 0x081326);
+        wg_rect(x, y, w, h, 0x1E3A64);
+        if (fw > 0) { wg_fill_rect(x + 2, y + 2, fw, h - 4, acc); }
+        if (lbl != 0 && r8(lbl) != 0) {
+            q_glyph(x + 6, y + ((h - 10) >> 1), 9 | 0x10000, 0xFFF8FAFC, lbl);
+        }
+        if (mode == 1)      { cur_x += w + gap; }
+        else if (mode == 2) { cur_y += h + gap; }
+    }
+
+    // LOOM UI 2.0: Interactive text input box with focus border & '_' cursor
+    func textbox(w, text, focused, acc) {
+        var x = cur_x; var y = cur_y; var h = cur_h;
+        if (h < 16) { h = 18; }
+        var hov = hit(x, y, w, h);
+        wg_fill_rect(x, y, w, h, focused != 0 ? 0x0B1E38 : 0x071122);
+        wg_rect(x, y, w, h, focused != 0 ? acc : (hov != 0 ? 0xFACC15 : 0x203D66));
+        var n = s_cpy(tb_tmp, text, 76);
+        if (focused != 0 && n < 76) { w8(tb_tmp + n, 95); w8(tb_tmp + n + 1, 0); }
+        q_glyph(x + 6, y + ((h - 10) >> 1), 9 | 0x10000, focused != 0 ? 0xFFF8FAFC : 0xFFCBD5E1, tb_tmp);
+        if (mode == 1)      { cur_x += w + gap; }
+        else if (mode == 2) { cur_y += h + gap; }
+        return (hov != 0 && clk != 0) ? 1 : 0;
+    }
+
+    // Declarative list row: checkbox + label + right-aligned badge + click hit-test
     func list_item(h, text, bdg, selected, checked, acc) {
         var x = cur_x; var y = cur_y; var w = cur_w;
         var hov = hit(x, y, w, h);
@@ -126,11 +214,12 @@ module loom {
     func end() {
         wg_present();
         for (var i = 0; i < gn; i += 1) {
-            wg_glyph(gx[i], gy[i], gsz[i], gcol[i], gtxt + i * 40);
+            wg_glyph(gx[i], gy[i], gsz[i], gcol[i], gtxt + i * GLYPH_STR);
         }
     }
 
-    func cur_x_pos() { return cur_x; }
-    func cur_y_pos() { return cur_y; }
-    func glyph_cnt() { return gn; }
+    func cur_x_pos()    { return cur_x; }
+    func cur_y_pos()    { return cur_y; }
+    func glyph_cnt()    { return gn; }
+    func glyph_txt(idx) { return gtxt + idx * GLYPH_STR; }
 }
