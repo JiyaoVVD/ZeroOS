@@ -1,0 +1,109 @@
+// =============================================================================
+// /src/apps/chronicle/mod_md2.z - CHRONICLE Split-Pane Markdown Engine (R124)
+// Pure decoupled module mdnote: 3 notes, live MD parser & HTML publish
+// =============================================================================
+
+import fmt;
+
+module mdnote {
+    const MAX_LN = 24;
+    const LN_W   = 64;
+
+    byte lines[1536]; // 24 * 64
+    byte io_buf[2048];
+    var  n_ln    = 0;
+    var  cur_note= 0;
+    var  cln     = 0;
+    var  ccol    = 0;
+
+    func note_path(id) {
+        if (id == 1) { return "/home/note_2.md"; }
+        if (id == 2) { return "/home/note_3.md"; }
+        return "/home/note_1.md";
+    }
+
+    func ln_ptr(i) { return lines + i * LN_W; }
+
+    func load_str(s) {
+        n_ln = 0; var p = 0;
+        while (r8(s + p) != 0 && n_ln < MAX_LN) {
+            var dst = ln_ptr(n_ln); var k = 0;
+            while (r8(s + p) != 0 && r8(s + p) != 10 && k < LN_W - 2) {
+                var c = r8(s + p);
+                if (c != 13) { w8(dst + k, c); k += 1; }
+                p += 1;
+            }
+            if (r8(s + p) == 10) { p += 1; }
+            w8(dst + k, 0);
+            n_ln += 1;
+        }
+        if (n_ln == 0) { w8(lines, 0); n_ln = 1; }
+        cln = 0; ccol = fmt::len(ln_ptr(0));
+    }
+
+    func open_note(id) {
+        cur_note = id % 3;
+        var n = md_fs_read(note_path(cur_note), io_buf, 2000);
+        if (n > 2) {
+            w8(io_buf + n, 0);
+            load_str(io_buf);
+        } else {
+            load_str("# ZeroOS 26.0 CHRONICLE\n## Release 124 Milestone\n- [x] ZLang 17.0 + zld 2.0\n- [x] LOOM UI 2.0 (27/27)\n- [ ] Build SONIC + FORGE\n> Pure split-pane Markdown!\n`selfhost kernel => PASS`\n");
+        }
+    }
+
+    func save_note() {
+        var p = 0;
+        for (var i = 0; i < n_ln; i++) {
+            p = fmt::cat(io_buf, p, 2000, ln_ptr(i));
+            p = fmt::cat(io_buf, p, 2000, "\n");
+        }
+        md_fs_write(note_path(cur_note), io_buf, p);
+        return p;
+    }
+
+    func publish_html() {
+        var p = fmt::cat(io_buf, 0, 2000, "<html><body>\n");
+        for (var i = 0; i < n_ln; i++) {
+            var s = ln_ptr(i);
+            if (r8(s) == 35 && r8(s + 1) == 35)      { p = fmt::cat(io_buf, p, 2000, "<h2>"); p = fmt::cat(io_buf, p, 2000, s + 3); p = fmt::cat(io_buf, p, 2000, "</h2>\n"); }
+            else if (r8(s) == 35)                    { p = fmt::cat(io_buf, p, 2000, "<h1>"); p = fmt::cat(io_buf, p, 2000, s + 2); p = fmt::cat(io_buf, p, 2000, "</h1>\n"); }
+            else                                     { p = fmt::cat(io_buf, p, 2000, "<p>");  p = fmt::cat(io_buf, p, 2000, s);     p = fmt::cat(io_buf, p, 2000, "</p>\n"); }
+        }
+        p = fmt::cat(io_buf, p, 2000, "</body></html>\n");
+        md_fs_write("/home/published.html", io_buf, p);
+        return p;
+    }
+
+    func ins_ch(ch) {
+        var s = ln_ptr(cln); var l = fmt::len(s);
+        if (l < LN_W - 2) { w8(s + l, ch); w8(s + l + 1, 0); ccol = l + 1; }
+    }
+    func bksp() {
+        var s = ln_ptr(cln); var l = fmt::len(s);
+        if (l > 0) { w8(s + l - 1, 0); ccol = l - 1; }
+    }
+    func new_ln() {
+        if (cln + 1 < MAX_LN) {
+            cln += 1;
+            if (cln >= n_ln) { w8(ln_ptr(cln), 0); n_ln = cln + 1; }
+            ccol = fmt::len(ln_ptr(cln));
+        }
+    }
+
+    func line_role(i) {
+        var s = ln_ptr(i); var c0 = r8(s); var c1 = r8(s + 1);
+        if (c0 == 35 && c1 == 35) { return 2; } // H2
+        if (c0 == 35)             { return 1; } // H1
+        if (c0 == 45 && r8(s + 3) == 120) { return 3; } // [x]
+        if (c0 == 45)             { return 4; } // [ ]
+        if (c0 == 62)             { return 5; } // > quote
+        if (c0 == 96)             { return 6; } // `code`
+        return 0;
+    }
+
+    func get_nl()   { return n_ln; }
+    func get_note() { return cur_note; }
+    func get_cln()  { return cln; }
+    func set_cln(r) { if (r >= 0 && r < n_ln) { cln = r; ccol = fmt::len(ln_ptr(r)); } }
+}

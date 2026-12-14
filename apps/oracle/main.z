@@ -1,227 +1,94 @@
 // =============================================================================
-// /src/apps/oracle/main.z - ORACLE AI 2.0 Local RAG & ZLang 13.0 Copilot
-// ZLang 13.0 + AURA 5.1 UiEvent + Real /docs/*.md RAG + CODEX IDE 3.5 Handoff
+// /src/apps/oracle/main.z - ORACLE AI 2.0 Local RAG & ZLang 17 Copilot (R124)
+// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/oracle.app)
 // =============================================================================
 
-#define ORACLE_VER 20
+#define ORACLE_VER 21
+import fmt;
+import loom;
 import rag;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
+func rag_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func rag_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
 
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
-
-var ui_ok = 0; var core_ok = 0;
-var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
-byte clk_s[16];
-byte num_b[16];
-byte line_s[96];
-byte query_b[72];
-var  query_len = 0;
-var  scr_off   = 0;
-byte gen_buf[1024];
-var  gen_len   = 0;
-byte status_s[72];
-byte clip_tmp[96];
+byte clk_s[12];
+byte q_buf[48];
+byte status_s[78];
+var q_len = 0;
 
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-
-func rag_io_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
-
-func o_app(dst, pos, cap, s) {
-    var i = 0; var c = 0;
-    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
-    w8(dst + pos, 0);
-    return pos;
-}
-
-func o_app_i(dst, pos, cap, n) {
-    int_to_str(n, num_b);
-    return o_app(dst, pos, cap, num_b);
-}
-
-func set_query(s) { query_len = o_app(query_b, 0, 68, s); }
-
-func run_ask() {
-    var n = 0; var p = 0;
-    scr_off = 0;
-    n = rag::search(query_b);
-    p = o_app(status_s, 0, 70, "RAG: ");
-    p = o_app_i(status_s, p, 70, rag::get_docs());
-    p = o_app(status_s, p, 70, " docs (");
-    p = o_app_i(status_s, p, 70, rag::get_bytes() / 1024);
-    p = o_app(status_s, p, 70, " KB) | Hits: ");
-    p = o_app_i(status_s, p, 70, n);
-}
-
-func run_gen() {
-    var p = 0;
-    scr_off = 0;
-    gen_len = rag::gen_code(gen_buf, 1020);
-    p = o_app(status_s, 0, 70, "Generated ZLang 13.0 program (");
-    p = o_app_i(status_s, p, 70, gen_len);
-    p = o_app(status_s, p, 70, " B) -> click -> IDE");
-}
-
-func do_to_ide() {
-    if (gen_len <= 0) { gen_len = rag::gen_code(gen_buf, 1020); }
-    os_fs_write("/home/hello.z", gen_buf, gen_len, 0);
-    os_fs_write("/tmp/open_file.txt", "/home/hello.z", 13, 0);
-    clip_set("/home/hello.z");
-    os_spawn("ide", "CODEX IDE 3.5");
-    o_app(status_s, 0, 70, "Sent /home/hello.z -> CODEX IDE 3.5!");
-}
-
-func do_copy() {
-    if (rag::get_hcnt() > 0) {
-        clip_set(rag::get_hit(0));
-        o_app(status_s, 0, 70, "Copied top RAG answer -> /dev/clip");
-    } else {
-        clip_set("ORACLE AI 2.0: Local RAG Ready");
-    }
+func run_query(s) {
+    q_len = fmt::cpy(q_buf, s, 44);
+    var n = rag::query(q_buf);
+    var p = fmt::cat(status_s, 0, 76, "RAG: "); p = fmt::i32(status_s, p, 76, n);
+    p = fmt::cat(status_s, p, 76, " hits across "); p = fmt::i32(status_s, p, 76, rag::get_docs());
+    fmt::cat(status_s, p, 76, " real /docs/*.md files");
 }
 
 func main() {
-    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
-    var h_ask = 0; var h_p1 = 0; var h_p2 = 0; var h_p3 = 0; var h_ide = 0; var h_cpy = 0;
-    var last_t = -1; var cur_t = 0; var dirty = 1; var i = 0; var y = 0; var p = 0; var nh = 0;
-
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
     wg_init();
-    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
-    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    rag::index_all();
-    set_query("ZLang sizeof define");
-    run_ask();
+    run_query("ZLang");
 
     while (1) {
-        clk = 0; key = 0; whl = 0;
+        clk = 0; key = 0;
         if (ui_poll_event(&uev) != 0) {
-            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
-        }
-        if (whl != 0) {
-            nh = rag::get_hcnt();
-            scr_off += whl;
-            if (scr_off < 0) { scr_off = 0; }
-            if (nh > 9 && scr_off > nh - 9) { scr_off = nh - 9; }
-            if (nh <= 9) { scr_off = 0; }
-            dirty = 1;
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
         }
         if (key != 0) {
-            if (key == 3) { do_copy(); dirty = 1; }
-            else if (key == 22) {
-                if (clip_get(clip_tmp, 64) > 0) { set_query(clip_tmp); dirty = 1; }
-            } else if (key == 10 || key == 13) { run_ask(); dirty = 1; }
-            else if (key == 8 || key == 127) {
-                if (query_len > 0) { query_len -= 1; w8(query_b + query_len, 0); dirty = 1; }
-            } else if (key >= 32 && key < 127 && query_len < 64) {
-                w8(query_b + query_len, key); query_len += 1; w8(query_b + query_len, 0); dirty = 1;
+            if (key == 3 && rag::get_cnt() > 0) { clip_set(rag::get_hit(0)); fmt::cpy(status_s, "Copied top RAG answer -> /dev/clip", 76); }
+            else if (key == 10 || key == 13) { run_query(q_buf); }
+            else if ((key == 8 || key == 127) && q_len > 0) { q_len -= 1; w8(q_buf + q_len, 0); }
+            else if (key >= 32 && key < 127 && q_len < 42) { w8(q_buf + q_len, key); q_len += 1; w8(q_buf + q_len, 0); }
+        }
+
+        wg_clear(0x060B17);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Top Bar
+        loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xC084FC, 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFFC084FC, "ORACLE AI 2.0 | Local RAG Copilot");
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        // Prompt Bar via LOOM UI 2.0 textbox + action buttons
+        loom::row_begin(8, 36, 20, 5);
+        loom::textbox(330, q_buf, 1, 0xC084FC);
+        if (loom::btn(50, "ASK",     0x0F3A26, 0x4ADE80) != 0) { run_query(q_buf); }
+        if (loom::btn(92, "GEN ZLANG",0x102A44, 0x38BDF8) != 0) {
+            var nb = rag::gen_code();
+            var p = fmt::cat(status_s, 0, 76, "Wrote ZLang 17 sample -> /home/hello.z (");
+            p = fmt::i32(status_s, p, 76, nb); fmt::cat(status_s, p, 76, " B)");
+        }
+        if (loom::btn(58, "-> IDE", 0x2E220C, 0xFACC15) != 0) { rag::gen_code(); os_spawn("ide", "ide"); }
+        if (loom::btn(48, "COPY",   0x241644, 0xC084FC) != 0 && rag::get_cnt() > 0) { clip_set(rag::get_hit(0)); }
+        loom::row_end();
+
+        // Preset Topic Pills
+        loom::row_begin(8, 60, 16, 6);
+        if (loom::btn(76, "ZLang 17", 0x102A44, 0x38BDF8) != 0) { run_query("ZLang"); }
+        if (loom::btn(76, "LOOM UI",  0x0F3424, 0x4ADE80) != 0) { run_query("LOOM"); }
+        if (loom::btn(76, "SPECTRA",  0x241644, 0xC084FC) != 0) { run_query("SPECTRA"); }
+        if (loom::btn(76, "SYMPHONY", 0x2E220C, 0xFACC15) != 0) { run_query("SYMPHONY"); }
+        loom::row_end();
+
+        // Local RAG Results Panel
+        loom::panel(6, 80, wg_w - 12, 214, 0x071020, 0x204070, 0x38BDF8, "LOCAL KNOWLEDGE BASE HITS (/docs/*.md)");
+        var cnt = rag::get_cnt();
+        if (cnt == 0) {
+            loom::q_glyph(16, 110, 10, 0xFF94A3B8, "No matching lines. Try 'ZLang', 'LOOM', or 'AURA'.");
+        } else {
+            for (var i = 0; i < cnt && i < 8; i++) {
+                loom::q_glyph(14, 104 + i * 22, 9, (i & 1) == 0 ? 0xFFE2E8F0 : 0xFF7DD3FC, rag::get_hit(i));
             }
         }
 
-        if (ui_ok != 0) {
-            h_ask = zso_ui_hit(mx, my, 540, 42, 66, 22);
-            h_p1  = zso_ui_hit(mx, my, 12,  70, 96, 18);
-            h_p2  = zso_ui_hit(mx, my, 114, 70, 96, 18);
-            h_p3  = zso_ui_hit(mx, my, 216, 70, 108, 18);
-            h_ide = zso_ui_hit(mx, my, 462, 70, 72, 18);
-            h_cpy = zso_ui_hit(mx, my, 540, 70, 66, 18);
-        }
-        if (clk != 0) {
-            if (h_ask != 0)      { run_ask(); dirty = 1; }
-            else if (h_p1 != 0)  { set_query("ZLang sizeof define"); run_ask(); dirty = 1; }
-            else if (h_p2 != 0)  { set_query("512 KB SIGSTOP aura.cfg"); run_ask(); dirty = 1; }
-            else if (h_p3 != 0)  { set_query("generate ZLang 13.0 struct code"); run_gen(); dirty = 1; }
-            else if (h_ide != 0) { do_to_ide(); dirty = 1; }
-            else if (h_cpy != 0) { do_copy(); dirty = 1; }
-        }
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
 
-        cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
-
-        if (dirty != 0) {
-            dirty = 0;
-            wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 30, 0x0C1A32, 0x2A5490, 0xC084FC);
-                zso_ui_panel(wg_canvas, wg_w, 4, 38, wg_w - 8, wg_h - 68, 0x081020, 0x204070, 0x38BDF8);
-            }
-            // Query Bar + ASK
-            wg_fill_rect(12, 42, 522, 22, 0x050A14); wg_rect(12, 42, 522, 22, 0xC084FC);
-            wg_fill_rect(540, 42, 66, 22, 0x0F3A26); wg_rect(540, 42, 66, 22, 0x4ADE80);
-            // Presets + -> IDE + COPY
-            wg_fill_rect(12,  70, 96,  18, 0x102640); wg_rect(12,  70, 96,  18, 0x38BDF8);
-            wg_fill_rect(114, 70, 96,  18, 0x1E1842); wg_rect(114, 70, 96,  18, 0xC084FC);
-            wg_fill_rect(216, 70, 108, 18, 0x261E10); wg_rect(216, 70, 108, 18, 0xFACC15);
-            wg_fill_rect(462, 70, 72,  18, 0x103426); wg_rect(462, 70, 72,  18, 0x4ADE80);
-            wg_fill_rect(540, 70, 66,  18, 0x102848); wg_rect(540, 70, 66,  18, 0x38BDF8);
-            // Answer / Code Pane
-            wg_fill_rect(12, 94, wg_w - 24, 194, 0x050914);
-            wg_rect(12, 94, wg_w - 24, 194, 0x24426C);
-            wg_fill_rect(12, 94, wg_w - 24, 20, 0x0E1A32);
-            // Footer
-            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
-            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
-            wg_present();
-
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 11, 14 | 0x10000, 0xFFC084FC, "ORACLE AI 2.0 | Local RAG + Copilot");
-            p = o_app(line_s, 0, 48, "LOCAL RAG ("); p = o_app_i(line_s, p, 48, rag::get_docs()); p = o_app(line_s, p, 48, " docs)");
-            wg_glyph(370, 12, 10 | 0x10000, 0xFF4ADE80, line_s);
-            wg_glyph(wg_w - 72, 12, 12 | 0x10000, 0xFFFFD166, clk_s);
-
-            p = o_app(line_s, 0, 72, "Ask> "); p = o_app(line_s, p, 72, query_b); p = o_app(line_s, p, 72, "_");
-            wg_glyph(20,  47, 11 | 0x20000, 0xFFF1F5F9, line_s);
-            wg_glyph(558, 47, 11 | 0x10000, 0xFF4ADE80, "ASK");
-
-            wg_glyph(22,  73, 10 | 0x10000, 0xFF38BDF8, "1: ZLang13");
-            wg_glyph(126, 73, 10 | 0x10000, 0xFFC084FC, "2: Kernel");
-            wg_glyph(226, 73, 10 | 0x10000, 0xFFFACC15, "3: Gen Code");
-            wg_glyph(476, 73, 10 | 0x10000, 0xFF4ADE80, "-> IDE");
-            wg_glyph(556, 73, 10 | 0x10000, 0xFF38BDF8, "COPY");
-
-            if (rag::is_gen() != 0) {
-                wg_glyph(20, 98, 10 | 0x10000, 0xFFFACC15, "Copilot ZLang 13.0 Generated Source (Click -> IDE to Build & Run):");
-            } else {
-                wg_glyph(20, 98, 10 | 0x10000, 0xFF38BDF8, "Top Retrieved Passages from ZeroFS /docs/*.md (Wheel:Scroll):");
-            }
-
-            nh = rag::get_hcnt(); y = 120; i = 0;
-            while (i < 10 && scr_off + i < nh) {
-                wg_glyph(18, y, 10 | 0x20000, rag::is_gen() != 0 ? 0xFF4ADE80 : (i == 0 ? 0xFFFFD166 : 0xFFE2E8F0), rag::get_hit(scr_off + i));
-                y += 16; i += 1;
-            }
-
-            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
-            wg_glyph(wg_w - 170, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 13.0 | Ctrl+C/V");
-        }
-
-        for (spin = 0; spin < 2200; spin++) {}
+        loom::end();
+        for (spin = 0; spin < 4000; spin++) {}
     }
     return 0;
 }

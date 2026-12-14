@@ -1,280 +1,97 @@
 // =============================================================================
-// /src/apps/relic/main.z - RELIC 2.0 User-Creation Snapshot & Recovery Center
-// ZLang 13.0 + AURA 5.1 UiEvent + FNV-1a Diff-Verify + /var/relic_snap.bin
+// /src/apps/relic/main.z - RELIC 2.0 Snapshot & Disaster-Recovery Center (R124)
+// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/relic.app)
 // =============================================================================
 
-#define RELIC_APP_VER 20
+#define RELIC_APP_VER 21
+import fmt;
+import loom;
 import snap;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 620; var wg_h = 326; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
+func snap_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
+func snap_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
 
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
-
-// Ring3 ZeroFS hooks for module snap
-func snap_fs_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
-func snap_fs_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
-
-var ui_inf[4]; var core_inf[4];
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-
-struct UiEvent r_uev;
-
-byte clk_s[16];
-byte line_s[80];
+struct UiEvent uev;
+byte clk_s[12];
 byte hex_s[16];
-byte status_s[80];
+byte line_s[78];
+byte status_s[78];
 byte clip_s[96];
-byte tmp_dig[12];
 
-var sel_idx = 0;
-
-func r_app(dst, p, mx, s) {
-    var i = 0; var c = r8(s);
-    while (c != 0 && p < mx - 1) { w8(dst + p, c); p = p + 1; i = i + 1; c = r8(s + i); }
-    w8(dst + p, 0);
-    return p;
-}
-
-func r_app_i(dst, p, mx, v) {
-    var nb = 0;
-    if (v < 0 && p < mx - 1) { w8(dst + p, 45); p = p + 1; v = 0 - v; }
-    if (v == 0 && p < mx - 1) { w8(dst + p, 48); p = p + 1; w8(dst + p, 0); return p; }
-    while (v > 0 && nb < 11) { w8(tmp_dig + nb, 48 + (v % 10)); v = v / 10; nb = nb + 1; }
-    while (nb > 0 && p < mx - 1) { nb = nb - 1; w8(dst + p, r8(tmp_dig + nb)); p = p + 1; }
-    w8(dst + p, 0);
-    return p;
-}
-
-func stat_str(st) {
-    if (st == 0) { return "CLEAN"; }
-    if (st == 1) { return "MODIFIED"; }
-    return "MISSING";
-}
-
-func stat_col(st) {
-    if (st == 0) { return 0xFF4ADE80; }
-    if (st == 1) { return 0xFFFACC15; }
-    return 0xFFF43F5E;
-}
-
-func do_snapshot() {
-    var sz = snap::take();
-    var cl = snap::verify();
-    var p = r_app(status_s, 0, 78, "SNAPSHOT OK: ");
-    p = r_app_i(status_s, p, 78, sz);
-    p = r_app(status_s, p, 78, " B -> /var/relic_snap.bin (");
-    p = r_app_i(status_s, p, 78, cl);
-    p = r_app(status_s, p, 78, "/6 CLEAN)");
-}
-
-func do_verify() {
-    var cl = snap::verify();
-    var p = r_app(status_s, 0, 78, "VERIFY: ");
-    p = r_app_i(status_s, p, 78, cl);
-    p = r_app(status_s, p, 78, "/6 CLEAN, ");
-    p = r_app_i(status_s, p, 78, snap::get_mod());
-    p = r_app(status_s, p, 78, " MOD, ");
-    p = r_app_i(status_s, p, 78, snap::get_miss());
-    p = r_app(status_s, p, 78, " MISS");
-}
-
-func do_restore() {
-    var n = snap::restore_all();
-    var p = r_app(status_s, 0, 78, "RESTORED ");
-    p = r_app_i(status_s, p, 78, n);
-    p = r_app(status_s, p, 78, " file(s) from /var/relic_snap.bin (");
-    p = r_app_i(status_s, p, 78, snap::get_clean());
-    p = r_app(status_s, p, 78, "/6 CLEAN)");
-}
-
-func do_drift() {
-    var m = snap::sim_drift();
-    var p = r_app(status_s, 0, 78, "SIM DRIFT: /home/ledger_bench.csv mutated (");
-    p = r_app_i(status_s, p, 78, m);
-    p = r_app(status_s, p, 78, " MODIFIED)");
-}
-
-func do_copy_clip() {
-    var p = r_app(clip_s, 0, 94, "RELIC2: ");
-    p = r_app_i(clip_s, p, 94, snap::get_clean());
-    p = r_app(clip_s, p, 94, "/6 CLEAN | Snap=");
-    p = r_app_i(clip_s, p, 94, snap::get_sz());
-    p = r_app(clip_s, p, 94, " B (/var/relic_snap.bin)");
-    os_fs_write("/dev/clip", clip_s, p, 0);
-    r_app(status_s, 0, 78, "Copied vault telemetry to /dev/clip");
+func do_copy() {
+    var p = fmt::cat(clip_s, 0, 94, "RELIC2: clean="); p = fmt::i32(clip_s, p, 94, snap::get_clean());
+    p = fmt::cat(clip_s, p, 94, " mod="); p = fmt::i32(clip_s, p, 94, snap::get_mod());
+    p = fmt::cat(clip_s, p, 94, " vault="); p = fmt::i32(clip_s, p, 94, snap::get_sz());
+    fmt::cat(clip_s, p, 94, "B");
+    clip_set(clip_s);
+    fmt::cpy(status_s, "Copied RELIC 2.0 vault status -> /dev/clip", 76);
 }
 
 func main() {
-    var ui_ok = 0; var core_ok = 0;
-    var dirty = 1; var last_t = 0; var cur_t = 0; var spin = 0;
-    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
-    var h_snp = 0; var h_ver = 0; var h_rst = 0; var h_drf = 0; var h_cpy = 0;
-    var i = 0; var y = 0; var p = 0; var st = 0; var ridx = 0;
-
-    if (wg_init() < 0) { return 0; }
-    if (os_zso_map_lib(ZSO_LIB_UI, ui_inf) == UI_VA_BASE) { ui_ok = 1; }
-    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    r_app(clk_s, 0, 15, "00:00:00");
-
-    // Auto-snapshot & verify all 6 tracked user files on boot
-    do_snapshot();
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+    wg_init();
+    if (snap::load() <= 0) { snap::take(); }
+    snap::verify();
+    fmt::cpy(status_s, "RELIC 2.0 Ready | SNAPSHOT / VERIFY / DRIFT / RESTORE", 76);
 
     while (1) {
-        if (ui_poll_event(&r_uev) != 0) {
-            mx = r_uev.mx; my = r_uev.my; clk = r_uev.clicked; key = r_uev.key; whl = r_uev.wheel;
-            if (r_uev.resized != 0) { dirty = 1; }
-        } else {
-            mx = -1; my = -1; clk = 0; key = 0; whl = 0;
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
         }
+        if (key == 3) { do_copy(); }
 
-        if (whl != 0) {
-            if (whl > 0) { if (sel_idx > 0) { sel_idx = sel_idx - 1; } }
-            else         { if (sel_idx < 5) { sel_idx = sel_idx + 1; } }
-            dirty = 1;
+        wg_clear(0x060B17);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Top Bar
+        loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x4ADE80, 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF4ADE80, "RELIC 2.0");
+
+        loom::row_begin(106, 8, 20, 5);
+        if (loom::btn(76, "SNAPSHOT", 0x0F3A26, 0x4ADE80) != 0) { snap::take(); snap::verify(); fmt::cpy(status_s, "Captured new RLC2 vault snapshot!", 76); }
+        if (loom::btn(60, "VERIFY",   0x102A44, 0x38BDF8) != 0) { snap::verify(); fmt::cpy(status_s, "FNV-1a live integrity scan complete!", 76); }
+        if (loom::btn(72, "SIM DRIFT",0x361420, 0xF43F5E) != 0) { snap::sim_drift(); snap::verify(); fmt::cpy(status_s, "Simulated file drift - click RESTORE!", 76); }
+        if (loom::btn(66, "RESTORE",  0x2E220C, 0xFACC15) != 0) { snap::restore_all(); snap::verify(); fmt::cpy(status_s, "Restored all modified files from vault!", 76); }
+        if (loom::btn(48, "COPY",     0x241644, 0xC084FC) != 0) { do_copy(); }
+        loom::row_end();
+
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        // Main Protected File Matrix via LOOM UI 2.0 list_item()
+        loom::panel(6, 38, 608, 178, 0x081224, 0x204070, 0x38BDF8, "PROTECTED /home/ & /etc/ USER CREATIONS (FNV-1a)");
+        loom::col_begin(14, 64, 592, 5);
+        for (var i = 0; i < 6; i++) {
+            var st = snap::get_stat(i);
+            snap::fmt_hex8(snap::get_lhash(i), hex_s);
+            var p = fmt::cat(line_s, 0, 74, snap::path(i));
+            p = fmt::cat(line_s, p, 74, "   ("); p = fmt::i32(line_s, p, 74, snap::get_llen(i));
+            p = fmt::cat(line_s, p, 74, " B | 0x"); fmt::cat(line_s, p, 74, hex_s);
+            fmt::cat(line_s, fmt::len(line_s), 74, ")");
+            var bdg = (st == 0) ? "CLEAN" : (st == 1 ? "MOD!" : "MISS");
+            var col = (st == 0) ? 0x4ADE80 : (st == 1 ? 0xF43F5E : 0xFACC15);
+            loom::list_item(21, line_s, bdg, 0, st == 0 ? 1 : 0, col);
         }
+        loom::col_end();
 
-        if (key != 0) {
-            if (key == 115 || key == 83)      { do_snapshot(); dirty = 1; }
-            else if (key == 118 || key == 86) { do_verify(); dirty = 1; }
-            else if (key == 114 || key == 82) { do_restore(); dirty = 1; }
-            else if (key == 100 || key == 68) { do_drift(); dirty = 1; }
-            else if (key == 3)                { do_copy_clip(); dirty = 1; }
-        }
+        // Bottom Vault Integrity Progress & Stats
+        loom::panel(6, 222, 608, 72, 0x081224, 0x204070, 0x4ADE80, "VAULT INTEGRITY (/var/relic_snap.bin)");
+        var pct = (snap::get_clean() * 100) / 6;
+        var p = fmt::cat(line_s, 0, 74, "Clean: "); p = fmt::i32(line_s, p, 74, snap::get_clean());
+        p = fmt::cat(line_s, p, 74, "/6 | Modified: "); p = fmt::i32(line_s, p, 74, snap::get_mod());
+        p = fmt::cat(line_s, p, 74, " | Vault: "); p = fmt::i32(line_s, p, 74, snap::get_sz());
+        fmt::cat(line_s, p, 74, " B (RLC2)");
+        loom::col_begin(18, 250, 584, 6);
+        loom::progress(584, pct, snap::get_mod() == 0 ? 0x4ADE80 : 0xF43F5E, line_s);
+        loom::col_end();
 
-        if (ui_ok != 0) {
-            h_snp = zso_ui_hit(mx, my, 218, 9, 68, 18);
-            h_ver = zso_ui_hit(mx, my, 290, 9, 54, 18);
-            h_rst = zso_ui_hit(mx, my, 348, 9, 62, 18);
-            h_drf = zso_ui_hit(mx, my, 414, 9, 72, 18);
-            h_cpy = zso_ui_hit(mx, my, 490, 9, 44, 18);
-        }
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
 
-        if (clk != 0) {
-            if (h_snp != 0)      { do_snapshot(); dirty = 1; }
-            else if (h_ver != 0) { do_verify(); dirty = 1; }
-            else if (h_rst != 0) { do_restore(); dirty = 1; }
-            else if (h_drf != 0) { do_drift(); dirty = 1; }
-            else if (h_cpy != 0) { do_copy_clip(); dirty = 1; }
-            else if (mx >= 12 && mx < 420 && my >= 72 && my < 240) {
-                ridx = (my - 72) / 28;
-                if (ridx >= 0 && ridx < 6) { sel_idx = ridx; dirty = 1; }
-            }
-        }
-
-        cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
-
-        if (dirty != 0) {
-            dirty = 0;
-            wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x4ADE80);
-                zso_ui_btn(wg_canvas, wg_w, 218, 9, 68, 18, 0x0C2D42, 0x38BDF8, h_snp);
-                zso_ui_btn(wg_canvas, wg_w, 290, 9, 54, 18, 0x0E3622, 0x4ADE80, h_ver);
-                zso_ui_btn(wg_canvas, wg_w, 348, 9, 62, 18, 0x2E240B, 0xFACC15, h_rst);
-                zso_ui_btn(wg_canvas, wg_w, 414, 9, 72, 18, 0x3A1220, 0xF43F5E, h_drf);
-                zso_ui_btn(wg_canvas, wg_w, 490, 9, 44, 18, 0x102A48, 0x38BDF8, h_cpy);
-                zso_ui_panel(wg_canvas, wg_w, 4, 36, wg_w - 8, wg_h - 66, 0x081020, 0x204070, 0x38BDF8);
-            }
-
-            // Left Table Panel & Right Summary Panel
-            wg_fill_rect(10,  42, 412, 248, 0x0A1426); wg_rect(10,  42, 412, 248, 0x24426C);
-            wg_fill_rect(428, 42, 182, 248, 0x0A1426); wg_rect(428, 42, 182, 248, 0x24426C);
-            wg_fill_rect(436, 128, 166, 1, 0x24426C);
-            wg_fill_rect(436, 224, 166, 1, 0x24426C);
-
-            // Selected row highlight
-            wg_fill_rect(12, 72 + sel_idx * 28, 408, 24, 0x153054);
-            wg_fill_rect(12, 72 + sel_idx * 28, 3,   24, 0x4ADE80);
-
-            // Status pill backgrounds
-            for (i = 0; i < 6; i++) {
-                st = snap::get_stat(i);
-                y = 75 + i * 28;
-                if (st == 0)      { wg_fill_rect(340, y, 72, 18, 0x0D3320); wg_rect(340, y, 72, 18, 0x4ADE80); }
-                else if (st == 1) { wg_fill_rect(340, y, 72, 18, 0x33260B); wg_rect(340, y, 72, 18, 0xFACC15); }
-                else              { wg_fill_rect(340, y, 72, 18, 0x3A1220); wg_rect(340, y, 72, 18, 0xF43F5E); }
-            }
-
-            // Footer
-            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
-            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
-            wg_present();
-
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12,  10, 12 | 0x10000, 0xFF4ADE80, "RELIC 2.0 | Vault");
-            wg_glyph(224, 12,  9 | 0x10000, 0xFF38BDF8, "SNAPSHOT");
-            wg_glyph(297, 12,  9 | 0x10000, 0xFF4ADE80, "VERIFY");
-            wg_glyph(354, 12,  9 | 0x10000, 0xFFFACC15, "RESTORE");
-            wg_glyph(420, 12,  9 | 0x10000, 0xFFF43F5E, "SIM DRIFT");
-            wg_glyph(498, 12,  9 | 0x10000, 0xFF38BDF8, "COPY");
-            wg_glyph(wg_w - 72, 11, 12 | 0x10000, 0xFFFFD166, clk_s);
-
-            wg_glyph(18, 48, 10 | 0x10000, 0xFF38BDF8, "File Path             Live B    FNV-1a      Status");
-            for (i = 0; i < 6; i++) {
-                y = 78 + i * 28;
-                st = snap::get_stat(i);
-                wg_glyph(18, y, 9 | 0x20000, 0xFFE2E8F0, snap::path(i));
-                p = r_app_i(line_s, 0, 20, snap::get_llen(i));
-                p = r_app(line_s, p, 20, " B");
-                wg_glyph(180, y, 9 | 0x20000, 0xFFFFD166, line_s);
-                snap::fmt_hex8(snap::get_lhash(i), hex_s);
-                wg_glyph(246, y, 9 | 0x20000, 0xFF38BDF8, hex_s);
-                wg_glyph(348, y, 9 | 0x10000, stat_col(st), stat_str(st));
-            }
-            wg_glyph(18, 266, 9 | 0x20000, 0xFF94A3B8, "S:Snap  V:Verify  R:Restore  D:Drift  |  Wheel: Select Row");
-
-            // Right Summary
-            wg_glyph(438, 48, 10 | 0x10000, 0xFF38BDF8, "VAULT ARCHIVE");
-            wg_glyph(438, 70,  9 | 0x20000, 0xFFE2E8F0, "/var/relic_snap.bin");
-            wg_glyph(438, 88,  9 | 0x20000, 0xFF94A3B8, "Format: RLC2 (6 files)");
-            p = r_app(line_s, 0, 40, "Volume: "); p = r_app_i(line_s, p, 40, snap::get_sz()); p = r_app(line_s, p, 40, " B");
-            wg_glyph(438, 106, 9 | 0x10000, 0xFFFFD166, line_s);
-
-            wg_glyph(438, 138, 10 | 0x10000, 0xFFFFD166, "INTEGRITY AUDIT");
-            p = r_app(line_s, 0, 40, "CLEAN    : "); p = r_app_i(line_s, p, 40, snap::get_clean()); p = r_app(line_s, p, 40, " / 6");
-            wg_glyph(438, 162, 10 | 0x10000, 0xFF4ADE80, line_s);
-            p = r_app(line_s, 0, 40, "MODIFIED : "); p = r_app_i(line_s, p, 40, snap::get_mod());
-            wg_glyph(438, 182, 10 | 0x10000, snap::get_mod() > 0 ? 0xFFFACC15 : 0xFF94A3B8, line_s);
-            p = r_app(line_s, 0, 40, "MISSING  : "); p = r_app_i(line_s, p, 40, snap::get_miss());
-            wg_glyph(438, 202, 10 | 0x10000, snap::get_miss() > 0 ? 0xFFF43F5E : 0xFF94A3B8, line_s);
-
-            wg_glyph(438, 234, 9 | 0x10000, 0xFF38BDF8, "Selected Target:");
-            wg_glyph(438, 252, 9 | 0x20000, 0xFFE2E8F0, snap::path(sel_idx));
-            p = r_app(line_s, 0, 40, "State: "); p = r_app(line_s, p, 40, stat_str(snap::get_stat(sel_idx)));
-            wg_glyph(438, 270, 9 | 0x10000, stat_col(snap::get_stat(sel_idx)), line_s);
-
-            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
-            wg_glyph(wg_w - 146, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 13.0 | Ctrl+C");
-        }
-
-        for (spin = 0; spin < 2200; spin++) {}
+        loom::end();
+        for (spin = 0; spin < 4000; spin++) {}
     }
     return 0;
 }

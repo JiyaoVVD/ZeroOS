@@ -1,250 +1,122 @@
 // =============================================================================
-// /src/apps/ledger/main.z - LEDGER Interactive Formula Spreadsheet (/bin/ledger.app)
-// ZLang 15.0 + AURA 5.6 + UiEvent + SUM/AVG/MIN/MAX + STRATA 3.0 CSV Integration
+// /src/apps/ledger/main.z - LEDGER Formula Spreadsheet (R124)
+// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/ledger.app)
 // =============================================================================
 
-#define LEDGER_VER 20
+#define LEDGER_VER 21
+import fmt;
+import loom;
 import sheet;
 
-// Linked with /src/sdk/app_rt.z (Release 110 unified Ring3 UI runtime!)
+func sh_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
 
-// Ring3 ZeroFS hooks for module sheet
-func sh_fs_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
-func sh_fs_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
-
-struct LCursor { col; row; fx_len; };
-struct LCursor lc = { 3, 7, 0 }; // Default focus on D8 (=SUM(D2:D6)!)
-
-var ui_ok = 0; var core_ok = 0;
-var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
-byte clk_s[16];
-byte fx_buf[32];
-byte fx_disp[48];
-byte ref_s[8];
-byte cell_s[20];
-byte row_line[96];
-byte status_s[80];
-byte clip_s[96];
-byte num_b[16];
+byte clk_s[12];
+byte fx_buf[28];
+byte fx_show[48];
+byte cell_s[24];
+byte status_s[78];
+byte col_ch[4];
 
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
+var sel_r = 7;
+var sel_c = 1;
+var fx_len = 0;
 
-func lg_app(dst, p, mx, s) {
-    var i = 0; var c = 0;
-    while (p + 1 < mx) { c = r8(s + i); if (c == 0) { break; } w8(dst + p, c); p += 1; i += 1; }
-    w8(dst + p, 0);
-    return p;
-}
-func lg_app_i(dst, p, mx, n) { return rt_i_app(dst, p, n, mx); }
+func sync_fx() { fx_len = fmt::cpy(fx_buf, sheet::raw_ptr(sel_r, sel_c), 24); }
 
-func sync_fx_bar() {
-    lc.fx_len = lg_app(fx_buf, 0, 24, sheet::get_raw(lc.col, lc.row));
-    w8(ref_s + 0, 'A' + lc.col);
-    if (lc.row == 9) { w8(ref_s + 1, '1'); w8(ref_s + 2, '0'); w8(ref_s + 3, 0); }
-    else             { w8(ref_s + 1, '1' + lc.row); w8(ref_s + 2, 0); }
-}
-
-func fmt_row_line(r) {
-    var p = 0; var c = 0; var i = 0; var cl = 0;
-    // 3-char row number prefix (" 1 " .. "10 ")
-    if (r < 9) { w8(row_line + 0, ' '); w8(row_line + 1, '1' + r); w8(row_line + 2, ' '); }
-    else       { w8(row_line + 0, '1'); w8(row_line + 1, '0');     w8(row_line + 2, ' '); }
-    p = 3;
-    for (c = 0; c < 6; c += 1) {
-        sheet::fmt_cell(c, r, cell_s);
-        cl = 0; while (r8(cell_s + cl) != 0 && cl < 10) { cl += 1; }
-        w8(row_line + p, ' '); p += 1;
-        for (i = 0; i < cl; i += 1) { w8(row_line + p, r8(cell_s + i)); p += 1; }
-        while (i < 11) { w8(row_line + p, ' '); p += 1; i += 1; }
-    }
-    w8(row_line + p, 0);
-}
-
-func do_copy_clip() {
-    var p = lg_app(clip_s, 0, 94, "LEDGER ");
-    p = lg_app(clip_s, p, 94, ref_s);
-    p = lg_app(clip_s, p, 94, "=");
-    p = lg_app(clip_s, p, 94, sheet::get_raw(lc.col, lc.row));
-    p = lg_app(clip_s, p, 94, " -> ");
-    p = lg_app_i(clip_s, p, 94, sheet::get_val(lc.col, lc.row));
-    clip_set(clip_s);
-    lg_app(status_s, 0, 76, "Copied cell & formula -> /dev/clip");
+func commit_fx() {
+    sheet::set_cell(sel_r, sel_c, fx_buf);
+    sheet::recalc();
+    fmt::cpy(status_s, "Recalculated 60 cells (SUM/AVG/MAX/refs)", 76);
 }
 
 func main() {
-    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
-    var hi = 0; var he = 0; var hr = 0; var hd = 0; var hc = 0;
-    var last_t = -1; var cur_t = 0; var dirty = 1;
-    var r = 0; var c = 0; var p = 0; var n = 0; var ty = 0; var cx = 0; var cy = 0;
-
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
     wg_init();
-    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
-    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-
-    sheet::load_demo();
-    sync_fx_bar();
-    lg_app(status_s, 0, 76, "LEDGER 6x10 Ready | SUM/AVG/MIN/MAX | Enter:Commit");
+    sheet::seed_default();
+    sync_fx();
+    fmt::cpy(status_s, "LEDGER Ready | Click any cell | Type value or =SUM(B2:B6) + Enter", 76);
 
     while (1) {
-        clk = 0; key = 0; whl = 0;
+        clk = 0; key = 0;
         if (ui_poll_event(&uev) != 0) {
-            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
-            if (uev.resized != 0) { dirty = 1; }
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
         }
-
-        if (whl != 0) {
-            lc.row -= whl;
-            if (lc.row < 0) { lc.row = 0; }
-            if (lc.row > 9) { lc.row = 9; }
-            sync_fx_bar(); dirty = 1;
-        }
-
         if (key != 0) {
-            if (key == 3) { do_copy_clip(); dirty = 1; }
-            else if (key == 10 || key == 13) {
-                sheet::set_cell(lc.col, lc.row, fx_buf);
-                sheet::recalc();
-                p = lg_app(status_s, 0, 76, "Committed "); p = lg_app(status_s, p, 76, ref_s);
-                p = lg_app(status_s, p, 76, " = "); lg_app_i(status_s, p, 76, sheet::get_val(lc.col, lc.row));
-                dirty = 1;
-            } else if ((key == 8 || key == 127) && lc.fx_len > 0) {
-                lc.fx_len -= 1; w8(fx_buf + lc.fx_len, 0); dirty = 1;
-            } else if (key >= 32 && key < 127 && lc.fx_len < 22) {
-                w8(fx_buf + lc.fx_len, key); lc.fx_len += 1; w8(fx_buf + lc.fx_len, 0); dirty = 1;
-            }
+            if (key == 3) { clip_set(fx_buf); fmt::cpy(status_s, "Copied cell -> /dev/clip", 76); }
+            else if (key == 10 || key == 13) { commit_fx(); }
+            else if ((key == 8 || key == 127) && fx_len > 0) { fx_len -= 1; w8(fx_buf + fx_len, 0); }
+            else if (key >= 32 && key < 127 && fx_len < 22) { w8(fx_buf + fx_len, key); fx_len += 1; w8(fx_buf + fx_len, 0); }
+        }
+        // Cell Grid Click (x=38..602, y=82..282, col_w=94, row_h=20)
+        if (clk != 0 && mx >= 38 && mx < 602 && my >= 82 && my < 282) {
+            sel_c = (mx - 38) / 94;
+            sel_r = (my - 82) / 20;
+            sync_fx();
         }
 
-        if (ui_ok != 0) {
-            hi = zso_ui_hit(mx, my, 150, 8, 54, 18); // IMPORT
-            he = zso_ui_hit(mx, my, 208, 8, 54, 18); // EXPORT
-            hr = zso_ui_hit(mx, my, 266, 8, 54, 18); // RECALC
-            hd = zso_ui_hit(mx, my, 324, 8, 44, 18); // DEMO
-            hc = zso_ui_hit(mx, my, 372, 8, 44, 18); // COPY
-        }
+        wg_clear(0x060B17);
+        loom::begin(wg_w, wg_h, mx, my, clk);
 
-        if (clk != 0) {
-            if (hi != 0) {
-                n = sheet::import_csv("/home/ledger_bench.csv");
-                if (n > 0) {
-                    lc.col = 2; lc.row = 7; sync_fx_bar();
-                    p = lg_app(status_s, 0, 76, "IMPORTED /home/ledger_bench.csv (");
-                    p = lg_app_i(status_s, p, 76, n); lg_app(status_s, p, 76, " rows + SUM/AVG/MAX)");
-                } else { lg_app(status_s, 0, 76, "IMPORT: CSV not found"); }
-                dirty = 1;
-            } else if (he != 0) {
-                n = sheet::export_csv("/home/sheet_out.csv");
-                p = lg_app(status_s, 0, 76, "EXPORTED /home/sheet_out.csv (");
-                p = lg_app_i(status_s, p, 76, n); lg_app(status_s, p, 76, " B)");
-                dirty = 1;
-            } else if (hr != 0) {
-                sheet::recalc();
-                lg_app(status_s, 0, 76, "Recalculated all formula cells (3-pass)");
-                dirty = 1;
-            } else if (hd != 0) {
-                sheet::load_demo(); lc.col = 3; lc.row = 7; sync_fx_bar();
-                lg_app(status_s, 0, 76, "Loaded ZeroOS 26.0 Metrics Demo Sheet");
-                dirty = 1;
-            } else if (hc != 0) {
-                do_copy_clip(); dirty = 1;
-            } else if (mx >= 34 && mx < 604 && my >= 78 && my < 288) {
-                cx = (mx - 34) / 95;
-                cy = (my - 78) / 21;
-                if (cx >= 0 && cx < 6 && cy >= 0 && cy < 10) {
-                    lc.col = cx; lc.row = cy; sync_fx_bar(); dirty = 1;
+        // Top Bar
+        loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x4ADE80, 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF4ADE80, "LEDGER Sheet");
+        loom::row_begin(132, 8, 20, 5);
+        if (loom::btn(64, "RECALC",  0x0F3A26, 0x4ADE80) != 0) { commit_fx(); }
+        if (loom::btn(76, "EXP CSV", 0x2E220C, 0xFACC15) != 0) {
+            var nb = sheet::export_csv("/home/ledger_bench.csv");
+            var p = fmt::cat(status_s, 0, 76, "Exported /home/ledger_bench.csv (");
+            p = fmt::i32(status_s, p, 76, nb); fmt::cat(status_s, p, 76, " B)");
+        }
+        if (loom::btn(54, "RESET", 0x102A44, 0x38BDF8) != 0) { sheet::seed_default(); sync_fx(); }
+        if (loom::btn(48, "COPY",  0x241644, 0xC084FC) != 0) { clip_set(fx_buf); }
+        loom::row_end();
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        // Formula Bar via LOOM UI 2.0 textbox
+        var p = fmt::cat(fx_show, 0, 44, "fx[");
+        w8(fx_show + p, 65 + sel_c); p += 1;
+        p = fmt::i32(fx_show, p, 44, sel_r + 1);
+        p = fmt::cat(fx_show, p, 44, "]> ");
+        fmt::cat(fx_show, p, 44, fx_buf);
+        loom::row_begin(8, 36, 20, 6);
+        loom::textbox(520, fx_show, 1, 0x38BDF8);
+        if (loom::btn(74, "APPLY", 0x0F3A26, 0x4ADE80) != 0) { commit_fx(); }
+        loom::row_end();
+
+        // 6x10 Multicolor Retina Spreadsheet Grid
+        wg_fill_rect(8, 62, 604, 20, 0x0E1D36);
+        for (var c = 0; c < 6; c++) {
+            w8(col_ch, 65 + c); w8(col_ch + 1, 0);
+            loom::q_glyph(78 + c * 94, 66, 9 | 0x10000, 0xFF38BDF8, col_ch);
+        }
+        for (var r = 0; r < 10; r++) {
+            var ry = 82 + r * 20;
+            wg_fill_rect(8, ry, 30, 19, 0x0A1528);
+            fmt::i32(col_ch, 0, 4, r + 1);
+            loom::q_glyph(16, ry + 4, 9, 0xFF94A3B8, col_ch);
+            for (var c = 0; c < 6; c++) {
+                var cx = 38 + c * 94;
+                var sel = (r == sel_r && c == sel_c);
+                wg_fill_rect(cx, ry, 93, 19, sel != 0 ? 0x143456 : (r == 0 ? 0x0C1A32 : 0x071020));
+                wg_rect(cx, ry, 93, 19, sel != 0 ? 0xFACC15 : 0x1A3054);
+                var tp = sheet::get_typ(r, c);
+                if (tp == 2 || tp == 3) {
+                    fmt::i32(cell_s, 0, 20, sheet::get_val(r, c));
+                    loom::q_glyph(cx + 6, ry + 4, 9 | 0x10000, tp == 3 ? 0xFF4ADE80 : 0xFFFACC15, cell_s);
+                } else if (tp == 1) {
+                    loom::q_glyph(cx + 6, ry + 4, 9 | (r == 0 ? 0x10000 : 0), r == 0 ? 0xFF38BDF8 : 0xFFE2E8F0, sheet::raw_ptr(r, c));
                 }
             }
         }
 
-        cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
 
-        if (dirty != 0) {
-            dirty = 0;
-            wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0x4ADE80);
-                zso_ui_btn(wg_canvas, wg_w, 150, 8, 54, 18, 0x102E44, 0x38BDF8, hi);
-                zso_ui_btn(wg_canvas, wg_w, 208, 8, 54, 18, 0x0E3622, 0x4ADE80, he);
-                zso_ui_btn(wg_canvas, wg_w, 266, 8, 54, 18, 0x2E220C, 0xFACC15, hr);
-                zso_ui_btn(wg_canvas, wg_w, 324, 8, 44, 18, 0x241644, 0xC084FC, hd);
-                zso_ui_btn(wg_canvas, wg_w, 372, 8, 44, 18, 0x102A48, 0x38BDF8, hc);
-            }
-
-            // Formula Bar
-            wg_fill_rect(4, 33, wg_w - 8, 22, 0x091326);
-            wg_rect(4, 33, wg_w - 8, 22, 0x24426C);
-            wg_fill_rect(10, 36, 34, 16, 0x12324A); wg_rect(10, 36, 34, 16, 0x38BDF8);
-            wg_fill_rect(48, 36, 560, 16, 0x050914); wg_rect(48, 36, 560, 16, 0x4ADE80);
-
-            // Grid Frame & Cell Backgrounds
-            wg_fill_rect(4, 58, wg_w - 8, 238, 0x070E1C);
-            wg_rect(4, 58, wg_w - 8, 238, 0x24426C);
-            wg_fill_rect(6, 60, wg_w - 12, 16, 0x0E1B34); // Column header bar
-            for (r = 0; r < 10; r += 1) {
-                cy = 78 + r * 21;
-                for (c = 0; c < 6; c += 1) {
-                    cx = 34 + c * 95;
-                    ty = sheet::get_typ(c, r);
-                    if (r == 0)      { wg_fill_rect(cx, cy, 93, 19, 0x0F1F3A); }
-                    else if (ty == 3){ wg_fill_rect(cx, cy, 93, 19, 0x0B261C); }
-                    else             { wg_fill_rect(cx, cy, 93, 19, (r & 1) != 0 ? 0x081224 : 0x0A162C); }
-                    wg_rect(cx, cy, 93, 19, (c == lc.col && r == lc.row) ? 0x38BDF8 : 0x1B3152);
-                }
-            }
-
-            // Footer
-            wg_fill_rect(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32);
-            wg_rect(4, wg_h - 26, wg_w - 8, 22, 0x2A4870);
-            wg_present();
-
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12,  10, 12 | 0x10000, 0xFF4ADE80, "LEDGER Sheet");
-            wg_glyph(156, 11,  9 | 0x10000, 0xFF38BDF8, "IMPORT");
-            wg_glyph(214, 11,  9 | 0x10000, 0xFF4ADE80, "EXPORT");
-            wg_glyph(272, 11,  9 | 0x10000, 0xFFFACC15, "RECALC");
-            wg_glyph(331, 11,  9 | 0x10000, 0xFFC084FC, "DEMO");
-            wg_glyph(380, 11,  9 | 0x10000, 0xFF38BDF8, "COPY");
-            wg_glyph(wg_w - 68, 10, 11 | 0x10000, 0xFFFFD166, clk_s);
-
-            wg_glyph(18, 39, 9 | 0x10000, 0xFF38BDF8, ref_s);
-            p = lg_app(fx_disp, 0, 44, "fx> "); p = lg_app(fx_disp, p, 44, fx_buf);
-            lg_app(fx_disp, p, 44, "_");
-            wg_glyph(54, 39, 9 | 0x20000, 0xFF4ADE80, fx_disp);
-
-            // Per-column header labels (gold bold)
-            wg_glyph(72, 63, 9 | 0x10000, 0xFFFFD166, "A");
-            wg_glyph(167, 63, 9 | 0x10000, 0xFFFFD166, "B");
-            wg_glyph(262, 63, 9 | 0x10000, 0xFFFFD166, "C");
-            wg_glyph(357, 63, 9 | 0x10000, 0xFFFFD166, "D");
-            wg_glyph(452, 63, 9 | 0x10000, 0xFFFFD166, "E");
-            wg_glyph(547, 63, 9 | 0x10000, 0xFFFFD166, "F");
-            // Per-cell multi-color Retina glyphs (70+ glyphs/frame on AURA 5.6!)
-            for (r = 0; r < 10; r += 1) {
-                cy = 82 + r * 21;
-                if (r < 9) { w8(row_line, '1' + r); w8(row_line + 1, 0); }
-                else       { w8(row_line, '1'); w8(row_line + 1, '0'); w8(row_line + 2, 0); }
-                wg_glyph(12, cy, 9 | 0x20000, 0xFF94A3B8, row_line);
-                for (c = 0; c < 6; c += 1) {
-                    sheet::fmt_cell(c, r, cell_s);
-                    if (r8(cell_s) != 0) {
-                        cx = 40 + c * 95;
-                        ty = sheet::get_typ(c, r);
-                        if (r == 0)       { wg_glyph(cx, cy, 9 | 0x10000, 0xFFFFD166, cell_s); }
-                        else if (ty == 3) { wg_glyph(cx, cy, 9 | 0x10000, 0xFF4ADE80, cell_s); }
-                        else if (ty == 2) { wg_glyph(cx, cy, 9 | 0x20000, 0xFF38BDF8, cell_s); }
-                        else              { wg_glyph(cx, cy, 9 | 0x20000, 0xFFF8FAFC, cell_s); }
-                    }
-                }
-            }
-
-            wg_glyph(12, wg_h - 19, 10 | 0x20000, 0xFF4ADE80, status_s);
-            wg_glyph(wg_w - 146, wg_h - 19, 10 | 0x20000, 0xFF94A3B8, "ZLang 14.5 | Ctrl+C");
-        }
-        for (spin = 0; spin < 2200; spin++) {}
+        loom::end();
+        for (spin = 0; spin < 4000; spin++) {}
     }
     return 0;
 }

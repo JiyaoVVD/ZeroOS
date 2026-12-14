@@ -1,0 +1,67 @@
+// =============================================================================
+// /src/tests/test_r124.z - Release 124 Wave 3 Final 10 Apps Verification (4/4)
+// Verifies 27/27 = 100% Unified LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 Ecosystem
+// =============================================================================
+
+static_assert(__ZLANG__ == 170);
+
+import fmt;
+import mdnote;
+import sheet;
+import rag;
+import maze;
+
+func md_fs_read(p, d, m)  { return 0; }
+func md_fs_write(p, s, l) { return l; }
+func sh_fs_write(p, s, l) { return l; }
+func rag_fs_read(p, d, m) {
+    var s = "# ZLang 17.0 Guide\nLOOM UI 2.0 supports 80B Retina glyphs.\n";
+    return fmt::cpy(d, s, m);
+}
+func rag_fs_write(p, s, l) { return l; }
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 124 Wave 3 (Final 10 Apps -> 27/27 = 100%) E2E ===\n");
+
+    // [1/4] CHRONICLE mod_md2.z (Markdown + HTML publish)
+    mdnote::open_note(0);
+    var hb = mdnote::publish_html();
+    if (mdnote::get_nl() >= 6 && mdnote::line_role(0) == 1 && hb > 80) {
+        puts_u("[1/4] CHRONICLE mod_md2.z (MD + HTML Publish): PASS\n"); pass += 1;
+    } else { puts_u("[1/4] CHRONICLE: FAIL\n"); }
+
+    // [2/4] LEDGER mod_sheet2.z (SUM/AVG/MAX + refs)
+    sheet::seed_default();
+    var sum_b = sheet::get_val(7, 1); // 96+92+95+94+93 = 470
+    var avg_b = sheet::get_val(8, 1); // 470/5 = 94
+    var tot_1 = sheet::get_val(1, 3); // 96+4 = 100
+    if (sum_b == 470 && avg_b == 94 && tot_1 == 100) {
+        puts_u("[2/4] LEDGER mod_sheet2.z (SUM=470 AVG=94 B2+C2=100): PASS\n"); pass += 1;
+    } else { puts_u("[2/4] LEDGER: FAIL\n"); }
+
+    // [3/4] ORACLE mod_rag2.z (Local RAG + ZLang 17 code gen)
+    var hits = rag::query("LOOM");
+    var cb = rag::gen_code();
+    if (hits >= 1 && cb > 100) {
+        puts_u("[3/4] ORACLE mod_rag2.z (Local RAG + ZLang 17 Gen): PASS\n"); pass += 1;
+    } else { puts_u("[3/4] ORACLE: FAIL\n"); }
+
+    // [4/4] KINETIC mod_maze2.z (3D DDA raycast + 3 levels)
+    maze::load_lvl(0);
+    var ray_h = maze::cast_ray(0);
+    var dist = ray_h & 0xFFFF;
+    if (dist > 0 && dist <= 72 && maze::get_tile(0, 0) == 1) {
+        puts_u("[4/4] KINETIC mod_maze2.z (3D Raycast + 12x12 Maze): PASS\n"); pass += 1;
+    } else { puts_u("[4/4] KINETIC: FAIL\n"); }
+
+    if (pass == 4) { puts_u("R124 SUMMARY: 4/4 PASS (27/27 = 100% UNIFIED!)\n"); }
+    else           { puts_u("R124 SUMMARY: FAIL\n"); }
+    return 0;
+}

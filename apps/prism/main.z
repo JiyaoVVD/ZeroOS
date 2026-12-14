@@ -1,99 +1,51 @@
 // =============================================================================
-// /src/apps/prism/main.z - PRISM 2.0 Interactive Real-Time Raytracing Studio
-// ZLang 13.0 + AURA 5.1 UiEvent + 1-Bounce Reflection + Live Light + /home/prism.bmp
+// /src/apps/prism/main.z - PRISM 2.0 Live Raytracing Studio (R124)
+// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/prism.app)
 // =============================================================================
 
-#define PRISM_VER  20
+#define PRISM_VER  21
 #define BMP_VA_BUF 0x00200000
+
+import fmt;
+import loom;
 import ray;
 
-const WIN_CANVAS    = 0x001C0000;
-const WIN_HD_CANVAS = 0x00100000;
-var wg_w = 456; var wg_h = 172; var wg_slot = 0; var wg_canvas = WIN_HD_CANVAS;
-
-func wg_sync_canvas() { if (wg_w * wg_h > 65536) { wg_canvas = WIN_HD_CANVAS; } else { wg_canvas = WIN_CANVAS; } }
-func wg_init() { wg_slot = os_win_info(&wg_w, &wg_h); wg_sync_canvas(); return wg_slot; }
-func wg_clear(col) { fast_memset32(wg_canvas, col, wg_w * wg_h); }
-func wg_present() {
-    var sz = os_win_blit_wh(wg_canvas, wg_w, wg_h); var nw = 0; var nh = 0;
-    if (sz > 0) {
-        nw = (sz >>> 16) & 65535; nh = sz & 65535;
-        if (nw > 0 && nh > 0 && (nw != wg_w || nh != wg_h)) { wg_w = nw; wg_h = nh; wg_sync_canvas(); }
-    }
-}
-func wg_fill_rect(x, y, w, h, col) {
-    var r = 0;
-    if (x < 0) { w = w + x; x = 0; } if (y < 0) { h = h + y; y = 0; }
-    if (x + w > wg_w) { w = wg_w - x; } if (y + h > wg_h) { h = wg_h - y; }
-    if (w <= 0 || h <= 0) { return; }
-    while (r < h) { fast_memset32(wg_canvas + (((y + r) * wg_w + x) << 2), col, w); r += 1; }
-}
-func wg_rect(x, y, w, h, col) {
-    wg_fill_rect(x, y, w, 1, col); wg_fill_rect(x, y + h - 1, w, 1, col);
-    wg_fill_rect(x, y, 1, h, col); wg_fill_rect(x + w - 1, y, 1, h, col);
-}
-func wg_glyph(x, y, sz_flags, argb, str) { return os_win_glyph(x, y, sz_flags, argb, str); }
-
-var ui_ok = 0; var core_ok = 0;
-var ui_inf[4]; var core_inf[4];
 struct UiEvent uev;
-byte clk_s[16];
-byte num_b[16];
-byte line_s[64];
+byte clk_s[12];
+byte line_s[48];
 byte clip_s[80];
-var  saved_b = 24630;
-var  need_ray = 1;
-
-func zso_ui_panel(fb, st, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24;   fn(fb, st, x, y, w, h, bg, bd, acc); }
-func zso_ui_btn(fb, st, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28;   fn(fb, st, x, y, w, h, bg, bd, hov); }
-func zso_ui_hit(mx, my, x, y, w, h)                { var fn = UI_VA_BASE + 36;   return fn(mx, my, x, y, w, h); }
-func zso_core_fmt_clock(t, dst)                    { var fn = CORE_VA_BASE + 12; return fn(t, dst); }
-
-func pr_app(dst, pos, cap, s) {
-    var i = 0; var c = 0;
-    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
-    w8(dst + pos, 0);
-    return pos;
-}
-
-func pr_app_i(dst, pos, cap, n) {
-    int_to_str(n, num_b);
-    return pr_app(dst, pos, cap, num_b);
-}
+var need_ray = 1;
+var saved_b  = 0;
 
 func mat_name(m) {
-    if (m == 1) { return "Chrome"; }
-    if (m == 2) { return "Solar"; }
-    return "Neon";
+    switch (m) {
+        case 1: return "Chrome";
+        case 2: return "Gold";
+        default: return "Neon";
+    }
 }
 
 func do_save_bmp() {
-    var p = 0;
     saved_b = ray::encode_bmp(BMP_VA_BUF);
     os_fs_write("/home/prism.bmp", BMP_VA_BUF, saved_b, 0);
-    p = pr_app(clip_s, 0, 78, "PRISM2: Saved /home/prism.bmp (");
-    p = pr_app_i(clip_s, p, 78, saved_b);
-    p = pr_app(clip_s, p, 78, " B)");
+    var p = fmt::cat(clip_s, 0, 78, "PRISM2: Saved /home/prism.bmp (");
+    p = fmt::i32(clip_s, p, 78, saved_b); fmt::cat(clip_s, p, 78, " B)");
     clip_set(clip_s);
 }
 
 func do_copy_clip() {
-    var p = 0;
-    p = pr_app(clip_s, 0, 78, "PRISM2: Mat="); p = pr_app(clip_s, p, 78, mat_name(ray::get_mat()));
-    p = pr_app(clip_s, p, 78, " Light="); p = pr_app_i(clip_s, p, 78, ray::get_light());
-    p = pr_app(clip_s, p, 78, "deg | 1-Bounce Raytrace");
+    var p = fmt::cat(clip_s, 0, 78, "PRISM2: Mat="); p = fmt::cat(clip_s, p, 78, mat_name(ray::get_mat()));
+    p = fmt::cat(clip_s, p, 78, " Light="); p = fmt::i32(clip_s, p, 78, ray::get_light());
+    fmt::cat(clip_s, p, 78, "deg | 1-Bounce Raytrace");
     clip_set(clip_s);
 }
 
 func main() {
-    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
-    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0;
-    var last_t = -1; var cur_t = 0; var dirty = 1; var i = 0; var p = 0;
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
+    var dirty = 1; var last_t = -1; var cur_t = 0;
 
     wg_init();
-    if (os_zso_map_lib(ZSO_LIB_UI,   ui_inf)   == UI_VA_BASE)   { ui_ok = 1; }
-    if (os_zso_map_lib(ZSO_LIB_CORE, core_inf) == CORE_VA_BASE) { core_ok = 1; }
-    for (i = 0; i < 32768; i += 4096) { w8(BMP_VA_BUF + i, 0); }
+    for (var i = 0; i < 32768; i += 4096) { w8(BMP_VA_BUF + i, 0); }
 
     while (1) {
         clk = 0; key = 0; whl = 0;
@@ -101,82 +53,62 @@ func main() {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
         }
         if (whl != 0) { ray::step_light(whl * 25); need_ray = 1; dirty = 1; }
-        if (key != 0) {
-            if (key == 49) { ray::set_mat(0); need_ray = 1; dirty = 1; }
-            else if (key == 50) { ray::set_mat(1); need_ray = 1; dirty = 1; }
-            else if (key == 51) { ray::set_mat(2); need_ray = 1; dirty = 1; }
-            else if (key == 97 || key == 65)  { ray::step_light(-30); need_ray = 1; dirty = 1; }
-            else if (key == 100 || key == 68) { ray::step_light(30);  need_ray = 1; dirty = 1; }
-            else if (key == 119 || key == 87) { ray::step_cam(12);    need_ray = 1; dirty = 1; }
-            else if (key == 115 || key == 83) { ray::step_cam(-12);   need_ray = 1; dirty = 1; }
-            else if (key == 19) { do_save_bmp(); dirty = 1; }
-            else if (key == 3)  { do_copy_clip(); }
+        switch (key) {
+            case 49: ray::set_mat(0); need_ray = 1; dirty = 1; break;
+            case 50: ray::set_mat(1); need_ray = 1; dirty = 1; break;
+            case 51: ray::set_mat(2); need_ray = 1; dirty = 1; break;
+            case 65:
+            case 97:  ray::step_light(-30); need_ray = 1; dirty = 1; break;
+            case 68:
+            case 100: ray::step_light(30);  need_ray = 1; dirty = 1; break;
+            case 87:
+            case 119: ray::step_cam(12);    need_ray = 1; dirty = 1; break;
+            case 83:
+            case 115: ray::step_cam(-12);   need_ray = 1; dirty = 1; break;
+            case 19: do_save_bmp(); dirty = 1; break;
+            case 3:  do_copy_clip(); break;
         }
-
-        if (ui_ok != 0) {
-            h0 = zso_ui_hit(mx, my, 278, 36, 76, 18); // MAT
-            h1 = zso_ui_hit(mx, my, 362, 36, 78, 18); // LIGHT
-            h2 = zso_ui_hit(mx, my, 278, 58, 76, 18); // CAM
-            h3 = zso_ui_hit(mx, my, 362, 58, 78, 18); // SAVE
-        }
-        if (clk != 0) {
-            if (h0 != 0)      { ray::set_mat(ray::get_mat() + 1); need_ray = 1; dirty = 1; }
-            else if (h1 != 0) { ray::step_light(45); need_ray = 1; dirty = 1; }
-            else if (h2 != 0) { ray::step_cam(ray::get_cam() >= 76 ? -48 : 16); need_ray = 1; dirty = 1; }
-            else if (h3 != 0) { do_save_bmp(); dirty = 1; }
-        }
-
-        if (need_ray != 0) {
-            need_ray = 0;
-            ray::render();
-            dirty = 1;
-        }
-
+        if (clk != 0) { dirty = 1; }
+        if (need_ray != 0) { need_ray = 0; ray::render(); dirty = 1; }
         cur_t = os_rtc_time();
         if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
 
         if (dirty != 0) {
             dirty = 0;
             wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                zso_ui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 22, 0x0C1A32, 0x2A5490, 0x38BDF8);
-                zso_ui_panel(wg_canvas, wg_w, 4, 29, wg_w - 8, wg_h - 33, 0x081020, 0x204070, 0xFF60D0);
-            }
-            // Left: Live 2x Raytraced Viewport (256 x 128 at 10, 34)
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            loom::panel(4, 4, wg_w - 8, 22, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 9, 10 | 0x10000, 0xFF38BDF8, "PRISM 2.0 | Live Raytracing Studio");
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 9, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            loom::panel(4, 29, wg_w - 8, wg_h - 33, 0x081020, 0x204070, 0xFF60D0, 0);
             ray::blit_2x(wg_canvas, wg_w, 10, 34);
             wg_rect(9, 33, 258, 130, 0x38BDF8);
 
-            // Right: Controls + Telemetry Panel (x=274..446, y=33..163)
-            wg_fill_rect(274, 33, 172, 130, 0x0B1528);
-            wg_rect(274, 33, 172, 130, 0x24426C);
-            wg_fill_rect(278, 36, 76, 18, 0x102A48); wg_rect(278, 36, 76, 18, 0x38BDF8);
-            wg_fill_rect(362, 36, 78, 18, 0x32220C); wg_rect(362, 36, 78, 18, 0xFACC15);
-            wg_fill_rect(278, 58, 76, 18, 0x241644); wg_rect(278, 58, 76, 18, 0xC084FC);
-            wg_fill_rect(362, 58, 78, 18, 0x0F3A26); wg_rect(362, 58, 78, 18, 0x4ADE80);
+            // Right Controls & Telemetry via LOOM UI 2.0
+            loom::panel(274, 33, 172, 130, 0x0B1528, 0x24426C, 0, 0);
+            loom::row_begin(278, 37, 18, 6);
+            if (loom::btn(78, "MAT",   0x102A48, 0x38BDF8) != 0) { ray::set_mat(ray::get_mat() + 1); need_ray = 1; dirty = 1; }
+            if (loom::btn(78, "LIGHT", 0x32220C, 0xFACC15) != 0) { ray::step_light(45); need_ray = 1; dirty = 1; }
+            loom::row_end();
+            loom::row_begin(278, 59, 18, 6);
+            if (loom::btn(78, "CAM",   0x241644, 0xC084FC) != 0) { ray::step_cam(ray::get_cam() >= 76 ? -48 : 16); need_ray = 1; dirty = 1; }
+            if (loom::btn(78, "SAVE",  0x0F3A26, 0x4ADE80) != 0) { do_save_bmp(); dirty = 1; }
+            loom::row_end();
 
-            wg_present();
+            var p = fmt::cat(line_s, 0, 44, "Mat : "); fmt::cat(line_s, p, 44, mat_name(ray::get_mat()));
+            loom::q_glyph(280, 84,  9 | 0x10000, 0xFF38BDF8, line_s);
+            p = fmt::cat(line_s, 0, 44, "Light: "); p = fmt::i32(line_s, p, 44, ray::get_light()); fmt::cat(line_s, p, 44, " deg (Wheel)");
+            loom::q_glyph(280, 100, 9 | 0x10000, 0xFFFACC15, line_s);
+            loom::q_glyph(280, 116, 9, 0xFF4ADE80, "Rays : 8192 (1-Bounce)");
+            loom::q_glyph(280, 132, 9, 0xFFE2E8F0, "File : /home/prism.bmp");
+            loom::q_glyph(280, 148, 9, 0xFFC084FC, "LOOM UI 2.0 | ZLang 17");
 
-            if (core_ok != 0) { zso_core_fmt_clock(cur_t, clk_s); }
-            wg_glyph(12, 8,  11 | 0x10000, 0xFF38BDF8, "PRISM 2.0 | Live Raytracing Studio");
-            wg_glyph(wg_w - 66, 9, 10 | 0x10000, 0xFFFFD166, clk_s);
-
-            wg_glyph(302, 40, 9 | 0x10000, 0xFF38BDF8, "MAT");
-            wg_glyph(382, 40, 9 | 0x10000, 0xFFFACC15, "LIGHT");
-            wg_glyph(302, 62, 9 | 0x10000, 0xFFC084FC, "CAM");
-            wg_glyph(386, 62, 9 | 0x10000, 0xFF4ADE80, "SAVE");
-
-            p = pr_app(line_s, 0, 40, "Mat  : "); p = pr_app(line_s, p, 40, mat_name(ray::get_mat()));
-            wg_glyph(282, 84, 9 | 0x10000, 0xFF38BDF8, line_s);
-
-            p = pr_app(line_s, 0, 40, "Light: "); p = pr_app_i(line_s, p, 40, ray::get_light()); p = pr_app(line_s, p, 40, " deg (Wheel)");
-            wg_glyph(282, 100, 9 | 0x20000, 0xFFFACC15, line_s);
-
-            wg_glyph(282, 116, 9 | 0x20000, 0xFF4ADE80, "Rays : 8192 (1-Bounce)");
-            wg_glyph(282, 132, 9 | 0x20000, 0xFFE2E8F0, "File : /home/prism.bmp");
-            wg_glyph(282, 148, 8 | 0x20000, 0xFFC084FC, "1-3:Mat A/D:Lit ZLang13");
+            loom::end();
         }
-
-        for (spin = 0; spin < 2200; spin++) {}
+        for (spin = 0; spin < 2400; spin++) {}
     }
     return 0;
 }

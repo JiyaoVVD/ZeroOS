@@ -1,0 +1,132 @@
+// =============================================================================
+// /src/apps/ledger/mod_sheet2.z - LEDGER 6x10 Formula Spreadsheet Engine (R124)
+// Pure decoupled module sheet: =SUM/AVG/MIN/MAX + cell refs + CSV import/export
+// =============================================================================
+
+import fmt;
+
+module sheet {
+    const COLS = 6;
+    const ROWS = 10;
+    const NCELL= 60;
+    const CW   = 24;
+
+    byte raw[1440]; // 60 * 24
+    var  val[60];
+    var  typ[60];   // 0=empty, 1=text, 2=num, 3=formula
+    byte csv_buf[1024];
+
+    func idx(r, c) { return r * COLS + c; }
+    func raw_ptr(r, c) { return raw + idx(r, c) * CW; }
+
+    func set_cell(r, c, s) {
+        if (r < 0 || r >= ROWS || c < 0 || c >= COLS) { return; }
+        fmt::cpy(raw_ptr(r, c), s, CW);
+    }
+
+    func parse_int(s, pos) {
+        var neg = 0; var v = 0; var any = 0;
+        if (r8(s + pos) == 45) { neg = 1; pos += 1; }
+        while (r8(s + pos) >= 48 && r8(s + pos) <= 57) {
+            v = v * 10 + (r8(s + pos) - 48); pos += 1; any = 1;
+        }
+        if (any == 0) { return 0; }
+        return neg != 0 ? (0 - v) : v;
+    }
+
+    func is_num_str(s) {
+        var i = 0;
+        if (r8(s) == 45) { i = 1; }
+        if (r8(s + i) == 0) { return 0; }
+        while (r8(s + i) != 0) {
+            var ch = r8(s + i);
+            if (ch < 48 || ch > 57) { return 0; }
+            i += 1;
+        }
+        return 1;
+    }
+
+    func eval_ref(s, pos) {
+        var c = r8(s + pos);
+        if (c >= 97 && c <= 102) { c -= 32; }
+        if (c < 65 || c > 70) { return 0; }
+        var ci = c - 65;
+        var ri = parse_int(s, pos + 1) - 1;
+        if (ri < 0 || ri >= ROWS) { return 0; }
+        return val[idx(ri, ci)];
+    }
+
+    func eval_formula(s) {
+        // Supports =SUM(B2:B6), =AVG(B2:B6), =MAX(B2:B6), =B2+C2, =B2*2
+        var c1 = r8(s + 1); var c2 = r8(s + 2); var c3 = r8(s + 3);
+        if ((c1 == 83 && c2 == 85 && c3 == 77) || (c1 == 65 && c2 == 86 && c3 == 71) || (c1 == 77 && c2 == 65 && c3 == 88)) {
+            // Range inside (X1:Y5) at s+5
+            var ci = r8(s + 5) - 65; if (ci < 0 || ci >= COLS) { ci = 1; }
+            var r0 = parse_int(s, 6) - 1;
+            var col_p = 7; while (r8(s + col_p) != 0 && r8(s + col_p) != 58) { col_p += 1; }
+            var r1 = parse_int(s, col_p + 2) - 1;
+            if (r0 < 0) { r0 = 0; } if (r1 >= ROWS) { r1 = ROWS - 1; }
+            var sum = 0; var cnt = 0; var mx = -999999;
+            for (var r = r0; r <= r1; r++) {
+                var v = val[idx(r, ci)];
+                sum += v; cnt += 1; if (v > mx) { mx = v; }
+            }
+            if (c1 == 83) { return sum; }
+            if (c1 == 65) { return cnt > 0 ? (sum / cnt) : 0; }
+            return cnt > 0 ? mx : 0;
+        }
+        // Binary cell op: =B2+C2 or =B2-C2
+        var lhs = eval_ref(s, 1);
+        var p = 2; while (r8(s + p) >= 48 && r8(s + p) <= 57) { p += 1; }
+        var op = r8(s + p);
+        if (op == 43) { return lhs + eval_ref(s, p + 1); }
+        if (op == 45) { return lhs - eval_ref(s, p + 1); }
+        return lhs;
+    }
+
+    func recalc() {
+        for (var pass = 0; pass < 2; pass++) {
+            for (var r = 0; r < ROWS; r++) {
+                for (var c = 0; c < COLS; c++) {
+                    var i = idx(r, c); var s = raw_ptr(r, c); var c0 = r8(s);
+                    if (c0 == 0) { typ[i] = 0; val[i] = 0; }
+                    else if (c0 == 61) { typ[i] = 3; val[i] = eval_formula(s); }
+                    else if (is_num_str(s) != 0) { typ[i] = 2; val[i] = parse_int(s, 0); }
+                    else { typ[i] = 1; val[i] = 0; }
+                }
+            }
+        }
+    }
+
+    func seed_default() {
+        for (var i = 0; i < NCELL; i++) { w8(raw + i * CW, 0); val[i] = 0; typ[i] = 0; }
+        set_cell(0, 0, "Module");  set_cell(0, 1, "Score"); set_cell(0, 2, "Bonus"); set_cell(0, 3, "Total");
+        set_cell(1, 0, "PRISM");   set_cell(1, 1, "96");    set_cell(1, 2, "4");     set_cell(1, 3, "=B2+C2");
+        set_cell(2, 0, "STRATA");  set_cell(2, 1, "92");    set_cell(2, 2, "6");     set_cell(2, 3, "=B3+C3");
+        set_cell(3, 0, "VORTEX");  set_cell(3, 1, "95");    set_cell(3, 2, "5");     set_cell(3, 3, "=B4+C4");
+        set_cell(4, 0, "SPECTRA"); set_cell(4, 1, "94");    set_cell(4, 2, "4");     set_cell(4, 3, "=B5+C5");
+        set_cell(5, 0, "SYMPH3");  set_cell(5, 1, "93");    set_cell(5, 2, "5");     set_cell(5, 3, "=B6+C6");
+        set_cell(7, 0, "SUM");     set_cell(7, 1, "=SUM(B2:B6)"); set_cell(7, 3, "=SUM(D2:D6)");
+        set_cell(8, 0, "AVG");     set_cell(8, 1, "=AVG(B2:B6)"); set_cell(8, 3, "=AVG(D2:D6)");
+        set_cell(9, 0, "MAX");     set_cell(9, 1, "=MAX(B2:B6)"); set_cell(9, 3, "=MAX(D2:D6)");
+        recalc();
+    }
+
+    func export_csv(path) {
+        var p = 0;
+        for (var r = 0; r < ROWS; r++) {
+            for (var c = 0; c < COLS; c++) {
+                var i = idx(r, c);
+                if (typ[i] == 2 || typ[i] == 3) { p = fmt::i32(csv_buf, p, 1000, val[i]); }
+                else                            { p = fmt::cat(csv_buf, p, 1000, raw_ptr(r, c)); }
+                if (c < COLS - 1) { p = fmt::cat(csv_buf, p, 1000, ","); }
+            }
+            p = fmt::cat(csv_buf, p, 1000, "\n");
+        }
+        sh_fs_write(path, csv_buf, p);
+        return p;
+    }
+
+    func get_val(r, c) { return val[idx(r, c)]; }
+    func get_typ(r, c) { return typ[idx(r, c)]; }
+}

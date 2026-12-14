@@ -1,239 +1,193 @@
 // =============================================================================
-// /src/apps/titan/main.z - TITAN 3D 3.0 Interactive Scene & Rasterizer Workbench
-// ZLang 13.0 + HCR-008 GPU3D Hardware Z-Buffer + AURA 5.1 UiEvent + Wavefront .obj
+// /src/apps/titan/main.z - TITAN 3D 3.0 Hardware Z-Buffer Workbench (R124)
+// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/titan.app)
 // =============================================================================
 
-#define TITAN_VER 30
+#define TITAN_VER  31
+#define TITAN_VBUF 0x00200000
+#define VP_X       12
+#define VP_Y       60
+#define VP_W       368
+#define VP_H       252
+
+import fmt;
+import loom;
 import scene;
+var t3d_s64[64] = {
+      0,  25,  50,  74,  98, 121, 142, 162, 181, 198, 213, 226, 237, 245, 251, 255,
+    256, 255, 251, 245, 237, 226, 213, 198, 181, 162, 142, 121,  98,  74,  50,  25,
+      0, -25, -50, -74, -98,-121,-142,-162,-181,-198,-213,-226,-237,-245,-251,-255,
+   -256,-255,-251,-245,-237,-226,-213,-198,-181,-162,-142,-121, -98, -74, -50, -25
+};
+func t3d_init_lut() {}
+func t3d_build_torus(vb, w, h, ax, ay, cz) { return scene::build(4, vb, w, h, ax, ay, cz, 40, 3); }
+func t3d_s(a) { return t3d_sin(a); }
+func t3d_c(a) { return t3d_cos(a); }
+func t3d_pack_xy(x, y) { return (x & 0xFFFF) | ((y & 0xFFFF) << 16); }
+func t3d_sin(a) { return t3d_s64[(a >> 2) & 63]; }
+func t3d_cos(a) { return t3d_s64[((a >> 2) + 16) & 63]; }
+func t3d_shade(hue, lum) {
+    var r = 64; var g = 180; var b = 255;
+    if (hue == 1)      { r = 200; g = 120; b = 255; }
+    else if (hue == 2) { r = 74;  g = 222; b = 128; }
+    else if (hue == 3) { r = 250; g = 204; b = 21;  }
+    else if (hue == 4) { r = 244; g = 63;  b = 94;  }
+    r = (r * lum) >> 8; g = (g * lum) >> 8; b = (b * lum) >> 8;
+    if (r > 255) { r = 255; } if (g > 255) { g = 255; } if (b > 255) { b = 255; }
+    return (r << 16) | (g << 8) | b;
+}
 
-const TITAN_VBUF = 0x00200000;
-const VP_X       = 14;
-const VP_Y       = 60;
-const VP_W       = 364;
-const VP_H       = 252;
-
-var ui_ok = 0;
-byte ui_info[16];
 struct UiEvent uev;
 byte clk_s[12];
-byte line_s[48];
-byte obj_buf[4096];
+byte line_s[64];
 byte exp_msg[48];
 byte clip_s[96];
+byte obj_buf[4096];
 
-var mesh_id    = 4;   // 0=TORUS, 1=CUBE, 2=PYRAMID, 3=TERRAIN, 4=ORBITAL
-var fps_val    = 60;  var fps_frames = 0; var fps_t0 = 0;
-var shade_mode = 3;   // 0=GOURAUD, 1=FLAT, 2=WIRE, 3=WIRE+SOLID
-var auto_spin  = 1;
-var ang_x      = 34;
-var ang_y      = 22;
-var cam_z      = 380;
+var mesh_id    = 4; // Default: ORBITAL multi-object Z-Buffer scene!
+var shade_mode = 3; // Default: WIRE+SOLID
+var ang_x      = 24;
+var ang_y      = 0;
+var cam_z      = 360;
 var light_ang  = 40;
-var last_pix   = 0;
-var last_tris  = 0;
-var last_obj_b = 0;
+var auto_spin  = 1;
 var dragging   = 0;
 var drag_lx    = 0;
 var drag_ly    = 0;
+var last_tris  = 0;
+var last_pix   = 0;
+var fps_val    = 60;
+var fps_frames = 0;
+var fps_t0     = 0;
 
-func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
-func libui_btn(fb, stride, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28; fn(fb, stride, x, y, w, h, bg, bd, hov); }
-func libui_hit(mx, my, x, y, w, h)                    { var fn = UI_VA_BASE + 36; return fn(mx, my, x, y, w, h); }
-
-func fmt_clock(dst) {
-    var t = os_rtc_time();
-    var hh = (t >>> 16) & 0xFF; var mm = (t >>> 8) & 0xFF; var ss = t & 0xFF;
-    w8(dst + 0, 48 + (hh / 10)); w8(dst + 1, 48 + (hh % 10)); w8(dst + 2, 58);
-    w8(dst + 3, 48 + (mm / 10)); w8(dst + 4, 48 + (mm % 10)); w8(dst + 5, 58);
-    w8(dst + 6, 48 + (ss / 10)); w8(dst + 7, 48 + (ss % 10)); w8(dst + 8, 0);
+func mesh_name(m) {
+    switch (m) {
+        case 0: return "TORUS";
+        case 1: return "CUBE";
+        case 2: return "PYRAMID";
+        case 3: return "TERRAIN";
+        default: return "ORBITAL";
+    }
 }
 
-func t_cat(dst, pos, cap, src) {
-    var i = 0; var c = 0;
-    while (pos + 1 < cap) { c = r8(src + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
-    w8(dst + pos, 0);
-    return pos;
-}
-
-func t_cat_int(dst, pos, cap, v) {
-    byte nb[16];
-    int_to_str(v, nb);
-    return t_cat(dst, pos, cap, nb);
-}
-
-func mesh_name(id) {
-    if (id == 1) { return "Neon Cube (48T)"; }
-    if (id == 2) { return "Crystal Octa (8T)"; }
-    if (id == 3) { return "Wave Terrain"; }
-    if (id == 4) { return "Orbital System"; }
-    return "Neon Torus";
-}
-
-func shade_name(id) {
-    if (id == 1) { return "Flat Faceted"; }
-    if (id == 2) { return "Neon Wireframe"; }
-    if (id == 3) { return "Wire+Solid 3D"; }
-    return "Gouraud+Spec";
+func shade_name(s) {
+    switch (s) {
+        case 1: return "FLAT";
+        case 2: return "WIRE";
+        case 3: return "WIRE+SOLID";
+        default: return "GOURAUD";
+    }
 }
 
 func do_export_obj() {
-    var p = 0;
-    last_obj_b = scene::export_obj(mesh_id, obj_buf, 4090);
-    os_fs_write("/home/scene.obj", obj_buf, last_obj_b, 0);
-    p = t_cat(exp_msg, 0, 46, "OBJ: ");
-    p = t_cat_int(exp_msg, p, 46, last_obj_b);
-    p = t_cat(exp_msg, p, 46, "B (/home/scene.obj)");
-    p = t_cat(clip_s, 0, 94, "EXPORTED /home/scene.obj (");
-    p = t_cat_int(clip_s, p, 94, last_tris);
-    p = t_cat(clip_s, p, 94, " tris, ");
-    p = t_cat_int(clip_s, p, 94, last_obj_b);
-    p = t_cat(clip_s, p, 94, " B)");
-    clip_set(clip_s);
+    var n = scene::export_obj(mesh_id, obj_buf, 4090);
+    os_fs_write("/home/scene.obj", obj_buf, n, 0);
+    var p = fmt::cat(exp_msg, 0, 46, "/home/scene.obj (");
+    p = fmt::i32(exp_msg, p, 46, n); fmt::cat(exp_msg, p, 46, " B)");
 }
 
-func do_copy_telemetry() {
-    var p = 0;
-    p = t_cat(clip_s, 0, 94, "TITAN 3.0: ");
-    p = t_cat(clip_s, p, 94, mesh_name(mesh_id));
-    p = t_cat(clip_s, p, 94, " | ");
-    p = t_cat(clip_s, p, 94, shade_name(shade_mode));
-    p = t_cat(clip_s, p, 94, " | Tris=");
-    p = t_cat_int(clip_s, p, 94, last_tris);
-    p = t_cat(clip_s, p, 94, " Z=");
-    p = t_cat_int(clip_s, p, 94, cam_z);
+func do_copy() {
+    var p = fmt::cat(clip_s, 0, 94, "TITAN 3.0: "); p = fmt::cat(clip_s, p, 94, mesh_name(mesh_id));
+    p = fmt::cat(clip_s, p, 94, " | "); p = fmt::cat(clip_s, p, 94, shade_name(shade_mode));
+    p = fmt::cat(clip_s, p, 94, " | Tris="); fmt::i32(clip_s, p, 94, last_tris);
     clip_set(clip_s);
 }
 
 func main() {
-    var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var held = 0; var whl = 0;
-    var h0 = 0; var h1 = 0; var h2 = 0; var h3 = 0; var h4 = 0;
-    var i = 0; var p = 0; var last_t = -1; var cur_t = 0; var chrome_dirty = 1;
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var held = 0; var whl = 0; var spin = 0;
+    var last_t = -1; var cur_t = 0; var dirty = 1;
 
     wg_init();
     t3d_init_lut();
-    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
-    for (i = 0; i < 32768; i += 4096) { w8(TITAN_VBUF + i, 0); }
+    for (var i = 0; i < 32768; i += 4096) { w8(TITAN_VBUF + i, 0); }
     last_tris = scene::build(mesh_id, TITAN_VBUF, VP_W, VP_H, ang_x, ang_y, cam_z, light_ang, shade_mode);
-    do_export_obj();
+    fmt::cpy(exp_msg, "/home/scene.obj ready", 46);
 
     while (1) {
         clk = 0; key = 0; whl = 0; held = 0;
         if (ui_poll_event(&uev) != 0) {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel; held = uev.held;
         }
-        // Hardware Wheel Zoom
         if (whl != 0) {
             cam_z += whl * 24;
             if (cam_z < 240) { cam_z = 240; }
             if (cam_z > 560) { cam_z = 560; }
-            chrome_dirty = 1;
+            dirty = 1;
         }
-        // Mouse Drag-to-Orbit inside 3D Viewport
         if (held != 0 && mx >= VP_X && mx < VP_X + VP_W && my >= VP_Y && my < VP_Y + VP_H) {
-            if (dragging != 0) {
-                ang_y = (ang_y + (mx - drag_lx)) & 255;
-                ang_x = (ang_x + (my - drag_ly)) & 255;
-                auto_spin = 0;
-            }
+            if (dragging != 0) { ang_y = (ang_y + (mx - drag_lx)) & 255; ang_x = (ang_x + (my - drag_ly)) & 255; auto_spin = 0; }
             dragging = 1; drag_lx = mx; drag_ly = my;
-        } else {
-            dragging = 0;
-        }
+        } else { dragging = 0; }
 
-        // Keyboard shortcuts: 1-4 mesh, L light, WASD orbit, E export, Ctrl+C copy
-        if (key == 49) { mesh_id = 0; chrome_dirty = 1; }
-        else if (key == 50) { mesh_id = 1; chrome_dirty = 1; }
-        else if (key == 51) { mesh_id = 2; chrome_dirty = 1; }
-        else if (key == 52) { mesh_id = 3; chrome_dirty = 1; }
-        else if (key == 53) { mesh_id = 4; chrome_dirty = 1; }
-        else if (key == 108 || key == 76) { light_ang = (light_ang + 32) & 255; chrome_dirty = 1; }
-        else if (key == 119 || key == 87) { ang_x = (ang_x - 8) & 255; auto_spin = 0; chrome_dirty = 1; }
-        else if (key == 115 || key == 83) { ang_x = (ang_x + 8) & 255; auto_spin = 0; chrome_dirty = 1; }
-        else if (key == 97  || key == 65) { ang_y = (ang_y - 8) & 255; auto_spin = 0; chrome_dirty = 1; }
-        else if (key == 100 || key == 68) { ang_y = (ang_y + 8) & 255; auto_spin = 0; chrome_dirty = 1; }
-        else if (key == 101 || key == 69) { do_export_obj(); chrome_dirty = 1; }
-        else if (key == 3)                { do_copy_telemetry(); }
-
-        if (ui_ok != 0) {
-            h0 = libui_hit(mx, my, 12,  26, 62, 16); // MESH
-            h1 = libui_hit(mx, my, 80,  26, 66, 16); // SHADE
-            h2 = libui_hit(mx, my, 152, 26, 62, 16); // LIGHT
-            h3 = libui_hit(mx, my, 220, 26, 58, 16); // AUTO
-            h4 = libui_hit(mx, my, 284, 26, 72, 16); // EXPORT
+        switch (key) {
+            case 49 .. 53: mesh_id = key - 49; dirty = 1; break;
+            case 76:
+            case 108: light_ang = (light_ang + 32) & 255; dirty = 1; break;
+            case 87:
+            case 119: ang_x = (ang_x - 8) & 255; auto_spin = 0; dirty = 1; break;
+            case 83:
+            case 115: ang_x = (ang_x + 8) & 255; auto_spin = 0; dirty = 1; break;
+            case 65:
+            case 97:  ang_y = (ang_y - 8) & 255; auto_spin = 0; dirty = 1; break;
+            case 68:
+            case 100: ang_y = (ang_y + 8) & 255; auto_spin = 0; dirty = 1; break;
+            case 69:
+            case 101: do_export_obj(); dirty = 1; break;
+            case 3:   do_copy(); break;
         }
-        if (clk != 0) {
-            if (h0 != 0)      { mesh_id = (mesh_id + 1) % 5; chrome_dirty = 1; }
-            else if (h1 != 0) { shade_mode = (shade_mode + 1) & 3; chrome_dirty = 1; }
-            else if (h2 != 0) { light_ang = (light_ang + 32) & 255; chrome_dirty = 1; }
-            else if (h3 != 0) { auto_spin ^= 1; chrome_dirty = 1; }
-            else if (h4 != 0) { do_export_obj(); chrome_dirty = 1; }
-        }
-
-        cur_t = os_rtc_time();
-        if (cur_t != last_t) { last_t = cur_t; chrome_dirty = 1; }
-
-        if (auto_spin != 0 && dragging == 0) {
-            ang_y = (ang_y + 2) & 255;
-            ang_x = (ang_x + 1) & 255;
-        }
+        if (clk != 0) { dirty = 1; }
+        if (auto_spin != 0) { ang_y = (ang_y + 2) & 255; }
         last_tris = scene::build(mesh_id, TITAN_VBUF, VP_W, VP_H, ang_x, ang_y, cam_z, light_ang, shade_mode);
 
-        if (chrome_dirty != 0) {
-            chrome_dirty = 0;
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
             wg_clear(0x060B17);
-            if (ui_ok != 0) {
-                libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x00E5CC);
-                libui_btn(wg_canvas, wg_w, 12,  26, 62, 16, 0x163858, 0x38BDF8, h0);
-                libui_btn(wg_canvas, wg_w, 80,  26, 66, 16, 0x261B48, 0xA855F7, h1);
-                libui_btn(wg_canvas, wg_w, 152, 26, 62, 16, 0x302414, 0xFACC15, h2);
-                libui_btn(wg_canvas, wg_w, 220, 26, 58, 16, 0x143828, 0x4ADE80, h3);
-                libui_btn(wg_canvas, wg_w, 284, 26, 72, 16, 0x102A48, 0x00E5CC, h4);
-                libui_panel(wg_canvas, wg_w, 4, 52, wg_w - 8, wg_h - 56, 0x081020, 0x204070, 0x38BDF8);
-            }
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Toolbar via LOOM UI 2.0
+            loom::panel(4, 4, wg_w - 8, 46, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 7, 13 | 0x10000, 0xFF38BDF8, "TITAN 3D 3.0 Workbench | HCR-008");
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 8, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            loom::row_begin(12, 26, 18, 5);
+            if (loom::btn(58, "MESH",   0x102A48, 0x38BDF8) != 0) { mesh_id = (mesh_id + 1) % 5; dirty = 1; }
+            if (loom::btn(60, "SHADE",  0x241644, 0xC084FC) != 0) { shade_mode = (shade_mode + 1) & 3; dirty = 1; }
+            if (loom::btn(56, "LIGHT",  0x32220C, 0xFACC15) != 0) { light_ang = (light_ang + 32) & 255; dirty = 1; }
+            if (loom::btn(54, "AUTO",   auto_spin != 0 ? 0x0F3A26 : 0x101E34, 0x4ADE80) != 0) { auto_spin ^= 1; dirty = 1; }
+            if (loom::btn(66, "EXPORT", 0x102A44, 0x00E5CC) != 0) { do_export_obj(); dirty = 1; }
+            loom::row_end();
+            loom::q_glyph(340, 29, 9, 0xFF94A3B8, "Drag:Orbit | Wheel:Zoom | 1-5:Mesh");
+
+            // Left 3D Viewport Bezel
             wg_rect(VP_X - 1, VP_Y - 1, VP_W + 2, VP_H + 2, 0x38BDF8);
-            wg_fill_rect(388, 59, wg_w - 400, 254, 0x0D1629);
-            wg_rect(388, 59, wg_w - 400, 254, 0x2A4870);
-            wg_present();
 
-            fmt_clock(clk_s);
-            wg_glyph(12, 6, 15 | 0x10000, 0xFF38BDF8, "TITAN 3D 3.0 Workbench | HCR-008");
-            wg_glyph(wg_w - 74, 7, 13 | 0x10000, 0xFFFFD166, clk_s);
+            // Right GPU3D Telemetry Panel
+            loom::panel(388, 58, wg_w - 398, 256, 0x081224, 0x2A4870, 0xFACC15, "GPU3D HW Z-BUFFER");
+            var p = fmt::cat(line_s, 0, 60, "Mesh : "); fmt::cat(line_s, p, 60, mesh_name(mesh_id));
+            loom::q_glyph(398, 88, 10 | 0x10000, 0xFFF1F5F9, line_s);
+            p = fmt::cat(line_s, 0, 60, "Tris : "); p = fmt::i32(line_s, p, 60, last_tris);
+            p = fmt::cat(line_s, p, 60, " | "); p = fmt::i32(line_s, p, 60, fps_val); fmt::cat(line_s, p, 60, " FPS");
+            loom::q_glyph(398, 108, 10 | 0x10000, 0xFF38BDF8, line_s);
+            p = fmt::cat(line_s, 0, 60, "Mode : "); fmt::cat(line_s, p, 60, shade_name(shade_mode));
+            loom::q_glyph(398, 128, 10, 0xFFC084FC, line_s);
+            p = fmt::cat(line_s, 0, 60, "Zoom : "); p = fmt::i32(line_s, p, 60, cam_z);
+            p = fmt::cat(line_s, p, 60, " L="); fmt::i32(line_s, p, 60, (light_ang * 360) >> 8);
+            loom::q_glyph(398, 148, 10, 0xFF4ADE80, line_s);
+            p = fmt::cat(line_s, 0, 60, "ZPass: "); p = fmt::i32(line_s, p, 60, last_pix); fmt::cat(line_s, p, 60, " px");
+            loom::q_glyph(398, 168, 10, 0xFFFFD166, line_s);
+            loom::q_glyph(398, 200, 10 | 0x10000, 0xFF00E5CC, "Wavefront Export:");
+            loom::q_glyph(398, 218, 9, 0xFF4ADE80, exp_msg);
+            loom::q_glyph(398, 250, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+            loom::q_glyph(398, 270, 9, 0xFFC084FC, "Ctrl+C -> /dev/clip");
 
-            wg_glyph(24,  28, 11 | 0x10000, 0xFF38BDF8, "MESH");
-            wg_glyph(90,  28, 11 | 0x10000, 0xFFC084FC, "SHADE");
-            wg_glyph(163, 28, 11 | 0x10000, 0xFFFACC15, "LIGHT");
-            wg_glyph(230, 28, 11 | 0x10000, 0xFF4ADE80, "AUTO");
-            wg_glyph(294, 28, 11 | 0x10000, 0xFF00E5CC, "EXPORT");
-            wg_glyph(368, 28, 11 | 0x20000, 0xFF94A3B8, "Drag:Orbit Wheel:Zoom 1-4:Mesh");
-
-            wg_glyph(398, 68,  14 | 0x10000, 0xFFFFD166, "GPU3D HW Z-Buf");
-            p = t_cat(line_s, 0, 46, "Mesh : "); p = t_cat(line_s, p, 46, mesh_name(mesh_id));
-            wg_glyph(398, 92,  11 | 0x20000, 0xFFF1F5F9, line_s);
-
-            p = t_cat(line_s, 0, 46, "Tris : "); p = t_cat_int(line_s, p, 46, last_tris); p = t_cat(line_s, p, 46, " | "); p = t_cat_int(line_s, p, 46, fps_val); t_cat(line_s, p, 46, " FPS");
-            p = t_cat(line_s, p, 46, " (V="); p = t_cat_int(line_s, p, 46, scene::get_verts()); p = t_cat(line_s, p, 46, ")");
-            wg_glyph(398, 112, 11 | 0x20000, 0xFF38BDF8, line_s);
-
-            p = t_cat(line_s, 0, 46, "Mode : "); p = t_cat(line_s, p, 46, shade_name(shade_mode));
-            wg_glyph(398, 132, 11 | 0x20000, 0xFFC084FC, line_s);
-
-            p = t_cat(line_s, 0, 46, "Zoom : "); p = t_cat_int(line_s, p, 46, cam_z);
-            p = t_cat(line_s, p, 46, " L="); p = t_cat_int(line_s, p, 46, (light_ang * 360) >> 8);
-            wg_glyph(398, 152, 11 | 0x20000, 0xFF4ADE80, line_s);
-
-            p = t_cat(line_s, 0, 46, "ZPass: "); p = t_cat_int(line_s, p, 46, last_pix); p = t_cat(line_s, p, 46, " px");
-            wg_glyph(398, 174, 11 | 0x20000, 0xFFFFD166, line_s);
-
-            p = t_cat(line_s, 0, 46, "Orbit: X="); p = t_cat_int(line_s, p, 46, (ang_x * 360) >> 8);
-            p = t_cat(line_s, p, 46, " Y="); p = t_cat_int(line_s, p, 46, (ang_y * 360) >> 8);
-            wg_glyph(398, 194, 11 | 0x20000, 0xFF94A3B8, line_s);
-
-            wg_glyph(398, 222, 11 | 0x10000, 0xFF00E5CC, "Wavefront Export:");
-            wg_glyph(398, 240, 10 | 0x20000, 0xFF4ADE80, exp_msg);
-            wg_glyph(398, 266, 10 | 0x20000, 0xFF94A3B8, "TIT3 HW | ZLang 13.0");
-            wg_glyph(398, 286, 10 | 0x20000, 0xFFC084FC, "Ctrl+C -> /dev/clip");
+            loom::end();
         }
 
+        // Submit Hardware GPU3D Rasterization
         os_gpu3d_submit(VP_X, VP_Y, VP_W, VP_H, 0x00070D1C, 1, 0);
         if (shade_mode == 2) {
             last_pix = os_gpu3d_submit(VP_X, VP_Y, VP_W, VP_H, TITAN_VBUF, 3, last_tris);
@@ -243,15 +197,15 @@ func main() {
         } else {
             last_pix = os_gpu3d_submit(VP_X, VP_Y, VP_W, VP_H, TITAN_VBUF, 2, last_tris);
         }
+
         fps_frames += 1;
         var now_ms = os_time_ms();
         if (fps_t0 == 0) { fps_t0 = now_ms; }
         else if (now_ms - fps_t0 >= 500) {
             fps_val = (fps_frames * 1000) / (now_ms - fps_t0);
             if (fps_val < 1) { fps_val = 1; }
-            fps_frames = 0; fps_t0 = now_ms; chrome_dirty = 1;
+            fps_frames = 0; fps_t0 = now_ms; dirty = 1;
         }
-
         for (spin = 0; spin < 1800; spin++) {}
     }
     return 0;

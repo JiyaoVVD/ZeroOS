@@ -1,0 +1,89 @@
+// =============================================================================
+// /src/apps/kinetic/mod_maze2.z - KINETIC 2.0 3D FPS Maze Raycaster (R124)
+// Pure decoupled module maze: 3 levels (12x12), gems, portal, Q8 DDA raycast
+// =============================================================================
+
+byte mz_grid[12][12];
+
+module maze {
+    var sin64[64] = {
+          0,  25,  50,  74,  98, 121, 142, 162, 181, 198, 213, 226, 237, 245, 251, 255,
+        256, 255, 251, 245, 237, 226, 213, 198, 181, 162, 142, 121,  98,  74,  50,  25,
+          0, -25, -50, -74, -98,-121,-142,-162,-181,-198,-213,-226,-237,-245,-251,-255,
+       -256,-255,-251,-245,-237,-226,-213,-198,-181,-162,-142,-121, -98, -74, -50, -25
+    };
+
+    var lvl     = 0;
+    var px      = 384; // Q8 (1.5 * 256)
+    var py      = 384;
+    var pang    = 8;   // 0..63
+    var gems    = 0;
+    var max_g   = 4;
+    var score   = 0;
+    var cleared = 0;
+
+    func s64(a) { return sin64[a & 63]; }
+    func c64(a) { return sin64[(a + 16) & 63]; }
+
+    func load_lvl(id) {
+        lvl = id % 3;
+        px = 384; py = 384; pang = 8; gems = 0; max_g = 4; cleared = 0;
+        var wcol = 1 + lvl;
+        for (var r = 0; r < 12; r++) {
+            for (var c = 0; c < 12; c++) {
+                var wall = (r == 0 || r == 11 || c == 0 || c == 11) ? wcol : 0;
+                mz_grid[r][c] = wall;
+            }
+        }
+        // Internal neon corridors per level
+        for (var k = 2; k <= 8; k++) { mz_grid[3][k] = (k == 5) ? 0 : wcol; }
+        for (var k = 3; k <= 9; k++) { mz_grid[7][k] = (k == 6) ? 0 : (1 + ((lvl + 1) % 3)); }
+        mz_grid[5][3] = wcol; mz_grid[5][8] = wcol;
+        if (lvl >= 1) { mz_grid[2][7] = 2; mz_grid[9][4] = 3; }
+        if (lvl == 2) { mz_grid[5][5] = 3; mz_grid[8][8] = 2; }
+        // 4 Collectible Energy Gems (tile=4) + Exit Portal (tile=5)
+        mz_grid[2][9] = 4; mz_grid[5][2] = 4; mz_grid[9][2] = 4; mz_grid[9][9] = 4;
+        mz_grid[10][10] = 5;
+    }
+
+    func get_tile(r, c) {
+        if (r < 0 || r >= 12 || c < 0 || c >= 12) { return 1; }
+        return mz_grid[r][c];
+    }
+
+    func move(dir) {
+        var nx = px + ((c64(pang) * dir * 36) >> 8);
+        var ny = py + ((s64(pang) * dir * 36) >> 8);
+        var tx = nx >> 8; var ty = ny >> 8;
+        var t = get_tile(ty, tx);
+        if (t == 0 || t == 4 || t == 5) {
+            px = nx; py = ny;
+            if (t == 4) { mz_grid[ty][tx] = 0; gems += 1; score += 100; return 1; }
+            if (t == 5 && gems >= max_g) { score += 500; cleared = 1; load_lvl(lvl + 1); return 2; }
+        }
+        return 0;
+    }
+
+    func turn(da) { pang = (pang + da) & 63; }
+
+    // Cast single ray at angle offset (returns packed (tile << 16) | dist_q4)
+    func cast_ray(ang_off) {
+        var a = (pang + ang_off) & 63;
+        var dx = c64(a) >> 3; // Q5 step
+        var dy = s64(a) >> 3;
+        var rx = px; var ry = py;
+        for (var st = 1; st < 72; st++) {
+            rx += dx; ry += dy;
+            var t = get_tile(ry >> 8, rx >> 8);
+            if (t >= 1 && t <= 3) { return (t << 16) | st; }
+            if (t == 5)           { return (5 << 16) | st; }
+        }
+        return (1 << 16) | 72;
+    }
+
+    func get_lvl()   { return lvl; }
+    func get_px()    { return px >> 8; }
+    func get_py()    { return py >> 8; }
+    func get_gems()  { return gems; }
+    func get_score() { return score; }
+}
