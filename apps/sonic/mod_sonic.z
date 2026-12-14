@@ -1,0 +1,152 @@
+// =============================================================================
+// /src/apps/sonic/mod_sonic.z - SONIC Media Hub Engine (R126)
+// Pure decoupled module snc: RIFF WAV + BMP Gallery + ZSPR 8-Frame Animator
+// =============================================================================
+
+import fmt;
+
+module snc {
+    var wav_ok   = 0;
+    var wav_sr   = 0;
+    var wav_ch   = 0;
+    var wav_bps  = 0;
+    var wav_dsz  = 0;
+    var wav_dur  = 0;
+    var wave[64];
+
+    var zspr_ok  = 0;
+    var zspr_nf  = 0;
+    var zspr_w   = 16;
+    var zspr_h   = 16;
+    var zspr_pal[16];
+    byte zspr_pix[2048];
+
+    var playing  = 1;
+    var play_pos = 18;
+    var anim_f   = 0;
+    var anim_fps = 8;
+    var wav_idx  = 0;
+    var bmp_idx  = 0;
+
+    byte meta1[72];
+    byte meta2[72];
+    byte meta3[72];
+
+    func rd16(b, o) { return (r8(b + o) & 255) | ((r8(b + o + 1) & 255) << 8); }
+    func rd32(b, o) {
+        return (r8(b + o) & 255) | ((r8(b + o + 1) & 255) << 8) |
+               ((r8(b + o + 2) & 255) << 16) | ((r8(b + o + 3) & 255) << 24);
+    }
+
+    func wav_path(i) {
+        if ((i & 1) == 0) { return "/home/track.wav"; }
+        return "/home/mix.wav";
+    }
+
+    func bmp_path(i) {
+        switch (i & 3) {
+            case 0: return "/home/prism.bmp";
+            case 1: return "/home/sprite_sheet.bmp";
+            case 2: return "/home/plot.bmp";
+            default: return "/home/shot.bmp";
+        }
+    }
+
+    func parse_wav(buf, len) {
+        wav_ok = 0;
+        if (len < 44 || r8(buf) != 82 || r8(buf + 1) != 73 || r8(buf + 2) != 70 || r8(buf + 3) != 70) {
+            fmt::cpy(meta1, "No RIFF WAVE header found", 70);
+            w8(meta2, 0); w8(meta3, 0);
+            return 0;
+        }
+        wav_ch  = rd16(buf, 22);
+        wav_sr  = rd32(buf, 24);
+        wav_bps = rd16(buf, 34);
+        wav_dsz = rd32(buf, 40);
+        wav_dur = (wav_sr > 0 && wav_ch > 0 && wav_bps > 0) ? ((wav_dsz * 1000) / (wav_sr * wav_ch * (wav_bps >> 3))) : 0;
+        var avail = len - 44;
+        var step = avail / 64;
+        if (step < 2) { step = 2; }
+        for (var i = 0; i < 64; i++) {
+            var off = 44 + i * step;
+            var amp = 4;
+            if (off + 1 < len) {
+                var s16 = (r8(buf + off) & 255) | (r8(buf + off + 1) << 8);
+                if (s16 < 0) { s16 = 0 - s16; }
+                amp = (s16 >> 9) + 4;
+                if (amp > 38) { amp = 38; }
+            }
+            wave[i] = amp;
+        }
+        var p = fmt::cat(meta1, 0, 70, "RIFF PCM | "); p = fmt::i32(meta1, p, 70, wav_sr);
+        p = fmt::cat(meta1, p, 70, " Hz | "); p = fmt::i32(meta1, p, 70, wav_bps); fmt::cat(meta1, p, 70, "-bit Mono");
+        p = fmt::cat(meta2, 0, 70, "Duration: "); p = fmt::i32(meta2, p, 70, wav_dur);
+        p = fmt::cat(meta2, p, 70, " ms | Data: "); p = fmt::i32(meta2, p, 70, wav_dsz); fmt::cat(meta2, p, 70, " B");
+        fmt::cpy(meta3, "HCR-004 8-Ch FM/PCM Synth Playback Ready", 70);
+        wav_ok = 1;
+        return 1;
+    }
+
+    func parse_zspr(buf, len) {
+        zspr_ok = 0;
+        if (len < 32 || r8(buf) != 90 || r8(buf + 1) != 83 || r8(buf + 2) != 80 || r8(buf + 3) != 82) {
+            return 0;
+        }
+        zspr_nf = r8(buf + 4) & 255;
+        zspr_w  = r8(buf + 5) & 255;
+        zspr_h  = r8(buf + 6) & 255;
+        var np  = r8(buf + 7) & 255;
+        if (zspr_nf < 1) { zspr_nf = 1; }
+        if (zspr_nf > 8) { zspr_nf = 8; }
+        if (np > 16) { np = 16; }
+        for (var i = 0; i < np; i++) {
+            var po = 8 + i * 3;
+            var r = r8(buf + po) & 255;
+            var g = r8(buf + po + 1) & 255;
+            var b = r8(buf + po + 2) & 255;
+            zspr_pal[i] = (r << 16) | (g << 8) | b;
+        }
+        var pstart = 8 + np * 3;
+        var ncopy = zspr_nf * 256;
+        if (ncopy > 2048) { ncopy = 2048; }
+        for (var j = 0; j < ncopy; j++) {
+            zspr_pix[j] = (pstart + j < len) ? (r8(buf + pstart + j) & 15) : 0;
+        }
+        zspr_ok = 1;
+        return 1;
+    }
+
+    func tick_play() {
+        if (playing == 0) { return 0; }
+        play_pos = (play_pos + 2) % 101;
+        if (zspr_nf > 0) { anim_f = (anim_f + 1) % zspr_nf; }
+        var idx = (play_pos * 63) / 100;
+        return 260 + wave[idx] * 12;
+    }
+
+    func get_wave(i) { return wave[i & 63]; }
+    func get_pal(i)  { return zspr_pal[i & 15]; }
+    func get_pix(f, x, y) { return zspr_pix[(f & 7) * 256 + (y & 15) * 16 + (x & 15)]; }
+    func get_m1() { return meta1; }
+    func get_m2() { return meta2; }
+    func get_m3() { return meta3; }
+    func get_ok() { return wav_ok; }
+    func get_zok() { return zspr_ok; }
+    func get_pos() { return play_pos; }
+    func set_pos(v) { play_pos = v; }
+    func get_ply() { return playing; }
+    func set_ply(v) { playing = v; }
+    func get_af()  { return anim_f; }
+    func get_nf()  { return zspr_nf; }
+    func get_fps() { return anim_fps; }
+    func next_fps() {
+        if (anim_fps == 4) { anim_fps = 8; }
+        else if (anim_fps == 8) { anim_fps = 12; }
+        else { anim_fps = 4; }
+        return anim_fps;
+    }
+    func get_wi() { return wav_idx; }
+    func next_wi() { wav_idx = (wav_idx + 1) & 1; return wav_idx; }
+    func get_bi() { return bmp_idx; }
+    func next_bi() { bmp_idx = (bmp_idx + 1) & 3; return bmp_idx; }
+}

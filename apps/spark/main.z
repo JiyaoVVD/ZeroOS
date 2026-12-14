@@ -1,0 +1,218 @@
+// =============================================================================
+// /src/apps/spark/main.z - SPARK 2D Level & Game Studio (R126, Flagship #29)
+// ZLang 17.0 + LOOM UI 2.0 + sdk/fmt.z + Playable ZSPR Starship & 16x10 Editor
+// =============================================================================
+
+#define SPARK_VER 10
+import fmt;
+import loom;
+import spk;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte io_buf[4096];
+byte hud_s[64];
+byte status_s[78];
+
+const GX = 10;
+const GY = 46;
+const TW = 26;
+const TH = 24;
+
+func do_move(dx, dy) {
+    var ev = spk::move_hero(dx, dy);
+    if (ev == 2) { os_audio_ch(0, 880, 0x05); fmt::cpy(status_s, "COIN +100! Keep collecting!", 76); }
+    else if (ev == 3) { os_audio_ch(0, 180, 0x05); fmt::cpy(status_s, "HAZARD HIT! Respawned at START.", 76); }
+    else if (ev == 4) { os_audio_ch(0, 1046, 0x05); fmt::cpy(status_s, "LEVEL CLEAR! +500 BONUS!", 76); }
+    else if (ev == 1) { os_audio_ch(0, 0, 0); }
+}
+
+func save_map() {
+    var n = spk::ser_map(io_buf);
+    os_fs_write("/home/level1.map", io_buf, n, 0);
+    fmt::cpy(status_s, "Saved 16x10 level -> /home/level1.map", 76);
+}
+
+func load_map() {
+    var n = os_fs_read("/home/level1.map", io_buf, 256);
+    if (n >= 160 && spk::deser_map(io_buf, n) != 0) {
+        fmt::cpy(status_s, "Loaded /home/level1.map (16x10)", 76);
+    } else {
+        fmt::cpy(status_s, "No /home/level1.map yet (click SAVE)", 76);
+    }
+}
+
+func draw_hero(tx, ty) {
+    var ox = GX + tx * TW + 5;
+    var oy = GY + ty * TH + 4;
+    var af = spk::get_af();
+    if (spk::get_zok() != 0) {
+        for (var y = 0; y < 16; y++) {
+            for (var x = 0; x < 16; x++) {
+                var ci = spk::get_pix(af, x, y);
+                if (ci != 0) {
+                    wg_fill_rect(ox + x, oy + y, 1, 1, spk::get_pal(ci));
+                }
+            }
+        }
+    } else {
+        wg_fill_rect(ox + 2, oy + 2, 12, 12, 0x38BDF8);
+        wg_fill_rect(ox + 5, oy + 5, 6, 6, 0xF8FAFC);
+    }
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
+    var dirty = 1; var last_ms = 0;
+    wg_init();
+    spk::load_preset(0);
+    var zn = os_fs_read("/home/hero.zspr", io_buf, 4096);
+    if (zn > 0) { spk::parse_zspr(io_buf, zn); }
+    fmt::cpy(status_s, "PLAY MODE: WASD move starship | Click EDIT for level editor", 76);
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        var now_ms = os_time_ms();
+        if (now_ms - last_ms >= 220) {
+            last_ms = now_ms;
+            spk::tick_anim();
+            dirty = 1;
+        }
+        if (spk::get_mode() == 1 && key != 0) {
+            if (key == 119 || key == 87) { do_move(0, -1); }
+            else if (key == 115 || key == 83) { do_move(0, 1); }
+            else if (key == 97  || key == 65) { do_move(-1, 0); }
+            else if (key == 100 || key == 68) { do_move(1, 0); }
+            else if (key == 114 || key == 82) { spk::reset_play(); fmt::cpy(status_s, "Level reset!", 76); }
+        }
+        if (key == 3) { clip_set(status_s); fmt::cpy(status_s, "Copied SPARK HUD -> /dev/clip", 76); }
+
+        // Tile click in EDIT mode
+        if (clk != 0 && spk::get_mode() == 0) {
+            if (mx >= GX && mx < GX + 16 * TW && my >= GY && my < GY + 10 * TH) {
+                var tx = (mx - GX) / TW;
+                var ty = (my - GY) / TH;
+                spk::set_tile(tx, ty, spk::get_br());
+                dirty = 1;
+            }
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFACC15, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFFFACC15, "SPARK 2D | Game Studio");
+
+            loom::row_begin(204, 8, 20, 5);
+            if (loom::btn(54, "PLAY",   spk::get_mode() == 1 ? 0x0F3A26 : 0x102238, 0x4ADE80) != 0) {
+                spk::set_mode(1); fmt::cpy(status_s, "PLAY MODE: Collect coins & reach emerald GOAL!", 76); dirty = 1;
+            }
+            if (loom::btn(54, "EDIT",   spk::get_mode() == 0 ? 0x2E220C : 0x102238, 0xFACC15) != 0) {
+                spk::set_mode(0); fmt::cpy(status_s, "EDIT MODE: Click tiles to paint 16x10 map", 76); dirty = 1;
+            }
+            if (loom::btn(66, "PRESET", 0x261242, 0xC084FC) != 0) {
+                spk::load_preset(spk::get_pre() + 1);
+                fmt::cpy(status_s, spk::get_pre() == 0 ? "Loaded Preset 1: NEON RUN" : "Loaded Preset 2: CYBER VAULT", 76);
+                dirty = 1;
+            }
+            if (loom::btn(52, "SAVE",   0x102A44, 0x38BDF8) != 0) { save_map(); dirty = 1; }
+            if (loom::btn(52, "LOAD",   0x102A44, 0x38BDF8) != 0) { load_map(); dirty = 1; }
+            loom::row_end();
+
+            fmt::clock(clk_s, os_rtc_time());
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: 16x10 Level Canvas (416x240)
+            wg_fill_rect(GX - 2, GY - 2, 16 * TW + 4, 10 * TH + 4, 0x040914);
+            wg_rect(GX - 2, GY - 2, 16 * TW + 4, 10 * TH + 4, 0x38BDF8);
+            for (var y = 0; y < 10; y++) {
+                for (var x = 0; x < 16; x++) {
+                    var rx = GX + x * TW; var ry = GY + y * TH;
+                    var t = spk::get_tile(x, y);
+                    wg_fill_rect(rx, ry, TW - 1, TH - 1, 0x081124);
+                    switch (t) {
+                        case 1: // WALL
+                            wg_fill_rect(rx + 1, ry + 1, TW - 2, TH - 2, 0x1B365D);
+                            wg_fill_rect(rx + 1, ry + 1, TW - 2, 2, 0x38BDF8);
+                            wg_rect(rx + 1, ry + 1, TW - 2, TH - 2, 0x2B598A);
+                            break;
+                        case 2: // COIN
+                            wg_fill_rect(rx + 7, ry + 6, 12, 12, 0xFACC15);
+                            wg_fill_rect(rx + 9, ry + 8, 8, 8, 0xFEF08A);
+                            break;
+                        case 3: // HAZARD
+                            wg_fill_rect(rx + 5, ry + 5, 16, 14, 0x991B1B);
+                            wg_fill_rect(rx + 8, ry + 8, 10, 8, 0xF87171);
+                            break;
+                        case 4: // GOAL
+                            wg_fill_rect(rx + 3, ry + 3, 20, 18, 0x064E3B);
+                            wg_rect(rx + 3, ry + 3, 20, 18, 0x4ADE80);
+                            wg_fill_rect(rx + 8, ry + 7, 10, 10, 0x4ADE80);
+                            break;
+                        case 5: // START
+                            wg_fill_rect(rx + 2, ry + 2, TW - 4, TH - 4, 0x0C2E4A);
+                            wg_rect(rx + 2, ry + 2, TW - 4, TH - 4, 0x38BDF8);
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+            if (spk::get_mode() == 1) {
+                draw_hero(spk::get_px(), spk::get_py());
+            }
+
+            // Right Sidebar: HUD & Controls (x=434..614)
+            loom::panel(434, 42, 180, 248, 0x081224, 0x204070, 0x38BDF8, spk::get_mode() == 1 ? "LIVE GAME HUD" : "TILE PALETTE");
+            var p = fmt::cat(hud_s, 0, 62, "SCORE : "); fmt::i32(hud_s, p, 62, spk::get_score());
+            loom::q_glyph(446, 68, 10 | 0x10000, 0xFFFACC15, hud_s);
+            p = fmt::cat(hud_s, 0, 62, "COINS : "); p = fmt::i32(hud_s, p, 62, spk::get_cg());
+            p = fmt::cat(hud_s, p, 62, " / "); fmt::i32(hud_s, p, 62, spk::get_ct());
+            loom::q_glyph(446, 88, 9 | 0x10000, 0xFF4ADE80, hud_s);
+            p = fmt::cat(hud_s, 0, 62, "LIVES : "); fmt::i32(hud_s, p, 62, spk::get_lives());
+            loom::q_glyph(446, 106, 9 | 0x10000, 0xFFF87171, hud_s);
+            var st_s = (spk::get_st() == 1) ? "STATE : LEVEL CLEAR!" : (spk::get_st() == 2 ? "STATE : GAME OVER" : "STATE : ACTIVE");
+            loom::q_glyph(446, 124, 9 | 0x10000, spk::get_st() == 1 ? 0xFF4ADE80 : 0xFF38BDF8, st_s);
+
+            if (spk::get_mode() == 1) {
+                // Clickable D-Pad + RESET
+                loom::row_begin(496, 152, 22, 4);
+                if (loom::btn(54, "UP", 0x102A44, 0x38BDF8) != 0) { do_move(0, -1); dirty = 1; }
+                loom::row_end();
+                loom::row_begin(446, 178, 22, 6);
+                if (loom::btn(50, "LEFT", 0x102A44, 0x38BDF8) != 0) { do_move(-1, 0); dirty = 1; }
+                if (loom::btn(50, "DOWN", 0x102A44, 0x38BDF8) != 0) { do_move(0, 1); dirty = 1; }
+                if (loom::btn(50, "RGHT", 0x102A44, 0x38BDF8) != 0) { do_move(1, 0); dirty = 1; }
+                loom::row_end();
+                loom::row_begin(446, 210, 22, 6);
+                if (loom::btn(158, "RESET LEVEL (R)", 0x3A1620, 0xF87171) != 0) { spk::reset_play(); dirty = 1; }
+                loom::row_end();
+                loom::q_glyph(446, 244, 9, 0xFFC084FC, "Hero: /home/hero.zspr");
+                loom::q_glyph(446, 260, 9, 0xFF94A3B8, "Keys: W A S D + R");
+            } else {
+                loom::col_begin(446, 146, 156, 4);
+                if (loom::btn(156, "0: EMPTY",  spk::get_br() == 0 ? 0x1E3A5F : 0x0C1A32, 0x94A3B8) != 0) { spk::set_br(0); dirty = 1; }
+                if (loom::btn(156, "1: WALL",   spk::get_br() == 1 ? 0x1E3A5F : 0x0C1A32, 0x38BDF8) != 0) { spk::set_br(1); dirty = 1; }
+                if (loom::btn(156, "2: COIN",   spk::get_br() == 2 ? 0x2E220C : 0x0C1A32, 0xFACC15) != 0) { spk::set_br(2); dirty = 1; }
+                if (loom::btn(156, "3: HAZARD", spk::get_br() == 3 ? 0x3A1620 : 0x0C1A32, 0xF87171) != 0) { spk::set_br(3); dirty = 1; }
+                if (loom::btn(156, "4: GOAL",   spk::get_br() == 4 ? 0x0F3A26 : 0x0C1A32, 0x4ADE80) != 0) { spk::set_br(4); dirty = 1; }
+                loom::col_end();
+            }
+
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}

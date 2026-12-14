@@ -1,0 +1,67 @@
+// =============================================================================
+// /src/tests/test_r126.z - Release 126 Verification (SONIC + SPARK 2D)
+// =============================================================================
+
+import fmt;
+import snc;
+import spk;
+
+byte wav_b[64];
+byte spr_b[2100];
+byte map_b[200];
+
+func put_s(s) { var i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+func wr16(b, o, v) { w8(b + o, v & 255); w8(b + o + 1, (v >> 8) & 255); }
+func wr32(b, o, v) {
+    w8(b + o, v & 255); w8(b + o + 1, (v >> 8) & 255);
+    w8(b + o + 2, (v >> 16) & 255); w8(b + o + 3, (v >> 24) & 255);
+}
+
+func main() {
+    var pass = 0;
+    put_s("=== Release 126 Verification (SONIC + SPARK 2D) ==="); put_nl();
+
+    // 1. SONIC RIFF WAVE + ZSPR parsing
+    w8(wav_b + 0, 82); w8(wav_b + 1, 73); w8(wav_b + 2, 70); w8(wav_b + 3, 70);
+    wr16(wav_b, 22, 1); wr32(wav_b, 24, 8000); wr16(wav_b, 34, 16); wr32(wav_b, 40, 8000);
+    var ok_w = snc::parse_wav(wav_b, 64);
+
+    w8(spr_b + 0, 90); w8(spr_b + 1, 83); w8(spr_b + 2, 80); w8(spr_b + 3, 82);
+    w8(spr_b + 4, 8); w8(spr_b + 5, 16); w8(spr_b + 6, 16); w8(spr_b + 7, 8);
+    var ok_z = snc::parse_zspr(spr_b, 2080);
+    if (ok_w == 1 && ok_z == 1 && snc::get_nf() == 8) {
+        pass += 1; put_s("[PASS 1/4] SONIC RIFF WAV + ZSPR 8-frame decoder OK"); put_nl();
+    } else { put_s("[FAIL 1/4] SONIC decoder"); put_nl(); }
+
+    // 2. SONIC playback synth frequency tick
+    var freq = snc::tick_play();
+    if (freq > 200) {
+        pass += 1; put_s("[PASS 2/4] SONIC HCR-004 synth playback tick OK"); put_nl();
+    } else { put_s("[FAIL 2/4] SONIC tick"); put_nl(); }
+
+    // 3. SPARK 16x10 map serialize / deserialize round-trip
+    spk::load_preset(0);
+    var n = spk::ser_map(map_b);
+    spk::load_preset(1);
+    var ok_m = spk::deser_map(map_b, n);
+    if (n == 160 && ok_m == 1 && spk::get_tile(14, 8) == 4 && spk::get_tile(1, 1) == 5) {
+        pass += 1; put_s("[PASS 3/4] SPARK 16x10 map save/load round-trip OK"); put_nl();
+    } else { put_s("[FAIL 3/4] SPARK map round-trip"); put_nl(); }
+
+    // 4. SPARK gameplay: wall block, coin (+100), hazard (-1 life), goal (WIN +500)
+    spk::load_preset(0);
+    var r_wall = spk::move_hero(-1, 0); // (0,1) is border wall -> 0
+    spk::set_tile(2, 1, 2); // place coin right of start
+    spk::set_tile(3, 1, 3); // place hazard
+    spk::set_tile(1, 2, 4); // place goal below start
+    var r_coin = spk::move_hero(1, 0);  // -> (2,1) coin (+100)
+    var r_haz  = spk::move_hero(1, 0);  // -> (3,1) hazard (lives=2, respawn at 1,1)
+    var r_goal = spk::move_hero(0, 1);  // -> (1,2) goal (WIN, score=600)
+    if (r_wall == 0 && r_coin == 2 && r_haz == 3 && r_goal == 4 && spk::get_lives() == 2 && spk::get_score() == 600 && spk::get_st() == 1) {
+        pass += 1; put_s("[PASS 4/4] SPARK collision + coin(+100) + hazard + GOAL WIN(+500) OK"); put_nl();
+    } else { put_s("[FAIL 4/4] SPARK gameplay"); put_nl(); }
+
+    if (pass == 4) { put_s("R126 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R126 FAILED!"); put_nl(); }
+}

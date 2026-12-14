@@ -1,0 +1,177 @@
+// =============================================================================
+// /src/apps/spark/mod_spark.z - SPARK 2D Level & Game Engine (R126, Flagship #29)
+// Pure decoupled module spk: 16x10 tilemap, ZSPR starship hero, collisions & save/load
+// =============================================================================
+
+import fmt;
+
+module spk {
+    const MW = 16;
+    const MH = 10;
+
+    byte grid[160];
+    byte orig[160];
+
+    var mode      = 1; // 0=EDIT, 1=PLAY
+    var brush     = 1; // 0=EMPTY, 1=WALL, 2=COIN, 3=HAZARD, 4=GOAL, 5=START
+    var preset_id = 0;
+
+    var px        = 1;
+    var py        = 1;
+    var sx        = 1;
+    var sy        = 1;
+    var score     = 0;
+    var coins_got = 0;
+    var coins_tot = 0;
+    var lives     = 3;
+    var gstate    = 0; // 0=PLAY, 1=WIN, 2=OVER
+    var anim_f    = 0;
+
+    var zspr_ok   = 0;
+    var zspr_nf   = 8;
+    var zspr_pal[16];
+    byte zspr_pix[2048];
+
+    func set_tile(x, y, t) {
+        if (x < 0 || x >= MW || y < 0 || y >= MH) { return; }
+        orig[y * MW + x] = t;
+        grid[y * MW + x] = t;
+    }
+
+    func get_tile(x, y) {
+        if (x < 0 || x >= MW || y < 0 || y >= MH) { return 1; }
+        return grid[y * MW + x] & 255;
+    }
+
+    func reset_play() {
+        coins_got = 0; coins_tot = 0; score = 0; lives = 3; gstate = 0;
+        sx = 1; sy = 1;
+        for (var y = 0; y < MH; y++) {
+            for (var x = 0; x < MW; x++) {
+                var t = orig[y * MW + x] & 255;
+                grid[y * MW + x] = t;
+                if (t == 2) { coins_tot += 1; }
+                if (t == 5) { sx = x; sy = y; }
+            }
+        }
+        px = sx; py = sy;
+    }
+
+    func load_preset(id) {
+        preset_id = id & 1;
+        for (var y = 0; y < MH; y++) {
+            for (var x = 0; x < MW; x++) {
+                var border = (x == 0 || y == 0 || x == MW - 1 || y == MH - 1) ? 1 : 0;
+                orig[y * MW + x] = border;
+            }
+        }
+        if (preset_id == 0) {
+            // Preset 0: NEON RUN
+            set_tile(1, 1, 5); set_tile(14, 8, 4);
+            for (var i = 1; i <= 6; i++) { set_tile(4, i, 1); }
+            for (var j = 3; j <= 8; j++) { set_tile(8, j, 1); }
+            for (var k = 1; k <= 6; k++) { set_tile(12, k, 1); }
+            set_tile(2, 3, 2); set_tile(2, 7, 2); set_tile(6, 2, 2);
+            set_tile(6, 7, 2); set_tile(10, 2, 2); set_tile(10, 8, 2);
+            set_tile(14, 2, 2);
+            set_tile(3, 5, 3); set_tile(6, 5, 3); set_tile(10, 5, 3);
+        } else {
+            // Preset 1: CYBER VAULT
+            set_tile(1, 8, 5); set_tile(14, 1, 4);
+            for (var a = 2; a <= 13; a++) { if (a != 7 && a != 8) { set_tile(a, 5, 1); } }
+            for (var b = 1; b <= 3; b++) { set_tile(6, b, 1); set_tile(10, b, 1); }
+            set_tile(2, 2, 2); set_tile(4, 3, 2); set_tile(8, 2, 2); set_tile(12, 3, 2);
+            set_tile(3, 7, 2); set_tile(7, 7, 2); set_tile(11, 7, 2); set_tile(14, 7, 2);
+            set_tile(5, 7, 3); set_tile(9, 7, 3); set_tile(8, 4, 3); set_tile(12, 2, 3);
+        }
+        reset_play();
+    }
+
+    func ser_map(dst) {
+        for (var i = 0; i < 160; i++) {
+            w8(dst + i, 48 + (orig[i] & 7));
+        }
+        w8(dst + 160, 0);
+        return 160;
+    }
+
+    func deser_map(src, len) {
+        if (len < 160) { return 0; }
+        for (var i = 0; i < 160; i++) {
+            var c = r8(src + i) - 48;
+            if (c < 0 || c > 5) { c = 0; }
+            orig[i] = c;
+        }
+        reset_play();
+        return 1;
+    }
+
+    // Returns: 0=blocked, 1=moved, 2=coin, 3=hazard, 4=goal/win
+    func move_hero(dx, dy) {
+        if (gstate != 0) { return 0; }
+        var nx = px + dx; var ny = py + dy;
+        if (nx < 0 || nx >= MW || ny < 0 || ny >= MH) { return 0; }
+        var t = grid[ny * MW + nx] & 255;
+        if (t == 1) { return 0; }
+        px = nx; py = ny;
+        if (t == 2) {
+            grid[ny * MW + nx] = 0;
+            coins_got += 1;
+            score += 100;
+            return 2;
+        }
+        if (t == 3) {
+            lives -= 1;
+            if (lives <= 0) { lives = 0; gstate = 2; }
+            else { px = sx; py = sy; }
+            return 3;
+        }
+        if (t == 4) {
+            score += 500;
+            gstate = 1;
+            return 4;
+        }
+        return 1;
+    }
+
+    func parse_zspr(buf, len) {
+        zspr_ok = 0;
+        if (len < 32 || r8(buf) != 90 || r8(buf + 1) != 83 || r8(buf + 2) != 80 || r8(buf + 3) != 82) {
+            return 0;
+        }
+        zspr_nf = r8(buf + 4) & 255;
+        var np = r8(buf + 7) & 255;
+        if (zspr_nf < 1) { zspr_nf = 1; }
+        if (zspr_nf > 8) { zspr_nf = 8; }
+        if (np > 16) { np = 16; }
+        for (var i = 0; i < np; i++) {
+            var po = 8 + i * 3;
+            zspr_pal[i] = ((r8(buf + po) & 255) << 16) | ((r8(buf + po + 1) & 255) << 8) | (r8(buf + po + 2) & 255);
+        }
+        var ps = 8 + np * 3;
+        var nc = zspr_nf * 256; if (nc > 2048) { nc = 2048; }
+        for (var j = 0; j < nc; j++) {
+            zspr_pix[j] = (ps + j < len) ? (r8(buf + ps + j) & 15) : 0;
+        }
+        zspr_ok = 1;
+        return 1;
+    }
+
+    func tick_anim() { anim_f = (anim_f + 1) % (zspr_nf > 0 ? zspr_nf : 1); }
+    func get_mode()  { return mode; }
+    func set_mode(m) { mode = m; if (m == 1) { reset_play(); } }
+    func get_br()    { return brush; }
+    func set_br(b)   { brush = b; }
+    func get_px()    { return px; }
+    func get_py()    { return py; }
+    func get_score() { return score; }
+    func get_cg()    { return coins_got; }
+    func get_ct()    { return coins_tot; }
+    func get_lives() { return lives; }
+    func get_st()    { return gstate; }
+    func get_pre()   { return preset_id; }
+    func get_zok()   { return zspr_ok; }
+    func get_af()    { return anim_f; }
+    func get_pal(i)  { return zspr_pal[i & 15]; }
+    func get_pix(f, x, y) { return zspr_pix[(f & 7) * 256 + (y & 15) * 16 + (x & 15)]; }
+}
