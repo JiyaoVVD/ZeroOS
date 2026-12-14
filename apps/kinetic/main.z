@@ -1,48 +1,68 @@
 // =============================================================================
-// /src/apps/kinetic/main.z - KINETIC 2.0 Playable 3D FPS Maze Explorer (R124)
-// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/kinetic.app)
+// /src/apps/kinetic/main.z - KINETIC 3.0 Multi-Core 3D Raycaster Maze (R133)
+// ZLang 19.0 + LOOM UI 3.0 + sdk/mp_pool.z + sdk/fmt.z (/bin/kinetic.app)
 // =============================================================================
 
-#define KINETIC_VER 21
+#pragma once
+#define KINETIC_VER 30
 import fmt;
 import loom;
+import mp;
 import maze;
 
 struct UiEvent uev;
 byte clk_s[12];
 byte line_s[64];
 byte status_s[78];
-var auto_rot = 1;
-var tick_c   = 0;
 
-func wall_col(t, dist) {
-    var base = 0x38BDF8;
+i32 rc_hits[104];
+i32 rc_th    = 8;
+i32 rc_ms    = 1;
+i32 auto_rot = 1;
+i32 tick_c   = 0;
+
+func mp_worker_job(wid, nw, c0, c1) {
+    i32 col = 0; i32 aoff = 0;
+    for (col = c0; col < c1 && col < 104; col += 1) {
+        aoff = (col - 52) >> 3;
+        rc_hits[col] = maze::cast_ray(aoff);
+    }
+}
+
+func wall_col(t, dist, strip) {
+    i32 base = 0x38BDF8;
     if (t == 2)      { base = 0xC084FC; }
     else if (t == 3) { base = 0xFACC15; }
     else if (t == 5) { base = 0x4ADE80; }
-    var sh = 256 - (dist * 3);
-    if (sh < 56) { sh = 56; }
-    var r = (((base >>> 16) & 255) * sh) >> 8;
-    var g = (((base >>> 8)  & 255) * sh) >> 8;
-    var b = ((base & 255) * sh) >> 8;
+    i32 sh = 256 - (dist * 3);
+    if (sh < 52) { sh = 52; }
+    if ((strip & 3) == 0) { sh = (sh * 220) >> 8; }
+    i32 r = (((base >>> 16) & 255) * sh) >> 8;
+    i32 g = (((base >>> 8)  & 255) * sh) >> 8;
+    i32 b = ((base & 255) * sh) >> 8;
     return (r << 16) | (g << 8) | b;
 }
 
 func main() {
-    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 spin = 0;
+    i32 ev = 0; i32 col = 0; i32 hit = 0; i32 tile = 0; i32 dist = 0; i32 wh = 0;
+    i32 r = 0; i32 c = 0; i32 t = 0; i32 mc = 0; i32 p = 0; i32 y = 0;
+    i32 dirty = 1; i32 last_ms = 0; i32 now_ms = 0;
+
     wg_init();
     maze::load_lvl(0);
-    fmt::cpy(status_s, "KINETIC 2.0 | WASD:Move/Turn | Collect 4 Gems -> Portal", 76);
+    rc_ms = mp::run(rc_th, 104);
+    fmt::cpy(status_s, "KINETIC 3.0 | Multi-Core 8C SMP Raycaster | WASD:Move", 76);
 
     while (1) {
         clk = 0; key = 0;
         if (ui_poll_event(&uev) != 0) {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
-            if (uev.wheel != 0) { auto_rot = 0; maze::turn(uev.wheel * 2); }
+            if (uev.wheel != 0) { auto_rot = 0; maze::turn(uev.wheel * 2); dirty = 1; }
+            if (clk != 0 || key != 0) { dirty = 1; }
         }
         if (key != 0) {
-            auto_rot = 0;
-            var ev = 0;
+            auto_rot = 0; ev = 0;
             switch (key) {
                 case 87:
                 case 119: ev = maze::move(1); break;
@@ -58,63 +78,81 @@ func main() {
             if (ev == 1) { os_audio_ch(0, 880, (1 << 16) | 120); fmt::cpy(status_s, "Collected Energy Gem (+100)!", 76); }
             else if (ev == 2) { os_audio_ch(0, 1046, (1 << 16) | 180); fmt::cpy(status_s, "Portal Cleared! Next Level (+500)!", 76); }
         }
-        tick_c += 1;
-        if (auto_rot != 0 && (tick_c & 7) == 0) { maze::turn(1); }
-
-        wg_clear(0x060B17);
-        loom::begin(wg_w, wg_h, mx, my, clk);
-
-        // Top Bar
-        loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
-        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "KINETIC 2.0");
-        var th = loom::tabs(114, 8, 66, 20, maze::get_lvl(), "LV1 GRID", "LV2 VAULT", "LV3 CORE", 0);
-        if (th >= 0) { maze::load_lvl(th); }
-        loom::row_begin(332, 8, 20, 5);
-        if (loom::btn(60, auto_rot != 0 ? "AUTO" : "PLAY", auto_rot != 0 ? 0x102A44 : 0x0F3A26, 0x4ADE80) != 0) { auto_rot ^= 1; }
-        if (loom::btn(56, "RESET", 0x2E220C, 0xFACC15) != 0) { maze::load_lvl(maze::get_lvl()); }
-        loom::row_end();
-        fmt::clock(clk_s, os_rtc_time());
-        loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
-
-        // Left: 3D Raycaster Viewport (x=10..426, y=40..290, 416x250)
-        wg_fill_rect(10, 40, 416, 125, 0x060E1F); // Ceiling
-        wg_fill_rect(10, 165, 416, 125, 0x0B1528); // Floor
-        wg_rect(9, 39, 418, 252, 0x38BDF8);
-        for (var col = 0; col < 52; col++) {
-            var aoff = (col - 26) >> 2;
-            var hit = maze::cast_ray(aoff);
-            var tile = (hit >>> 16) & 15;
-            var dist = hit & 0xFFFF; if (dist < 2) { dist = 2; }
-            var wh = 1200 / dist; if (wh > 240) { wh = 240; }
-            wg_fill_rect(10 + col * 8, 165 - (wh >> 1), 8, wh, wall_col(tile, dist));
+        now_ms = os_time_ms();
+        if (auto_rot != 0 && now_ms - last_ms >= 220) {
+            last_ms = now_ms;
+            maze::turn(1);
+            dirty = 1;
         }
 
-        // Right: Live 12x12 Minimap & HUD
-        loom::panel(434, 38, 180, 256, 0x081224, 0x204070, 0x4ADE80, "2D MINIMAP & HUD");
-        for (var r = 0; r < 12; r++) {
-            for (var c = 0; c < 12; c++) {
-                var t = maze::get_tile(r, c);
-                var mc = 0x071020;
-                if (t == 1) { mc = 0x38BDF8; } else if (t == 2) { mc = 0xC084FC; }
-                else if (t == 3) { mc = 0xFACC15; } else if (t == 4) { mc = 0xF43F5E; }
-                else if (t == 5) { mc = 0x4ADE80; }
-                wg_fill_rect(448 + c * 12, 66 + r * 12, 11, 11, mc);
+        if (dirty != 0) {
+            dirty = 0;
+            rc_ms = mp::run(rc_th, 104);
+
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "KINETIC 3.0");
+            loom::row_begin(118, 8, 20, 5);
+            if (loom::btn(56, "LV1", maze::get_lvl() == 0 ? 0x10324E : 0x0C1A32, 0x38BDF8) != 0) { maze::load_lvl(0); dirty = 1; }
+            if (loom::btn(56, "LV2", maze::get_lvl() == 1 ? 0x261242 : 0x0C1A32, 0xC084FC) != 0) { maze::load_lvl(1); dirty = 1; }
+            if (loom::btn(56, "LV3", maze::get_lvl() == 2 ? 0x2E220C : 0x0C1A32, 0xFACC15) != 0) { maze::load_lvl(2); dirty = 1; }
+            if (loom::btn(48, rc_th == 8 ? "8C" : (rc_th == 4 ? "4C" : "1C"), 0x0F3A26, 0x4ADE80) != 0) {
+                rc_th = (rc_th == 8) ? 1 : (rc_th == 1 ? 4 : 8); dirty = 1;
             }
+            if (loom::btn(56, auto_rot != 0 ? "AUTO" : "PLAY", auto_rot != 0 ? 0x102A44 : 0x0F3A26, 0x4ADE80) != 0) { auto_rot ^= 1; dirty = 1; }
+            if (loom::btn(56, "RESET", 0x3A1620, 0xF87171) != 0) { maze::load_lvl(maze::get_lvl()); dirty = 1; }
+            loom::row_end();
+            fmt::clock(clk_s, os_rtc_time());
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: Multi-Core 104-Column 3D Raycaster Viewport (416x250)
+            for (y = 0; y < 5; y += 1) {
+                wg_fill_rect(10, 40 + y * 25, 416, 25, 0x040914 + (y << 9) + (y << 2));
+                wg_fill_rect(10, 165 + y * 25, 416, 25, 0x081326 + (y << 8) + (y << 1));
+            }
+            wg_rect(9, 39, 418, 252, 0x38BDF8);
+            for (col = 0; col < 104; col += 1) {
+                hit  = rc_hits[col];
+                tile = (hit >>> 16) & 15;
+                dist = hit & 0xFFFF; if (dist < 2) { dist = 2; }
+                wh   = 1200 / dist; if (wh > 240) { wh = 240; }
+                wg_fill_rect(10 + col * 4, 165 - (wh >> 1), 4, wh, wall_col(tile, dist, col));
+                wg_fill_rect(10 + col * 4, 165 - (wh >> 1), 4, 2, 0xE2E8F0);
+            }
+
+            // Right: Live 12x12 Minimap & Multi-Core SMP HUD
+            loom::panel(434, 38, 180, 256, 0x081224, 0x204070, 0x4ADE80, "2D MINIMAP & SMP HUD");
+            for (r = 0; r < 12; r += 1) {
+                for (c = 0; c < 12; c += 1) {
+                    t = maze::get_tile(r, c);
+                    mc = 0x071020;
+                    if (t == 1) { mc = 0x38BDF8; } else if (t == 2) { mc = 0xC084FC; }
+                    else if (t == 3) { mc = 0xFACC15; } else if (t == 4) { mc = 0xF43F5E; }
+                    else if (t == 5) { mc = 0x4ADE80; }
+                    wg_fill_rect(448 + c * 12, 64 + r * 12, 11, 11, mc);
+                }
+            }
+            wg_fill_rect(448 + maze::get_px() * 12 + 2, 64 + maze::get_py() * 12 + 2, 7, 7, 0xFFFFFF);
+
+            p = fmt::cat(line_s, 0, 46, "SMP   : "); p = fmt::i32(line_s, p, 46, mp::get_w());
+            p = fmt::cat(line_s, p, 46, "C | "); p = fmt::i32(line_s, p, 46, rc_ms); fmt::cat(line_s, p, 46, " ms");
+            loom::q_glyph(446, 214, 9 | 0x10000, 0xFF38BDF8, line_s);
+            p = fmt::cat(line_s, 0, 46, "GEMS  : "); p = fmt::i32(line_s, p, 46, maze::get_gems()); fmt::cat(line_s, p, 46, " / 4");
+            loom::q_glyph(446, 234, 9 | 0x10000, 0xFFF43F5E, line_s);
+            p = fmt::cat(line_s, 0, 46, "SCORE : "); fmt::i32(line_s, p, 46, maze::get_score());
+            loom::q_glyph(446, 254, 9 | 0x10000, 0xFF4ADE80, line_s);
+            loom::q_glyph(446, 272, 9, 0xFF94A3B8, "SDK: mp_pool.z (104 cols)");
+
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 19");
+
+            loom::end();
         }
-        wg_fill_rect(448 + maze::get_px() * 12 + 2, 66 + maze::get_py() * 12 + 2, 7, 7, 0xFFFFFF);
-
-        var p = fmt::cat(line_s, 0, 44, "GEMS  : "); p = fmt::i32(line_s, p, 44, maze::get_gems()); fmt::cat(line_s, p, 44, " / 4");
-        loom::q_glyph(446, 220, 10 | 0x10000, 0xFFF43F5E, line_s);
-        p = fmt::cat(line_s, 0, 44, "SCORE : "); fmt::i32(line_s, p, 44, maze::get_score());
-        loom::q_glyph(446, 240, 10 | 0x10000, 0xFF4ADE80, line_s);
-        loom::q_glyph(446, 264, 9, 0xFF94A3B8, "WASD:Move Wheel:Turn");
-
-        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
-        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
-        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
-
-        loom::end();
-        for (spin = 0; spin < 2600; spin++) {}
+        for (spin = 0; spin < 4000; spin++) {}
     }
     return 0;
 }

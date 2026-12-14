@@ -157,6 +157,27 @@ module ray {
         return sky_col(dy);
     }
 
+    func prep() { setup_scene(); }
+
+    func render_rows(y0, y1) {
+        var y = 0; var x = 0; var dx = 0; var dy = 0; var dz = 0; var len = 0;
+        if (y0 < 0) { y0 = 0; }
+        if (y1 > RAY_H) { y1 = RAY_H; }
+        for (y = y0; y < y1; y++) {
+            dy = ((RAY_H >> 1) - y) * 3 - (cam_y - 48);
+            for (x = 0; x < RAY_W; x++) {
+                dx = (x - (RAY_W >> 1)) * 3;
+                dz = 220;
+                len = isqrt(dx * dx + dy * dy + dz * dz);
+                if (len < 1) { len = 1; }
+                pix[y * RAY_W + x] = trace_ray(0, cam_y - 48, 0, (dx << 8) / len, (dy << 8) / len, (dz << 8) / len, 0);
+            }
+        }
+        return (y1 - y0) * RAY_W;
+    }
+
+    func get_px(i) { return pix[i]; }
+
     func render() {
         var y = 0; var x = 0; var dx = 0; var dy = 0; var dz = 0; var inv = 0; var len = 0;
         setup_scene();

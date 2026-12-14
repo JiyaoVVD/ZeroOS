@@ -1,0 +1,89 @@
+// =============================================================================
+// /src/sdk/mp_pool.z - Reusable 16-Core SMP Thread Pool SDK (R133, ZLang 19.0)
+// App provides hook: func mp_worker_job(wid, nw, y_start, y_end)
+// Call mp::run(workers, total_items) to execute across AURA 6.5 SMP Cores 1..15!
+// =============================================================================
+
+#pragma once
+typedef int  i32;
+typedef byte u8;
+
+module mp {
+    const MAX_W = 12;
+
+    u8  stacks[12288]; // 12 * 1024 B per-worker stacks
+    i32 tids[12];
+    i32 g_nw    = 1;
+    i32 g_tot   = 0;
+    i32 g_next  = 1;
+    i32 last_w  = 1;
+    i32 last_ms = 1;
+
+    func run_slice(wid, nw, tot) {
+        i32 s = (wid * tot) / nw;
+        i32 e = ((wid + 1) * tot) / nw;
+        if (s < e) { mp_worker_job(wid, nw, s, e); }
+    }
+
+    func trampoline() {
+        os_mutex_lock(0);
+        i32 my_w = g_next;
+        g_next += 1;
+        os_mutex_unlock(0);
+        if (my_w < g_nw) { run_slice(my_w, g_nw, g_tot); }
+        os_exit(0);
+    }
+
+    // Dispatches [0..tot) across nw concurrent Ring3 SMP threads (1..12)
+    func run(nw, tot) {
+        i32 t0 = 0; i32 nsp = 0; i32 fb = 0; i32 i = 0; i32 j = 0;
+        i32 st_top = 0; i32 tid = 0; i32 rc = 0; i32 my_w = 0; i32 dt = 0;
+
+        if (nw < 1) { nw = 1; }
+        if (nw > MAX_W) { nw = MAX_W; }
+        t0 = os_time_ms();
+        g_nw = nw; g_tot = tot; g_next = 1;
+
+        for (i = 1; i < nw; i += 1) {
+            st_top = (stacks + i * 1024 + 960) & -16;
+            tid = os_thread_spawn(st_top, &mp_trampoline);
+            if (tid > 0) {
+                tids[nsp] = tid;
+                nsp += 1;
+            } else {
+                fb += 1;
+            }
+        }
+        last_w = nsp + 1;
+
+        // Main thread runs slice 0 concurrently!
+        run_slice(0, nw, tot);
+
+        // Absorb any slices whose thread slots were busy
+        while (fb > 0) {
+            os_mutex_lock(0);
+            my_w = g_next;
+            g_next += 1;
+            os_mutex_unlock(0);
+            if (my_w < nw) { run_slice(my_w, nw, tot); }
+            fb -= 1;
+        }
+
+        // Join all spawned worker threads cleanly
+        for (j = 0; j < nsp; j += 1) {
+            while (os_thread_join(tids[j], &rc) == 0) {}
+        }
+
+        dt = os_time_ms() - t0;
+        if (dt < 1) { dt = 1; }
+        last_ms = dt;
+        return dt;
+    }
+
+    func get_w()  { return last_w; }
+    func get_ms() { return last_ms; }
+}
+
+func mp_trampoline() {
+    mp::trampoline();
+}

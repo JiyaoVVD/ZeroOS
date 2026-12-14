@@ -1,21 +1,30 @@
 // =============================================================================
-// /src/apps/prism/main.z - PRISM 2.0 Live Raytracing Studio (R124)
-// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/prism.app)
+// /src/apps/prism/main.z - PRISM 3.0 16-Core Parallel Raytracing Studio (R133)
+// ZLang 19.0 + LOOM UI 3.0 + sdk/mp_pool.z + sdk/fmt.z (/bin/prism.app)
 // =============================================================================
 
-#define PRISM_VER  21
+#pragma once
+#define PRISM_VER  30
 #define BMP_VA_BUF 0x00200000
 
 import fmt;
 import loom;
+import mp;
 import ray;
 
 struct UiEvent uev;
 byte clk_s[12];
 byte line_s[48];
 byte clip_s[80];
-var need_ray = 1;
-var saved_b  = 0;
+i32 need_ray = 1;
+i32 saved_b  = 0;
+i32 rt_th    = 12;
+i32 rt_ms    = 1;
+i32 rt_1c_ms = 1;
+
+func mp_worker_job(wid, nw, y0, y1) {
+    ray::render_rows(y0, y1);
+}
 
 func mat_name(m) {
     switch (m) {
@@ -25,27 +34,39 @@ func mat_name(m) {
     }
 }
 
+func do_parallel_ray() {
+    ray::prep();
+    rt_ms = mp::run(rt_th, 64);
+}
+
 func do_save_bmp() {
     saved_b = ray::encode_bmp(BMP_VA_BUF);
     os_fs_write("/home/prism.bmp", BMP_VA_BUF, saved_b, 0);
-    var p = fmt::cat(clip_s, 0, 78, "PRISM2: Saved /home/prism.bmp (");
+    i32 p = fmt::cat(clip_s, 0, 78, "PRISM3: Saved /home/prism.bmp (");
     p = fmt::i32(clip_s, p, 78, saved_b); fmt::cat(clip_s, p, 78, " B)");
     clip_set(clip_s);
 }
 
 func do_copy_clip() {
-    var p = fmt::cat(clip_s, 0, 78, "PRISM2: Mat="); p = fmt::cat(clip_s, p, 78, mat_name(ray::get_mat()));
-    p = fmt::cat(clip_s, p, 78, " Light="); p = fmt::i32(clip_s, p, 78, ray::get_light());
-    fmt::cat(clip_s, p, 78, "deg | 1-Bounce Raytrace");
+    i32 p = fmt::cat(clip_s, 0, 78, "PRISM3: "); p = fmt::i32(clip_s, p, 78, mp::get_w());
+    p = fmt::cat(clip_s, p, 78, "C RT "); p = fmt::i32(clip_s, p, 78, rt_ms);
+    p = fmt::cat(clip_s, p, 78, "ms (1C="); p = fmt::i32(clip_s, p, 78, rt_1c_ms);
+    fmt::cat(clip_s, p, 78, "ms) | Mat=");
     clip_set(clip_s);
 }
 
 func main() {
-    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
-    var dirty = 1; var last_t = -1; var cur_t = 0;
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_t = -1; i32 cur_t = 0; i32 i = 0; i32 p = 0;
 
     wg_init();
-    for (var i = 0; i < 32768; i += 4096) { w8(BMP_VA_BUF + i, 0); }
+    for (i = 0; i < 32768; i += 4096) { w8(BMP_VA_BUF + i, 0); }
+
+    // Initial 1C baseline + 12C parallel raytrace!
+    ray::prep();
+    rt_1c_ms = mp::run(1, 64);
+    do_parallel_ray();
+    need_ray = 0;
 
     while (1) {
         clk = 0; key = 0; whl = 0;
@@ -69,7 +90,7 @@ func main() {
             case 3:  do_copy_clip(); break;
         }
         if (clk != 0) { dirty = 1; }
-        if (need_ray != 0) { need_ray = 0; ray::render(); dirty = 1; }
+        if (need_ray != 0) { need_ray = 0; do_parallel_ray(); dirty = 1; }
         cur_t = os_rtc_time();
         if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
 
@@ -79,7 +100,7 @@ func main() {
             loom::begin(wg_w, wg_h, mx, my, clk);
 
             loom::panel(4, 4, wg_w - 8, 22, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
-            loom::q_glyph(12, 9, 10 | 0x10000, 0xFF38BDF8, "PRISM 2.0 | Live Raytracing Studio");
+            loom::q_glyph(12, 9, 10 | 0x10000, 0xFF38BDF8, "PRISM 3.0 | 16C Parallel Raytracing");
             fmt::clock(clk_s, cur_t);
             loom::q_glyph(wg_w - 60, 9, 10 | 0x10000, 0xFFFFD166, clk_s);
 
@@ -87,24 +108,32 @@ func main() {
             ray::blit_2x(wg_canvas, wg_w, 10, 34);
             wg_rect(9, 33, 258, 130, 0x38BDF8);
 
-            // Right Controls & Telemetry via LOOM UI 2.0
+            // Right Controls & Live 16C Parallel RT Telemetry
             loom::panel(274, 33, 172, 130, 0x0B1528, 0x24426C, 0, 0);
             loom::row_begin(278, 37, 18, 6);
             if (loom::btn(78, "MAT",   0x102A48, 0x38BDF8) != 0) { ray::set_mat(ray::get_mat() + 1); need_ray = 1; dirty = 1; }
             if (loom::btn(78, "LIGHT", 0x32220C, 0xFACC15) != 0) { ray::step_light(45); need_ray = 1; dirty = 1; }
             loom::row_end();
             loom::row_begin(278, 59, 18, 6);
-            if (loom::btn(78, "CAM",   0x241644, 0xC084FC) != 0) { ray::step_cam(ray::get_cam() >= 76 ? -48 : 16); need_ray = 1; dirty = 1; }
-            if (loom::btn(78, "SAVE",  0x0F3A26, 0x4ADE80) != 0) { do_save_bmp(); dirty = 1; }
+            if (loom::btn(50, rt_th == 12 ? "12C" : (rt_th == 4 ? "4C" : "1C"), 0x0F3A26, 0x4ADE80) != 0) {
+                rt_th = (rt_th == 12) ? 1 : (rt_th == 1 ? 4 : 12);
+                need_ray = 1; dirty = 1;
+            }
+            if (loom::btn(50, "CAM",   0x241644, 0xC084FC) != 0) { ray::step_cam(ray::get_cam() >= 76 ? -48 : 16); need_ray = 1; dirty = 1; }
+            if (loom::btn(50, "SAVE",  0x102A48, 0x38BDF8) != 0) { do_save_bmp(); dirty = 1; }
             loom::row_end();
 
-            var p = fmt::cat(line_s, 0, 44, "Mat : "); fmt::cat(line_s, p, 44, mat_name(ray::get_mat()));
-            loom::q_glyph(280, 84,  9 | 0x10000, 0xFF38BDF8, line_s);
-            p = fmt::cat(line_s, 0, 44, "Light: "); p = fmt::i32(line_s, p, 44, ray::get_light()); fmt::cat(line_s, p, 44, " deg (Wheel)");
-            loom::q_glyph(280, 100, 9 | 0x10000, 0xFFFACC15, line_s);
-            loom::q_glyph(280, 116, 9, 0xFF4ADE80, "Rays : 8192 (1-Bounce)");
-            loom::q_glyph(280, 132, 9, 0xFFE2E8F0, "File : /home/prism.bmp");
-            loom::q_glyph(280, 148, 9, 0xFFC084FC, "LOOM UI 2.0 | ZLang 17");
+            p = fmt::cat(line_s, 0, 46, "RT Pool: "); p = fmt::i32(line_s, p, 46, mp::get_w());
+            p = fmt::cat(line_s, p, 46, "C | "); p = fmt::i32(line_s, p, 46, rt_ms);
+            fmt::cat(line_s, p, 46, " ms");
+            loom::q_glyph(280, 84,  9 | 0x10000, 0xFF4ADE80, line_s);
+            p = fmt::cat(line_s, 0, 46, "1C Base: "); p = fmt::i32(line_s, p, 46, rt_1c_ms);
+            p = fmt::cat(line_s, p, 46, "ms | "); fmt::cat(line_s, p, 46, mat_name(ray::get_mat()));
+            loom::q_glyph(280, 100, 9 | 0x10000, 0xFF38BDF8, line_s);
+            p = fmt::cat(line_s, 0, 46, "Light  : "); p = fmt::i32(line_s, p, 46, ray::get_light()); fmt::cat(line_s, p, 46, " deg (Wheel)");
+            loom::q_glyph(280, 116, 9, 0xFFFACC15, line_s);
+            loom::q_glyph(280, 132, 9, 0xFFE2E8F0, "SDK: mp_pool.z (1-Bounce)");
+            loom::q_glyph(280, 148, 9, 0xFFC084FC, "LOOM UI 3.0 | ZLang 19");
 
             loom::end();
         }
