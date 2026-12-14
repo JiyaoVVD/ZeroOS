@@ -1,0 +1,235 @@
+// =============================================================================
+// /src/apps/vector/main.z - VECTOR 16-Core Compute & Fractal Studio (R129, #32)
+// ZLang 18.0 + LOOM UI 3.0 + sdk/fmt.z + AURA 6.0 True Ring3 Multithreading
+// =============================================================================
+
+#define VECTOR_VER 10
+import fmt;
+import loom;
+import vec;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte row_s[78];
+byte status_s[78];
+
+// Per-worker 1 KB user stacks (12 workers * 1024 B)
+u8  w_stacks[12288];
+i32 w_tids[12];
+i32 g_task   = 0;
+i32 g_nw     = 1;
+i32 g_next_w = 1;
+i32 spawned_ok = 0;
+
+var tab_i = 0;
+
+func run_worker_job(wid, nw, task) {
+    if (task == 0) {
+        vec::mandel_stripe(wid, nw);
+    } else {
+        vec::pi_slice(wid, nw, 24000);
+        vec::mat_slice(wid, nw);
+    }
+}
+
+func worker_trampoline() {
+    os_mutex_lock(0);
+    i32 my_w = g_next_w;
+    g_next_w += 1;
+    os_mutex_unlock(0);
+    run_worker_job(my_w, g_nw, g_task);
+    os_exit(0);
+}
+
+func spawn_one(st_top) {
+    return os_thread_spawn(st_top, &worker_trampoline);
+}
+
+func run_parallel(nw, task) {
+    if (nw < 1) { nw = 1; }
+    if (nw > 12) { nw = 12; }
+    i32 t0 = os_time_ms();
+    g_task = task;
+    g_nw = nw;
+    g_next_w = 1;
+    i32 nsp = 0;
+    i32 fallback = 0;
+    for (i32 i = 1; i < nw; i += 1) {
+        i32 st_top = (w_stacks + i * 1024 + 960) & -16;
+        i32 tid = spawn_one(st_top);
+        if (tid > 0) {
+            w_tids[nsp] = tid;
+            nsp += 1;
+        } else {
+            fallback += 1;
+        }
+    }
+    spawned_ok = nsp;
+    // Main thread executes stripe 0 concurrently!
+    run_worker_job(0, nw, task);
+    // If any worker slots were busy on desktop, main thread finishes remaining stripes
+    while (fallback > 0) {
+        os_mutex_lock(0);
+        i32 my_w = g_next_w;
+        g_next_w += 1;
+        os_mutex_unlock(0);
+        if (my_w < nw) { run_worker_job(my_w, nw, task); }
+        fallback -= 1;
+    }
+    // Join all spawned Ring3 SMP worker threads cleanly
+    i32 rc = 0;
+    for (i32 j = 0; j < nsp; j += 1) {
+        while (os_thread_join(w_tids[j], &rc) == 0) {}
+    }
+    i32 dt = os_time_ms() - t0;
+    if (dt < 1) { dt = 1; }
+    return dt;
+}
+
+func run_full_bench() {
+    i32 t1 = run_parallel(1, 0);
+    i32 t4 = run_parallel(4, 0);
+    i32 tm = run_parallel(vec::get_th(), 0);
+    vec::set_ms(t1, t4, tm);
+    run_parallel(vec::get_th(), 1);
+    vec::finish_pi(vec::get_th(), 24000);
+    vec::finish_mat(vec::get_th());
+
+    var p = fmt::cat(status_s, 0, 76, "AURA 6.0 SMP: 1C=");
+    p = fmt::i32(status_s, p, 76, t1);
+    p = fmt::cat(status_s, p, 76, "ms | 4C=");
+    p = fmt::i32(status_s, p, 76, t4);
+    p = fmt::cat(status_s, p, 76, "ms | ");
+    p = fmt::i32(status_s, p, 76, vec::get_th());
+    p = fmt::cat(status_s, p, 76, "C=");
+    p = fmt::i32(status_s, p, 76, tm);
+    p = fmt::cat(status_s, p, 76, "ms (workers=");
+    p = fmt::i32(status_s, p, 76, spawned_ok);
+    fmt::cat(status_s, p, 76, ")");
+}
+
+func main() {
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_rtc = 0;
+    wg_init();
+    run_full_bench();
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        i32 now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) { last_rtc = now_rtc; dirty = 1; }
+
+        if (key == 49) { tab_i = 0; dirty = 1; }
+        else if (key == 50) { tab_i = 1; dirty = 1; }
+        else if (key == 3) { clip_set(status_s); fmt::cpy(status_s, "Copied VECTOR SMP benchmark -> /dev/clip", 76); dirty = 1; }
+        if (whl != 0) {
+            if (whl > 0) { vec::zoom_in(); } else { vec::zoom_out(); }
+            run_parallel(vec::get_th(), 0);
+            dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header + Mode Tabs + Thread Selector
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "VECTOR | 16C Compute");
+
+            loom::row_begin(186, 8, 20, 5);
+            if (loom::btn(96, "1: MANDELBROT", tab_i == 0 ? 0x0F3A26 : 0x102238, tab_i == 0 ? 0x4ADE80 : 0x94A3B8) != 0) { tab_i = 0; dirty = 1; }
+            if (loom::btn(96, "2: BENCH/HEAT", tab_i == 1 ? 0x261242 : 0x102238, tab_i == 1 ? 0xC084FC : 0x94A3B8) != 0) { tab_i = 1; dirty = 1; }
+            if (loom::btn(38, "1C",  vec::get_th() == 1  ? 0x2E220C : 0x102238, 0xFACC15) != 0) { vec::set_th(1);  run_full_bench(); dirty = 1; }
+            if (loom::btn(38, "4C",  vec::get_th() == 4  ? 0x102A44 : 0x102238, 0x38BDF8) != 0) { vec::set_th(4);  run_full_bench(); dirty = 1; }
+            if (loom::btn(44, "12C", vec::get_th() == 12 ? 0x0F3A26 : 0x102238, 0x4ADE80) != 0) { vec::set_th(12); run_full_bench(); dirty = 1; }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            if (tab_i == 0) {
+                // Left: 256x180 Tile-Parallel Neon Mandelbrot Fractal
+                loom::panel(6, 38, 272, 256, 0x081224, 0x204070, 0x4ADE80, "TILE-PARALLEL MANDELBROT (256x180)");
+                wg_rect(13, 63, 258, 182, 0x38BDF8);
+                for (i32 y = 0; y < 180; y += 1) {
+                    i32 dst_row = wg_canvas + ((64 + y) * wg_w + 14) * 4;
+                    for (i32 x = 0; x < 256; x += 1) {
+                        w32(dst_row + x * 4, vec::pal_col(vec::get_px(x, y)));
+                    }
+                }
+                loom::row_begin(14, 254, 24, 6);
+                if (loom::btn(60, "ZOOM+", 0x102A44, 0x38BDF8) != 0) { vec::zoom_in();  run_parallel(vec::get_th(), 0); dirty = 1; }
+                if (loom::btn(60, "ZOOM-", 0x102A44, 0x38BDF8) != 0) { vec::zoom_out(); run_parallel(vec::get_th(), 0); dirty = 1; }
+                if (loom::btn(60, "RESET", 0x3A1620, 0xF87171) != 0) { vec::reset_view(); run_parallel(vec::get_th(), 0); dirty = 1; }
+                if (loom::btn(62, "RERUN", 0x0F3A26, 0x4ADE80) != 0) { run_full_bench(); dirty = 1; }
+                loom::row_end();
+
+                // Right: Live 1C / 4C / 12C Speedup & Scientific Telemetry
+                loom::panel(284, 38, 330, 256, 0x081224, 0x204070, 0x38BDF8, "AURA 6.0 SMP TELEMETRY");
+                i32 m1 = vec::get_ms1(); i32 m4 = vec::get_ms4(); i32 mm = vec::get_msm();
+                i32 sp4 = (m1 * 10) / m4; if (sp4 < 10) { sp4 = 10; }
+                i32 spm = (m1 * 10) / mm; if (spm < 10) { spm = 10; }
+
+                var p = fmt::cat(row_s, 0, 74, "1-Core Baseline  : "); p = fmt::i32(row_s, p, 74, m1); fmt::cat(row_s, p, 74, " ms (1.0x)");
+                loom::q_glyph(296, 68, 10 | 0x10000, 0xFFFACC15, row_s);
+                p = fmt::cat(row_s, 0, 74, "4-Core SMP Pool  : "); p = fmt::i32(row_s, p, 74, m4);
+                p = fmt::cat(row_s, p, 74, " ms ("); p = fmt::i32(row_s, p, 74, sp4 / 10);
+                p = fmt::ch(row_s, p, 74, 46); p = fmt::i32(row_s, p, 74, sp4 % 10); fmt::cat(row_s, p, 74, "x)");
+                loom::q_glyph(296, 90, 10 | 0x10000, 0xFF38BDF8, row_s);
+                p = fmt::cat(row_s, 0, 74, "12-Core SMP Pool : "); p = fmt::i32(row_s, p, 74, mm);
+                p = fmt::cat(row_s, p, 74, " ms ("); p = fmt::i32(row_s, p, 74, spm / 10);
+                p = fmt::ch(row_s, p, 74, 46); p = fmt::i32(row_s, p, 74, spm % 10); fmt::cat(row_s, p, 74, "x)");
+                loom::q_glyph(296, 112, 10 | 0x10000, 0xFF4ADE80, row_s);
+
+                // Speedup Visual Bars
+                wg_fill_rect(296, 138, 304, 58, 0x050A16);
+                wg_rect(296, 138, 304, 58, 0x1E3A5F);
+                i32 b1 = 60;
+                i32 b4 = (60 * sp4) / 10; if (b4 > 286) { b4 = 286; }
+                i32 bm = (60 * spm) / 10; if (bm > 286) { bm = 286; }
+                wg_fill_rect(304, 145, b1, 10, 0xFACC15);
+                wg_fill_rect(304, 161, b4, 10, 0x38BDF8);
+                wg_fill_rect(304, 177, bm, 10, 0x4ADE80);
+
+                // Monte-Carlo Pi & Matrix Checksum
+                i32 pi_v = vec::get_pi();
+                p = fmt::cat(row_s, 0, 74, "Monte-Carlo Pi   : "); p = fmt::i32(row_s, p, 74, pi_v / 1000);
+                p = fmt::ch(row_s, p, 74, 46); p = fmt::i32(row_s, p, 74, pi_v % 1000);
+                fmt::cat(row_s, p, 74, " (24k smp)");
+                loom::q_glyph(296, 208, 10 | 0x10000, 0xFFC084FC, row_s);
+
+                p = fmt::cat(row_s, 0, 74, "24x24 MatMul Chk : "); p = fmt::i32(row_s, p, 74, vec::get_mat());
+                p = fmt::cat(row_s, p, 74, " | Zoom x"); fmt::i32(row_s, p, 74, vec::get_zlv());
+                loom::q_glyph(296, 232, 9, 0xFFE2E8F0, row_s);
+                loom::q_glyph(296, 256, 9, 0xFF94A3B8, "SYS_THREAD_CREATE/JOIN | Shared PTBR");
+            } else {
+                // Tab 1: 12-Thread Per-Worker Throughput Heatmap
+                loom::panel(8, 38, wg_w - 16, 256, 0x081224, 0x204070, 0xC084FC, "12-THREAD SMP PER-WORKER THROUGHPUT HEATMAP");
+                for (i32 w = 0; w < 12; w += 1) {
+                    i32 ops = vec::get_ops(w);
+                    i32 bh = (ops / 1200) + 12;
+                    if (bh > 130) { bh = 130; }
+                    i32 bx = 26 + w * 48;
+                    wg_fill_rect(bx, 208 - bh, 34, bh, (w & 1) == 0 ? 0x38BDF8 : 0x4ADE80);
+                    wg_rect(bx, 74, 34, 134, 0x1E3A5F);
+                }
+                loom::q_glyph(26, 222, 10 | 0x10000, 0xFF38BDF8, "W0    W1    W2    W3    W4    W5    W6    W7    W8    W9   W10   W11");
+                loom::q_glyph(26, 248, 9, 0xFF4ADE80, "Each bar shows real Mandelbrot iterations computed by that Ring3 SMP thread!");
+            }
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 18");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}

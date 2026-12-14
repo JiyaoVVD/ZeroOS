@@ -1,0 +1,43 @@
+// /src/tests/test_r129.z - Release 129 Verification (AURA 6.0 + VECTOR 16C)
+import fmt;
+import vec;
+
+func put_s(s) { i32 i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+func main() {
+    i32 pass = 0;
+    put_s("=== Release 129 Verification (AURA 6.0 + VECTOR 16C) ==="); put_nl();
+
+    if (__ZLANG__ == 180) {
+        pass += 1; put_s("[PASS 1/4] ZLang 18.0 (__ZLANG__ == 180)"); put_nl();
+    } else { put_s("[FAIL 1/4] ZLang"); put_nl(); }
+
+    // 2. Tile-Parallel Mandelbrot stripes (row 0 & row 90)
+    i32 ops0 = vec::mandel_stripe(0, 15);
+    i32 ops1 = vec::mandel_stripe(6, 15);
+    i32 p_in = vec::get_px(128, 90);
+    i32 p_out = vec::get_px(0, 0);
+    if (ops0 > 5000 && ops1 > 5000 && p_in == 31 && p_out < 5) {
+        pass += 1; put_s("[PASS 2/4] Mandelbrot tile-parallel stripes OK (in=31, out<5)"); put_nl();
+    } else { put_s("[FAIL 2/4] Mandelbrot"); put_nl(); }
+
+    // 3. Parallel Monte-Carlo Pi Accuracy (4 slices, 4000 samples -> ~3.14)
+    for (i32 j = 0; j < 4; j += 1) { vec::pi_slice(j, 4, 4000); }
+    i32 pi_m = vec::finish_pi(4, 4000);
+    if (pi_m >= 3000 && pi_m <= 3300) {
+        pass += 1; put_s("[PASS 3/4] Parallel Monte-Carlo Pi estimate OK (~3.14)"); put_nl();
+    } else { put_s("[FAIL 3/4] Monte-Carlo Pi"); put_nl(); }
+
+    // 4. Parallel 24x24 Matrix Multiply 1C == 4C exact checksum
+    i32 m1 = vec::mat_slice(0, 1);
+    for (i32 k = 0; k < 4; k += 1) { vec::mat_slice(k, 4); }
+    i32 m4 = vec::finish_mat(4);
+    if (m1 > 0 && m1 == m4) {
+        pass += 1; put_s("[PASS 4/4] Parallel 24x24 MatMul 1C == 4C exact match OK"); put_nl();
+    } else { put_s("[FAIL 4/4] MatMul"); put_nl(); }
+
+    if (pass == 4) { put_s("R129 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R129 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

@@ -185,6 +185,7 @@ func os_tcpc_send(src_buf, len)           { return os_syscall(SYS_TCPC_SEND, src
 func os_tcpc_recv(dst_buf, max_len)       { return os_syscall(SYS_TCPC_RECV, dst_buf, max_len, 0, 0); }
 func os_tcpc_close()                      { return os_syscall(SYS_TCPC_CLOSE, 0, 0, 0, 0); }
 func os_thread_create(stack_top)          { return os_syscall(SYS_THREAD_CREATE, stack_top, 0, 0, 0); }
+func os_thread_spawn(stack_top, entry_fn) { return os_syscall(SYS_THREAD_CREATE, stack_top, entry_fn, 0, 0); }
 func os_thread_join(tid, out_code)        { return os_syscall(SYS_THREAD_JOIN, tid, out_code, 0, 0); }
 func os_mutex_trylock(mid)                { return os_syscall(SYS_MUTEX_LOCK, mid, 0, 0, 0); }
 func os_mutex_lock(mid) {

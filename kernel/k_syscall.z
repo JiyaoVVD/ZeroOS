@@ -302,8 +302,59 @@ func kpipe_close_locked(id, is_write) {
 // =============================================================================
 // Native User-Space Multithreading (ZeroOS 17.0: Shared PTBR + Private Stack!)
 // =============================================================================
-func kernel_thread_create_locked(caller, stack_top) { return -1; }
-func kernel_thread_join_locked(caller, tid, out_code_va) { return -1; }
+// AURA 6.0: True 16-Core Shared-Address-Space Ring3 Multithreading (R129)
+func kernel_thread_create_locked(caller, stack_top, entry_va) {
+    if (caller <= 0 || caller >= MAX_PROCS || procs[caller].state != 1) { return -1; }
+    var pt = procs[caller].ptbr;
+    if (pt == 0 || stack_top < 0x00080000) { return -1; }
+    var tid = -1;
+    for (var i = 1; i < MAX_PROCS; i++) {
+        if (procs[i].state == 0) { tid = i; break; }
+    }
+    if (tid < 0) { return -1; }
+    var ts = cur_trap_save();
+    memset8(&procs[tid], 0, sizeof(PCB));
+    procs[tid].regs[1]  = 0;
+    procs[tid].regs[6]  = r32(ts + 12);
+    procs[tid].regs[7]  = r32(ts + 16);
+    procs[tid].regs[8]  = r32(ts + 20);
+    procs[tid].regs[9]  = r32(ts + 24);
+    procs[tid].regs[10] = r32(ts + 28);
+    procs[tid].regs[11] = r32(ts + 44);
+    procs[tid].regs[12] = r32(ts + 32);
+    procs[tid].regs[13] = stack_top;
+    procs[tid].regs[14] = stack_top - 64;
+    procs[tid].regs[15] = (entry_va >= 0x00080000) ? 0 : r32(ts + 8);
+    procs[tid].pc       = (entry_va >= 0x00080000) ? entry_va : r32(ts + 8);
+    procs[tid].ptbr     = pt;
+    procs[tid].priv     = PRIV_USER;
+    procs[tid].pid      = tid;
+    procs[tid].win_slot = -1;
+    procs[tid].arena_phys = procs[caller].arena_phys;
+    procs[tid].state    = 1;
+    proc_tgid[tid]      = (proc_tgid[caller] > 0) ? proc_tgid[caller] : caller;
+    proc_ppid[tid]      = caller;
+    proc_cap[tid]       = proc_cap[caller];
+    proc_uid[tid]       = proc_uid[caller];
+    strcpy(procs[tid].name, "worker");
+    return tid;
+}
+
+func kernel_thread_join_locked(caller, tid, out_code_va) {
+    if (tid <= 0 || tid >= MAX_PROCS) { return -1; }
+    if (proc_ppid[tid] != caller && proc_tgid[tid] != caller) { return -1; }
+    if (procs[tid].state == 2) {
+        var st = proc_exit_code[tid];
+        if (out_code_va != 0) { copy_to_user(out_code_va, &st, 4); }
+        procs[tid].state = 0;
+        procs[tid].ptbr  = 0;
+        proc_tgid[tid]   = 0;
+        proc_ppid[tid]   = 0;
+        return tid;
+    }
+    if (procs[tid].state == 1) { return 0; }
+    return -1;
+}
 
 func save_sys_cfg_locked() {
     strcpy(cfg_io_buf, "theme=");

@@ -66,7 +66,7 @@ func aura_draw_clock_card() {
     w8(d_str + 2, 48 + ((yr / 10) % 10)); w8(d_str + 3, 48 + (yr % 10)); w8(d_str + 4, 45);
     w8(d_str + 5, 48 + (mo / 10)); w8(d_str + 6, 48 + (mo % 10)); w8(d_str + 7, 45);
     w8(d_str + 8, 48 + (dy / 10)); w8(d_str + 9, 48 + (dy % 10)); w8(d_str + 10, 0);
-    strcpy(d_str + 10, "  |  AURA 5.8 HYPERION");
+    strcpy(d_str + 10, "  |  AURA 6.0 HYPERION");
 
     aura_frosted_glass(150, 514, 386, 148, 16, 0x8A0A1428, 0xD800E5FF);
     gfx_fill_rect(162, 530, 4, 114, COL_CYAN);
@@ -120,8 +120,8 @@ func aura_move_win_ws(target_ws) {
     wins[focused_win].ws = target_ws;
     focus_top_visible_win();
     spin_unlock();
-    if (target_ws == 0) { aura_notify("AURA 5.8 WS", "Moved window to WS 1"); }
-    else                { aura_notify("AURA 5.8 WS", "Moved window to WS 2"); }
+    if (target_ws == 0) { aura_notify("AURA 6.0 WS", "Moved window to WS 1"); }
+    else                { aura_notify("AURA 6.0 WS", "Moved window to WS 2"); }
 }
 
 func ctx_item_lbl(i) {
@@ -137,7 +137,7 @@ func draw_ctx_menu() {
     var i = 0; var ry = 0; var hov = 0;
     gfx_fill_rect(ctx_mx, ctx_my, 156, 158, 0x0A1428);
     gfx_rect(ctx_mx, ctx_my, 156, 158, 0x38BDF8);
-    aura_glyph_draw(ctx_mx + 10, ctx_my + 4, 10 | 0x10000, 0xFFFFD166, "AURA 5.8 Menu");
+    aura_glyph_draw(ctx_mx + 10, ctx_my + 4, 10 | 0x10000, 0xFFFFD166, "AURA 6.0 Menu");
     gfx_fill_rect(ctx_mx + 4, ctx_my + 18, 148, 1, 0x24426C);
     for (i = 0; i < 6; i += 1) {
         ry = ctx_my + 22 + i * 22;
@@ -149,7 +149,7 @@ func draw_ctx_menu() {
             if (i == 0)      { spawn_alias_safe("shell"); }
             else if (i == 1) { spawn_alias_safe("files"); }
             else if (i == 2) { aura_take_snapshot(); }
-            else if (i == 3) { cfg_theme = (cfg_theme + 1) & 3; aura_notify("AURA 5.8 Theme", "Cycled desktop theme palette"); }
+            else if (i == 3) { cfg_theme = (cfg_theme + 1) & 3; aura_notify("AURA 6.0 Theme", "Cycled desktop theme palette"); }
             else if (i == 4) { aura_move_win_ws(cur_ws ^ 1); }
             else             { lock_screen_open = 1; lock_sel_uid = desk_uid; lock_pw_len = 0; w8(lock_pw, 0); w8(lock_err, 0); }
             return;
@@ -413,7 +413,7 @@ func handle_window_mouse() {
             }
             return 1;
         } else {
-            // AURA 5.8 4-Quadrant Corner & Half-Edge Drag-to-Snap
+            // AURA 6.0 4-Quadrant Corner & Half-Edge Drag-to-Snap
             if (gfx_w >= 1200 && snap_zone > 0) {
                 spin_lock();
                 wins[drag_win].maximized = (snap_zone == 3) ? 1 : 0;
@@ -425,7 +425,7 @@ func handle_window_mouse() {
                 else if (snap_zone == 6) { win_apply_resize_locked(drag_win, 142, 366, 558, 312); }
                 else if (snap_zone == 7) { win_apply_resize_locked(drag_win, 710, 366, 558, 312); }
                 spin_unlock();
-                aura_notify("AURA 5.8 Snap", "Snapped window to grid zone");
+                aura_notify("AURA 6.0 Snap", "Snapped window to grid zone");
             }
             snap_zone = 0;
             drag_win = -1;
@@ -649,7 +649,7 @@ func draw_alttab_overlay(menu_bg, bar_line) {
 
     gfx_alpha_rect(0, 0, gfx_w, gfx_h, 0x040816, 128);
     aura_frosted_glass(px, py, pw, ph, 14, 0xC40A1428, 0xF038BDF8);
-    aura_glyph_draw(px + 20, py + 14, 15 | 0x10000, 0xFF38BDF8, "AURA 5.8 WINDOW SWITCHER (Alt+Tab)");
+    aura_glyph_draw(px + 20, py + 14, 15 | 0x10000, 0xFF38BDF8, "AURA 6.0 WINDOW SWITCHER (Alt+Tab)");
     aura_glyph_draw(px + pw - 74, py + 16, 12 | 0x10000, 0xFFFFD166, cur_ws == 0 ? "WS 1" : "WS 2");
 
     var cw = 128; var ch = 78; var gap = 12;
@@ -719,7 +719,7 @@ func draw_lock_screen(menu_bg, bar_line) {
     var px = 470; var py = 250;
     gfx_alpha_rect(0, 0, gfx_w, gfx_h, 0x040816, 200);
     aura_frosted_glass(px, py, 340, 182, 14, 0x9C0A1428, 0xE838BDF8);
-    aura_glyph_draw(px + 20, py + 16, 18 | 0x10000, 0xFF38BDF8, "ZeroOS 26.0 AURA 5.8");
+    aura_glyph_draw(px + 20, py + 16, 18 | 0x10000, 0xFF38BDF8, "ZeroOS 26.0 AURA 6.0");
     aura_glyph_draw(px + 20, py + 46, 12, 0xFFE2E8F0, cfg_pin_len > 0 ? "Enter 4-digit PIN + ENTER" : "Press ENTER or UNLOCK");
     strcpy(lock_st_s, "Uptime: "); int_to_str(procs[0].ticks / 60, lock_nb); aura_cat(lock_st_s, lock_nb);
     aura_cat(lock_st_s, "s | Notifs: "); int_to_str(notif_unread, lock_nb); aura_cat(lock_st_s, lock_nb);
@@ -954,7 +954,7 @@ func draw_horizon_spotlight() {
     } else {
         aura_glyph_draw(px + 54, py + 31, 15, 0xFF94A3B8, "Search Apps, [DOC] & [SRC]... (Ctrl+K)");
     }
-    aura_glyph_draw(px + pw - 172, py + 31, 13 | 0x10000, 0xFFFFD166, "AURA 5.8 SPOTLIGHT");
+    aura_glyph_draw(px + pw - 172, py + 31, 13 | 0x10000, 0xFFFFD166, "AURA 6.0 SPOTLIGHT");
 
     // Live filter matching .desktop apps + [DOC]/[SRC] entries when searching
     mcnt = 0;
@@ -1187,7 +1187,7 @@ func draw_desktop_aura() {
     gfx_text(14, 606, "128 MB Disk", COL_CYAN, 1);
     gfx_text(14, 622, "JIT + GPU2D", COL_MAGENTA, 1);
     gfx_hline(14, 640, 106, 0x1E365C);
-    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 5.8 HD");
+    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 6.0 HD");
     aura_glyph_draw(14, 661, 12,           0xFF94A3B8, "GLYPH + GFX2");
 
     // 2.5 AURA 3.5 Frosted-Glass Aurora Big Clock Card (GLYPH 46px AA)
@@ -1269,7 +1269,7 @@ func draw_desktop_aura() {
         }
     }
 
-    // AURA 5.8 1-Click Auto-Tile Grid Button [TILE]
+    // AURA 6.0 1-Click Auto-Tile Grid Button [TILE]
     if (aura_pill_btn(656, 3, 48, 22, "TILE", 0x10304A, COL_CYAN, "Auto-Tile Visible Windows into Grid")) { aura_auto_tile(); }
 
     // AURA 5.4 Notification Center Badge [N:1 / LOG]
@@ -1489,7 +1489,7 @@ func aura_auto_tile() { var cnt = 0; var i = 0;
         if (cnt >= 4) { win_apply_resize_locked(tile_slots[3], 710, 366, 558, 312); }
     }
     spin_unlock();
-    aura_notify("AURA 5.8 Tile", "Auto-tiled workspace windows into grid");
+    aura_notify("AURA 6.0 Tile", "Auto-tiled workspace windows into grid");
 }
 
 func aura_take_snapshot() {
@@ -1663,7 +1663,7 @@ func main() {
                 alttab_trigger(); alttab_timer = 999;
             }
         }
-        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 5.8 | WS Move | Lock Stats | CtxMenu | SNAP"); aura_notify("AURA 5.8 | WS Move + Lock", "Alt+1/2 WS Move | CtxMenu + Lock"); }
+        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 6.0 | 16C SMP Threads | TILE | SNAP | CtxMenu"); aura_notify("AURA 6.0 | 16C SMP Threads", "Alt+1/2 WS Move | CtxMenu + Lock"); }
         else             { set_toast("ZEROOS 26.0 HYPERION + VORTEX"); }
     }
     k_fsck_boot_repair();

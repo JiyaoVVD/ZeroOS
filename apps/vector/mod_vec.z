@@ -1,0 +1,153 @@
+// =============================================================================
+// /src/apps/vector/mod_vec.z - VECTOR 16-Core Compute & Fractal Engine (R129)
+// Pure decoupled module vec: ZLang 18.0 enum/typedef + Tile-Parallel Mandelbrot
+// =============================================================================
+
+import fmt;
+
+typedef int  i32;
+typedef byte u8;
+
+module vec {
+    enum VecMode {
+        VM_MANDEL = 0,
+        VM_BENCH  = 1
+    };
+
+    const FW = 256;
+    const FH = 180;
+    const MAX_W = 12;
+
+    u8  fbuf[46080]; // 256 * 180 iteration counts (0..31)
+    i32 pi_hits[12];
+    i32 mat_chk[12];
+    i32 w_ops[12];
+
+    // Q12 fixed-point Mandelbrot viewport (-0.5, 0.0, scale=1.5)
+    i32 cx_q   = -2048;  // -0.5 * 4096
+    i32 cy_q   = 0;
+    i32 span_q = 6144;   // 1.5 * 4096
+    i32 zoom_lv = 1;
+
+    i32 active_th = 12;
+    i32 ms_1c     = 1;
+    i32 ms_4c     = 1;
+    i32 ms_mc     = 1;
+    i32 pi_milli  = 3141;
+    i32 mat_sum   = 0;
+
+    func pal_col(it) {
+        if (it >= 31) { return 0x050914; }
+        switch (it & 7) {
+            case 0: return 0x0B1E44 + (it << 11);
+            case 1: return 0x0E3B6E + (it << 9);
+            case 2: return 0x16689E + (it << 7);
+            case 3: return 0x38BDF8;
+            case 4: return 0x4ADE80;
+            case 5: return 0xFACC15;
+            case 6: return 0xFB7185;
+            default: return 0xC084FC;
+        }
+    }
+
+    // Tile-parallel Mandelbrot stripe: worker wid computes rows y = wid, wid+nw, ...
+    func mandel_stripe(wid, nw) {
+        i32 x0 = 0; i32 y0 = 0; i32 dx = 0; i32 dy = 0; i32 ops = 0;
+        i32 y = 0; i32 ci = 0; i32 row_off = 0; i32 x = 0; i32 cr = 0;
+        i32 zr = 0; i32 zi = 0; i32 it = 0; i32 zr2 = 0; i32 zi2 = 0;
+        if (nw < 1) { nw = 1; }
+        x0 = cx_q - span_q;
+        y0 = cy_q - ((span_q * 180) / 256);
+        dx = (span_q * 2) / FW;
+        dy = (((span_q * 180) / 256) * 2) / FH;
+
+        for (y = wid; y < FH; y += nw) {
+            ci = y0 + y * dy;
+            row_off = y * FW;
+            for (x = 0; x < FW; x += 1) {
+                cr = x0 + x * dx;
+                zr = 0; zi = 0; it = 0;
+                while (it < 31) {
+                    zr2 = (zr * zr) >> 12;
+                    zi2 = (zi * zi) >> 12;
+                    if (zr2 + zi2 > 16384) { break; }
+                    zi = ((zr * zi) >> 11) + ci;
+                    zr = zr2 - zi2 + cr;
+                    it += 1;
+                }
+                w8(fbuf + row_off + x, it);
+                ops += it;
+            }
+        }
+        if (wid >= 0 && wid < MAX_W) { w_ops[wid] = ops; }
+        return ops;
+    }
+
+    // Parallel Monte-Carlo Pi slice (per-worker PRNG, zero contention!)
+    func pi_slice(wid, nw, total_n) {
+        i32 n = 0; i32 s = 0; i32 hits = 0; i32 i = 0; i32 rx = 0; i32 ry = 0;
+        if (nw < 1) { nw = 1; }
+        n = total_n / nw;
+        s = 0x13579BDF ^ ((wid + 1) * 2654435761);
+        for (i = 0; i < n; i += 1) {
+            s = s ^ (s << 13); s = s ^ (s >>> 17); s = s ^ (s << 5);
+            rx = s & 4095;
+            s = s ^ (s << 13); s = s ^ (s >>> 17); s = s ^ (s << 5);
+            ry = s & 4095;
+            if (rx * rx + ry * ry <= 16777216) { hits += 1; }
+        }
+        if (wid >= 0 && wid < MAX_W) { pi_hits[wid] = hits; }
+        return hits;
+    }
+
+    // Parallel 24x24 Matrix Multiply slice
+    func mat_slice(wid, nw) {
+        i32 acc = 0; i32 r = 0; i32 c = 0; i32 k = 0; i32 v = 0;
+        if (nw < 1) { nw = 1; }
+        for (r = wid; r < 24; r += nw) {
+            for (c = 0; c < 24; c += 1) {
+                v = 0;
+                for (k = 0; k < 24; k += 1) {
+                    v += ((r + k + 1) & 15) * ((k + c + 1) & 15);
+                }
+                acc += v;
+            }
+        }
+        if (wid >= 0 && wid < MAX_W) { mat_chk[wid] = acc; }
+        return acc;
+    }
+
+    func finish_pi(nw, total_n) {
+        i32 sum = 0; i32 i = 0;
+        for (i = 0; i < nw && i < MAX_W; i += 1) { sum += pi_hits[i]; }
+        if (total_n > 0) { pi_milli = (sum * 4000) / total_n; }
+        return pi_milli;
+    }
+
+    func finish_mat(nw) {
+        i32 sum = 0; i32 i = 0;
+        for (i = 0; i < nw && i < MAX_W; i += 1) { sum += mat_chk[i]; }
+        mat_sum = sum;
+        return sum;
+    }
+
+    func zoom_in() {
+        if (span_q > 512) { span_q = (span_q * 3) >> 2; cx_q -= 180; zoom_lv += 1; }
+    }
+    func zoom_out() {
+        if (span_q < 10000) { span_q = (span_q * 4) / 3; cx_q += 120; if (zoom_lv > 1) { zoom_lv -= 1; } }
+    }
+    func reset_view() { cx_q = -2048; cy_q = 0; span_q = 6144; zoom_lv = 1; }
+
+    func get_px(x, y)  { return r8(fbuf + y * FW + x) & 31; }
+    func get_ops(w)    { return w_ops[w % MAX_W]; }
+    func get_th()      { return active_th; }
+    func set_th(t)     { active_th = t; }
+    func set_ms(c1, c4, cm) { ms_1c = c1 > 0 ? c1 : 1; ms_4c = c4 > 0 ? c4 : 1; ms_mc = cm > 0 ? cm : 1; }
+    func get_ms1()     { return ms_1c; }
+    func get_ms4()     { return ms_4c; }
+    func get_msm()     { return ms_mc; }
+    func get_pi()      { return pi_milli; }
+    func get_mat()     { return mat_sum; }
+    func get_zlv()     { return zoom_lv; }
+}

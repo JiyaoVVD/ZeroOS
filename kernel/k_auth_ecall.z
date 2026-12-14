@@ -819,7 +819,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     // --- Outbound Virtual TCP Client Syscalls (ZeroOS 17.0 ZeroBrowser / zget) ---
     if (num == SYS_THREAD_CREATE) {
         if (r32(MMIO_CORE_ID) < 1) { return -1; }
-        return kernel_thread_create_locked(caller, a1);
+        return kernel_thread_create_locked(caller, a1, a2);
     }
     if (num == SYS_THREAD_JOIN) {
         if (r32(MMIO_CORE_ID) < 1) { return -1; }
