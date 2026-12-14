@@ -1,27 +1,46 @@
-// /src/apps/symphony/mod_seq.z - SYMPHONY 2.0 4x16 Step Sequencer Engine (ZLang 13.0)
+// =============================================================================
+// /src/apps/symphony/mod_seq.z - SYMPHONY 3.0 4-Pattern DAW + Scope + WAV Engine
+// ZLang 16.0: 2D array byte seq_pats[4][64], for(var i=0;...), RIFF PCM .wav
+// =============================================================================
+
+#define SEQ_PATS   4
 #define SEQ_TRACKS 4
 #define SEQ_STEPS  16
 #define SEQ_CELLS  64
 
+byte seq_pats[4][64];
+
 module seq {
-    byte grid[64];
-    var bpm    = 120;
-    var preset = 0; // 0=Synthwave, 1=Cyber Arp, 2=Ambient
+    // 64-entry Q7 signed sine LUT (-127..+127)
+    var sin64[64] = {
+          0,  12,  25,  37,  49,  60,  71,  81,  90,  98, 106, 112, 117, 122, 125, 126,
+        127, 126, 125, 122, 117, 112, 106,  98,  90,  81,  71,  60,  49,  37,  25,  12,
+          0, -12, -25, -37, -49, -60, -71, -81, -90, -98,-106,-112,-117,-122,-125,-126,
+       -127,-126,-125,-122,-117,-112,-106, -98, -90, -81, -71, -60, -49, -37, -25, -12
+    };
 
-    func clear() {
-        var i = 0;
-        for (i = 0; i < SEQ_CELLS; i++) { w8(grid + i, 0); }
+    var bpm       = 120;
+    var preset    = 0; // 0=Synthwave, 1=Cyber Arp, 2=Ambient
+    var cur_pat   = 0; // 0=A, 1=B, 2=C, 3=D
+    var song_mode = 1; // 1=Chain A->B->C->D->A, 0=Loop current pattern
+
+    func clear_pat(p) {
+        if (p < 0 || p >= SEQ_PATS) { return; }
+        for (var i = 0; i < SEQ_CELLS; i++) { seq_pats[p][i] = 0; }
     }
 
-    func set_cell(tr, st, v) {
-        if (tr < 0 || tr >= SEQ_TRACKS || st < 0 || st >= SEQ_STEPS) { return; }
-        w8(grid + tr * SEQ_STEPS + st, v != 0 ? 1 : 0);
+    func set_pcell(p, tr, st, v) {
+        if (p < 0 || p >= SEQ_PATS || tr < 0 || tr >= SEQ_TRACKS || st < 0 || st >= SEQ_STEPS) { return; }
+        seq_pats[p][tr * SEQ_STEPS + st] = v != 0 ? 1 : 0;
     }
 
-    func get_cell(tr, st) {
-        if (tr < 0 || tr >= SEQ_TRACKS || st < 0 || st >= SEQ_STEPS) { return 0; }
-        return r8(grid + tr * SEQ_STEPS + st);
+    func get_pcell(p, tr, st) {
+        if (p < 0 || p >= SEQ_PATS || tr < 0 || tr >= SEQ_TRACKS || st < 0 || st >= SEQ_STEPS) { return 0; }
+        return seq_pats[p][tr * SEQ_STEPS + st];
     }
+
+    func set_cell(tr, st, v) { set_pcell(cur_pat, tr, st, v); }
+    func get_cell(tr, st)    { return get_pcell(cur_pat, tr, st); }
 
     func toggle(tr, st) {
         var v = get_cell(tr, st);
@@ -30,78 +49,226 @@ module seq {
     }
 
     func count_notes() {
-        var i = 0; var n = 0;
-        for (i = 0; i < SEQ_CELLS; i++) { if (r8(grid + i) != 0) { n += 1; } }
+        var n = 0;
+        for (var i = 0; i < SEQ_CELLS; i++) {
+            if (seq_pats[cur_pat][i] != 0) { n += 1; }
+        }
+        return n;
+    }
+
+    func count_all() {
+        var n = 0;
+        for (var p = 0; p < SEQ_PATS; p++) {
+            for (var i = 0; i < SEQ_CELLS; i++) {
+                if (seq_pats[p][i] != 0) { n += 1; }
+            }
+        }
         return n;
     }
 
     func load_preset(id) {
-        var s = 0;
-        clear();
         preset = id % 3;
+        cur_pat = 0;
+        for (var p = 0; p < SEQ_PATS; p++) { clear_pat(p); }
+
         if (preset == 0) {
-            // Synthwave (120 BPM)
+            // Synthwave (120 BPM) - 4 distinct A/B/C/D variations
             bpm = 120;
-            set_cell(0, 0, 1); set_cell(0, 3, 1); set_cell(0, 6, 1); set_cell(0, 8, 1); set_cell(0, 11, 1); set_cell(0, 14, 1);
-            set_cell(1, 0, 1); set_cell(1, 2, 1); set_cell(1, 4, 1); set_cell(1, 6, 1); set_cell(1, 8, 1); set_cell(1, 10, 1); set_cell(1, 12, 1); set_cell(1, 14, 1);
-            set_cell(2, 0, 1); set_cell(2, 4, 1); set_cell(2, 8, 1); set_cell(2, 12, 1);
-            set_cell(3, 0, 1); set_cell(3, 4, 1); set_cell(3, 8, 1); set_cell(3, 12, 1); set_cell(3, 14, 1); set_cell(3, 15, 1);
+            // PAT A: Classic intro groove
+            set_pcell(0, 0, 0, 1); set_pcell(0, 0, 3, 1); set_pcell(0, 0, 6, 1); set_pcell(0, 0, 8, 1); set_pcell(0, 0, 11, 1); set_pcell(0, 0, 14, 1);
+            for (var s = 0; s < 16; s += 2) { set_pcell(0, 1, s, 1); }
+            set_pcell(0, 2, 0, 1); set_pcell(0, 2, 4, 1); set_pcell(0, 2, 8, 1); set_pcell(0, 2, 12, 1);
+            set_pcell(0, 3, 0, 1); set_pcell(0, 3, 4, 1); set_pcell(0, 3, 8, 1); set_pcell(0, 3, 12, 1); set_pcell(0, 3, 14, 1);
+            // PAT B: Rising melody lift
+            for (var s = 0; s < 16; s += 2) { set_pcell(1, 0, s, 1); }
+            set_pcell(1, 0, 15, 1);
+            set_pcell(1, 1, 0, 1); set_pcell(1, 1, 3, 1); set_pcell(1, 1, 6, 1); set_pcell(1, 1, 8, 1); set_pcell(1, 1, 12, 1);
+            set_pcell(1, 2, 0, 1); set_pcell(1, 2, 8, 1);
+            for (var s = 0; s < 16; s += 4) { set_pcell(1, 3, s, 1); set_pcell(1, 3, s + 2, 1); }
+            // PAT C: Driving chorus
+            set_pcell(2, 0, 0, 1); set_pcell(2, 0, 2, 1); set_pcell(2, 0, 4, 1); set_pcell(2, 0, 7, 1); set_pcell(2, 0, 8, 1); set_pcell(2, 0, 10, 1); set_pcell(2, 0, 12, 1);
+            for (var s = 0; s < 16; s += 2) { set_pcell(2, 1, s, 1); }
+            set_pcell(2, 2, 0, 1); set_pcell(2, 2, 4, 1); set_pcell(2, 2, 8, 1); set_pcell(2, 2, 12, 1);
+            for (var s = 0; s < 16; s += 2) { set_pcell(2, 3, s, 1); }
+            // PAT D: Breakdown + snare fill
+            set_pcell(3, 0, 0, 1); set_pcell(3, 0, 6, 1); set_pcell(3, 0, 12, 1); set_pcell(3, 0, 14, 1); set_pcell(3, 0, 15, 1);
+            set_pcell(3, 1, 0, 1); set_pcell(3, 1, 4, 1); set_pcell(3, 1, 8, 1);
+            set_pcell(3, 2, 0, 1); set_pcell(3, 2, 2, 1); set_pcell(3, 2, 8, 1); set_pcell(3, 2, 10, 1);
+            set_pcell(3, 3, 0, 1); set_pcell(3, 3, 8, 1); set_pcell(3, 3, 12, 1); set_pcell(3, 3, 13, 1); set_pcell(3, 3, 14, 1); set_pcell(3, 3, 15, 1);
         } else if (preset == 1) {
             // Cyber Arp (138 BPM)
             bpm = 138;
-            for (s = 0; s < 16; s += 2) { set_cell(0, s, 1); }
-            set_cell(1, 0, 1); set_cell(1, 3, 1); set_cell(1, 8, 1); set_cell(1, 11, 1);
-            set_cell(2, 0, 1); set_cell(2, 8, 1);
-            for (s = 0; s < 16; s += 4) { set_cell(3, s, 1); set_cell(3, s + 2, 1); }
+            for (var p = 0; p < SEQ_PATS; p++) {
+                for (var s = 0; s < 16; s += 2) { set_pcell(p, 0, (s + p) & 15, 1); }
+                set_pcell(p, 1, 0, 1); set_pcell(p, 1, 3, 1); set_pcell(p, 1, 8, 1); set_pcell(p, 1, 11 + (p & 1), 1);
+                set_pcell(p, 2, 0, 1); set_pcell(p, 2, 8, 1);
+                for (var s = 0; s < 16; s += 4) { set_pcell(p, 3, s, 1); set_pcell(p, 3, s + 2, 1); }
+            }
         } else {
             // Ambient (96 BPM)
             bpm = 96;
-            set_cell(0, 0, 1); set_cell(0, 7, 1); set_cell(0, 12, 1);
-            set_cell(1, 0, 1); set_cell(1, 8, 1);
-            set_cell(2, 0, 1); set_cell(2, 4, 1); set_cell(2, 8, 1); set_cell(2, 12, 1);
-            set_cell(3, 0, 1); set_cell(3, 10, 1);
+            for (var p = 0; p < SEQ_PATS; p++) {
+                set_pcell(p, 0, (p * 2) & 15, 1); set_pcell(p, 0, (7 + p) & 15, 1); set_pcell(p, 0, 12, 1);
+                set_pcell(p, 1, 0, 1); set_pcell(p, 1, 8, 1);
+                set_pcell(p, 2, 0, 1); set_pcell(p, 2, 4, 1); set_pcell(p, 2, 8, 1); set_pcell(p, 2, 12, 1);
+                set_pcell(p, 3, 0, 1); set_pcell(p, 3, 10, 1);
+            }
         }
     }
 
     func step_freq(tr, st) {
+        var trans = cur_pat * 22;
         if (tr == 0) {
-            if ((st & 3) == 0) { return 440; }
-            if ((st & 3) == 1) { return 523; }
-            if ((st & 3) == 2) { return 587; }
-            return 659;
+            if ((st & 3) == 0) { return 440 + trans; }
+            if ((st & 3) == 1) { return 523 + trans; }
+            if ((st & 3) == 2) { return 587 + trans; }
+            return 659 + trans;
         }
         if (tr == 1) {
-            if (st < 4) { return 110; }
-            if (st < 8) { return 131; }
-            if (st < 12) { return 147; }
-            return 165;
+            if (st < 4)  { return 110 + (cur_pat * 8); }
+            if (st < 8)  { return 131 + (cur_pat * 8); }
+            if (st < 12) { return 147 + (cur_pat * 8); }
+            return 165 + (cur_pat * 8);
         }
-        if (tr == 2) { return 220 + ((st & 3) * 33); }
+        if (tr == 2) { return 220 + ((st & 3) * 33) + (cur_pat * 11); }
         return 85 + ((st & 1) * 45);
     }
 
-    // Serialize to compact /home/track.sym (header "SYM2" + bpm + preset + 64 bytes grid = 72 B)
+    // Generate live oscilloscope waveform samples (-15..+15) into out_y[0..n-1]
+    func gen_scope(out_y, n, st, phase) {
+        var a0 = get_cell(0, st);
+        var a1 = get_cell(1, st);
+        var a2 = get_cell(2, st);
+        var a3 = get_cell(3, st);
+        var f0 = (step_freq(0, st) / 55) + 2;
+        var f1 = (step_freq(1, st) / 45) + 1;
+        var f2 = (step_freq(2, st) / 70) + 1;
+
+        for (var i = 0; i < n; i++) {
+            var acc = 0;
+            if (a0 != 0) {
+                acc += sin64[(i * f0 + phase * 3) & 63];
+            }
+            if (a1 != 0) {
+                // Sawtooth bass wave (-96..+96)
+                var saw = (((i * f1 * 3 + phase * 2) & 63) - 32) * 3;
+                acc += saw;
+            }
+            if (a2 != 0) {
+                acc += (sin64[(i * f2 + phase) & 63] >> 1);
+            }
+            if (a3 != 0 && i < 36) {
+                // Percussive burst
+                var nz = (((i * 29 + phase * 17) & 63) - 32) * 2;
+                acc += nz;
+            }
+            // Subtle idle carrier when step is quiet so scope stays alive
+            if (a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0) {
+                acc = sin64[(i * 2 + phase * 2) & 63] >> 3;
+            }
+            var y = acc >> 4;
+            if (y > 16)  { y = 16; }
+            if (y < -16) { y = -16; }
+            w32(out_y + (i << 2), y);
+        }
+    }
+
+    func put_le16(p, v) { w8(p, v & 255); w8(p + 1, (v >>> 8) & 255); }
+    func put_le32(p, v) {
+        w8(p, v & 255); w8(p + 1, (v >>> 8) & 255);
+        w8(p + 2, (v >>> 16) & 255); w8(p + 3, (v >>> 24) & 255);
+    }
+
+    // Export real 8000 Hz 16-bit mono PCM RIFF .wav (44 + 32000 = 32044 B)
+    func exp_wav(dst) {
+        var sr = 8000;
+        var sp_step = 1000; // 0.125s per step * 16 steps = 2.0s (16000 samples)
+        var n_samp = sp_step * SEQ_STEPS;
+        var data_sz = n_samp * 2;
+        var riff_sz = 36 + data_sz;
+
+        // Standard 44-byte RIFF/WAVE PCM header
+        w8(dst + 0, 82); w8(dst + 1, 73); w8(dst + 2, 70); w8(dst + 3, 70);   // "RIFF"
+        put_le32(dst + 4, riff_sz);
+        w8(dst + 8, 87); w8(dst + 9, 65); w8(dst + 10, 86); w8(dst + 11, 69); // "WAVE"
+        w8(dst + 12, 102); w8(dst + 13, 109); w8(dst + 14, 116); w8(dst + 15, 32); // "fmt "
+        put_le32(dst + 16, 16);
+        put_le16(dst + 20, 1);          // PCM
+        put_le16(dst + 22, 1);          // Mono
+        put_le32(dst + 24, sr);         // 8000 Hz
+        put_le32(dst + 28, sr * 2);     // 16000 B/s
+        put_le16(dst + 32, 2);          // BlockAlign
+        put_le16(dst + 34, 16);         // 16-bit
+        w8(dst + 36, 100); w8(dst + 37, 97); w8(dst + 38, 116); w8(dst + 39, 97); // "data"
+        put_le32(dst + 40, data_sz);
+
+        var pos = 44;
+        var ph0 = 0; var ph1 = 0; var ph2 = 0;
+        for (var st = 0; st < SEQ_STEPS; st++) {
+            // In song_mode, export 4 steps from each of PAT A/B/C/D!
+            var pat = song_mode != 0 ? (st >> 2) : cur_pat;
+            var a0 = get_pcell(pat, 0, st);
+            var a1 = get_pcell(pat, 1, st);
+            var a2 = get_pcell(pat, 2, st);
+            var a3 = get_pcell(pat, 3, st);
+            // Phase increments in Q10 over 64-entry LUT: inc = freq * 64 * 1024 / 8000 ~= freq * 8
+            var inc0 = step_freq(0, st) * 8;
+            var inc1 = step_freq(1, st) * 8;
+            var inc2 = step_freq(2, st) * 8;
+
+            for (var k = 0; k < sp_step; k++) {
+                var env = (sp_step - k) >> 3; // Decay envelope (125..0)
+                if (env > 96) { env = 96; }
+                var s = 0;
+                if (a0 != 0) {
+                    s += (sin64[(ph0 >>> 10) & 63] * env) >> 1;
+                    ph0 += inc0;
+                }
+                if (a1 != 0) {
+                    var sw = (((ph1 >>> 10) & 63) - 32) * 3;
+                    s += (sw * env) >> 1;
+                    ph1 += inc1;
+                }
+                if (a2 != 0) {
+                    s += (sin64[(ph2 >>> 10) & 63] * 48);
+                    ph2 += inc2;
+                }
+                if (a3 != 0 && k < 220) {
+                    var pnz = (((k * 53 + st * 19) & 63) - 32) * 220;
+                    s += pnz;
+                }
+                if (s > 32000)  { s = 32000; }
+                if (s < -32000) { s = -32000; }
+                put_le16(dst + pos, s);
+                pos += 2;
+            }
+        }
+        return pos;
+    }
+
+    // Serialize active pattern to /home/track.sym (backward-compatible "SYM2" 73 B)
     func serialize(dst) {
-        var i = 0;
         w8(dst + 0, 83); w8(dst + 1, 89); w8(dst + 2, 77); w8(dst + 3, 50); // "SYM2"
         w8(dst + 4, bpm & 255);
         w8(dst + 5, preset & 255);
-        w8(dst + 6, 0); w8(dst + 7, 0);
-        for (i = 0; i < SEQ_CELLS; i++) { w8(dst + 8 + i, 48 + r8(grid + i)); }
+        w8(dst + 6, cur_pat & 3);
+        w8(dst + 7, song_mode & 1);
+        for (var i = 0; i < SEQ_CELLS; i++) { w8(dst + 8 + i, 48 + seq_pats[cur_pat][i]); }
         w8(dst + 72, 10); w8(dst + 73, 0);
         return 73;
     }
 
     func deserialize(src, len) {
-        var i = 0; var v = 0;
         if (len < 72) { return -1; }
         if (r8(src + 0) != 83 || r8(src + 1) != 89 || r8(src + 2) != 77 || r8(src + 3) != 50) { return -1; }
         bpm = r8(src + 4);
         if (bpm < 80 || bpm > 180) { bpm = 120; }
         preset = r8(src + 5) % 3;
-        for (i = 0; i < SEQ_CELLS; i++) {
-            v = r8(src + 8 + i) - 48;
-            w8(grid + i, v != 0 ? 1 : 0);
+        cur_pat = r8(src + 6) & 3;
+        song_mode = r8(src + 7) & 1;
+        for (var i = 0; i < SEQ_CELLS; i++) {
+            var v = r8(src + 8 + i) - 48;
+            seq_pats[cur_pat][i] = v != 0 ? 1 : 0;
         }
         return 0;
     }
@@ -109,4 +276,9 @@ module seq {
     func get_bpm()    { return bpm; }
     func set_bpm(b)   { if (b < 80) { b = 80; } if (b > 180) { b = 180; } bpm = b; }
     func get_preset() { return preset; }
+    func get_pat()    { return cur_pat; }
+    func set_pat(p)   { cur_pat = p & 3; }
+    func next_pat()   { cur_pat = (cur_pat + 1) & 3; }
+    func get_song()   { return song_mode; }
+    func tog_song()   { song_mode ^= 1; }
 }

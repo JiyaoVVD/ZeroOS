@@ -1,26 +1,24 @@
 // =============================================================================
-// /src/apps/symphony/main.z - SYMPHONY 2.0 4x16 Electronic Sequencer DAW
-// ZLang 13.0 + HCR-004 8-Ch FM/DSP + AURA 5.1 UiEvent + /home/track.sym
+// /src/apps/symphony/main.z - SYMPHONY 3.0 4-Pattern DAW + Scope + .wav Export
+// ZLang 16.0 + LOOM UI + HCR-004 8-Ch FM/DSP + RIFF 16-bit PCM /home/mix.wav
 // =============================================================================
 
-#define SYMPHONY_VER 20
+#define SYMPHONY_VER 30
+import loom;
 import seq;
 
-var ui_ok = 0;
-byte ui_info[16];
 struct UiEvent uev;
 byte clk_s[12];
-byte clip_s[64];
-byte hdr_s[64];
+byte hdr_s[48];
+byte stp_s[32];
+byte stat_s[80];
 byte sym_buf[96];
+byte wav_buf[32100];
+var  scope_y[104];
+
 var playing   = 1;
 var cur_step  = 0;
 var frame_cnt = 0;
-var bars[16];
-
-func libui_panel(fb, stride, x, y, w, h, bg, bd, acc) { var fn = UI_VA_BASE + 24; fn(fb, stride, x, y, w, h, bg, bd, acc); }
-func libui_btn(fb, stride, x, y, w, h, bg, bd, hov)   { var fn = UI_VA_BASE + 28; fn(fb, stride, x, y, w, h, bg, bd, hov); }
-func libui_hit(mx, my, x, y, w, h)                    { var fn = UI_VA_BASE + 36; return fn(mx, my, x, y, w, h); }
 
 func sy_cat(dst, pos, cap, s) {
     var i = 0; var c = 0;
@@ -41,6 +39,13 @@ func preset_name(p) {
     return "Synthwave";
 }
 
+func pat_char(p) {
+    if (p == 1) { return "B"; }
+    if (p == 2) { return "C"; }
+    if (p == 3) { return "D"; }
+    return "A";
+}
+
 func track_col(tr) {
     if (tr == 0) { return 0x38BDF8; }
     if (tr == 1) { return 0xC084FC; }
@@ -57,65 +62,46 @@ func fmt_clock(dst) {
 }
 
 func trigger_step_audio(st) {
-    var tr = 0; var f = 0;
-    for (tr = 0; tr < 4; tr++) {
+    for (var tr = 0; tr < 4; tr++) {
         if (seq::get_cell(tr, st) != 0) {
-            f = seq::step_freq(tr, st);
-            os_audio_ch(tr, f, 1);
+            os_audio_ch(tr, seq::step_freq(tr, st), 1);
         }
     }
 }
 
-func update_bars(st) {
-    var i = 0; var act = 0; var tr = 0;
-    for (i = 0; i < 16; i++) {
-        act = 0;
-        for (tr = 0; tr < 4; tr++) { if (seq::get_cell(tr, i) != 0) { act += 6; } }
-        if (i == st && playing != 0) { act += 10; }
-        bars[i] = 4 + act + ((i * 7 + frame_cnt * 3) & 5);
-        if (bars[i] > 28) { bars[i] = 28; }
-    }
-}
-
 func do_copy_clip() {
-    var p = 0;
-    p = sy_cat(clip_s, 0, 62, "SYMPHONY2: ");
-    p = sy_cat_i(clip_s, p, 62, seq::get_bpm());
-    p = sy_cat(clip_s, p, 62, "BPM | ");
-    p = sy_cat(clip_s, p, 62, preset_name(seq::get_preset()));
-    p = sy_cat(clip_s, p, 62, " | ");
-    p = sy_cat_i(clip_s, p, 62, seq::count_notes());
-    p = sy_cat(clip_s, p, 62, " notes");
-    clip_set(clip_s);
+    var p = sy_cat(stat_s, 0, 76, "SYMPHONY3: ");
+    p = sy_cat_i(stat_s, p, 76, seq::get_bpm());
+    p = sy_cat(stat_s, p, 76, "BPM PAT ");
+    p = sy_cat(stat_s, p, 76, pat_char(seq::get_pat()));
+    p = sy_cat(stat_s, p, 76, " | ");
+    p = sy_cat_i(stat_s, p, 76, seq::count_all());
+    sy_cat(stat_s, p, 76, " notes (A-D)");
+    clip_set(stat_s);
 }
 
 func do_save_track() {
     var n = seq::serialize(sym_buf);
     os_fs_write("/home/track.sym", sym_buf, n, 0);
-    sy_cat(clip_s, 0, 62, "SAVED /home/track.sym (73 B)");
+    sy_cat(stat_s, 0, 76, "SAVED /home/track.sym (73 B) | PAT A-D Ready");
 }
 
-func do_load_track() {
-    var n = os_fs_read("/home/track.sym", sym_buf, 90);
-    if (n >= 72 && seq::deserialize(sym_buf, n) == 0) {
-        sy_cat(clip_s, 0, 62, "LOADED /home/track.sym OK");
-    } else {
-        sy_cat(clip_s, 0, 62, "No /home/track.sym (using preset)");
-    }
+func do_exp_wav() {
+    var n = seq::exp_wav(wav_buf);
+    os_fs_write("/home/mix.wav", wav_buf, n, 0);
+    var p = sy_cat(stat_s, 0, 76, "WAV: /home/mix.wav (");
+    p = sy_cat_i(stat_s, p, 76, n);
+    sy_cat(stat_s, p, 76, " B, 8kHz 16b PCM)");
 }
 
 func main() {
     var spin = 0; var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0;
-    var h_play = 0; var h_pre = 0; var h_save = 0; var h_load = 0;
-    var tr = 0; var st = 0; var cx = 0; var cy = 0; var i = 0; var bh = 0; var col = 0;
-    var step_div = 10; var p = 0;
 
     wg_init();
-    if (os_zso_map_lib(ZSO_LIB_UI, ui_info) == UI_VA_BASE) { ui_ok = 1; }
-    os_zso_map_lib(ZSO_LIB_CORE, ui_info); os_zso_map_lib(ZSO_LIB_MATH, ui_info);
-    os_nexus_reg("svc.audio"); os_nexus_pub("audio.ready", "SYMPHONY 2.0 4x16 FM DAW");
+    os_nexus_reg("svc.audio");
+    os_nexus_pub("audio.ready", "SYMPHONY 3.0 4-Pat DAW + WAV");
     seq::load_preset(0);
-    do_copy_clip();
+    do_exp_wav();
 
     while (1) {
         clk = 0; key = 0; whl = 0;
@@ -125,105 +111,130 @@ func main() {
         if (whl != 0) { seq::set_bpm(seq::get_bpm() + whl * 4); }
         if (key == 32) { playing ^= 1; }
         else if (key == 112 || key == 80) { seq::load_preset(seq::get_preset() + 1); }
+        else if (key == 119 || key == 87) { do_exp_wav(); }
         else if (key == 19) { do_save_track(); }
         else if (key == 3)  { do_copy_clip(); }
+        else if (key >= 49 && key <= 52)  { seq::set_pat(key - 49); }
 
-        if (ui_ok != 0) {
-            h_play = libui_hit(mx, my, 10,  22, 54, 15);
-            h_pre  = libui_hit(mx, my, 68,  22, 58, 15);
-            h_save = libui_hit(mx, my, 130, 22, 46, 15);
-            h_load = libui_hit(mx, my, 180, 22, 46, 15);
+        // Pattern A/B/C/D pill clicks (y=5..20, x=260..340)
+        if (clk != 0 && my >= 5 && my < 20 && mx >= 260 && mx < 340) {
+            var pi = (mx - 260) / 20;
+            if (pi >= 0 && pi < 4) { seq::set_pat(pi); }
         }
-        if (clk != 0) {
-            if (h_play != 0)      { playing ^= 1; }
-            else if (h_pre != 0)  { seq::load_preset(seq::get_preset() + 1); }
-            else if (h_save != 0) { do_save_track(); }
-            else if (h_load != 0) { do_load_track(); }
-            else if (mx >= 50 && mx < 50 + 16 * 24 && my >= 50 && my < 50 + 4 * 16) {
-                st = (mx - 50) / 24;
-                tr = (my - 50) / 16;
-                seq::toggle(tr, st);
-            }
+
+        // 4x16 Sequencer Grid cell click (x=50..434, y=48..104)
+        if (clk != 0 && mx >= 50 && mx < 50 + 16 * 24 && my >= 48 && my < 48 + 4 * 14) {
+            var st = (mx - 50) / 24;
+            var tr = (my - 48) / 14;
+            seq::toggle(tr, st);
         }
 
         frame_cnt += 1;
-        step_div = 18 - (seq::get_bpm() / 16);
+        var step_div = 18 - (seq::get_bpm() / 16);
         if (step_div < 4) { step_div = 4; }
         if (playing != 0 && (frame_cnt % step_div) == 0) {
             cur_step = (cur_step + 1) & 15;
+            if (cur_step == 0 && seq::get_song() != 0) {
+                seq::next_pat();
+            }
             trigger_step_audio(cur_step);
         }
-        update_bars(cur_step);
+        seq::gen_scope(scope_y, 104, cur_step, frame_cnt);
 
         wg_clear(0x07101E);
-        if (ui_ok != 0) {
-            libui_panel(wg_canvas, wg_w, 4, 4, wg_w - 8, 37, 0x0C1A32, 0x2A5490, 0xFF60D0);
-            libui_btn(wg_canvas, wg_w, 10,  22, 54, 15, playing != 0 ? 0x0F3424 : 0x361420, playing != 0 ? 0x4ADE80 : 0xF43F5E, h_play);
-            libui_btn(wg_canvas, wg_w, 68,  22, 58, 15, 0x241644, 0xC084FC, h_pre);
-            libui_btn(wg_canvas, wg_w, 130, 22, 46, 15, 0x102A44, 0x38BDF8, h_save);
-            libui_btn(wg_canvas, wg_w, 180, 22, 46, 15, 0x2E220C, 0xFACC15, h_load);
-            libui_panel(wg_canvas, wg_w, 4, 44, wg_w - 8, wg_h - 48, 0x060C1A, 0x204070, 0x00E5CC);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Header Panel
+        loom::panel(4, 4, wg_w - 8, 37, 0x0C1A32, 0x2A5490, 0xFF60D0, 0);
+        loom::q_glyph(10, 8, 9 | 0x10000, 0xFFFF60D0, "SYMPHONY 3.0");
+
+        var p = sy_cat_i(hdr_s, 0, 32, seq::get_bpm());
+        p = sy_cat(hdr_s, p, 32, "BPM ");
+        sy_cat(hdr_s, p, 32, preset_name(seq::get_preset()));
+        loom::q_glyph(104, 8, 9 | 0x10000, 0xFFFACC15, hdr_s);
+
+        // Pattern A / B / C / D Chain Pills
+        loom::q_glyph(232, 8, 9 | 0x10000, 0xFF94A3B8, "PAT");
+        for (var pi = 0; pi < 4; pi++) {
+            var px = 260 + pi * 20;
+            var act = (pi == seq::get_pat());
+            wg_fill_rect(px, 6, 17, 13, act != 0 ? 0x123C5A : 0x0A1426);
+            wg_rect(px, 6, 17, 13, act != 0 ? 0x38BDF8 : 0x24426E);
+            loom::q_glyph(px + 5, 8, 9 | 0x10000, act != 0 ? 0xFFFACC15 : 0xFF94A3B8, pat_char(pi));
         }
 
-        // Header text
-        wg_text(10, 8, "SYMPHONY 2.0 4x16 DAW", COL_MAGENTA);
-        p = sy_cat_i(hdr_s, 0, 32, seq::get_bpm());
-        p = sy_cat(hdr_s, p, 32, " BPM | ");
-        p = sy_cat(hdr_s, p, 32, preset_name(seq::get_preset()));
-        wg_text(194, 8, hdr_s, COL_YELLOW);
         fmt_clock(clk_s);
-        wg_text(wg_w - 68, 8, clk_s, COL_CYAN);
+        loom::q_glyph(wg_w - 58, 8, 9 | 0x10000, 0xFF38BDF8, clk_s);
 
-        // Transport button labels
-        if (playing != 0) { wg_text(20, 26, "STOP", COL_GREEN); }
-        else              { wg_text(20, 26, "PLAY", COL_YELLOW); }
-        wg_text(74,  26, "PRESET", COL_MAGENTA);
-        wg_text(138, 26, "SAVE",   COL_CYAN);
-        wg_text(188, 26, "LOAD",   COL_YELLOW);
+        // Transport & Export Buttons via LOOM UI
+        loom::row_begin(10, 22, 15, 4);
+        if (loom::btn(44, playing != 0 ? "STOP" : "PLAY",
+                      playing != 0 ? 0x0F3424 : 0x361420,
+                      playing != 0 ? 0x4ADE80 : 0xF43F5E) != 0) { playing ^= 1; }
+        if (loom::btn(66, seq::get_song() != 0 ? "SONG A-D" : "LOOP PAT",
+                      seq::get_song() != 0 ? 0x103424 : 0x241644,
+                      seq::get_song() != 0 ? 0x4ADE80 : 0xC084FC) != 0) { seq::tog_song(); }
+        if (loom::btn(50, "PRESET", 0x241644, 0xC084FC) != 0) { seq::load_preset(seq::get_preset() + 1); }
+        if (loom::btn(42, "SAVE",   0x102A44, 0x38BDF8) != 0) { do_save_track(); }
+        if (loom::btn(60, "EXP WAV",0x2E220C, 0xFACC15) != 0) { do_exp_wav(); }
+        loom::row_end();
 
-        p = sy_cat(hdr_s, 0, 48, "STEP:"); p = sy_cat_i(hdr_s, p, 48, cur_step + 1);
-        p = sy_cat(hdr_s, p, 48, " | NOTES:"); p = sy_cat_i(hdr_s, p, 48, seq::count_notes());
-        wg_text(236, 26, hdr_s, COL_CYAN);
+        p = sy_cat(stp_s, 0, 30, "ST:");
+        p = sy_cat_i(stp_s, p, 30, cur_step + 1);
+        p = sy_cat(stp_s, p, 30, " | PAT:");
+        p = sy_cat(stp_s, p, 30, pat_char(seq::get_pat()));
+        sy_cat(stp_s, p, 30, seq::get_song() != 0 ? " (A-D)" : "");
+        loom::q_glyph(296, 25, 9 | 0x10000, 0xFF38BDF8, stp_s);
 
-        // 4-Track x 16-Step Sequencer Grid
-        wg_text(10, 53,  "LEAD", 0x38BDF8);
-        wg_text(10, 69,  "BASS", 0xC084FC);
-        wg_text(10, 85,  "PAD ", 0x4ADE80);
-        wg_text(10, 101, "DRUM", 0xFACC15);
+        // Main Sequencer + Oscilloscope Panel
+        loom::panel(4, 44, wg_w - 8, wg_h - 48, 0x060C1A, 0x204070, 0x00E5CC, 0);
 
-        for (tr = 0; tr < 4; tr++) {
-            cy = 50 + tr * 16;
-            col = track_col(tr);
-            for (st = 0; st < 16; st++) {
-                cx = 50 + st * 24;
+        // 4-Track x 16-Step Matrix
+        loom::q_glyph(10, 50, 9 | 0x10000, 0xFF38BDF8, "LEAD");
+        loom::q_glyph(10, 64, 9 | 0x10000, 0xFFC084FC, "BASS");
+        loom::q_glyph(10, 78, 9 | 0x10000, 0xFF4ADE80, "PAD");
+        loom::q_glyph(10, 92, 9 | 0x10000, 0xFFFACC15, "DRUM");
+
+        for (var tr = 0; tr < 4; tr++) {
+            var cy = 48 + tr * 14;
+            var col = track_col(tr);
+            for (var st = 0; st < 16; st++) {
+                var cx = 50 + st * 24;
                 if (seq::get_cell(tr, st) != 0) {
-                    wg_fill_rect(cx, cy, 21, 13, col);
+                    wg_fill_rect(cx, cy, 21, 11, col);
                 } else {
-                    wg_fill_rect(cx, cy, 21, 13, ((st >> 2) & 1) == 0 ? 0x101C32 : 0x0B1426);
+                    wg_fill_rect(cx, cy, 21, 11, ((st >> 2) & 1) == 0 ? 0x101C32 : 0x0B1426);
                 }
                 if (st == cur_step) {
-                    wg_rect(cx, cy, 21, 13, COL_WHITE);
+                    wg_rect(cx, cy, 21, 11, 0xFFFFFF);
                 }
             }
         }
 
-        // Compact 16-Band Spectrum Visualizer Strip (y=120..154)
-        wg_hline(10, 118, wg_w - 20, 0x1E365C);
-        for (i = 0; i < 16; i++) {
-            cx = 50 + i * 24;
-            bh = bars[i];
-            if (i < 4)       { col = 0x38BDF8; }
-            else if (i < 8)  { col = 0x4ADE80; }
-            else if (i < 12) { col = 0xFACC15; }
-            else             { col = 0xC084FC; }
-            wg_fill_rect(cx + 2, 152 - bh, 17, bh, col);
+        // Live Waveform Oscilloscope (x=10..446, y=109..152)
+        wg_fill_rect(10, 109, 436, 43, 0x040914);
+        wg_rect(10, 109, 436, 43, 0x1E3A64);
+        wg_fill_rect(12, 130, 432, 1, 0x142A4C); // Center 0V axis
+        for (var gx = 64; gx < 440; gx += 54) {
+            wg_fill_rect(gx, 111, 1, 39, 0x0E1F3A);
+        }
+        loom::q_glyph(15, 112, 9 | 0x10000, 0xFF4ADE80, "OSC");
+
+        var prev_y = 130 - scope_y[0];
+        for (var i = 1; i < 104; i++) {
+            var x0 = 22 + (i - 1) * 4;
+            var y1 = 130 - scope_y[i];
+            var ymin = prev_y < y1 ? prev_y : y1;
+            var ymax = prev_y > y1 ? prev_y : y1;
+            var seg_h = (ymax - ymin) + 2;
+            wg_fill_rect(x0, ymin, 4, seg_h, (i & 1) == 0 ? 0x38BDF8 : 0x4ADE80);
+            prev_y = y1;
         }
 
-        // Footer Clip & Status Strip
-        wg_text(10, 160, "CLIP:", COL_GRAY);
-        wg_text(52, 160, clip_s, COL_WHITE);
+        // Footer WAV Export & Chain Status
+        loom::q_glyph(10, 158, 9 | 0x10000, 0xFF4ADE80, stat_s);
 
-        wg_present();
+        loom::end();
         for (spin = 0; spin < 2200; spin++) {}
     }
     return 0;

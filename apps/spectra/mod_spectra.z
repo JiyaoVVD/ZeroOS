@@ -1,0 +1,246 @@
+// =============================================================================
+// /src/apps/spectra/mod_spectra.z - SPECTRA 8-Frame Pixel Animation Engine
+// ZLang 16.0: 2D arrays byte spc_frames[8][256], for(var i=0;...), BMP + ZSPR
+// =============================================================================
+
+byte spc_frames[8][256];
+
+module spc {
+    const NUM_FRAMES = 8;
+    const SPR_W      = 16;
+    const SPR_H      = 16;
+    const FRAME_PX   = 256;
+
+    var pal[12];
+    var qx[256];
+    var qy[256];
+
+    var cur_f   = 0;
+    var tool    = 0; // 0=DRAW, 1=FILL, 2=ERASE
+    var col_idx = 1; // 1..11
+    var onion   = 1;
+    var playing = 1;
+    var fps_idx = 1; // 0=4fps, 1=8fps, 2=12fps
+
+    func init_pal() {
+        pal[0]  = 0x070E1C; // BG / Transparent
+        pal[1]  = 0x38BDF8; // Neon Cyan
+        pal[2]  = 0x0EA5E9; // Deep Sky
+        pal[3]  = 0xC084FC; // Violet
+        pal[4]  = 0xEC4899; // Magenta
+        pal[5]  = 0xF43F5E; // Crimson
+        pal[6]  = 0xFB923C; // Orange
+        pal[7]  = 0xFACC15; // Amber Gold
+        pal[8]  = 0x4ADE80; // Emerald
+        pal[9]  = 0x2DD4BF; // Teal
+        pal[10] = 0xE2E8F0; // Silver
+        pal[11] = 0xFFFFFF; // Pure White
+    }
+
+    func pal_col(idx) {
+        if (idx < 0 || idx >= 12) { return pal[0]; }
+        return pal[idx];
+    }
+
+    func get_px(f, x, y) {
+        if (f < 0 || f >= NUM_FRAMES || x < 0 || x >= SPR_W || y < 0 || y >= SPR_H) { return 0; }
+        return spc_frames[f][y * 16 + x];
+    }
+
+    func set_px(f, x, y, c) {
+        if (f < 0 || f >= NUM_FRAMES || x < 0 || x >= SPR_W || y < 0 || y >= SPR_H) { return; }
+        spc_frames[f][y * 16 + x] = c & 15;
+    }
+
+    func clear_f(f) {
+        if (f < 0 || f >= NUM_FRAMES) { return; }
+        for (var i = 0; i < FRAME_PX; i++) { spc_frames[f][i] = 0; }
+    }
+
+    func dup_prev(f) {
+        if (f < 0 || f >= NUM_FRAMES) { return; }
+        var p = (f + 7) & 7;
+        for (var i = 0; i < FRAME_PX; i++) { spc_frames[f][i] = spc_frames[p][i]; }
+    }
+
+    func count_px(f) {
+        if (f < 0 || f >= NUM_FRAMES) { return 0; }
+        var n = 0;
+        for (var i = 0; i < FRAME_PX; i++) {
+            if (spc_frames[f][i] != 0) { n += 1; }
+        }
+        return n;
+    }
+
+    // BFS 4-connected flood fill bucket
+    func flood(f, sx, sy, nc) {
+        if (f < 0 || f >= NUM_FRAMES || sx < 0 || sx >= SPR_W || sy < 0 || sy >= SPR_H) { return 0; }
+        var oc = get_px(f, sx, sy);
+        if (oc == nc) { return 0; }
+        var head = 0; var tail = 0; var filled = 0;
+        set_px(f, sx, sy, nc);
+        qx[tail] = sx; qy[tail] = sy; tail += 1;
+        while (head < tail && tail < 256) {
+            var x = qx[head]; var y = qy[head]; head += 1; filled += 1;
+            if (x > 0 && get_px(f, x - 1, y) == oc && tail < 256) {
+                set_px(f, x - 1, y, nc); qx[tail] = x - 1; qy[tail] = y; tail += 1;
+            }
+            if (x < 15 && get_px(f, x + 1, y) == oc && tail < 256) {
+                set_px(f, x + 1, y, nc); qx[tail] = x + 1; qy[tail] = y; tail += 1;
+            }
+            if (y > 0 && get_px(f, x, y - 1) == oc && tail < 256) {
+                set_px(f, x, y - 1, nc); qx[tail] = x; qy[tail] = y - 1; tail += 1;
+            }
+            if (y < 15 && get_px(f, x, y + 1) == oc && tail < 256) {
+                set_px(f, x, y + 1, nc); qx[tail] = x; qy[tail] = y + 1; tail += 1;
+            }
+        }
+        return filled;
+    }
+
+    // Alpha blend ghost color (~38%) over bg for Onion-Skinning
+    func blend_onion(bg, ghost) {
+        var r0 = (bg >>> 16) & 255; var g0 = (bg >>> 8) & 255; var b0 = bg & 255;
+        var r1 = (ghost >>> 16) & 255; var g1 = (ghost >>> 8) & 255; var b1 = ghost & 255;
+        var r = (r0 * 5 + r1 * 3) >> 3;
+        var g = (g0 * 5 + g1 * 3) >> 3;
+        var b = (b0 * 5 + b1 * 3) >> 3;
+        return (r << 16) | (g << 8) | b;
+    }
+
+    func draw_ship_f(f) {
+        clear_f(f);
+        // Smooth vertical hover bob across 8 frames
+        var dy = 0;
+        if (f == 2 || f == 3) { dy = -1; }
+        else if (f == 5 || f == 6) { dy = 1; }
+
+        // Drifting background starfield
+        set_px(f, (2 + f * 2) & 15, 1, 9);
+        set_px(f, (13 - f * 2) & 15, 14, 3);
+        if ((f & 1) == 0) { set_px(f, 1, 12, 10); } else { set_px(f, 14, 3, 10); }
+
+        // Nose cone (white + silver)
+        set_px(f, 7, 2 + dy, 11); set_px(f, 8, 2 + dy, 11);
+        set_px(f, 7, 3 + dy, 10); set_px(f, 8, 3 + dy, 10);
+
+        // Cockpit canopy (neon cyan + sky shimmer)
+        set_px(f, 6, 4 + dy, 10); set_px(f, 7, 4 + dy, 1); set_px(f, 8, 4 + dy, 1); set_px(f, 9, 4 + dy, 10);
+        set_px(f, 6, 5 + dy, 10); set_px(f, 7, 5 + dy, ((f & 2) == 0) ? 11 : 1); set_px(f, 8, 5 + dy, 2); set_px(f, 9, 5 + dy, 10);
+
+        // Fuselage + Swept Violet/Magenta Wings
+        for (var x = 5; x <= 10; x++) { set_px(f, x, 6 + dy, 10); }
+        set_px(f, 7, 6 + dy, 3); set_px(f, 8, 6 + dy, 3);
+        for (var x = 4; x <= 11; x++) { set_px(f, x, 7 + dy, 3); }
+        set_px(f, 7, 7 + dy, 10); set_px(f, 8, 7 + dy, 10);
+        for (var x = 3; x <= 12; x++) { set_px(f, x, 8 + dy, 3); }
+        set_px(f, 6, 8 + dy, 10); set_px(f, 7, 8 + dy, 1); set_px(f, 8, 8 + dy, 1); set_px(f, 9, 8 + dy, 10);
+        for (var x = 2; x <= 13; x++) { set_px(f, x, 9 + dy, 4); }
+        set_px(f, 6, 9 + dy, 10); set_px(f, 7, 9 + dy, 10); set_px(f, 8, 9 + dy, 10); set_px(f, 9, 9 + dy, 10);
+
+        // Wingtip beacons (pulsing emerald/gold)
+        var bcol = ((f & 1) == 0) ? 8 : 7;
+        set_px(f, 2, 10 + dy, bcol); set_px(f, 13, 10 + dy, bcol);
+        set_px(f, 3, 10 + dy, 3);    set_px(f, 12, 10 + dy, 3);
+
+        // Engine nozzle
+        set_px(f, 6, 10 + dy, 10); set_px(f, 7, 10 + dy, 2); set_px(f, 8, 10 + dy, 2); set_px(f, 9, 10 + dy, 10);
+
+        // Animated 4-stage plasma thruster flame
+        var ph = f & 3;
+        set_px(f, 7, 11 + dy, 11); set_px(f, 8, 11 + dy, 11);
+        set_px(f, 6, 11 + dy, 7);  set_px(f, 9, 11 + dy, 7);
+        set_px(f, 7, 12 + dy, 7);  set_px(f, 8, 12 + dy, 6);
+        if (ph >= 1) {
+            set_px(f, 7, 13 + dy, 6); set_px(f, 8, 13 + dy, 5);
+        }
+        if (ph == 2 || ph == 3) {
+            set_px(f, 7, 14 + dy, 5);
+            if (ph == 3) { set_px(f, 8, 14 + dy, 4); }
+        }
+    }
+
+    func init() {
+        init_pal();
+        cur_f = 0; tool = 0; col_idx = 1; onion = 1; playing = 1; fps_idx = 1;
+        for (var f = 0; f < NUM_FRAMES; f++) { draw_ship_f(f); }
+    }
+
+    func put_le16(p, v) { w8(p, v & 255); w8(p + 1, (v >>> 8) & 255); }
+    func put_le32(p, v) {
+        w8(p, v & 255); w8(p + 1, (v >>> 8) & 255);
+        w8(p + 2, (v >>> 16) & 255); w8(p + 3, (v >>> 24) & 255);
+    }
+
+    // Export 24-bit 128x16 horizontal sprite sheet BMP (54 + 6144 = 6198 B)
+    func exp_bmp(dst) {
+        var w = 128; var h = 16;
+        var img_sz = w * h * 3; // 6144 (row stride 384 is 4-byte aligned)
+        var f_sz = 54 + img_sz;
+        for (var i = 0; i < 54; i++) { w8(dst + i, 0); }
+        w8(dst + 0, 66); w8(dst + 1, 77); // "BM"
+        put_le32(dst + 2, f_sz);
+        put_le32(dst + 10, 54);
+        put_le32(dst + 14, 40);
+        put_le32(dst + 18, w);
+        put_le32(dst + 22, h);
+        put_le16(dst + 26, 1);
+        put_le16(dst + 28, 24);
+        put_le32(dst + 34, img_sz);
+
+        var pos = 54;
+        for (var y = h - 1; y >= 0; y--) {
+            for (var f = 0; f < NUM_FRAMES; f++) {
+                for (var x = 0; x < SPR_W; x++) {
+                    var c = pal_col(get_px(f, x, y));
+                    w8(dst + pos + 0, c & 255);
+                    w8(dst + pos + 1, (c >>> 8) & 255);
+                    w8(dst + pos + 2, (c >>> 16) & 255);
+                    pos += 3;
+                }
+            }
+        }
+        return f_sz;
+    }
+
+    // Export native ZeroOS ZSPR sprite resource (44 + 2048 = 2092 B)
+    func exp_zspr(dst) {
+        w8(dst + 0, 90); w8(dst + 1, 83); w8(dst + 2, 80); w8(dst + 3, 82); // "ZSPR"
+        w8(dst + 4, NUM_FRAMES);
+        w8(dst + 5, SPR_W);
+        w8(dst + 6, SPR_H);
+        w8(dst + 7, 12);
+        var pos = 8;
+        for (var i = 0; i < 12; i++) {
+            var c = pal[i];
+            w8(dst + pos + 0, (c >>> 16) & 255);
+            w8(dst + pos + 1, (c >>> 8) & 255);
+            w8(dst + pos + 2, c & 255);
+            pos += 3;
+        }
+        for (var f = 0; f < NUM_FRAMES; f++) {
+            for (var k = 0; k < FRAME_PX; k++) {
+                w8(dst + pos, spc_frames[f][k]);
+                pos += 1;
+            }
+        }
+        return pos;
+    }
+
+    func get_fps() {
+        if (fps_idx == 0) { return 4; }
+        if (fps_idx == 2) { return 12; }
+        return 8;
+    }
+    func get_cur_f()  { return cur_f; }
+    func set_cur_f(f) { cur_f = f & 7; }
+    func get_tool()   { return tool; }
+    func set_tool(t)  { tool = t % 3; }
+    func get_col()    { return col_idx; }
+    func set_col(c)   { if (c >= 0 && c < 12) { col_idx = c; } }
+    func get_onion()  { return onion; }
+    func tog_onion()  { onion ^= 1; }
+    func get_play()   { return playing; }
+    func tog_play()   { playing ^= 1; }
+    func next_fps()   { fps_idx = (fps_idx + 1) % 3; }
+}

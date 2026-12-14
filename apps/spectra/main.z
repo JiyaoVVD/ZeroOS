@@ -1,0 +1,272 @@
+// =============================================================================
+// /src/apps/spectra/main.z - SPECTRA 8-Frame Pixel Animation Studio (R120)
+// ZLang 16.0 (2D arrays + for-var) + LOOM UI + 24-bit BMP & ZSPR Export
+// =============================================================================
+
+#define SPECTRA_VER 10
+import loom;
+import spc;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte stat_s[96];
+byte info_s[48];
+byte fps_lbl[16];
+byte flbl[8];
+byte exp_buf[6400];
+
+var anim_f    = 0;
+var frame_cnt = 0;
+
+func rt_cat(dst, pos, cap, s) {
+    var i = 0; var c = 0;
+    while (pos + 1 < cap) { c = r8(s + i); if (c == 0) { break; } w8(dst + pos, c); pos += 1; i += 1; }
+    w8(dst + pos, 0);
+    return pos;
+}
+
+func rt_cat_i(dst, pos, cap, n) {
+    byte nb[16];
+    int_to_str(n, nb);
+    return rt_cat(dst, pos, cap, nb);
+}
+
+func rt_clock(dst) {
+    var t = os_rtc_time();
+    var hh = (t >>> 16) & 0xFF; var mm = (t >>> 8) & 0xFF; var ss = t & 0xFF;
+    w8(dst + 0, 48 + (hh / 10)); w8(dst + 1, 48 + (hh % 10)); w8(dst + 2, 58);
+    w8(dst + 3, 48 + (mm / 10)); w8(dst + 4, 48 + (mm % 10)); w8(dst + 5, 58);
+    w8(dst + 6, 48 + (ss / 10)); w8(dst + 7, 48 + (ss % 10)); w8(dst + 8, 0);
+}
+
+func do_exp_bmp() {
+    var n = spc::exp_bmp(exp_buf);
+    os_fs_write("/home/sprite_sheet.bmp", exp_buf, n, 0);
+    var p = rt_cat(stat_s, 0, 92, "Exported /home/sprite_sheet.bmp (");
+    p = rt_cat_i(stat_s, p, 92, n);
+    rt_cat(stat_s, p, 92, " B, 128x16 24b)");
+}
+
+func do_exp_zspr() {
+    var n = spc::exp_zspr(exp_buf);
+    os_fs_write("/home/sprite.zspr", exp_buf, n, 0);
+    var p = rt_cat(stat_s, 0, 92, "Exported /home/sprite.zspr (");
+    p = rt_cat_i(stat_s, p, 92, n);
+    rt_cat(stat_s, p, 92, " B, 8f 16x16)");
+}
+
+func do_copy_clip() {
+    var p = rt_cat(info_s, 0, 46, "SPECTRA: F");
+    p = rt_cat_i(info_s, p, 46, spc::get_cur_f() + 1);
+    p = rt_cat(info_s, p, 46, "/8 | ");
+    p = rt_cat_i(info_s, p, 46, spc::get_fps());
+    p = rt_cat(info_s, p, 46, "FPS | ");
+    p = rt_cat_i(info_s, p, 46, spc::count_px(spc::get_cur_f()));
+    rt_cat(info_s, p, 46, "px");
+    clip_set(info_s);
+    rt_cat(stat_s, 0, 92, "Copied sprite stats -> /dev/clip");
+}
+
+func draw_sprite_scaled(f, ox, oy, sc, show_onion) {
+    var prev_f = (f + 7) & 7;
+    for (var y = 0; y < 16; y++) {
+        for (var x = 0; x < 16; x++) {
+            var cidx = spc::get_px(f, x, y);
+            var col = spc::pal_col(cidx);
+            if (cidx == 0 && show_onion != 0) {
+                var gc = spc::get_px(prev_f, x, y);
+                if (gc != 0) {
+                    col = spc::blend_onion(0x0B1528, spc::pal_col(gc));
+                } else {
+                    col = ((x + y) & 1) == 0 ? 0x0A1324 : 0x0D182E;
+                }
+            } else if (cidx == 0 && sc >= 4) {
+                col = ((x + y) & 1) == 0 ? 0x091122 : 0x0C162A;
+            }
+            wg_fill_rect(ox + x * sc, oy + y * sc, sc > 4 ? sc - 1 : sc, sc > 4 ? sc - 1 : sc, col);
+        }
+    }
+}
+
+func main() {
+    var spin = 0; var mx = -1; var my = -1; var clk = 0; var btn = 0; var key = 0; var whl = 0;
+
+    wg_init();
+    spc::init();
+    do_exp_bmp();
+    do_exp_zspr();
+    rt_cat(stat_s, 0, 92, "SPECTRA Ready | 8x 16x16 Starship | BMP+ZSPR Saved");
+
+    while (1) {
+        clk = 0; key = 0; whl = 0; btn = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; btn = uev.held; key = uev.key; whl = uev.wheel;
+        }
+
+        if (whl != 0) {
+            spc::set_cur_f((spc::get_cur_f() + (whl > 0 ? 1 : 7)) & 7);
+        }
+        if (key == 32) { spc::tog_play(); }
+        else if (key == 111 || key == 79) { spc::tog_onion(); }
+        else if (key == 49) { spc::set_tool(0); }
+        else if (key == 50) { spc::set_tool(1); }
+        else if (key == 51) { spc::set_tool(2); }
+        else if (key == 3)  { do_copy_clip(); }
+
+        // Pixel canvas paint / flood / erase interaction (x=16..240, y=66..290)
+        if ((clk != 0 || btn != 0) && mx >= 16 && mx < 240 && my >= 66 && my < 290) {
+            var gx = (mx - 16) / 14;
+            var gy = (my - 66) / 14;
+            var t = spc::get_tool();
+            if (t == 0) {
+                spc::set_px(spc::get_cur_f(), gx, gy, spc::get_col());
+            } else if (t == 2) {
+                spc::set_px(spc::get_cur_f(), gx, gy, 0);
+            } else if (t == 1 && clk != 0) {
+                var nf = spc::flood(spc::get_cur_f(), gx, gy, spc::get_col());
+                var p = rt_cat(stat_s, 0, 92, "Flood-filled ");
+                p = rt_cat_i(stat_s, p, 92, nf);
+                rt_cat(stat_s, p, 92, " pixels");
+            }
+        }
+
+        // Palette swatch click (y=294..310, x=16..244)
+        if (clk != 0 && mx >= 16 && mx < 244 && my >= 294 && my < 310) {
+            var ci = (mx - 16) / 19;
+            if (ci >= 0 && ci < 12) {
+                spc::set_col(ci);
+                if (spc::get_tool() == 2) { spc::set_tool(0); }
+            }
+        }
+
+        // Filmstrip click (y=228..278, x=282..610)
+        if (clk != 0 && mx >= 282 && mx < 610 && my >= 228 && my < 278) {
+            var fi = (mx - 282) / 41;
+            if (fi >= 0 && fi < 8) { spc::set_cur_f(fi); }
+        }
+
+        // Advance live preview animation
+        frame_cnt += 1;
+        var fdiv = 12;
+        if (spc::get_fps() == 8) { fdiv = 6; }
+        else if (spc::get_fps() == 12) { fdiv = 4; }
+        if (spc::get_play() != 0 && (frame_cnt % fdiv) == 0) {
+            anim_f = (anim_f + 1) & 7;
+        }
+
+        wg_clear(0x060C1A);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Top Toolbar
+        loom::panel(4, 4, wg_w - 8, 34, 0x0B172B, 0x224678, 0xC084FC, 0);
+        loom::q_glyph(12, 14, 11 | 0x10000, 0xFF38BDF8, "SPECTRA");
+
+        loom::row_begin(90, 11, 20, 4);
+        if (loom::btn(46, "DRAW", spc::get_tool() == 0 ? 0x103854 : 0x0E1E36, 0x38BDF8) != 0) { spc::set_tool(0); }
+        if (loom::btn(44, "FILL", spc::get_tool() == 1 ? 0x2A184A : 0x0E1E36, 0xC084FC) != 0) { spc::set_tool(1); }
+        if (loom::btn(50, "ERASE", spc::get_tool() == 2 ? 0x3A1624 : 0x0E1E36, 0xF43F5E) != 0) { spc::set_tool(2); }
+        if (loom::btn(52, "ONION", spc::get_onion() != 0 ? 0x103424 : 0x0E1E36, 0x4ADE80) != 0) { spc::tog_onion(); }
+        if (loom::btn(64, "EXP BMP", 0x2E220C, 0xFACC15) != 0) { do_exp_bmp(); }
+        if (loom::btn(68, "EXP ZSPR", 0x102A44, 0x38BDF8) != 0) { do_exp_zspr(); }
+        loom::row_end();
+
+        rt_clock(clk_s);
+        loom::q_glyph(wg_w - 64, 15, 9 | 0x10000, 0xFFFACC15, clk_s);
+
+        // Left: 16x16 Pixel Editor Canvas + 12-Color Palette
+        loom::panel(4, 42, 264, 274, 0x071022, 0x1E3D6B, 0x38BDF8,
+            spc::get_onion() != 0 ? "CANVAS 16x16 [ONION ON]" : "CANVAS 16x16 [ONION OFF]");
+        wg_rect(15, 65, 226, 226, 0x264A80);
+        draw_sprite_scaled(spc::get_cur_f(), 16, 66, 14, spc::get_onion());
+
+        // 12-Color Swatch Strip
+        for (var c = 0; c < 12; c++) {
+            var sx = 16 + c * 19;
+            wg_fill_rect(sx, 295, 16, 13, spc::pal_col(c));
+            wg_rect(sx, 295, 16, 13, c == spc::get_col() ? 0xFFFFFF : 0x264066);
+        }
+
+        // Right Top-Left: Live Animation Preview
+        loom::panel(274, 42, 164, 152, 0x071022, 0x1E3D6B, 0x4ADE80, "ANIM PREVIEW");
+        wg_fill_rect(322, 66, 68, 68, 0x050B16);
+        wg_rect(322, 66, 68, 68, 0x28548A);
+        var show_f = spc::get_play() != 0 ? anim_f : spc::get_cur_f();
+        draw_sprite_scaled(show_f, 324, 68, 4, 0);
+
+        var p = rt_cat(info_s, 0, 44, "FRAME F");
+        p = rt_cat_i(info_s, p, 44, show_f + 1);
+        p = rt_cat(info_s, p, 44, "/8 | ");
+        p = rt_cat_i(info_s, p, 44, spc::get_fps());
+        rt_cat(info_s, p, 44, " FPS");
+        loom::q_glyph(292, 140, 9 | 0x10000, 0xFF38BDF8, info_s);
+
+        p = rt_cat(fps_lbl, 0, 14, "FPS:");
+        rt_cat_i(fps_lbl, p, 14, spc::get_fps());
+        loom::row_begin(286, 162, 20, 6);
+        if (loom::btn(66, spc::get_play() != 0 ? "STOP" : "PLAY",
+                      spc::get_play() != 0 ? 0x361420 : 0x0F3424,
+                      spc::get_play() != 0 ? 0xF43F5E : 0x4ADE80) != 0) { spc::tog_play(); }
+        if (loom::btn(66, fps_lbl, 0x102A44, 0x38BDF8) != 0) { spc::next_fps(); }
+        loom::row_end();
+
+        // Right Top-Right: Tools & Frame Actions
+        loom::panel(444, 42, 176, 152, 0x071022, 0x1E3D6B, 0xFACC15, "FRAME & EXPORT");
+        var t_s = "Tool: DRAW";
+        if (spc::get_tool() == 1) { t_s = "Tool: FILL (BFS)"; }
+        else if (spc::get_tool() == 2) { t_s = "Tool: ERASE"; }
+        loom::q_glyph(454, 66, 9 | 0x10000, 0xFF38BDF8, t_s);
+        loom::q_glyph(454, 82, 9 | 0x10000, spc::get_onion() != 0 ? 0xFF4ADE80 : 0xFF94A3B8,
+            spc::get_onion() != 0 ? "Onion: ON (Prev 38%)" : "Onion: OFF");
+        p = rt_cat(info_s, 0, 44, "Active Px: ");
+        p = rt_cat_i(info_s, p, 44, spc::count_px(spc::get_cur_f()));
+        rt_cat(info_s, p, 44, " / 256");
+        loom::q_glyph(454, 98, 9 | 0x10000, 0xFFE2E8F0, info_s);
+
+        loom::row_begin(454, 118, 20, 6);
+        if (loom::btn(74, "DUP PREV", 0x102A44, 0x38BDF8) != 0) {
+            spc::dup_prev(spc::get_cur_f());
+            rt_cat(stat_s, 0, 92, "Copied previous frame into active frame");
+        }
+        if (loom::btn(74, "CLEAR F", 0x361420, 0xF43F5E) != 0) {
+            spc::clear_f(spc::get_cur_f());
+            rt_cat(stat_s, 0, 92, "Cleared active frame");
+        }
+        loom::row_end();
+
+        loom::row_begin(454, 144, 20, 6);
+        if (loom::btn(74, "RESET", 0x2E220C, 0xFACC15) != 0) {
+            spc::init();
+            rt_cat(stat_s, 0, 92, "Reset 8-frame Starship preset");
+        }
+        if (loom::btn(74, "COPY", 0x241644, 0xC084FC) != 0) { do_copy_clip(); }
+        loom::row_end();
+
+        loom::q_glyph(454, 172, 9, 0xFF94A3B8, "Out: sprite_sheet.bmp");
+
+        // Right Bottom: 8-Frame Filmstrip (F1..F8)
+        loom::panel(274, 198, 346, 118, 0x071022, 0x1E3D6B, 0xC084FC, "8-FRAME FILMSTRIP (F1..F8)");
+        for (var f = 0; f < 8; f++) {
+            var tx = 282 + f * 41;
+            var ty = 228;
+            wg_fill_rect(tx, ty, 34, 34, 0x050B16);
+            draw_sprite_scaled(f, tx + 1, ty + 1, 2, 0);
+            var bcol = 0x203C64;
+            if (f == spc::get_cur_f()) { bcol = 0x38BDF8; }
+            else if (f == show_f)      { bcol = 0x4ADE80; }
+            wg_rect(tx, ty, 34, 34, bcol);
+            if (f == spc::get_cur_f()) { wg_rect(tx - 1, ty - 1, 36, 36, 0xFACC15); }
+            w8(flbl + 0, 70); w8(flbl + 1, 49 + f); w8(flbl + 2, 0);
+            loom::q_glyph(tx + 10, 267, 9 | 0x10000, f == spc::get_cur_f() ? 0xFFFACC15 : 0xFF94A3B8, flbl);
+        }
+        loom::q_glyph(284, 290, 9, 0xFF94A3B8, "Click frame to edit | Space: Play | O: Onion");
+
+        // Footer Status Bar
+        loom::panel(4, 322, wg_w - 8, 24, 0x0A1528, 0x1C3A64, 0, 0);
+        loom::q_glyph(12, 329, 9, 0xFF4ADE80, stat_s);
+        loom::q_glyph(wg_w - 118, 329, 9, 0xFF94A3B8, "LOOM UI | ZLang 16.0");
+
+        loom::end();
+        for (spin = 0; spin < 1800; spin++) {}
+    }
+    return 0;
+}

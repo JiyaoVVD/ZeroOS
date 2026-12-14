@@ -1,0 +1,85 @@
+// =============================================================================
+// /src/tests/test_r120.z - Release 120 SPECTRA + SYMPHONY 3.0 E2E Verification
+// =============================================================================
+
+import spc;
+import seq;
+
+byte r120_buf[32200];
+var  r120_scope[64];
+
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+
+func rd_le16(p) { return r8(p) | (r8(p + 1) << 8); }
+func rd_le32(p) { return r8(p) | (r8(p + 1) << 8) | (r8(p + 2) << 16) | (r8(p + 3) << 24); }
+
+func main() {
+    var pass = 0;
+    puts_u("=== Release 120 SPECTRA + SYMPHONY 3.0 E2E ===\n");
+    fs_mount();
+
+    // 1. SPECTRA 8-frame pixel editor + BFS flood fill + Onion-Skin + BMP/ZSPR export
+    spc::init();
+    var p0 = spc::count_px(0);
+    var fl = spc::flood(7, 0, 0, 2);
+    var on = spc::blend_onion(0x070E1C, 0x38BDF8);
+    spc::init(); // restore clean starship before export
+    var bsz = spc::exp_bmp(r120_buf);
+    var bmp_ok = (bsz == 6198 && r8(r120_buf) == 66 && r8(r120_buf + 1) == 77 &&
+                  rd_le32(r120_buf + 18) == 128 && rd_le32(r120_buf + 22) == 16 &&
+                  rd_le16(r120_buf + 28) == 24);
+    if (bmp_ok != 0) { fs_write("/home/sprite_sheet.bmp", r120_buf, bsz); }
+
+    var zsz = spc::exp_zspr(r120_buf);
+    var zspr_ok = (zsz == 2092 && r8(r120_buf) == 90 && r8(r120_buf + 1) == 83 &&
+                   r8(r120_buf + 2) == 80 && r8(r120_buf + 3) == 82 &&
+                   r8(r120_buf + 4) == 8 && r8(r120_buf + 5) == 16 && r8(r120_buf + 6) == 16);
+    if (zspr_ok != 0) { fs_write("/home/sprite.zspr", r120_buf, zsz); }
+
+    if (p0 > 40 && fl > 50 && on != 0x070E1C && bmp_ok != 0 && zspr_ok != 0) {
+        puts_u("[1/2] SPECTRA 8-Frame + Flood + Onion + BMP(6198B) + ZSPR(2092B): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[1/2] SPECTRA: FAIL\n");
+    }
+
+    // 2. SYMPHONY 3.0 A/B/C/D pattern chain + oscilloscope + RIFF 16-bit PCM .wav export
+    seq::load_preset(0);
+    var tot_notes = seq::count_all();
+    seq::set_pat(2);
+    seq::next_pat();
+    var pat_ok = (seq::get_pat() == 3);
+    seq::set_pat(0);
+    seq::gen_scope(r120_scope, 64, 0, 5);
+    var scope_energy = 0;
+    for (var i = 0; i < 64; i++) {
+        var v = r120_scope[i];
+        if (v < 0) { v = 0 - v; }
+        scope_energy += v;
+    }
+    var wsz = seq::exp_wav(r120_buf);
+    var wav_ok = (wsz == 32044 &&
+                  r8(r120_buf + 0) == 82 && r8(r120_buf + 1) == 73 &&
+                  r8(r120_buf + 2) == 70 && r8(r120_buf + 3) == 70 &&
+                  r8(r120_buf + 8) == 87 && r8(r120_buf + 9) == 65 &&
+                  r8(r120_buf + 10) == 86 && r8(r120_buf + 11) == 69 &&
+                  rd_le16(r120_buf + 20) == 1 && rd_le16(r120_buf + 22) == 1 &&
+                  rd_le32(r120_buf + 24) == 8000 && rd_le16(r120_buf + 34) == 16 &&
+                  rd_le32(r120_buf + 40) == 32000);
+    if (wav_ok != 0) { fs_write("/home/mix.wav", r120_buf, wsz); }
+
+    if (tot_notes > 80 && pat_ok != 0 && scope_energy > 20 && wav_ok != 0) {
+        puts_u("[2/2] SYMPHONY 3.0 PAT A-D + Scope + RIFF WAVE /home/mix.wav (32044B): PASS\n");
+        pass += 1;
+    } else {
+        puts_u("[2/2] SYMPHONY 3.0: FAIL\n");
+    }
+
+    if (pass == 2) { puts_u("R120 SUMMARY: 2/2 PASS\n"); }
+    else           { puts_u("R120 SUMMARY: FAIL\n"); }
+    return 0;
+}

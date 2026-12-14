@@ -1,12 +1,12 @@
 // =============================================================================
-// /src/tests/zverify_all.z - ZeroOS 26.0 Release 119 Full-Stack Verification
+// /src/tests/zverify_all.z - ZeroOS 26.0 Release 120 Full-Stack Verification
 // Compiled with ZLang 16.0 (/sys/zsc3.rom) | Audits all 8 architectural pillars
 // 19/19 All-Flagship Fleet + ZLang 16.0 Array Initializer Lists
 // =============================================================================
 
 #define R102_MAGIC 102
 #define R102_EXPECT_ZLANG 160
-#define FLAGSHIP_CNT 26
+#define FLAGSHIP_CNT 27
 
 import snap;
 
@@ -122,7 +122,12 @@ func app_path(i) {
     if (i == 18) { return "/bin/relic.app"; }
     if (i == 19) { return "/bin/vortex.app"; }
     if (i == 20) { return "/bin/ledger.app"; }
-    return "/bin/arcade.app";
+    if (i == 21) { return "/bin/arcade.app"; }
+    if (i == 22) { return "/bin/chronicle.app"; }
+    if (i == 23) { return "/bin/sigma.app"; }
+    if (i == 24) { return "/bin/pulse.app"; }
+    if (i == 25) { return "/bin/orchestra.app"; }
+    return "/bin/spectra.app";
 }
 
 func desk_path(i) {
@@ -147,7 +152,12 @@ func desk_path(i) {
     if (i == 18) { return "/etc/apps/relic.desktop"; }
     if (i == 19) { return "/etc/apps/vortex.desktop"; }
     if (i == 20) { return "/etc/apps/ledger.desktop"; }
-    return "/etc/apps/arcade.desktop";
+    if (i == 21) { return "/etc/apps/arcade.desktop"; }
+    if (i == 22) { return "/etc/apps/chronicle.desktop"; }
+    if (i == 23) { return "/etc/apps/sigma.desktop"; }
+    if (i == 24) { return "/etc/apps/pulse.desktop"; }
+    if (i == 25) { return "/etc/apps/orchestra.desktop"; }
+    return "/etc/apps/spectra.desktop";
 }
 
 func seed_ramdisk_fs() {
@@ -209,7 +219,7 @@ func main() {
     mnt = fs_mount();
     if (mnt == 0) { seed_ramdisk_fs(); }
 
-    puts_u("=== ZeroOS 26.0 Release 119 Full-Stack Verification ===\n");
+    puts_u("=== ZeroOS 26.0 Release 120 Full-Stack Verification ===\n");
 
     // [1/8] ZLang 16.0 Language, Preprocessor & Initializer Lists
     ok = 0;
@@ -254,7 +264,7 @@ func main() {
         if (fsize(app_path(i)) > 0 && fsize(desk_path(i)) > 0) { cnt = cnt + 1; }
     }
     ok = (cnt == FLAGSHIP_CNT && fsize("/bin/lumen.app") > 20000 && fsize("/bin/zsettings.app") > 15000);
-    puts_u("[4/8] 26/26 All-Flagship Fleet (+ORCHESTRA)   ... ");
+    puts_u("[4/8] 27/27 All-Flagship Fleet (+SPECTRA)   ... ");
     passed += print_res(ok);
 
     // [5/8] ZSO 2.0 Shared Libraries
@@ -290,7 +300,7 @@ func main() {
 
     puts_u("RESULT: "); puti_u(passed); puts_u("/8 PASS");
     if (passed == 8) {
-        puts_u(" -- ZEROOS 26.0 RELEASE 119 VERIFIED!\n");
+        puts_u(" -- ZEROOS 26.0 RELEASE 120 VERIFIED!\n");
     } else {
         puts_u(" -- VERIFICATION INCOMPLETE!\n");
     }
