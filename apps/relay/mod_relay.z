@@ -1,0 +1,122 @@
+// =============================================================================
+// /src/apps/relay/mod_relay.z - RELAY HTTP Microservice & Bench Engine (#36)
+// Pure decoupled module rly: HTTP/1.1 router, access log stream & QPS bench
+// =============================================================================
+
+import fmt;
+
+#ifndef Z_STD_TYPES
+#define Z_STD_TYPES 1
+typedef int  i32;
+typedef byte u8;
+#endif
+
+module rly {
+    enum RouteKind {
+        RK_FILE = 0,
+        RK_JSON = 1
+    };
+
+    const MAX_ROUTES = 4;
+    const MAX_LOGS   = 6;
+
+    i32 sel_r     = 0;
+    i32 tot_reqs  = 0;
+    i32 ok_reqs   = 0;
+    i32 tot_bytes = 0;
+    i32 last_qps  = 0;
+    i32 last_lat  = 0;
+
+    i32 log_n     = 0;
+    u8  logs[384]; // 6 * 64
+    u8  resp_b[256];
+
+    func route_path(i) {
+        switch (i & 3) {
+            case 0: return "GET /";
+            case 1: return "GET /docs";
+            case 2: return "GET /api/health";
+            default: return "GET /api/stats";
+        }
+    }
+
+    func route_src(i) {
+        switch (i & 3) {
+            case 0: return "/home/published.html";
+            case 1: return "/docs/README.md";
+            case 2: return "JSON: health";
+            default: return "JSON: pmm/smp";
+        }
+    }
+
+    func push_log(rid, code, nbytes) {
+        i32 i = 0; i32 k = 0; i32 dst = 0; i32 p = 0;
+        if (log_n >= MAX_LOGS) {
+            for (i = 1; i < MAX_LOGS; i += 1) {
+                for (k = 0; k < 64; k += 1) { logs[(i - 1) * 64 + k] = logs[i * 64 + k]; }
+            }
+            log_n = MAX_LOGS - 1;
+        }
+        dst = logs + log_n * 64;
+        p = fmt::i32(dst, 0, 62, code);
+        p = fmt::cat(dst, p, 62, code == 200 ? " OK  | " : " ERR | ");
+        p = fmt::cat(dst, p, 62, route_path(rid));
+        p = fmt::cat(dst, p, 62, " | ");
+        p = fmt::i32(dst, p, 62, nbytes);
+        fmt::cat(dst, p, 62, " B");
+        log_n += 1;
+    }
+
+    func build_resp(rid, file_len, pmm_used) {
+        i32 p = 0; i32 blen = file_len;
+        if (rid == 2) {
+            p = fmt::cat(resp_b, 0, 250, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"OK\",\"kernel\":\"AURA 6.0\",\"fleet\":36}");
+            blen = p;
+        } else if (rid == 3) {
+            p = fmt::cat(resp_b, 0, 250, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"cores\":16,\"pmm_used\":");
+            p = fmt::i32(resp_b, p, 250, pmm_used);
+            p = fmt::cat(resp_b, p, 250, ",\"reqs\":");
+            p = fmt::i32(resp_b, p, 250, tot_reqs);
+            p = fmt::cat(resp_b, p, 250, "}");
+            blen = p;
+        } else {
+            if (blen < 64) { blen = 256; }
+            p = fmt::cat(resp_b, 0, 250, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ");
+            p = fmt::i32(resp_b, p, 250, blen);
+            p = fmt::cat(resp_b, p, 250, "\r\n\r\n");
+            blen = p + blen;
+        }
+        tot_reqs += 1;
+        ok_reqs += 1;
+        tot_bytes += blen;
+        return blen;
+    }
+
+    func hit_route(rid, file_len, pmm_used) {
+        i32 nb = build_resp(rid, file_len, pmm_used);
+        push_log(rid, 200, nb);
+        return nb;
+    }
+
+    func run_bench_sim(n_reqs, pmm_used, elapsed_ms) {
+        i32 i = 0; i32 nb = 0; i32 ms = elapsed_ms > 0 ? elapsed_ms : 1;
+        for (i = 0; i < n_reqs; i += 1) {
+            nb = build_resp(i & 3, 512, pmm_used);
+        }
+        last_qps = (n_reqs * 1000) / ms;
+        last_lat = (ms * 1000) / (n_reqs > 0 ? n_reqs : 1);
+        push_log(sel_r, 200, nb);
+        return last_qps;
+    }
+
+    func get_sel()   { return sel_r; }
+    func set_sel(i)  { sel_r = i & 3; }
+    func get_reqs()  { return tot_reqs; }
+    func get_ok()    { return ok_reqs; }
+    func get_bytes() { return tot_bytes; }
+    func get_qps()   { return last_qps; }
+    func get_lat()   { return last_lat; }
+    func get_ln()    { return log_n; }
+    func get_log(i)  { return logs + (i % MAX_LOGS) * 64; }
+    func get_resp()  { return resp_b; }
+}

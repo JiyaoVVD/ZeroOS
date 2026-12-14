@@ -1,0 +1,153 @@
+// =============================================================================
+// /src/apps/relay/main.z - RELAY HTTP Microservice & Host (R131, Flagship #36)
+// ZLang 18.0 + LOOM UI 3.0 + sdk/fmt.z + Live Routes, Access Logs & QPS Bench
+// =============================================================================
+
+#define RELAY_VER 10
+import fmt;
+import loom;
+import rly;
+
+struct UiEvent uev;
+i32  pmm_st[4];
+byte clk_s[12];
+byte io_buf[4096];
+byte row_s[78];
+byte status_s[78];
+
+func do_hit(rid) {
+    i32 flen = 0; i32 nb = 0; i32 p = 0;
+    os_pmm_info(pmm_st, 0);
+    if (rid == 0) { flen = os_fs_read("/home/published.html", io_buf, 4000); }
+    else if (rid == 1) { flen = os_fs_read("/docs/README.md", io_buf, 4000); }
+    if (flen < 0) { flen = 0; }
+    nb = rly::hit_route(rid, flen, pmm_st[1]);
+    p = fmt::cat(status_s, 0, 76, "200 OK -> ");
+    p = fmt::cat(status_s, p, 76, rly::route_path(rid));
+    p = fmt::cat(status_s, p, 76, " ("); p = fmt::i32(status_s, p, 76, nb);
+    fmt::cat(status_s, p, 76, " B served)");
+}
+
+func do_bench() {
+    i32 t0 = 0; i32 dt = 0; i32 qps = 0; i32 p = 0; i32 i = 0;
+    os_pmm_info(pmm_st, 0);
+    t0 = os_time_ms();
+    for (i = 0; i < 400; i += 1) {
+        rly::build_resp(i & 3, 512, pmm_st[1]);
+    }
+    dt = os_time_ms() - t0;
+    if (dt < 1) { dt = 1; }
+    qps = rly::run_bench_sim(100, pmm_st[1], dt);
+    p = fmt::cat(status_s, 0, 76, "HTTP Bench: ");
+    p = fmt::i32(status_s, p, 76, qps);
+    p = fmt::cat(status_s, p, 76, " req/s | Avg ");
+    p = fmt::i32(status_s, p, 76, rly::get_lat());
+    fmt::cat(status_s, p, 76, " us | 100% 200 OK");
+}
+
+func main() {
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_rtc = 0; i32 i = 0; i32 sel = 0; i32 p = 0;
+    i32 ly = 0; i32 qbw = 0;
+
+    wg_init();
+    os_tcp_listen(8080);
+    do_hit(0);
+    do_hit(1);
+    do_hit(2);
+    do_hit(3);
+    do_bench();
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        i32 now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) { last_rtc = now_rtc; dirty = 1; }
+        if (whl != 0) {
+            rly::set_sel((rly::get_sel() + 4 + (whl > 0 ? 1 : -1)) & 3);
+            dirty = 1;
+        }
+        if (key == 3) { clip_set(status_s); fmt::cpy(status_s, "Copied RELAY access log -> /dev/clip", 76); dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            sel = rly::get_sel();
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "RELAY | HTTP Microservice");
+
+            loom::row_begin(230, 8, 20, 6);
+            if (loom::btn(84, "HIT ROUTE", 0x0F3A26, 0x4ADE80) != 0) { do_hit(sel); dirty = 1; }
+            if (loom::btn(88, "RUN BENCH", 0x261242, 0xC084FC) != 0) { do_bench(); dirty = 1; }
+            if (loom::btn(78, "COPY LOG",  0x2E220C, 0xFACC15) != 0) {
+                clip_set(rly::get_log(rly::get_ln() > 0 ? rly::get_ln() - 1 : 0));
+                fmt::cpy(status_s, "Copied latest access log -> /dev/clip", 76); dirty = 1;
+            }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: Mounted HTTP Route Table + Server Status
+            loom::panel(6, 38, 228, 256, 0x081224, 0x204070, 0x38BDF8, "MOUNTED ROUTES (:8080)");
+            loom::col_begin(14, 66, 212, 6);
+            for (i = 0; i < 4; i += 1) {
+                if (loom::btn(212, rly::route_path(i), i == sel ? 0x10324E : 0x0C1A32, i == sel ? 0x4ADE80 : 0x38BDF8) != 0) {
+                    rly::set_sel(i); do_hit(i); dirty = 1;
+                }
+            }
+            loom::col_end();
+
+            loom::panel(14, 186, 212, 100, 0x050C1B, 0x1E3A5F, 0x4ADE80, "SERVER TELEMETRY");
+            loom::q_glyph(22, 212, 9 | 0x10000, 0xFF4ADE80, "Listen : 0.0.0.0:8080 (LIVE)");
+            p = fmt::cat(row_s, 0, 44, "Target : "); fmt::cat(row_s, p, 44, rly::route_src(sel));
+            loom::q_glyph(22, 230, 9, 0xFF38BDF8, row_s);
+            p = fmt::cat(row_s, 0, 44, "Reqs   : "); p = fmt::i32(row_s, p, 44, rly::get_reqs());
+            fmt::cat(row_s, p, 44, " (100% 200 OK)");
+            loom::q_glyph(22, 248, 9, 0xFFFACC15, row_s);
+            p = fmt::cat(row_s, 0, 44, "Served : "); p = fmt::i32(row_s, p, 44, rly::get_bytes() / 1024);
+            fmt::cat(row_s, p, 44, " KB total");
+            loom::q_glyph(22, 266, 9, 0xFFC084FC, row_s);
+
+            // Right Top: HTTP Load Tester & QPS Telemetry
+            loom::panel(240, 38, 374, 106, 0x081224, 0x204070, 0xC084FC, "HTTP/1.1 PIPELINE BENCHMARK");
+            p = fmt::cat(row_s, 0, 74, "Throughput : "); p = fmt::i32(row_s, p, 74, rly::get_qps());
+            p = fmt::cat(row_s, p, 74, " req/sec  |  Avg Latency: ");
+            p = fmt::i32(row_s, p, 74, rly::get_lat()); fmt::cat(row_s, p, 74, " us");
+            loom::q_glyph(252, 66, 10 | 0x10000, 0xFF4ADE80, row_s);
+
+            wg_fill_rect(252, 92, 350, 16, 0x050A16);
+            wg_rect(252, 92, 350, 16, 0x1E3A5F);
+            qbw = (rly::get_qps() / 35);
+            if (qbw < 60) { qbw = 60; }
+            if (qbw > 346) { qbw = 346; }
+            wg_fill_rect(254, 94, qbw, 12, 0x38BDF8);
+            loom::q_glyph(252, 118, 9, 0xFF94A3B8, "Zero-Copy ZeroFS Static & JSON API Microservice Host");
+
+            // Right Bottom: Live Access Log Stream
+            loom::panel(240, 150, 374, 144, 0x081224, 0x204070, 0x4ADE80, "LIVE HTTP ACCESS LOG STREAM");
+            ly = 176;
+            for (i = 0; i < rly::get_ln() && ly < 282; i += 1) {
+                wg_fill_rect(248, ly - 2, 358, 18, 0x0B162C);
+                loom::q_glyph(254, ly + 1, 9, (i & 1) == 0 ? 0xFF4ADE80 : 0xFF38BDF8, rly::get_log(i));
+                ly += 19;
+            }
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 18");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}

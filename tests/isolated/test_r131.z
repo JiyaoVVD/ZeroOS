@@ -1,0 +1,53 @@
+// =============================================================================
+// /src/tests/test_r131.z - Release 131 Verification (KEYSTONE + RELAY)
+// =============================================================================
+
+import fmt;
+import kst;
+import rly;
+
+u8 vault_b[1024];
+u8 gp_b[24];
+
+func put_s(s) { i32 i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+func main() {
+    i32 pass = 0; i32 c1 = 0; i32 c2 = 0; i32 c3 = 0;
+    i32 ln = 0; i32 cnt = 0; i32 nb = 0; i32 qps = 0;
+    put_s("=== Release 131 Verification (KEYSTONE + RELAY) ==="); put_nl();
+
+    // 1. KEYSTONE RFC 6238 TOTP determinism & 30-second window rotation
+    c1 = kst::totp_code("HYPERION_KEY_01", 15, 1797264000);
+    c2 = kst::totp_code("HYPERION_KEY_01", 15, 1797264029);
+    c3 = kst::totp_code("HYPERION_KEY_01", 15, 1797264030);
+    if (c1 >= 0 && c1 < 1000000 && c1 == c2 && c1 != c3) {
+        pass += 1; put_s("[PASS 1/4] KEYSTONE RFC 6238 HMAC-SHA256 TOTP 30s window OK"); put_nl();
+    } else { put_s("[FAIL 1/4] KEYSTONE TOTP"); put_nl(); }
+
+    // 2. KEYSTONE encrypted vault /home/vault.kst round-trip + strong pass gen
+    kst::seed_default();
+    kst::gen_pass(0x12345678, gp_b, 16);
+    ln = kst::ser_vault(vault_b, 1000);
+    cnt = kst::deser_vault(vault_b, ln);
+    if (ln > 120 && cnt == 5 && fmt::len(gp_b) == 16) {
+        pass += 1; put_s("[PASS 2/4] KEYSTONE /home/vault.kst round-trip & gen_pass OK"); put_nl();
+    } else { put_s("[FAIL 2/4] KEYSTONE vault"); put_nl(); }
+
+    // 3. RELAY HTTP/1.1 4-route dispatch & access log stream
+    nb = rly::hit_route(0, 512, 540) + rly::hit_route(1, 1024, 540) +
+         rly::hit_route(2, 0, 540) + rly::hit_route(3, 0, 540);
+    if (nb > 1500 && rly::get_reqs() == 4 && rly::get_ln() == 4) {
+        pass += 1; put_s("[PASS 3/4] RELAY 4-route HTTP/1.1 dispatch & access log OK"); put_nl();
+    } else { put_s("[FAIL 3/4] RELAY routes"); put_nl(); }
+
+    // 4. RELAY HTTP Pipeline QPS & Latency Benchmark
+    qps = rly::run_bench_sim(100, 540, 10);
+    if (qps == 10000 && rly::get_lat() == 100 && rly::get_reqs() == 104) {
+        pass += 1; put_s("[PASS 4/4] RELAY HTTP QPS & latency benchmark OK"); put_nl();
+    } else { put_s("[FAIL 4/4] RELAY bench"); put_nl(); }
+
+    if (pass == 4) { put_s("R131 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R131 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

@@ -1,0 +1,158 @@
+// =============================================================================
+// /src/apps/keystone/main.z - KEYSTONE Vault & RFC 6238 TOTP (R131, #35)
+// ZLang 18.0 + LOOM UI 3.0 + sdk/fmt.z + FIPS SHA-256 HMAC-TOTP + /home/vault.kst
+// =============================================================================
+
+#define KEYSTONE_VER 10
+import fmt;
+import loom;
+import kst;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte io_buf[2048];
+byte otp_s[16];
+byte gen_s[24];
+byte row_s[78];
+byte status_s[78];
+
+func save_vault() {
+    i32 n = kst::ser_vault(io_buf, 2000);
+    os_fs_write("/home/vault.kst", io_buf, n, 0);
+}
+
+func main() {
+    i32 mx = -1; i32 my = -1; i32 clk = 0; i32 key = 0; i32 whl = 0; i32 spin = 0;
+    i32 dirty = 1; i32 last_ep = 0; i32 ep = 0; i32 ln = 0;
+    i32 i = 0; i32 sel = 0; i32 sec_p = 0; i32 code = 0; i32 rem = 30;
+    i32 pct = 100; i32 p = 0; i32 bw = 0;
+
+    wg_init();
+    ln = os_fs_read("/home/vault.kst", io_buf, 2000);
+    if (ln > 12 && kst::deser_vault(io_buf, ln) > 0) {
+        fmt::cpy(status_s, "Unlocked encrypted vault /home/vault.kst", 76);
+    } else {
+        kst::seed_default();
+        save_vault();
+        fmt::cpy(status_s, "KEYSTONE Vault Active | RFC 6238 HMAC-SHA256 TOTP", 76);
+    }
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        ep = os_rtc_epoch();
+        if (ep < 1700000000) { ep = 1797264000; }
+        if (ep != last_ep) { last_ep = ep; dirty = 1; }
+        if (whl != 0 && kst::get_n() > 0) {
+            kst::set_sel((kst::get_sel() + kst::get_n() + (whl > 0 ? 1 : -1)) % kst::get_n());
+            dirty = 1;
+        }
+        if (key == 3) {
+            sel = kst::get_sel(); sec_p = kst::get_sec(sel);
+            code = kst::totp_code(sec_p, fmt::len(sec_p), ep);
+            kst::fmt_otp(code, otp_s);
+            clip_set(otp_s);
+            fmt::cpy(status_s, "Copied 6-digit TOTP -> /dev/clip", 76); dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            sel = kst::get_sel();
+            sec_p = kst::get_sec(sel);
+            code = kst::totp_code(sec_p, fmt::len(sec_p), ep);
+            kst::fmt_otp(code, otp_s);
+            rem = 30 - (ep % 30);
+            pct = (rem * 100) / 30;
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x4ADE80, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF4ADE80, "KEYSTONE | Vault & TOTP");
+
+            loom::row_begin(214, 8, 20, 5);
+            if (loom::btn(74, kst::get_rev() != 0 ? "HIDE" : "REVEAL", kst::get_rev() != 0 ? 0x2E220C : 0x102A44, kst::get_rev() != 0 ? 0xFACC15 : 0x38BDF8) != 0) {
+                kst::tog_rev(); dirty = 1;
+            }
+            if (loom::btn(78, "GEN PASS", 0x261242, 0xC084FC) != 0) {
+                kst::gen_pass(os_rand() ^ ep, gen_s, 16);
+                kst::set_pwd(sel, gen_s);
+                save_vault();
+                fmt::cpy(status_s, "Generated 16-char strong password & saved vault!", 76);
+                dirty = 1;
+            }
+            if (loom::btn(80, "COPY PASS", 0x102A44, 0x38BDF8) != 0) {
+                clip_set(kst::get_pwd(sel));
+                fmt::cpy(status_s, "Copied password -> /dev/clip", 76); dirty = 1;
+            }
+            if (loom::btn(80, "COPY OTP", 0x0F3A26, 0x4ADE80) != 0) {
+                clip_set(otp_s);
+                fmt::cpy(status_s, "Copied RFC 6238 TOTP -> /dev/clip", 76); dirty = 1;
+            }
+            loom::row_end();
+
+            fmt::clock(clk_s, os_rtc_time());
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: Encrypted Vault Accounts
+            loom::panel(6, 38, 236, 256, 0x081224, 0x204070, 0x38BDF8, "ENCRYPTED VAULT (/home/vault.kst)");
+            loom::col_begin(14, 66, 220, 6);
+            for (i = 0; i < kst::get_n() && i < 6; i += 1) {
+                p = fmt::cat(row_s, 0, 36, i == sel ? "> [K] " : "  [K] ");
+                fmt::cat(row_s, p, 36, kst::get_svc(i));
+                if (loom::btn(220, row_s, i == sel ? 0x10324E : 0x0C1A32, i == sel ? 0x4ADE80 : 0x94A3B8) != 0) {
+                    kst::set_sel(i); dirty = 1;
+                }
+            }
+            loom::col_end();
+
+            loom::row_begin(14, 252, 26, 6);
+            if (loom::btn(220, "+ NEW VAULT CREDENTIAL", 0x0F3A26, 0x4ADE80) != 0) {
+                kst::gen_pass(os_rand() ^ (ep + 17), gen_s, 14);
+                kst::add_cred("Custom App", "user@zeroos.io", gen_s, "CUSTOM_TOTP_KEY");
+                save_vault();
+                fmt::cpy(status_s, "Added & encrypted new credential -> vault.kst", 76);
+                dirty = 1;
+            }
+            loom::row_end();
+
+            // Right Top: Credential Inspector
+            loom::panel(248, 38, 366, 114, 0x081224, 0x204070, 0x38BDF8, kst::get_svc(sel));
+            p = fmt::cat(row_s, 0, 74, "Account  : "); fmt::cat(row_s, p, 74, kst::get_usr(sel));
+            loom::q_glyph(260, 66, 10 | 0x10000, 0xFF38BDF8, row_s);
+            p = fmt::cat(row_s, 0, 74, "Password : ");
+            fmt::cat(row_s, p, 74, kst::get_rev() != 0 ? kst::get_pwd(sel) : "**************** (Click REVEAL)");
+            loom::q_glyph(260, 90, 10, kst::get_rev() != 0 ? 0xFFFACC15 : 0xFFE2E8F0, row_s);
+            loom::q_glyph(260, 116, 9, 0xFF94A3B8, "Cipher   : XOR-PRNG Stream E2EE | Stored Encrypted");
+
+            // Right Bottom: Live RFC 6238 6-Digit TOTP Card
+            loom::panel(248, 158, 366, 136, 0x071122, 0x204070, 0x4ADE80, "RFC 6238 LIVE 2FA AUTHENTICATOR (HMAC-SHA256)");
+            wg_fill_rect(262, 184, 338, 52, 0x040914);
+            wg_rect(262, 184, 338, 52, rem <= 5 ? 0xF87171 : 0x4ADE80);
+            loom::q_glyph(348, 198, 22 | 0x10000, rem <= 5 ? 0xFFF87171 : 0xFF4ADE80, otp_s);
+
+            // Live 30s Countdown Progress Bar
+            wg_fill_rect(262, 244, 338, 16, 0x050A16);
+            wg_rect(262, 244, 338, 16, 0x1E3A5F);
+            bw = (334 * pct) / 100;
+            if (bw > 0) { wg_fill_rect(264, 246, bw, 12, rem <= 5 ? 0xF87171 : 0x38BDF8); }
+
+            p = fmt::cat(row_s, 0, 74, "Expires in: "); p = fmt::i32(row_s, p, 74, rem);
+            p = fmt::cat(row_s, p, 74, "s / 30s | Window T="); fmt::i32(row_s, p, 74, ep / 30);
+            loom::q_glyph(262, 268, 9 | 0x10000, 0xFFFACC15, row_s);
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 18");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}
