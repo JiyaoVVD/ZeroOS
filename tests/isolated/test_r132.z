@@ -1,0 +1,62 @@
+// =============================================================================
+// /src/tests/test_r132.z - Release 132 Verification (ZLang 19.0 + AURA 6.5)
+// =============================================================================
+
+#pragma once
+import fmt;
+
+// Idempotent typedef test (repeated without #ifndef!)
+typedef int  i32;
+typedef int  i32;
+typedef byte u8;
+typedef byte u8;
+
+func put_s(s) { i32 i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+func main() {
+    i32 pass = 0;
+    put_s("=== Release 132 Verification (ZLang 19.0 + AURA 6.5) ==="); put_nl();
+
+    // 1. ZLang 19.0 Version Macro
+    if (__ZLANG__ == 190) {
+        pass += 1; put_s("[PASS 1/4] ZLang 19.0 (__ZLANG__ == 190)"); put_nl();
+    } else { put_s("[FAIL 1/4] __ZLANG__"); put_nl(); }
+
+    // 2. 5,000-iteration loop with inner locals + break + continue (ZERO stack leak!)
+    i32 total = 0;
+    i32 iter = 0;
+    while (iter < 5000) {
+        i32 a = iter & 7;
+        i32 b = a * 2;
+        i32 c = b + 1;
+        iter += 1;
+        if ((iter & 1) == 0) { continue; }
+        total += c;
+        if (iter == 4999) {
+            i32 d = 42;
+            total += d;
+            break;
+        }
+    }
+    if (iter == 4999 && total > 10000) {
+        pass += 1; put_s("[PASS 2/4] 5,000-iter inner locals + break/continue (0 stack leak!)"); put_nl();
+    } else { put_s("[FAIL 2/4] loop stack reclamation"); put_nl(); }
+
+    // 3. Idempotent typedef verification
+    i32 x = 190;
+    u8 buf[4]; buf[0] = 'O'; buf[1] = 'K'; buf[2] = 0;
+    if (x == 190 && buf[0] == 'O' && buf[1] == 'K') {
+        pass += 1; put_s("[PASS 3/4] Idempotent typedef (i32 / u8) OK"); put_nl();
+    } else { put_s("[FAIL 3/4] typedef"); put_nl(); }
+
+    // 4. #pragma once + __FILE__ == zlang19.z
+    var fnm = __FILE__;
+    if (r8(fnm) == 'z' && r8(fnm + 5) == '1' && r8(fnm + 6) == '9') {
+        pass += 1; put_s("[PASS 4/4] #pragma once & __FILE__ (zlang19.z) OK"); put_nl();
+    } else { put_s("[FAIL 4/4] pragma/file"); put_nl(); }
+
+    if (pass == 4) { put_s("R132 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R132 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

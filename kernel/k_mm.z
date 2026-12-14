@@ -429,6 +429,7 @@ var resize_sy       = 0;
 var resize_sw       = 0;
 var resize_sh       = 0;
 var win_resized[12];
+var win_glyph_busy[12];
 byte k_clip_buf[1024];     // Global Cross-Window Clipboard (ZeroOS 16.0)
 var k_clip_len      = 0;
 var toast_timer     = 0;

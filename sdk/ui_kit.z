@@ -259,10 +259,12 @@ module loom {
     }
 
     func end() {
+        os_syscall(69, -1, 1, 0, 0);
         wg_present();
         for (var i = 0; i < gn; i += 1) {
             wg_glyph(gx[i], gy[i], gsz[i], gcol[i], gtxt + i * GLYPH_STR);
         }
+        os_syscall(69, -1, 0, 0, 0);
     }
 
     func cur_x_pos()    { return cur_x; }
