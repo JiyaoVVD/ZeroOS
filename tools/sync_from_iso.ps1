@@ -54,10 +54,12 @@ foreach ($ln in $lines) {
 # Extra direct-path exports for directories exceeding 32 entries (fs_tool L block-0 limit)
 $extraPaths = @(
     "/src/sdk/fmt.z",
+    "/src/sdk/img_codec2.z",
     "/src/tests/test_r121.z",
     "/src/tests/test_r122.z",
     "/src/tests/test_r123.z",
-    "/src/tests/test_r124.z"
+    "/src/tests/test_r124.z",
+    "/src/tests/test_r125.z"
 )
 foreach ($gPath in $extraPaths) {
     $hPath = Map-HostPath $gPath

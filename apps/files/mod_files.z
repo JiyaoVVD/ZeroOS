@@ -1,207 +1,145 @@
 // =============================================================================
-// /src/apps/files/mod_f3.z - Files 3.0 File Manager & Inline Preview Engine
-// ZLang 16.0 Module (`module fm3`) | Create, Rename, Multi-Select Batch Delete
+// /src/apps/files/mod_f35.z - Files 3.5 Full-Format Metadata & Launcher (R125)
+// Pure decoupled module fm35: .wav / .zspr / .bmp / text metadata + OPEN router
 // =============================================================================
 
-module fm3 {
-    const MAX_ENT = 16;
-    const NAME_W  = 32;
+import fmt;
 
-    byte cur_dir[32];
-    byte e_name[512];  // 16 * 32
-    byte e_path[1024]; // 16 * 64
-    byte e_bdg[128];   // 16 * 8
-    var  e_sz[16];
-    var  e_chk[16];
-    var  e_cnt = 0;
-    var  sel   = 0;
-    var  new_seq = 1;
+module fm35 {
+    const MAX_FILES = 12;
 
-    // Preview buffer (shared BMP raw or text preview)
-    byte pv_raw[40000];
-    var  pv_len  = 0;
-    var  pv_is_bmp = 0;
-    byte pv_lines[480]; // 10 * 48
-    var  pv_nl   = 0;
-    struct BmpInfo pv_bi;
+    byte meta_t[32];
+    byte meta_l1[72];
+    byte meta_l2[72];
+    byte meta_l3[72];
+    byte meta_l4[72];
+    var  meta_kind = 0; // 0=text, 1=wav, 2=zspr, 3=bmp
 
-    func s_cpy(dst, src, mx) {
-        var i = 0;
-        while (r8(src + i) != 0 && i < mx - 1) { w8(dst + i, r8(src + i)); i += 1; }
-        w8(dst + i, 0);
-        return i;
+    func rd16(b, o) { return (r8(b + o) & 255) | ((r8(b + o + 1) & 255) << 8); }
+    func rd32(b, o) {
+        return (r8(b + o) & 255) | ((r8(b + o + 1) & 255) << 8) |
+               ((r8(b + o + 2) & 255) << 16) | ((r8(b + o + 3) & 255) << 24);
     }
-    func s_app(dst, p, src, mx) {
-        var i = 0;
-        while (r8(src + i) != 0 && p < mx - 1) { w8(dst + p, r8(src + i)); p += 1; i += 1; }
-        w8(dst + p, 0);
-        return p;
-    }
+
     func ends_with(s, suf) {
-        var sl = 0; while (r8(s + sl) != 0) { sl += 1; }
-        var fl = 0; while (r8(suf + fl) != 0) { fl += 1; }
-        if (sl < fl) { return 0; }
-        for (var i = 0; i < fl; i += 1) {
-            if (r8(s + sl - fl + i) != r8(suf + i)) { return 0; }
+        var ls = fmt::len(s); var lf = fmt::len(suf);
+        if (ls < lf) { return 0; }
+        for (var i = 0; i < lf; i++) {
+            if (r8(s + ls - lf + i) != r8(suf + i)) { return 0; }
         }
         return 1;
     }
 
-    func add_ent(name, path) {
-        if (e_cnt >= MAX_ENT) { return; }
-        var sz = fm_fs_read(path, pv_raw, 40000);
-        if (sz < 0) { return; }
-        s_cpy(e_name + (e_cnt << 5), name, 32);
-        s_cpy(e_path + (e_cnt << 6), path, 64);
-        e_sz[e_cnt] = sz;
-        e_chk[e_cnt] = 0;
-        var b = e_bdg + (e_cnt << 3);
-        if (ends_with(name, ".bmp") != 0)       { s_cpy(b, "BMP", 8); }
-        else if (ends_with(name, ".z") != 0)    { s_cpy(b, "SRC", 8); }
-        else if (ends_with(name, ".md") != 0)   { s_cpy(b, "MD",  8); }
-        else if (ends_with(name, ".cfg") != 0)  { s_cpy(b, "CFG", 8); }
-        else if (ends_with(name, ".html") != 0) { s_cpy(b, "WEB", 8); }
-        else                                    { s_cpy(b, "TXT", 8); }
-        e_cnt += 1;
-    }
-
-    func load_dir_home() {
-        s_cpy(cur_dir, "/home", 32);
-        e_cnt = 0; sel = 0;
-        add_ent("prism.bmp",    "/home/prism.bmp");
-        add_ent("proj_main.z",  "/home/proj_main.z");
-        add_ent("math_lib.z",   "/home/math_lib.z");
-        add_ent("note_1.md",    "/home/note_1.md");
-        add_ent("project.cfg",  "/home/project.cfg");
-        add_ent("todos.cfg",    "/home/todos.cfg");
-        add_ent("pub.html",     "/home/pub.html");
-        add_ent("init.sh",      "/home/init.sh");
-        add_ent("new_1.txt",    "/home/new_1.txt");
-        add_ent("renamed.txt",  "/home/renamed.txt");
-    }
-
-    func load_dir_docs() {
-        s_cpy(cur_dir, "/docs", 32);
-        e_cnt = 0; sel = 0;
-        add_ent("README.md",       "/docs/README.md");
-        add_ent("ZLANG_GUIDE.md",  "/docs/ZLANG_GUIDE.md");
-        add_ent("SYSTEM_GUIDE.md", "/docs/SYSTEM_GUIDE.md");
-        add_ent("APPS_MANUAL.md",  "/docs/APPS_MANUAL.md");
-    }
-
-    func load_preview(idx) {
-        pv_len = 0; pv_is_bmp = 0; pv_nl = 0;
-        if (idx < 0 || idx >= e_cnt) { return 0; }
-        sel = idx;
-        var p = e_path + (idx << 6);
-        var n = fm_fs_read(p, pv_raw, 39900);
-        if (n <= 0) { return 0; }
-        pv_len = n;
-        if (ends_with(p, ".bmp") != 0 && img_parse_bmp(pv_raw, n, &pv_bi) != 0) {
-            pv_is_bmp = 1;
-            return n;
+    func file_path(i) {
+        switch (i) {
+            case 0:  return "/home/track.wav";
+            case 1:  return "/home/sprite.zspr";
+            case 2:  return "/home/sprite_sheet.bmp";
+            case 3:  return "/home/prism.bmp";
+            case 4:  return "/home/hello.z";
+            case 5:  return "/home/note_1.md";
+            case 6:  return "/home/published.html";
+            case 7:  return "/home/ledger_bench.csv";
+            case 8:  return "/home/scene.obj";
+            case 9:  return "/etc/aura.cfg";
+            case 10: return "/docs/README.md";
+            default: return "/docs/ZLANG_GUIDE.md";
         }
-        w8(pv_raw + n, 0);
-        var i = 0; var lp = 0;
-        while (i < n && pv_nl < 10) {
-            lp = 0;
-            var dst = pv_lines + pv_nl * 48;
-            while (i < n && r8(pv_raw + i) != 10) {
-                var c = r8(pv_raw + i);
-                if (c >= 32 && c < 127 && lp < 44) { w8(dst + lp, c); lp += 1; }
-                i += 1;
+    }
+
+    func file_badge(path) {
+        if (ends_with(path, ".wav") != 0)  { return "WAV"; }
+        if (ends_with(path, ".zspr") != 0) { return "SPR"; }
+        if (ends_with(path, ".bmp") != 0)  { return "BMP"; }
+        if (ends_with(path, ".z") != 0)    { return "Z17"; }
+        if (ends_with(path, ".md") != 0)   { return "MD";  }
+        if (ends_with(path, ".html") != 0) { return "WEB"; }
+        if (ends_with(path, ".csv") != 0)  { return "CSV"; }
+        if (ends_with(path, ".obj") != 0)  { return "3D";  }
+        return "CFG";
+    }
+
+    func assoc_app(path) {
+        if (ends_with(path, ".wav") != 0)  { return "sonic"; }
+        if (ends_with(path, ".zspr") != 0) { return "spectra"; }
+        if (ends_with(path, ".bmp") != 0)  { return "canvas"; }
+        if (ends_with(path, ".md") != 0)   { return "chronicle"; }
+        if (ends_with(path, ".html") != 0) { return "vortex"; }
+        if (ends_with(path, ".z") != 0)    { return "ide"; }
+        if (ends_with(path, ".csv") != 0)  { return "ledger"; }
+        if (ends_with(path, ".obj") != 0)  { return "titan"; }
+        return "settings";
+    }
+
+    func inspect_buf(path, buf, len) {
+        w8(meta_l1, 0); w8(meta_l2, 0); w8(meta_l3, 0); w8(meta_l4, 0);
+        meta_kind = 0;
+
+        if (len >= 44 && r8(buf) == 82 && r8(buf + 1) == 73 && r8(buf + 2) == 70 && r8(buf + 3) == 70) {
+            meta_kind = 1;
+            var ch  = rd16(buf, 22);
+            var sr  = rd32(buf, 24);
+            var bps = rd16(buf, 34);
+            var dsz = rd32(buf, 40);
+            var dur = (sr > 0 && ch > 0 && bps > 0) ? ((dsz * 1000) / (sr * ch * (bps >> 3))) : 0;
+            fmt::cpy(meta_t, "RIFF PCM WAVE AUDIO", 32);
+            var p = fmt::cat(meta_l1, 0, 70, "Sample Rate : "); p = fmt::i32(meta_l1, p, 70, sr); fmt::cat(meta_l1, p, 70, " Hz");
+            p = fmt::cat(meta_l2, 0, 70, "Format      : "); p = fmt::i32(meta_l2, p, 70, bps);
+            p = fmt::cat(meta_l2, p, 70, "-bit "); fmt::cat(meta_l2, p, 70, ch == 1 ? "Mono PCM" : "Stereo PCM");
+            p = fmt::cat(meta_l3, 0, 70, "Duration    : "); p = fmt::i32(meta_l3, p, 70, dur);
+            p = fmt::cat(meta_l3, p, 70, " ms ("); p = fmt::i32(meta_l3, p, 70, dsz); fmt::cat(meta_l3, p, 70, " B data)");
+            fmt::cpy(meta_l4, "Open With   : SONIC Media Hub / SYMPHONY 3.0", 70);
+            return 1;
+        }
+        if (len >= 8 && r8(buf) == 90 && r8(buf + 1) == 83 && r8(buf + 2) == 80 && r8(buf + 3) == 82) {
+            meta_kind = 2;
+            var nf = r8(buf + 4); var sw = r8(buf + 5); var sh = r8(buf + 6); var np = r8(buf + 7);
+            fmt::cpy(meta_t, "ZEROOS ZSPR SPRITE", 32);
+            var p = fmt::cat(meta_l1, 0, 70, "Frames      : "); p = fmt::i32(meta_l1, p, 70, nf); fmt::cat(meta_l1, p, 70, " animated frames");
+            p = fmt::cat(meta_l2, 0, 70, "Dimensions  : "); p = fmt::i32(meta_l2, p, 70, sw);
+            p = fmt::cat(meta_l2, p, 70, " x "); p = fmt::i32(meta_l2, p, 70, sh); fmt::cat(meta_l2, p, 70, " px");
+            p = fmt::cat(meta_l3, 0, 70, "Palette     : "); p = fmt::i32(meta_l3, p, 70, np); fmt::cat(meta_l3, p, 70, " RGB colors");
+            fmt::cpy(meta_l4, "Open With   : SPECTRA Studio / SPARK 2D Engine", 70);
+            return 2;
+        }
+        if (len >= 54 && r8(buf) == 66 && r8(buf + 1) == 77) {
+            meta_kind = 3;
+            var bw = rd32(buf, 18); var bh = rd32(buf, 22); if (bh < 0) { bh = 0 - bh; }
+            var bpp = rd16(buf, 28);
+            fmt::cpy(meta_t, "TRUE-COLOR BMP IMAGE", 32);
+            var p = fmt::cat(meta_l1, 0, 70, "Resolution  : "); p = fmt::i32(meta_l1, p, 70, bw);
+            p = fmt::cat(meta_l1, p, 70, " x "); p = fmt::i32(meta_l1, p, 70, bh); fmt::cat(meta_l1, p, 70, " px");
+            p = fmt::cat(meta_l2, 0, 70, "Color Depth : "); p = fmt::i32(meta_l2, p, 70, bpp); fmt::cat(meta_l2, p, 70, "-bit RGB");
+            fmt::cpy(meta_l3, "Open With   : CANVAS 2.0 / SONIC Gallery", 70);
+            return 3;
+        }
+
+        fmt::cpy(meta_t, "TEXT / SOURCE FILE", 32);
+        var lns = 1;
+        for (var i = 0; i < len; i++) { if (r8(buf + i) == 10) { lns += 1; } }
+        var p = fmt::cat(meta_l1, 0, 70, "Size: "); p = fmt::i32(meta_l1, p, 70, len);
+        p = fmt::cat(meta_l1, p, 70, " B | Lines: "); fmt::i32(meta_l1, p, 70, lns);
+        var pos = 0;
+        for (var r = 0; r < 2 && pos < len; r++) {
+            var dst = (r == 0) ? meta_l2 : meta_l3;
+            var k = 0;
+            while (pos < len && r8(buf + pos) != 10 && k < 44) {
+                var ch = r8(buf + pos);
+                if (ch >= 32 && ch < 127) { w8(dst + k, ch); k += 1; }
+                pos += 1;
             }
-            w8(dst + lp, 0);
-            pv_nl += 1;
-            if (i < n && r8(pv_raw + i) == 10) { i += 1; }
+            while (pos < len && r8(buf + pos) != 10) { pos += 1; }
+            if (pos < len) { pos += 1; }
+            w8(dst + k, 0);
         }
-        return n;
-    }
-
-    func create_new() {
-        byte np[64]; byte nn[32];
-        var p = s_cpy(nn, "new_", 32);
-        w8(nn + p, '0' + (new_seq % 10)); p += 1;
-        s_cpy(nn + p, ".txt", 32 - p);
-        var pp = s_cpy(np, "/home/", 64);
-        s_cpy(np + pp, nn, 64 - pp);
-        new_seq += 1;
-        var msg = "Created in Files 3.0 (LOOM UI + AURA 5.7)\n";
-        var ml = 0; while (r8(msg + ml) != 0) { ml += 1; }
-        fm_fs_write(np, msg, ml);
-        if (e_cnt < MAX_ENT) {
-            add_ent(nn, np);
-            sel = e_cnt - 1;
-            load_preview(sel);
-        }
-        return sel;
-    }
-
-    func rename_sel(new_name) {
-        if (sel < 0 || sel >= e_cnt || r8(new_name) == 0) { return -1; }
-        var old_p = e_path + (sel << 6);
-        var n = fm_fs_read(old_p, pv_raw, 39900);
-        if (n < 0) { return -1; }
-        byte np[64];
-        var pp = s_cpy(np, cur_dir, 64);
-        pp = s_app(np, pp, "/", 64);
-        s_app(np, pp, new_name, 64);
-        fm_fs_write(np, pv_raw, n);
-        fm_fs_del(old_p);
-        s_cpy(e_name + (sel << 5), new_name, 32);
-        s_cpy(e_path + (sel << 6), np, 64);
-        load_preview(sel);
+        p = fmt::cat(meta_l4, 0, 70, "Open With   : "); fmt::cat(meta_l4, p, 70, assoc_app(path));
         return 0;
     }
 
-    func toggle_chk(idx) {
-        if (idx >= 0 && idx < e_cnt) { e_chk[idx] = 1 - e_chk[idx]; }
-    }
-
-    func chk_count() {
-        var c = 0;
-        for (var i = 0; i < e_cnt; i += 1) { if (e_chk[i] != 0) { c += 1; } }
-        return c;
-    }
-
-    func batch_delete() {
-        var del_n = 0;
-        var has_chk = chk_count() > 0;
-        var dst_i = 0;
-        for (var i = 0; i < e_cnt; i += 1) {
-            var kill = has_chk ? (e_chk[i] != 0) : (i == sel);
-            if (kill) {
-                fm_fs_del(e_path + (i << 6));
-                del_n += 1;
-            } else {
-                if (dst_i != i) {
-                    s_cpy(e_name + (dst_i << 5), e_name + (i << 5), 32);
-                    s_cpy(e_path + (dst_i << 6), e_path + (i << 6), 64);
-                    s_cpy(e_bdg  + (dst_i << 3), e_bdg  + (i << 3), 8);
-                    e_sz[dst_i]  = e_sz[i];
-                    e_chk[dst_i] = 0;
-                }
-                dst_i += 1;
-            }
-        }
-        e_cnt = dst_i;
-        if (sel >= e_cnt && e_cnt > 0) { sel = e_cnt - 1; }
-        if (e_cnt > 0) { load_preview(sel); }
-        else           { pv_len = 0; pv_is_bmp = 0; pv_nl = 0; }
-        return del_n;
-    }
-
-    func get_dir()       { return cur_dir; }
-    func get_cnt()       { return e_cnt; }
-    func get_sel()       { return sel; }
-    func get_name(i)     { return e_name + (i << 5); }
-    func get_path(i)     { return e_path + (i << 6); }
-    func get_bdg(i)      { return e_bdg  + (i << 3); }
-    func get_sz(i)       { return e_sz[i]; }
-    func get_chk(i)      { return e_chk[i]; }
-    func is_bmp()        { return pv_is_bmp; }
-    func get_pv_raw()    { return pv_raw; }
-    func get_pv_bi()     { return &pv_bi; }
-    func get_pv_nl()     { return pv_nl; }
-    func get_pv_ln(i)    { return pv_lines + i * 48; }
+    func get_kind() { return meta_kind; }
+    func get_t()    { return meta_t; }
+    func get_l1()   { return meta_l1; }
+    func get_l2()   { return meta_l2; }
+    func get_l3()   { return meta_l3; }
+    func get_l4()   { return meta_l4; }
 }

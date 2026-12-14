@@ -1,0 +1,67 @@
+// =============================================================================
+// /src/sdk/img_codec2.z - Shared 24-bit BMP Image Codec SDK (ZLang 17.0)
+// =============================================================================
+
+struct BmpInfo {
+    var w;
+    var h;
+    var bpp;
+    var data_off;
+    var row_stride;
+};
+
+func img_rd16(p) {
+    return (r8(p) & 255) | ((r8(p + 1) & 255) << 8);
+}
+
+func img_rd32(p) {
+    return (r8(p) & 255) | ((r8(p + 1) & 255) << 8) | ((r8(p + 2) & 255) << 16) | ((r8(p + 3) & 255) << 24);
+}
+
+func img_parse_bmp(buf, len, info) {
+    if (len < 54) { return 0; }
+    if ((r8(buf) & 255) != 66 || (r8(buf + 1) & 255) != 77) { return 0; }
+    var off = img_rd32(buf + 10);
+    var bw  = img_rd32(buf + 18);
+    var bh  = img_rd32(buf + 22);
+    var bpp = img_rd16(buf + 28);
+    if (bh < 0) { bh = 0 - bh; }
+    if (bw <= 0 || bh <= 0 || bw > 2048 || bh > 2048) { return 0; }
+    if (bpp != 24) { return 0; }
+    var stride = ((bw * 3) + 3) & 0xFFFFFFFC;
+    if (off + stride * bh > len) { return 0; }
+    var bi = info;
+    w32(bi + 0,  bw);
+    w32(bi + 4,  bh);
+    w32(bi + 8,  bpp);
+    w32(bi + 12, off);
+    w32(bi + 16, stride);
+    return 1;
+}
+
+func img_blit_bmp(fb, fbw, fbh, dx, dy, dw, dh, buf, info) {
+    var bw = r32(info + 0);
+    var bh = r32(info + 4);
+    var off = r32(info + 12);
+    var stride = r32(info + 16);
+    if (bw <= 0 || bh <= 0 || dw <= 0 || dh <= 0) { return; }
+    for (var y = 0; y < dh; y += 1) {
+        var py = dy + y;
+        if (py < 0 || py >= fbh) { continue; }
+        var sy = bh - 1 - ((y * bh) / dh);
+        if (sy < 0) { sy = 0; }
+        if (sy >= bh) { sy = bh - 1; }
+        var row_p = buf + off + sy * stride;
+        var dst_row = fb + (py * fbw + dx) * 4;
+        for (var x = 0; x < dw; x += 1) {
+            var px = dx + x;
+            if (px < 0 || px >= fbw) { continue; }
+            var sx = (x * bw) / dw;
+            var sp = row_p + sx * 3;
+            var b = r8(sp) & 255;
+            var g = r8(sp + 1) & 255;
+            var r = r8(sp + 2) & 255;
+            w32(dst_row + x * 4, (r << 16) | (g << 8) | b);
+        }
+    }
+}

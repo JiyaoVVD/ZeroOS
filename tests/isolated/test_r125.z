@@ -1,0 +1,78 @@
+// =============================================================================
+// /src/tests/test_r125.z - Release 125 Verification (AURA 5.8 + Files 3.5)
+// =============================================================================
+
+import fmt;
+import fm35;
+
+byte wav_hdr[64];
+byte spr_hdr[16];
+byte bmp_hdr[64];
+
+func put_s(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; }
+}
+func put_nl() { w32(0x003F0024, 10); }
+
+func str_eq(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i += 1;
+    }
+}
+
+func wr16(b, o, v) { w8(b + o, v & 255); w8(b + o + 1, (v >> 8) & 255); }
+func wr32(b, o, v) {
+    w8(b + o, v & 255); w8(b + o + 1, (v >> 8) & 255);
+    w8(b + o + 2, (v >> 16) & 255); w8(b + o + 3, (v >> 24) & 255);
+}
+
+func main() {
+    var pass = 0;
+    put_s("=== Release 125 Verification (AURA 5.8 + Files 3.5) ==="); put_nl();
+
+    // 1. ZLang 17.0 Check
+    if (__ZLANG__ == 170) { pass += 1; put_s("[PASS 1/4] ZLang 17.0 (__ZLANG__==170)"); put_nl(); }
+    else { put_s("[FAIL 1/4] ZLang version"); put_nl(); }
+
+    // 2. RIFF WAVE Metadata Inspector
+    w8(wav_hdr + 0, 82); w8(wav_hdr + 1, 73); w8(wav_hdr + 2, 70); w8(wav_hdr + 3, 70);
+    wr16(wav_hdr, 22, 1);
+    wr32(wav_hdr, 24, 8000);
+    wr16(wav_hdr, 34, 16);
+    wr32(wav_hdr, 40, 32000);
+    var k1 = fm35::inspect_buf("/home/mix.wav", wav_hdr, 64);
+    if (k1 == 1 && fm35::get_kind() == 1) {
+        pass += 1; put_s("[PASS 2/4] Files 3.5 RIFF WAVE inspector: "); put_s(fm35::get_l1()); put_nl();
+    } else { put_s("[FAIL 2/4] RIFF WAVE inspector"); put_nl(); }
+
+    // 3. ZSPR & BMP Metadata Inspectors
+    w8(spr_hdr + 0, 90); w8(spr_hdr + 1, 83); w8(spr_hdr + 2, 80); w8(spr_hdr + 3, 82);
+    w8(spr_hdr + 4, 8); w8(spr_hdr + 5, 16); w8(spr_hdr + 6, 16); w8(spr_hdr + 7, 12);
+    var k2 = fm35::inspect_buf("/home/sprite.zspr", spr_hdr, 16);
+
+    w8(bmp_hdr + 0, 66); w8(bmp_hdr + 1, 77);
+    wr32(bmp_hdr, 18, 128); wr32(bmp_hdr, 22, 16); wr16(bmp_hdr, 28, 24);
+    var k3 = fm35::inspect_buf("/home/sprite_sheet.bmp", bmp_hdr, 64);
+    if (k2 == 2 && k3 == 3) {
+        pass += 1; put_s("[PASS 3/4] Files 3.5 ZSPR & BMP inspectors OK"); put_nl();
+    } else { put_s("[FAIL 3/4] ZSPR/BMP inspectors"); put_nl(); }
+
+    // 4. Smart Format Launcher Routing
+    var ok4 = str_eq(fm35::assoc_app("/home/mix.wav"), "sonic")
+           && str_eq(fm35::assoc_app("/home/sprite.zspr"), "spectra")
+           && str_eq(fm35::assoc_app("/home/prism.bmp"), "canvas")
+           && str_eq(fm35::assoc_app("/home/note_1.md"), "chronicle")
+           && str_eq(fm35::assoc_app("/home/published.html"), "vortex")
+           && str_eq(fm35::assoc_app("/home/hello.z"), "ide");
+    if (ok4 != 0) {
+        pass += 1; put_s("[PASS 4/4] Smart OPEN router (.wav/.zspr/.bmp/.md/.html/.z)"); put_nl();
+    } else { put_s("[FAIL 4/4] Smart OPEN router"); put_nl(); }
+
+    if (pass == 4) { put_s("R125 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R125 FAILED!"); put_nl(); }
+}
