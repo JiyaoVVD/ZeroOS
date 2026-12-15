@@ -1,0 +1,218 @@
+// =============================================================================
+// /src/apps/kaleido/mod_shd.z - 16-Core Live Math Shader Engine (R143, ZLang 22)
+// 4 Real-Time Procedural Shaders (Plasma / Julia / SDF / Voronoi) + 24-bit BMP
+// =============================================================================
+#pragma once
+typedef int i32;
+import mp;
+
+module shd {
+    const W = 112;
+    const H = 68;
+    const N = W * H;
+
+    i32 fb[7616]; // 112 * 68 RGB pixels
+
+    // 64-entry sine LUT (-127..+127)
+    table SIN64 = {
+          0,  12,  25,  37,  49,  60,  71,  81,  90,  98, 106, 112, 117, 122, 125, 126,
+        127, 126, 125, 122, 117, 112, 106,  98,  90,  81,  71,  60,  49,  37,  25,  12,
+          0, -12, -25, -37, -49, -60, -71, -81, -90, -98,-106,-112,-117,-122,-125,-126,
+       -127,-126,-125,-122,-117,-112,-106, -98, -90, -81, -71, -60, -49, -37, -25, -12
+    };
+
+    i32 mode     = 0; // 0=PLASMA, 1=JULIA, 2=SDF, 3=VORONOI
+    i32 tick     = 18;
+    i32 zoom_v   = 3; // 1..6
+    i32 hue_v    = 16; // 0..63
+    i32 last_ms  = 1;
+
+    // 8 Voronoi feature seeds (updated per frame)
+    i32 vx[8];
+    i32 vy[8];
+    i32 vc[8];
+
+    func pal(v) {
+        i32 k = (v + hue_v) & 63;
+        i32 r = SIN64[k] + 128;
+        i32 g = SIN64[(k + 21) & 63] + 128;
+        i32 b = SIN64[(k + 42) & 63] + 128;
+        if (r > 255) { r = 255; } if (g > 255) { g = 255; } if (b > 255) { b = 255; }
+        return (r << 16) | (g << 8) | b;
+    }
+
+    func isqrt(n) {
+        if (n <= 0) { return 0; }
+        i32 x = n;
+        i32 y = (x + 1) >> 1;
+        while (y < x) { x = y; y = (x + n / x) >> 1; }
+        return x;
+    }
+
+    func prep_frame() {
+        for (i32 i = 0; i < 8; i += 1) {
+            i32 a1 = (tick * (1 + (i & 1)) + i * 9) & 63;
+            i32 a2 = (tick * 2 + i * 13) & 63;
+            vx[i] = 56 + ((SIN64[a1] * 42) >> 7);
+            vy[i] = 34 + ((SIN64[(a2 + 16) & 63] * 26) >> 7);
+            vc[i] = pal(i * 8);
+        }
+    }
+
+    // mp_pool 2.0 12-core parallel pixel shader callback for rows [y0..y1)
+    func render_cb(wid, y0, y1) {
+        i32 t = tick;
+        i32 z = zoom_v;
+        i32 px_cnt = 0;
+        if (mode == 0) {
+            // 0: Iridescent Interference Wave Plasma
+            for (i32 y = y0; y < y1; y += 1) {
+                i32 dy = y - 34;
+                i32 sy = SIN64[((y * z) - t) & 63];
+                i32 row = y * W;
+                for (i32 x = 0; x < W; x += 1) {
+                    i32 dx = x - 56;
+                    i32 v1 = SIN64[((x * z) + t) & 63];
+                    i32 v2 = SIN64[(((x + y) * z >> 1) + t) & 63];
+                    i32 ax = (dx < 0) ? (0 - dx) : dx; i32 ay = (dy < 0) ? (0 - dy) : dy; i32 d = (ax > ay) ? (ax + (ay >> 1)) : (ay + (ax >> 1));
+                    i32 v3 = SIN64[((d * (z + 1)) - (t << 1)) & 63];
+                    fb[row + x] = pal((v1 + sy + v2 + v3) >> 4);
+                }
+                px_cnt += W;
+            }
+        } else if (mode == 1) {
+            // 1: Animated Glowing Julia Set Fractal (Q8 fixed-point)
+            i32 cr = (SIN64[t & 63] * 180) >> 7;
+            i32 ci = (SIN64[(t + 19) & 63] * 160) >> 7;
+            i32 sc = 12 - z;
+            if (sc < 4) { sc = 4; }
+            for (i32 y = y0; y < y1; y += 1) {
+                i32 row = y * W;
+                i32 zy0 = (y - 34) * sc;
+                for (i32 x = 0; x < W; x += 1) {
+                    i32 zx = (x - 56) * sc;
+                    i32 zy = zy0;
+                    i32 it = 0;
+                    while (it < 24) {
+                        i32 zx2 = (zx * zx) >> 8;
+                        i32 zy2 = (zy * zy) >> 8;
+                        if (zx2 + zy2 > 1024) { break; }
+                        i32 nzy = ((zx * zy) >> 7) + ci;
+                        zx = zx2 - zy2 + cr;
+                        zy = nzy;
+                        it += 1;
+                    }
+                    fb[row + x] = (it >= 24) ? 0x050814 : pal(it * 3 + (t >> 1));
+                }
+                px_cnt += W;
+            }
+        } else if (mode == 2) {
+            // 2: Raymarched / 2D Signed-Distance-Field Neon Rings & Metaballs
+            i32 ox1 = 56 + ((SIN64[t & 63] * 26) >> 7);
+            i32 oy1 = 34 + ((SIN64[(t + 16) & 63] * 16) >> 7);
+            i32 ox2 = 56 - ((SIN64[t & 63] * 26) >> 7);
+            i32 oy2 = 34 - ((SIN64[(t + 16) & 63] * 16) >> 7);
+            for (i32 y = y0; y < y1; y += 1) {
+                i32 row = y * W;
+                for (i32 x = 0; x < W; x += 1) {
+                    i32 adx1 = (x > ox1) ? (x - ox1) : (ox1 - x); i32 ady1 = (y > oy1) ? (y - oy1) : (oy1 - y); i32 d1 = (adx1 > ady1) ? (adx1 + (ady1 >> 1)) : (ady1 + (adx1 >> 1));
+                    i32 adx2 = (x > ox2) ? (x - ox2) : (ox2 - x); i32 ady2 = (y > oy2) ? (y - oy2) : (oy2 - y); i32 d2 = (adx2 > ady2) ? (adx2 + (ady2 >> 1)) : (ady2 + (adx2 >> 1));
+                    i32 dm = (d1 < d2) ? d1 : d2;
+                    i32 ring = SIN64[((dm * (z + 2)) - (t << 1)) & 63];
+                    i32 glow = (d1 * d2) >> 5;
+                    fb[row + x] = (ring > 72 || glow < 14) ? pal((dm + t) & 63) : ((pal((dm >> 1) + 20) >> 2) & 0x3F3F3F);
+                }
+                px_cnt += W;
+            }
+        } else {
+            // 3: Animated Neon Voronoi Crystal Mosaic
+            for (i32 y = y0; y < y1; y += 1) {
+                i32 row = y * W;
+                for (i32 x = 0; x < W; x += 1) {
+                    i32 b1 = 99999; i32 b2 = 99999; i32 bi = 0;
+                    for (i32 k = 0; k < 8; k += 1) {
+                        i32 dx = x - vx[k]; i32 dy = y - vy[k];
+                        i32 d2 = dx * dx + dy * dy;
+                        if (d2 < b1) { b2 = b1; b1 = d2; bi = k; }
+                        else if (d2 < b2) { b2 = d2; }
+                    }
+                    i32 edge = b2 - b1;
+                    if (b1 < 9)         { fb[row + x] = 0xFFFFFF; }
+                    else if (edge < 44) { fb[row + x] = 0x091326; }
+                    else                { fb[row + x] = vc[bi]; }
+                }
+                px_cnt += W;
+            }
+        }
+        mp::slot_add(wid, px_cnt);
+    }
+
+    // ZLang 22.0 default parameter nw = 12
+    func render(nw = 12) {
+        prep_frame();
+        last_ms = mp::parallel_for(nw, H, &render_cb);
+        return last_ms;
+    }
+
+    func step_tick(dt = 1) { tick = (tick + dt) & 4095; }
+
+    func blit_3x(canvas, stride, x0, y0) {
+        for (i32 y = 0; y < H; y += 1) {
+            i32 sy = y0 + y * 3;
+            i32 row = y * W;
+            for (i32 x = 0; x < W; x += 1) {
+                i32 c = fb[row + x];
+                i32 sx = x0 + x * 3;
+                i32 p0 = canvas + ((sy * stride + sx) << 2);
+                i32 p1 = p0 + (stride << 2);
+                i32 p2 = p1 + (stride << 2);
+                w32(p0, c); w32(p0 + 4, c); w32(p0 + 8, c);
+                w32(p1, c); w32(p1 + 4, c); w32(p1 + 8, c);
+                w32(p2, c); w32(p2 + 4, c); w32(p2 + 8, c);
+            }
+        }
+    }
+
+    func put16(dst, off, v) { w8(dst + off, v & 255); w8(dst + off + 1, (v >>> 8) & 255); }
+    func put32(dst, off, v) {
+        w8(dst + off, v & 255); w8(dst + off + 1, (v >>> 8) & 255);
+        w8(dst + off + 2, (v >>> 16) & 255); w8(dst + off + 3, (v >>> 24) & 255);
+    }
+
+    // Standard 24-bit 112x68 BMP encoder (112*3=336 bytes/row, 4-byte aligned!)
+    func encode_bmp(dst) {
+        i32 img_sz = W * 3 * H;
+        i32 tot_sz = 54 + img_sz;
+        for (i32 z = 0; z < 54; z += 1) { w8(dst + z, 0); }
+        w8(dst + 0, 'B'); w8(dst + 1, 'M');
+        put32(dst, 2, tot_sz);
+        put32(dst, 10, 54);
+        put32(dst, 14, 40);
+        put32(dst, 18, W);
+        put32(dst, 22, H);
+        put16(dst, 26, 1);
+        put16(dst, 28, 24);
+        put32(dst, 34, img_sz);
+        i32 p = 54;
+        for (i32 y = H - 1; y >= 0; y -= 1) {
+            i32 row = y * W;
+            for (i32 x = 0; x < W; x += 1) {
+                i32 c = fb[row + x];
+                w8(dst + p,     c & 255);
+                w8(dst + p + 1, (c >>> 8) & 255);
+                w8(dst + p + 2, (c >>> 16) & 255);
+                p += 3;
+            }
+        }
+        return tot_sz;
+    }
+
+    func set_mode(m) { mode = m & 3; }
+    func get_mode()  { return mode; }
+    func set_zoom(v) { zoom_v = v; }
+    func get_zoom()  { return zoom_v; }
+    func set_hue(v)  { hue_v = v; }
+    func get_hue()   { return hue_v; }
+    func get_ms()    { return last_ms; }
+    func get_px(i)   { return fb[i]; }
+}

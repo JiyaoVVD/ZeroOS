@@ -1,0 +1,74 @@
+// =============================================================================
+// /src/tests/test_r143.z - Release 143 Verification (BIOME + KALEIDO 45/45)
+// =============================================================================
+#pragma once
+typedef int  i32;
+typedef byte u8;
+
+import fmt;
+import mp;
+import life;
+import shd;
+
+func os_mutex_lock(id)          { return 0; }
+func os_mutex_unlock(id)        { return 0; }
+func os_time_ms()               { return 10; }
+func os_thread_spawn(st, entry) { return 0; }
+func os_thread_join(tid, out)   { return 1; }
+func os_exit(rc)                { return 0; }
+
+func put_s(s) { var i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+byte bmp_tmp[24000];
+
+func main() {
+    var pass = 0;
+    put_s("=== Release 143 Verification (BIOME + KALEIDO | 45/45 Fleet Milestone) ==="); put_nl();
+
+    // 1. BIOME Conway Life Blinker Period-2 & 1C == 4C exact parity
+    life::clear();
+    life::set_cell(10, 10, 1); life::set_cell(11, 10, 1); life::set_cell(12, 10, 1);
+    life::step(1);
+    var v_ok = (life::get_cell(11, 9) != 0 && life::get_cell(11, 10) != 0 && life::get_cell(11, 11) != 0 && life::get_alive() == 3);
+    life::step(4);
+    var h_ok = (life::get_cell(10, 10) != 0 && life::get_cell(11, 10) != 0 && life::get_cell(12, 10) != 0 && life::get_alive() == 3);
+    if (v_ok != 0 && h_ok != 0) {
+        pass += 1; put_s("[PASS 1/4] BIOME Game of Life Blinker period-2 & 1C==4C parity OK"); put_nl();
+    } else { put_s("[FAIL 1/4] BIOME Life"); put_nl(); }
+
+    // 2. BIOME Predator-Prey ecosystem step
+    life::seed(1);
+    life::step(4);
+    if (life::get_alive() > 0 && life::get_pred() > 0 && life::get_hcnt() > 0) {
+        pass += 1; put_s("[PASS 2/4] BIOME Predator-Prey ecosystem & population chart OK"); put_nl();
+    } else { put_s("[FAIL 2/4] BIOME Pred-Prey"); put_nl(); }
+
+    // 3. KALEIDO all 4 shaders (PLASMA/JULIA/SDF/VORONOI) 1C == 4C exact pixel parity!
+    var shd_ok = 1;
+    shd::prep_frame();
+    for (var m = 0; m < 4; m += 1) {
+        shd::set_mode(m);
+        mp::parallel_for(1, 16, &shd::render_cb);
+        var c1 = 0;
+        for (var i = 0; i < 16 * 112; i += 5) { c1 ^= shd::get_px(i); }
+        mp::parallel_for(4, 16, &shd::render_cb);
+        var c4 = 0;
+        for (var j = 0; j < 16 * 112; j += 5) { c4 ^= shd::get_px(j); }
+        if (c1 == 0 || c1 != c4) { shd_ok = 0; }
+    }
+    if (shd_ok != 0) {
+        pass += 1; put_s("[PASS 3/4] KALEIDO all 4 shaders 1C == 4C exact pixel parity OK"); put_nl();
+    } else { put_s("[FAIL 3/4] KALEIDO 4 shaders"); put_nl(); }
+
+    // 4. KALEIDO 24-bit 112x68 BMP encoder validation (54 + 112*3*68 = 22902 B)
+    shd::set_mode(0); mp::parallel_for(4, 16, &shd::render_cb);
+    var bsz = shd::encode_bmp(bmp_tmp);
+    if (bsz == 22902 && r8(bmp_tmp) == 'B' && r8(bmp_tmp + 1) == 'M' && (r8(bmp_tmp + 18) | (r8(bmp_tmp + 19) << 8)) == 112 && (r8(bmp_tmp + 22) | (r8(bmp_tmp + 23) << 8)) == 68) {
+        pass += 1; put_s("[PASS 4/4] KALEIDO 24-bit BMP encoder (22,902 B, 112x68) OK"); put_nl();
+    } else { put_s("[FAIL 4/4] KALEIDO BMP"); put_nl(); }
+
+    if (pass == 4) { put_s("R143 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R143 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

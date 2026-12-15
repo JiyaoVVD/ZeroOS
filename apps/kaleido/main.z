@@ -1,0 +1,110 @@
+// =============================================================================
+// /src/apps/kaleido/main.z - KALEIDO 16-Core Live Math Shader Studio (R143)
+// ZLang 22.0 + mp_pool 2.0 (12C) + LOOM UI 4.0 + 24-bit BMP Export
+// =============================================================================
+#pragma once
+#define KAL_BMP_BUF 0x00200000
+import fmt;
+import loom;
+import mp;
+import shd;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte line_s[64];
+byte status_s[78];
+
+var paused  = 0;
+var spd_val = 2;
+
+func do_export_bmp() {
+    var sz = shd::encode_bmp(KAL_BMP_BUF);
+    os_fs_write("/home/kaleido.bmp", KAL_BMP_BUF, sz, 0);
+    fmt::sprintf(status_s, 76, "Exported /home/kaleido.bmp (%d B, 112x68 24-bit)", sz, 0, 0, 0);
+}
+
+func main() {
+    const VX = 12; const VY = 66;
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+
+    wg_init();
+    for (var i = 0; i < 32768; i += 4096) { w8(KAL_BMP_BUF + i, 0); }
+    shd::set_mode(0);
+    shd::render();
+    fmt::cpy(status_s, "12C mp_pool 2.0 Live Shader | EXP BMP -> /home/kaleido.bmp", 76);
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+        }
+        if (key == ' ') { paused ^= 1; }
+        else if (key == '1') { shd::set_mode(0); }
+        else if (key == '2') { shd::set_mode(1); }
+        else if (key == '3') { shd::set_mode(2); }
+        else if (key == '4') { shd::set_mode(3); }
+        else if (key == 'e' || key == 'E') { do_export_bmp(); }
+
+        if (paused == 0) { shd::step_tick(spd_val); }
+        shd::render();
+
+        wg_clear(0x050914);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Header Bar + 4 Shader Tabs
+        loom::panel(4, 4, wg_w - 8, 30, 0x0C1A32, 0x2A5490, 0xF472B6, 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFFF472B6, "KALEIDO | 12C Shader Lab");
+
+        var th = loom::tabs(194, 8, 62, 20, shd::get_mode(), "PLASMA", "JULIA", "SDF", "VORONOI");
+        if (th >= 0) { shd::set_mode(th); }
+
+        loom::row_begin(466, 8, 20, 4);
+        if (loom::btn(48, paused != 0 ? "PLAY" : "PAUSE", paused != 0 ? 0x0F3A26 : 0x2E220C, paused != 0 ? 0x4ADE80 : 0xFACC15) != 0) { paused ^= 1; }
+        if (loom::btn(44, "BMP", 0x102A44, 0x38BDF8) != 0) { do_export_bmp(); }
+        loom::row_end();
+
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 58, 13, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        // Left: 112x68 3x-Scaled Live Shader Viewport (336x204)
+        loom::panel(6, 40, 348, 254, 0x060E1E, 0x204070, 0xF472B6, "LIVE 12C PIXEL SHADER (3x)");
+        wg_rect(VX - 1, VY - 1, 338, 206, 0x38BDF8);
+        shd::blit_3x(wg_canvas, wg_w, VX, VY);
+
+        // Right: LOOM UI 4.0 Shader Uniform Sliders & SMP Telemetry
+        loom::panel(360, 40, 254, 254, 0x081224, 0x204070, 0x38BDF8, "SHADER UNIFORMS & 12C");
+        loom::row_begin(370, 68, 18, 6);
+        spd_val = loom::slider(234, "Speed", spd_val, 1, 6, 0x4ADE80);
+        loom::row_end();
+        loom::row_begin(370, 94, 18, 6);
+        shd::set_zoom(loom::slider(234, "Zoom", shd::get_zoom(), 1, 6, 0x38BDF8));
+        loom::row_end();
+        loom::row_begin(370, 120, 18, 6);
+        shd::set_hue(loom::slider(234, "Hue Shift", shd::get_hue(), 0, 63, 0xF472B6));
+        loom::row_end();
+
+        wg_fill_rect(370, 150, 234, 1, 0x204070);
+        fmt::sprintf(line_s, 54, "Workers : %dC SMP | %d ms", mp::get_w(), shd::get_ms(), 0, 0);
+        loom::q_glyph(370, 162, 10 | 0x10000, 0xFF4ADE80, line_s);
+        fmt::sprintf(line_s, 54, "Shaded  : %d px / frame", mp::reduce_sum(), 0, 0, 0);
+        loom::q_glyph(370, 184, 10, 0xFF38BDF8, line_s);
+        loom::q_glyph(370, 208, 9, 0xFFFACC15, "Keys: 1-4 Shader | Space | E:BMP");
+
+        loom::row_begin(370, 236, 22, 6);
+        if (loom::btn(114, "EXPORT BMP", 0x0F3A26, 0x4ADE80) != 0) { do_export_bmp(); }
+        if (loom::btn(114, "COPY HUD",   0x241644, 0xC084FC) != 0) {
+            fmt::sprintf(line_s, 54, "KALEIDO 12C: %dms | %dpx", shd::get_ms(), mp::reduce_sum(), 0, 0);
+            clip_set(line_s);
+        }
+        loom::row_end();
+
+        // Footer
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | mp_pool 2");
+
+        loom::end();
+        for (spin = 0; spin < 1600; spin += 1) {}
+    }
+    return 0;
+}
