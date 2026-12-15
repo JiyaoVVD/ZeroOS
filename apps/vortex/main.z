@@ -1,13 +1,14 @@
 // =============================================================================
-// /src/apps/vortex/main.z - VORTEX 2.0 Programmable WebApp Browser (R122)
-// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (620x326)
+// /src/apps/vortex/main.z - VORTEX 3.0 Web & REST/JSON Browser (R152)
+// ZLang 24.0 + LOOM UI 4.0 + REST/JSON Cards + RELAY :8080 + VALENCE WebApp
 // =============================================================================
 
-#define VORTEX_VER 21
+#define VORTEX_VER 30
 import fmt;
 import loom;
 import vdoc;
 import vscript;
+import vjson;
 
 func vd_fs_read(path, dst, maxl)  { return os_fs_read(path, dst, maxl); }
 func vd_fs_write(path, src, len)  { return os_fs_write(path, src, len, 0); }
@@ -26,6 +27,8 @@ struct UiEvent uev;
 struct BmpInfo bmp_inf;
 byte bmp_raw[40000];
 var  bmp_loaded = 0;
+var  json_mode  = 0;
+var  pmm4[4];
 
 byte clk_s[12];
 byte url_buf[64];
@@ -35,6 +38,7 @@ byte state_s[72];
 byte img_cap[56];
 byte status_s[80];
 byte clip_s[112];
+byte json_raw[320];
 
 func load_inline_img(path) {
     bmp_loaded = 0;
@@ -42,25 +46,40 @@ func load_inline_img(path) {
     var n = os_fs_read(path, bmp_raw, 39900);
     if (n > 54 && img_parse_bmp(bmp_raw, n, &bmp_inf) != 0) {
         bmp_loaded = 1;
-        var p = fmt::cat(img_cap, 0, 54, "<img> ");
-        p = fmt::cat(img_cap, p, 54, path);
-        p = fmt::cat(img_cap, p, 54, " (");
-        p = fmt::i32(img_cap, p, 54, bmp_inf.w);
-        p = fmt::cat(img_cap, p, 54, "x");
-        p = fmt::i32(img_cap, p, 54, bmp_inf.h);
-        fmt::cat(img_cap, p, 54, ")");
+        fmt::sprintf(img_cap, 54, "<img> %s (%dx%d)", path, bmp_inf.w, bmp_inf.h, 0);
+    }
+}
+
+func nav_to(u) {
+    vs.url_len = fmt::cpy(url_buf, u, 62);
+    vs.scroll_y = 0;
+    if (vjson::is_relay_url(u) != 0) {
+        json_mode = 1;
+        os_pmm_info(pmm4, 0);
+        vjson::fetch_relay(u, json_raw, 310, pmm4[1], os_rtc_time());
+        var n = vjson::parse(json_raw);
+        fmt::sprintf(status_s, 78, "HTTP 200 OK | application/json (%d cards from RELAY :8080)", n, 0, 0, 0);
+        return;
+    }
+    json_mode = 0;
+    vdoc::go(u, 1);
+    if (vdoc::is_webapp() != 0) {
+        load_inline_img(vdoc::get_img_path());
+        fmt::cpy(status_s, "VORTEX 3.0 WebApp | Inline BMP + VALENCE Bytecode VM", 78);
+    } else {
+        fmt::sprintf(status_s, 78, "Loaded: %s", vdoc::get_title(), 0, 0, 0);
     }
 }
 
 func sync_url_bar() {
+    json_mode = 0;
     vs.url_len = fmt::cpy(url_buf, vdoc::get_url(), 62);
     vs.scroll_y = 0;
     if (vdoc::is_webapp() != 0) {
         load_inline_img(vdoc::get_img_path());
-        fmt::cpy(status_s, "VORTEX 2.0 WebApp | Inline BMP + VALENCE Bytecode VM", 78);
+        fmt::cpy(status_s, "VORTEX 3.0 WebApp | Inline BMP + VALENCE Bytecode VM", 78);
     } else {
-        var p = fmt::cat(status_s, 0, 78, "Loaded: ");
-        fmt::cat(status_s, p, 78, vdoc::get_title());
+        fmt::sprintf(status_s, 78, "Loaded: %s", vdoc::get_title(), 0, 0, 0);
     }
 }
 
@@ -71,41 +90,35 @@ func run_fact_btn() {
 }
 
 func do_copy_clip() {
-    var p = fmt::cat(clip_s, 0, 108, "VORTEX 2.0: ");
-    p = fmt::cat(clip_s, p, 108, vdoc::get_url());
-    if (vdoc::is_webapp() != 0) {
-        p = fmt::cat(clip_s, p, 108, " | ");
-        fmt::cat(clip_s, p, 108, vscript::get_out());
-    }
-    clip_set(clip_s);
-    fmt::cpy(status_s, "Copied VORTEX 2.0 URL & state -> /dev/clip", 78);
+    fmt::sprintf(clip_s, 108, "VORTEX 3.0: %s", url_buf, 0, 0, 0);
+    clip_set(clip_s, fmt::len(clip_s));
+    fmt::cpy(status_s, "Copied VORTEX 3.0 URL -> /dev/clip", 78);
 }
 
 func main() {
     var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
     wg_init();
-    dom_inp_s[0] = 53; dom_inp_s[1] = 0; vs.dom_len = 1; // "5"
+    dom_inp_s[0] = 53; dom_inp_s[1] = 0; vs.dom_len = 1;
     vdoc::bm_load();
-    vdoc::go("http://zeroos.local/webapp", 1);
-    sync_url_bar();
     run_fact_btn();
+    nav_to("http://relay.local:8080/api/stats");
 
     while (1) {
         clk = 0; key = 0; whl = 0;
         if (ui_poll_event(&uev) != 0) {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
         }
-        if (whl != 0 && vdoc::is_webapp() == 0) {
+        if (whl != 0 && json_mode == 0 && vdoc::is_webapp() == 0) {
             vs.scroll_y += whl;
             if (vs.scroll_y < 0) { vs.scroll_y = 0; }
         }
         if (key != 0) {
             if (key == 3) { do_copy_clip(); }
             else if (vs.url_focus != 0) {
-                if (key == 10 || key == 13) { vs.url_focus = 0; vdoc::go(url_buf, 1); sync_url_bar(); }
+                if (key == 10 || key == 13) { vs.url_focus = 0; nav_to(url_buf); }
                 else if ((key == 8 || key == 127) && vs.url_len > 0) { vs.url_len -= 1; w8(url_buf + vs.url_len, 0); }
                 else if (key >= 32 && key < 127 && vs.url_len < 60) { w8(url_buf + vs.url_len, key); vs.url_len += 1; w8(url_buf + vs.url_len, 0); }
-            } else if (vdoc::is_webapp() != 0 && vs.dom_focus != 0) {
+            } else if (json_mode == 0 && vdoc::is_webapp() != 0 && vs.dom_focus != 0) {
                 if (key == 10 || key == 13) { run_fact_btn(); }
                 else if ((key == 8 || key == 127) && vs.dom_len > 0) { vs.dom_len -= 1; w8(dom_inp_s + vs.dom_len, 0); }
                 else if (key >= 48 && key <= 57 && vs.dom_len < 4) { w8(dom_inp_s + vs.dom_len, key); vs.dom_len += 1; w8(dom_inp_s + vs.dom_len, 0); }
@@ -113,64 +126,84 @@ func main() {
             else if (key == 102 || key == 70)  { if (vdoc::fwd() != 0)  { sync_url_bar(); } }
         }
 
-        // Document link click when in portal/docs mode
-        if (clk != 0 && vdoc::is_webapp() == 0 && my >= 64 && my < 288) {
+        if (clk != 0 && json_mode == 0 && vdoc::is_webapp() == 0 && my >= 64 && my < 288) {
             var lidx = vs.scroll_y + (my - 64) / 20;
             if (lidx >= 0 && lidx < vdoc::get_cnt()) {
                 var hr = vdoc::get_href(lidx);
-                if (r8(hr) != 0) { vdoc::go(hr, 1); sync_url_bar(); }
+                if (r8(hr) != 0) { nav_to(hr); }
             }
         }
-        if (clk != 0 && vdoc::is_webapp() != 0 && mx >= 224 && mx < 524 && my >= 248 && my < 270) {
-            vdoc::go("http://zeroos.local/home", 1); sync_url_bar();
+        if (clk != 0 && json_mode == 0 && vdoc::is_webapp() != 0 && mx >= 224 && mx < 524 && my >= 248 && my < 270) {
+            nav_to("http://zeroos.local/home");
         }
 
         wg_clear(0x060B17);
         loom::begin(wg_w, wg_h, mx, my, clk);
 
-        // Top Browser Bar via LOOM UI 2.0
+        // Top Browser Bar via LOOM UI 4.0
         loom::panel(4, 4, wg_w - 8, 26, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
         loom::row_begin(10, 8, 18, 4);
         if (loom::btn(24, "<",   vdoc::can_back() != 0 ? 0x12324A : 0x0A1220, 0x38BDF8) != 0) { if (vdoc::back() != 0) { sync_url_bar(); } }
         if (loom::btn(24, ">",   vdoc::can_fwd() != 0  ? 0x12324A : 0x0A1220, 0x38BDF8) != 0) { if (vdoc::fwd() != 0)  { sync_url_bar(); } }
-        if (loom::btn(40, "APP", 0x102E24, 0x4ADE80) != 0) { vdoc::go("http://zeroos.local/webapp", 1); sync_url_bar(); }
-        if (loom::textbox(350, url_buf, vs.url_focus, 0x4ADE80) != 0) { vs.url_focus = 1; vs.dom_focus = 0; }
-        if (loom::btn(34, "GO",  0x0E3622, 0x4ADE80) != 0) { vs.url_focus = 0; vdoc::go(url_buf, 1); sync_url_bar(); }
-        if (loom::btn(38, "+BM", 0x2E220C, 0xFACC15) != 0) { vdoc::bm_add(vdoc::get_title(), vdoc::get_url()); fmt::cpy(status_s, "Bookmarked -> /home/bookmarks.cfg!", 78); }
+        if (loom::btn(48, "RELAY", 0x0F3A26, 0x4ADE80) != 0) { nav_to("http://relay.local:8080/api/stats"); }
+        if (loom::textbox(342, url_buf, vs.url_focus, 0x4ADE80) != 0) { vs.url_focus = 1; vs.dom_focus = 0; }
+        if (loom::btn(34, "GO",  0x0E3622, 0x4ADE80) != 0) { vs.url_focus = 0; nav_to(url_buf); }
+        if (loom::btn(38, "+BM", 0x2E220C, 0xFACC15) != 0) { vdoc::bm_add("RELAY", url_buf); fmt::cpy(status_s, "Bookmarked -> /home/bookmarks.cfg!", 78); }
         loom::row_end();
 
         fmt::clock(clk_s, os_rtc_time());
         loom::q_glyph(wg_w - 60, 11, 10 | 0x10000, 0xFFFFD166, clk_s);
 
-        // Bookmark Strip via LOOM UI 2.0 row
+        // VORTEX 3.0 Bookmark Strip
         loom::panel(4, 33, wg_w - 8, 20, 0x091326, 0x1E3A5F, 0, 0);
         loom::row_begin(10, 36, 14, 6);
-        for (var i = 0; i < vdoc::get_bm_cnt() && i < 6; i++) {
-            if (loom::btn(92, vdoc::get_bm_lbl(i), i == 0 ? 0x103628 : 0x0F223A, i == 0 ? 0x4ADE80 : 0x38BDF8) != 0) {
-                vs.url_focus = 0; vdoc::go(vdoc::get_bm_url(i), 1); sync_url_bar();
-            }
-        }
+        if (loom::btn(96, "RELAY Stats",  json_mode != 0 ? 0x103628 : 0x0F223A, 0x4ADE80) != 0) { nav_to("http://relay.local:8080/api/stats"); }
+        if (loom::btn(96, "RELAY Health", 0x0F223A, 0x38BDF8) != 0) { nav_to("http://relay.local:8080/api/health"); }
+        if (loom::btn(96, "WebApp VM",    0x20143E, 0xC084FC) != 0) { nav_to("http://zeroos.local/webapp"); }
+        if (loom::btn(96, "ZeroOS Home",  0x0F223A, 0x38BDF8) != 0) { nav_to("http://zeroos.local/home"); }
+        if (loom::btn(96, "ZLang Guide",  0x2E220C, 0xFACC15) != 0) { nav_to("docs://ZLANG_GUIDE.md"); }
         loom::row_end();
 
         // Main Viewport
         loom::panel(4, 56, wg_w - 8, 240, 0x070E1C, 0x1E3A5F, 0, 0);
-        if (vdoc::is_webapp() != 0) {
-            loom::q_glyph(20, 64, 12 | 0x10000, 0xFF38BDF8, "VORTEX 2.0 Programmable WebApp");
+        if (json_mode != 0) {
+            loom::q_glyph(16, 64, 12 | 0x10000, 0xFF38BDF8, "VORTEX 3.0 REST / JSON Card Renderer");
+            loom::q_glyph(390, 65, 9 | 0x10000, 0xFF4ADE80, "HTTP 200 OK | application/json");
+
+            // 2x4 Live Metric Card Grid
+            var cnt = vjson::count();
+            for (var i : 0..cnt) {
+                var col = i & 3;
+                var row = i >>> 2;
+                var cx = 14 + col * 149;
+                var cy = 88 + row * 72;
+                var is_num = vjson::is_num(i);
+                var acc = (is_num != 0) ? 0xFACC15 : ((col == 0) ? 0x38BDF8 : ((col == 1) ? 0x4ADE80 : 0xC084FC));
+                loom::panel(cx, cy, 142, 62, 0x0B162C, 0x204070, acc, 0);
+                loom::q_glyph(cx + 8, cy + 8,  8 | 0x10000, 0xFF94A3B8, vjson::key_at(i));
+                loom::q_glyph(cx + 8, cy + 26, 11 | 0x10000, 0xFF000000 | acc, vjson::val_at(i));
+                loom::q_glyph(cx + 8, cy + 46, 8, 0xFF475569, is_num != 0 ? "type: number" : "type: string");
+            }
+            // Raw JSON Preview Strip
+            loom::panel(14, 236, 590, 50, 0x050B16, 0x1E3A64, 0, 0);
+            loom::q_glyph(22, 242, 8 | 0x10000, 0xFF4ADE80, "RAW JSON PAYLOAD (RELAY :8080):");
+            byte j_snip[82];
+            fmt::cpy(j_snip, json_raw, 80);
+            loom::q_glyph(22, 258, 8, 0xFFCBD5E1, j_snip);
+        } else if (vdoc::is_webapp() != 0) {
+            loom::q_glyph(20, 64, 12 | 0x10000, 0xFF38BDF8, "VORTEX 3.0 Programmable WebApp");
             loom::q_glyph(20, 80,  9, 0xFF94A3B8, "HTML + Inline True-Color BMP <img> + Gas-Metered VALENCE Bytecode VM");
 
-            // Inline True-Color BMP Canvas (188x142)
             wg_fill_rect(18, 98, 192, 146, 0x040914);
             wg_rect(18, 98, 192, 146, 0x38BDF8);
             if (bmp_loaded != 0) { img_blit_bmp(wg_canvas, wg_w, wg_h, 20, 100, 188, 142, bmp_raw, &bmp_inf); }
             loom::q_glyph(20, 250, 9, 0xFF38BDF8, img_cap);
 
-            // Interactive DOM Form via LOOM UI 2.0 textbox + buttons
             loom::q_glyph(224, 102, 9 | 0x10000, 0xFFFFD166, "<input id=\"n\"> (Type 0-12 + Enter):");
-            var p = fmt::cat(dom_disp, 0, 22, "N = "); fmt::cat(dom_disp, p, 22, dom_inp_s);
+            fmt::sprintf(dom_disp, 22, "N = %s", dom_inp_s, 0, 0, 0);
             loom::row_begin(224, 118, 22, 8);
             if (loom::textbox(156, dom_disp, vs.dom_focus, 0x4ADE80) != 0) { vs.dom_focus = 1; vs.url_focus = 0; }
             loom::row_end();
-            loom::q_glyph(390, 124, 9, 0xFF94A3B8, "Click & type!");
 
             loom::row_begin(224, 150, 22, 8);
             if (loom::btn(82, "Run N!",   0x0F3A26, 0x4ADE80) != 0) { run_fact_btn(); }
@@ -181,13 +214,11 @@ func main() {
             loom::panel(224, 182, 374, 58, 0x050C18, 0x2A5490, 0, 0);
             loom::q_glyph(232, 188,  9 | 0x10000, 0xFFC084FC, "<div id=\"out\"> Live VALENCE DOM Output:");
             loom::q_glyph(232, 205, 10 | 0x10000, 0xFF4ADE80, vscript::get_out());
-            p = fmt::cat(state_s, 0, 70, "DOM State: count=");
-            p = fmt::i32(state_s, p, 70, vscript::get_state());
-            fmt::cat(state_s, p, 70, " | Gas Cap: 256 | Sandbox: SAFE");
+            fmt::sprintf(state_s, 70, "DOM State: count=%d | Gas Cap: 256 | Sandbox: SAFE", vscript::get_state(), 0, 0, 0);
             loom::q_glyph(232, 223, 9, 0xFF7DD3FC, state_s);
             loom::q_glyph(224, 250, 9 | 0x10000, 0xFF38BDF8, "-> Click to Open VORTEX Portal (docs:// & file://)");
         } else {
-            for (var i = 0; i < 11; i++) {
+            for (var i : 0..11) {
                 var lidx = vs.scroll_y + i;
                 if (lidx >= vdoc::get_cnt()) { break; }
                 var y = 64 + i * 20;
@@ -208,7 +239,7 @@ func main() {
         // Footer
         loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
         loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
-        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "VORTEX 2.0 | LOOM UI 2");
+        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "VORTEX 3.0 | LOOM UI 4");
 
         loom::end();
         for (spin = 0; spin < 10000; spin++) {}

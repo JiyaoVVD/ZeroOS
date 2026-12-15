@@ -1,0 +1,78 @@
+// =============================================================================
+// /src/tests/test_r152.z - Release 152 VORTEX 3.0 + ORACLE AI 3.0 Suite
+// Tests: REST/JSON Card Parser, RELAY :8080 Route, VALENCE VM, ZLang 24 Gen
+// =============================================================================
+
+import fmt;
+import vjson;
+import vscript;
+import ogen3;
+
+byte j_buf[320];
+byte rd_buf[64];
+
+func put_str(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; }
+}
+func put_int(v) {
+    byte b[16]; fmt::i32(b, 0, 14, v); put_str(b);
+}
+func str_eq(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i += 1;
+    }
+}
+
+func main() {
+    var pass = 0;
+    put_str("========================================\n");
+    put_str("  Release 152 VORTEX 3.0 + ORACLE 3.0   \n");
+    put_str("========================================\n");
+
+    // 1. VORTEX 3.0 RELAY :8080 REST/JSON Card Parser
+    var jl = vjson::fetch_relay("http://relay.local:8080/api/stats", j_buf, 310, 512, 12345);
+    var n  = vjson::parse(j_buf);
+    if (jl > 80 && n == 8 && str_eq(vjson::key_at(0), "service") != 0 &&
+        str_eq(vjson::val_at(1), "AURA 8.0") != 0 && vjson::is_num(4) == 1) {
+        put_str("[PASS] 1. VORTEX 3.0 RELAY :8080 JSON Parser (8 cards, typed num/str)\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 1. VORTEX 3.0 JSON Parser\n");
+    }
+
+    // 2. VORTEX 3.0 VALENCE Gas-Metered Script VM
+    vscript::set_input_str("5");
+    vscript::exec_script(0);
+    if (fmt::len(vscript::get_out()) > 4) {
+        put_str("[PASS] 2. VORTEX 3.0 VALENCE Gas VM: "); put_str(vscript::get_out()); put_str("\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 2. VORTEX 3.0 VALENCE VM\n");
+    }
+
+    // 3. ORACLE AI 3.0 4-Template ZLang 24.0 Code Generator & /home/oracle_gen.z Roundtrip
+    var ok_all = 1;
+    for (var ti : 0..4) {
+        if (ogen3::generate(ti) < 120) { ok_all = 0; }
+    }
+    var sz = ogen3::generate(0);
+    fs_format();
+    fs_mkdir("/home");
+    var ww = fs_write("/home/oracle_gen.z", ogen3::code_ptr(), sz, 1);
+    var wr = fs_read("/home/oracle_gen.z", rd_buf, 32);
+    if (ok_all != 0 && ww == sz && wr == 32 && r8(rd_buf) == '/' && r8(rd_buf + 1) == '/') {
+        put_str("[PASS] 3. ORACLE AI 3.0 4 Templates + /home/oracle_gen.z ("); put_int(sz); put_str(" B) OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 3. ORACLE AI 3.0 Generator\n");
+    }
+
+    put_str("RESULT: "); put_int(pass); put_str("/3 PASS\n");
+    if (pass == 3) { put_str("[R152 ALL PASS]\n"); }
+    return 0;
+}

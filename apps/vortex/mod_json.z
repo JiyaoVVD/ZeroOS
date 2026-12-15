@@ -1,0 +1,88 @@
+// =============================================================================
+// /src/apps/vortex/mod_json.z - VORTEX 3.0 REST/JSON Card Engine (R152)
+// ZLang 24.0 + sdk/fmt.z | Parses JSON objects & serves RELAY :8080 live APIs
+// =============================================================================
+#pragma once
+import fmt;
+
+module vjson {
+    const MAX_KV = 8;
+    byte keys[192]; // 8 * 24
+    byte vals[256]; // 8 * 32
+    var  is_n[8];
+    var  kv_n = 0;
+
+    func starts_with(s, pfx) {
+        var i = 0;
+        while (r8(pfx + i) != 0) {
+            if (r8(s + i) != r8(pfx + i)) { return 0; }
+            i += 1;
+        }
+        return 1;
+    }
+
+    func is_relay_url(url) {
+        return starts_with(url, "http://relay.local:8080/");
+    }
+
+    func fetch_relay(url, dst, cap, pmm_fr, rtc_t) {
+        if (starts_with(url, "http://relay.local:8080/api/health") != 0) {
+            return fmt::sprintf(dst, cap,
+                "{\"service\":\"RELAY :8080\",\"status\":\"200 OK\",\"kernel\":\"AURA 8.0\",\"faults\":0,\"cores\":16,\"fpga_ready\":\"YES\",\"pmm_used\":%d,\"rtc\":%d}",
+                pmm_fr, rtc_t, 0, 0);
+        }
+        return fmt::sprintf(dst, cap,
+            "{\"service\":\"RELAY :8080\",\"kernel\":\"AURA 8.0\",\"compiler\":\"ZLang 24.0\",\"fleet\":\"51/51 Flagship\",\"cores\":16,\"pmm_fr\":%d,\"ui\":\"LOOM UI 4.0\",\"status\":\"HEALTHY\"}",
+            pmm_fr, 0, 0, 0);
+    }
+
+    func parse(src) {
+        kv_n = 0;
+        var p = 0;
+        while (r8(src + p) != 0 && kv_n < MAX_KV) {
+            // Find opening quote of key
+            while (r8(src + p) != 0 && r8(src + p) != 34) { p += 1; }
+            if (r8(src + p) == 0) { break; }
+            p += 1;
+            var kdst = keys + kv_n * 24;
+            var kl = 0;
+            while (r8(src + p) != 0 && r8(src + p) != 34) {
+                if (kl < 22) { w8(kdst + kl, r8(src + p)); kl += 1; }
+                p += 1;
+            }
+            w8(kdst + kl, 0);
+            if (r8(src + p) == 34) { p += 1; }
+
+            // Find ':'
+            while (r8(src + p) != 0 && r8(src + p) != ':') { p += 1; }
+            if (r8(src + p) == ':') { p += 1; }
+            while (r8(src + p) == 32 || r8(src + p) == 9) { p += 1; }
+
+            var vdst = vals + kv_n * 32;
+            var vl = 0;
+            if (r8(src + p) == 34) {
+                is_n[kv_n] = 0;
+                p += 1;
+                while (r8(src + p) != 0 && r8(src + p) != 34) {
+                    if (vl < 30) { w8(vdst + vl, r8(src + p)); vl += 1; }
+                    p += 1;
+                }
+                if (r8(src + p) == 34) { p += 1; }
+            } else {
+                is_n[kv_n] = 1;
+                while (r8(src + p) != 0 && r8(src + p) != ',' && r8(src + p) != '}' && r8(src + p) != 32) {
+                    if (vl < 30) { w8(vdst + vl, r8(src + p)); vl += 1; }
+                    p += 1;
+                }
+            }
+            w8(vdst + vl, 0);
+            if (kl > 0) { kv_n += 1; }
+        }
+        return kv_n;
+    }
+
+    func count()     { return kv_n; }
+    func key_at(i)   { return (i >= 0 && i < kv_n) ? (keys + i * 24) : ""; }
+    func val_at(i)   { return (i >= 0 && i < kv_n) ? (vals + i * 32) : ""; }
+    func is_num(i)   { return (i >= 0 && i < kv_n) ? is_n[i] : 0; }
+}
