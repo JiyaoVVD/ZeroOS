@@ -1069,7 +1069,7 @@ func sp_file_card(x, y, w, h, title, path, acc_argb) {
 func hor_cat_ok(alias, cat) {
     if (cat == 0) { return 1; }
     if (cat == 1) { // DEV (10)
-        return (str_eq(alias,"ide") || str_eq(alias,"shell") || str_eq(alias,"anvil") || str_eq(alias,"valence") || str_eq(alias,"oracle") || str_eq(alias,"cortex") || str_eq(alias,"sigma") || str_eq(alias,"vector") || str_eq(alias,"orchestra") || str_eq(alias,"cadence")) ? 1 : 0;
+        return (str_eq(alias,"ide") || str_eq(alias,"shell") || str_eq(alias,"anvil") || str_eq(alias,"valence") || str_eq(alias,"oracle") || str_eq(alias,"cortex") || str_eq(alias,"sigma") || str_eq(alias,"vector") || str_eq(alias,"orchestra") || str_eq(alias,"cadence") || str_eq(alias,"scope")) ? 1 : 0;
     }
     if (cat == 2) { // MEDIA & SIM (11)
         return (str_eq(alias,"prism") || str_eq(alias,"titan") || str_eq(alias,"symphony") || str_eq(alias,"sonic") || str_eq(alias,"spectra") || str_eq(alias,"spark") || str_eq(alias,"canvas") || str_eq(alias,"kinetic") || str_eq(alias,"arcade") || str_eq(alias,"alchemist") || str_eq(alias,"voyager")) ? 1 : 0;
@@ -1103,8 +1103,8 @@ func draw_horizon_spotlight() {
     aura_glyph_draw(px + pw - 172, py + 31, 13 | 0x10000, 0xFFFFD166, "HORIZON 3.5");
 
     // HORIZON 3.5 Category Filter Pills with Live 42/42 Counts
-    if (aura_pill_btn(px + 20,  py + 68, 84, 22, "ALL (42)", hor_cat == 0 ? 0x12385C : 0x0C1A32, hor_cat == 0 ? COL_CYAN : COL_GRAY, "All 42 Flagship Apps")) { hor_cat = 0; hor_page = 0; }
-    if (aura_pill_btn(px + 110, py + 68, 84, 22, "DEV (10)", hor_cat == 1 ? 0x0F3A26 : 0x0C1A32, hor_cat == 1 ? COL_GREEN : COL_GRAY, "Dev, Logic & AI")) { hor_cat = 1; hor_page = 0; }
+    if (aura_pill_btn(px + 20,  py + 68, 84, 22, "ALL (43)", hor_cat == 0 ? 0x12385C : 0x0C1A32, hor_cat == 0 ? COL_CYAN : COL_GRAY, "All 42 Flagship Apps")) { hor_cat = 0; hor_page = 0; }
+    if (aura_pill_btn(px + 110, py + 68, 84, 22, "DEV (11)", hor_cat == 1 ? 0x0F3A26 : 0x0C1A32, hor_cat == 1 ? COL_GREEN : COL_GRAY, "Dev, Logic & AI")) { hor_cat = 1; hor_page = 0; }
     if (aura_pill_btn(px + 200, py + 68, 96, 22, "MEDIA(11)",hor_cat == 2 ? 0x261242 : 0x0C1A32, hor_cat == 2 ? 0xC084FC : COL_GRAY, "Media, 3D & Sim")) { hor_cat = 2; hor_page = 0; }
     if (aura_pill_btn(px + 302, py + 68, 96, 22, "NET (10)", hor_cat == 3 ? 0x2E220C : 0x0C1A32, hor_cat == 3 ? COL_YELLOW : COL_GRAY, "Net, DB & Security")) { hor_cat = 3; hor_page = 0; }
     if (aura_pill_btn(px + 404, py + 68, 98, 22, "LIFE (11)",hor_cat == 4 ? 0x10324A : 0x0C1A32, hor_cat == 4 ? COL_CYAN : COL_GRAY, "Productivity & Sys")) { hor_cat = 4; hor_page = 0; }
@@ -1318,7 +1318,7 @@ func draw_desktop_aura() {
     if (aura_dock_item(132, ICO_SQL,   "STRATA 2",   "WAL+BTree",  COL_CYAN,    "Open STRATA 2.0 ACID WAL+B-Tree SQL Engine")) {
         spawn_alias_safe("strata2");
     }
-    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 21.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
+    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 22.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
         spawn_alias_safe("ide");
     }
     if (aura_dock_item(228, ICO_WEB,   "MERIDIAN",   "HTTPS+DNS",  COL_BLUE,    "Open MERIDIAN TLS/HTTPS Network Client")) {

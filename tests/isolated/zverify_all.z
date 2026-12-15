@@ -1,5 +1,5 @@
 // =============================================================================
-// /src/tests/zverify_all.z - ZeroOS 26.0 Release 138 Full-Stack Verification
+// /src/tests/zverify_all.z - ZeroOS 26.0 Release 142 Full-Stack Verification
 // Compiled with ZLang 17.0 (/sys/zsc3.rom) | Audits all 8 architectural pillars
 // 19/19 All-Flagship Fleet + ZLang 17.0 Array Initializer Lists
 // =============================================================================
@@ -142,7 +142,8 @@ func app_path(i) {
     if (i == 38) { return "/bin/beacon.app"; }
     if (i == 39) { return "/bin/alchemist.app"; }
     if (i == 40) { return "/bin/cadence.app"; }
-    return "/bin/voyager.app";
+    if (i == 41) { return "/bin/voyager.app"; }
+    return "/bin/scope.app";
 }
 
 func desk_path(i) {
@@ -187,7 +188,8 @@ func desk_path(i) {
     if (i == 38) { return "/etc/apps/beacon.desktop"; }
     if (i == 39) { return "/etc/apps/alchemist.desktop"; }
     if (i == 40) { return "/etc/apps/cadence.desktop"; }
-    return "/etc/apps/voyager.desktop";
+    if (i == 41) { return "/etc/apps/voyager.desktop"; }
+    return "/etc/apps/scope.desktop";
 }
 
 func seed_ramdisk_fs() {
@@ -249,7 +251,7 @@ func main() {
     mnt = fs_mount();
     if (mnt == 0) { seed_ramdisk_fs(); }
 
-    puts_u("=== ZeroOS 26.0 Release 138 Full-Stack Verification ===\n");
+    puts_u("=== ZeroOS 26.0 Release 142 Full-Stack Verification ===\n");
 
     // [1/8] ZLang 17.0 Language, Preprocessor & Initializer Lists
     ok = 0;
@@ -294,7 +296,7 @@ func main() {
         if (fsize(app_path(i)) > 0 && fsize(desk_path(i)) > 0) { cnt = cnt + 1; }
     }
     ok = (cnt == FLAGSHIP_CNT && fsize("/bin/lumen.app") > 20000 && fsize("/bin/zsettings.app") > 15000);
-    puts_u("[4/8] 42/42 All-Flagship Fleet (+CADENCE,+VOYAGER)   ... ");
+    puts_u("[4/8] 43/43 All-Flagship Fleet (+SCOPE)   ... ");
     passed += print_res(ok);
 
     // [5/8] ZSO 2.0 Shared Libraries
@@ -330,7 +332,7 @@ func main() {
 
     puts_u("RESULT: "); puti_u(passed); puts_u("/8 PASS");
     if (passed == 8) {
-        puts_u(" -- ZEROOS 26.0 RELEASE 138 (42/42 FLEET) VERIFIED!\n");
+        puts_u(" -- ZEROOS 26.0 RELEASE 142 (43/43 FLEET) VERIFIED!\n");
     } else {
         puts_u(" -- VERIFICATION INCOMPLETE!\n");
     }

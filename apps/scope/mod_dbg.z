@@ -1,0 +1,224 @@
+// =============================================================================
+// /src/apps/scope/mod_dbg.z - SCOPE Symbolic Source & ZS-32 Disasm Engine (R142)
+// Showcases ZLang 22.0 default function parameters + __FUNC__ + fmt::sprintf!
+// =============================================================================
+#pragma once
+typedef int i32;
+import fmt;
+
+module sdbg {
+    const MAX_SLN = 48;
+    const MAX_DIS = 48;
+
+    byte src_lines[3072]; // 48 * 64 B
+    i32  src_cnt = 0;
+    i32  bp_flag[48];
+    i32  cur_ln  = 0;
+
+    i32  bin_words[48];
+    i32  bin_cnt = 0;
+    i32  cur_pc  = 0;     // instruction index (0..bin_cnt-1)
+
+    // Live Register & Fault State
+    i32  reg_pc  = 0x00080000;
+    i32  reg_sp  = 0x000FFFC0;
+    i32  reg_lr  = 0x00080044;
+    i32  reg_r1  = 42;
+    i32  reg_r2  = 16;
+    i32  reg_r3  = 0;
+    i32  reg_r4  = 0;
+    i32  fault_epc = 0;
+    i32  tgt_idx   = 0;
+
+    byte fn_sym[40];
+    byte fault_s[64];
+    byte dis_tmp[64];
+    byte clip_s[96];
+
+    func target_src(idx) {
+        switch (idx % 3) {
+            case 0:  return "/src/tests/test_r142.z";
+            case 1:  return "/src/apps/cadence/mod_circ.z";
+            default: return "/src/apps/voyager/mod_nbody.z";
+        }
+    }
+
+    func target_bin(idx) {
+        switch (idx % 3) {
+            case 0:  return "/home/test_r142.rom";
+            case 1:  return "/bin/cadence.app";
+            default: return "/bin/voyager.app";
+        }
+    }
+
+    func reg_name(r) {
+        switch (r & 15) {
+            case 0:  return "R0";
+            case 1:  return "R1";
+            case 2:  return "R2";
+            case 3:  return "R3";
+            case 4:  return "R4";
+            case 5:  return "R5";
+            case 6:  return "R6";
+            case 7:  return "R7";
+            case 8:  return "R8";
+            case 9:  return "R9";
+            case 10: return "R10";
+            case 11: return "R11";
+            case 12: return "R12";
+            case 13: return "FP";
+            case 14: return "SP";
+            default: return "LR";
+        }
+    }
+
+    // Real ZS-32 32-bit machine-code instruction decoder!
+    func decode_insn(word, pc_addr, out_buf, maxl) {
+        var opc = (word >>> 26) & 63;
+        var rd  = (word >>> 22) & 15;
+        var rs1 = (word >>> 18) & 15;
+        var rs2 = (word >>> 14) & 15;
+        var imm = word & 0x3FFF;
+        if ((imm & 0x2000) != 0) { imm = imm | 0xFFFFC000; }
+
+        if (word == 0)          { return fmt::sprintf(out_buf, maxl, "%x: HALT", pc_addr, 0, 0, 0); }
+        if (word == 0x40000000) { return fmt::sprintf(out_buf, maxl, "%x: NOP", pc_addr, 0, 0, 0); }
+        if (word == 0xAC000000) { return fmt::sprintf(out_buf, maxl, "%x: ECALL", pc_addr, 0, 0, 0); }
+        if (word == 0xA03C0000) { return fmt::sprintf(out_buf, maxl, "%x: RET", pc_addr, 0, 0, 0); }
+
+        switch (opc) {
+            case 1:  return fmt::sprintf(out_buf, maxl, "%x: ADD %s, %s, %s", pc_addr, reg_name(rd), reg_name(rs1), reg_name(rs2));
+            case 2:  return fmt::sprintf(out_buf, maxl, "%x: SUB %s, %s, %s", pc_addr, reg_name(rd), reg_name(rs1), reg_name(rs2));
+            case 3:  return fmt::sprintf(out_buf, maxl, "%x: MUL %s, %s, %s", pc_addr, reg_name(rd), reg_name(rs1), reg_name(rs2));
+            case 16: return fmt::sprintf(out_buf, maxl, "%x: ADDI %s, %s, %d", pc_addr, reg_name(rd), reg_name(rs1), imm);
+            case 18: return fmt::sprintf(out_buf, maxl, "%x: ORI %s, %s, %d", pc_addr, reg_name(rd), reg_name(rs1), imm);
+            case 24: return fmt::sprintf(out_buf, maxl, "%x: LUI %s, %d", pc_addr, reg_name(rd), word & 0x3FFFF, 0);
+            case 25: return fmt::sprintf(out_buf, maxl, "%x: LDW %s, %s, %d", pc_addr, reg_name(rd), reg_name(rs1), imm);
+            case 30: return fmt::sprintf(out_buf, maxl, "%x: STW %s, %s, %d", pc_addr, reg_name(rd), reg_name(rs1), imm);
+            case 33: return fmt::sprintf(out_buf, maxl, "%x: BEQ %s, %s, %d", pc_addr, reg_name(rd), reg_name(rs1), imm);
+            case 34: return fmt::sprintf(out_buf, maxl, "%x: BNE %s, %s, %d", pc_addr, reg_name(rd), reg_name(rs1), imm);
+            case 39: return fmt::sprintf(out_buf, maxl, "%x: CALL +%d", pc_addr, (word & 0x3FFFFF), 0, 0);
+            case 40: return fmt::sprintf(out_buf, maxl, "%x: JALR %s, %s, 0", pc_addr, reg_name(rd), reg_name(rs1), 0);
+            default: return fmt::sprintf(out_buf, maxl, "%x: OP%d %s, %s", pc_addr, opc, reg_name(rd), reg_name(rs1));
+        }
+    }
+
+    func load_source_buf(buf, len) {
+        src_cnt = 0; cur_ln = 0;
+        for (var k = 0; k < MAX_SLN; k += 1) { bp_flag[k] = 0; }
+        fmt::cpy(fn_sym, __FUNC__, 38); // ZLang 22.0 __FUNC__ macro!
+        var p = 0;
+        while (p < len && src_cnt < MAX_SLN) {
+            var dst = src_lines + src_cnt * 64;
+            var j = 0;
+            while (p < len && r8(buf + p) != 10 && j < 58) {
+                var c = r8(buf + p);
+                if (c != 13) { w8(dst + j, c); j += 1; }
+                p += 1;
+            }
+            while (p < len && r8(buf + p) != 10) { p += 1; }
+            if (p < len && r8(buf + p) == 10) { p += 1; }
+            w8(dst + j, 0);
+            // Detect func <name>( symbol for live symbol readout
+            if (j > 6 && r8(dst) == 'f' && r8(dst + 1) == 'u' && r8(dst + 2) == 'n' && r8(dst + 3) == 'c' && r8(dst + 4) == ' ') {
+                var fi = 5; var fk = 0;
+                while (fi < j && r8(dst + fi) != '(' && fk < 30) { w8(fn_sym + fk, r8(dst + fi)); fi += 1; fk += 1; }
+                w8(fn_sym + fk, 0);
+            }
+            src_cnt += 1;
+        }
+        if (src_cnt > 4) { bp_flag[4] = 1; }
+        if (src_cnt > 9) { bp_flag[9] = 1; }
+        cur_ln = (src_cnt > 2) ? 2 : 0;
+    }
+
+    func load_bin_buf(buf, len) {
+        bin_cnt = len >> 2;
+        if (bin_cnt > MAX_DIS) { bin_cnt = MAX_DIS; }
+        for (var i = 0; i < bin_cnt; i += 1) { bin_words[i] = r32(buf + (i << 2)); }
+        cur_pc = 0;
+        reg_pc = 0x00080000;
+        reg_sp = 0x000FFFC0;
+        reg_lr = 0x00080044;
+    }
+
+    func parse_fault_buf(buf, len) {
+        fault_epc = 0;
+        if (len <= 0) { fmt::cpy(fault_s, "LastFault: NONE (F:0 Clean)", 62); return 0; }
+        fmt::cpy(fault_s, buf, 62);
+        // Scan for "EPC=0x"
+        for (var i = 0; i + 8 < len; i += 1) {
+            if (r8(buf + i) == 'E' && r8(buf + i + 1) == 'P' && r8(buf + i + 2) == 'C' && r8(buf + i + 3) == '=') {
+                var p = i + 4;
+                if (r8(buf + p) == '0' && (r8(buf + p + 1) == 'x' || r8(buf + p + 1) == 'X')) { p += 2; }
+                var v = 0;
+                while (p < len) {
+                    var c = r8(buf + p);
+                    var d = -1;
+                    if (c >= '0' && c <= '9') { d = c - '0'; }
+                    else if (c >= 'A' && c <= 'F') { d = 10 + (c - 'A'); }
+                    else if (c >= 'a' && c <= 'f') { d = 10 + (c - 'a'); }
+                    if (d < 0) { break; }
+                    v = (v << 4) | d;
+                    p += 1;
+                }
+                fault_epc = v;
+                if (v > 0 && bin_cnt > 0) {
+                    cur_pc = ((v - 0x00080000) >> 2) % bin_cnt;
+                    if (cur_pc < 0) { cur_pc = 0; }
+                    reg_pc = v;
+                    if (src_cnt > 0) { cur_ln = cur_pc % src_cnt; }
+                }
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    // ZLang 22.0 Default Function Parameter! step_pc() defaults to n = 1!
+    func step_pc(n = 1) {
+        if (bin_cnt <= 0) { return 0; }
+        cur_pc = (cur_pc + n) % bin_cnt;
+        reg_pc = 0x00080000 + (cur_pc << 2);
+        reg_r1 = (reg_r1 + 7) & 0xFFFF;
+        reg_r2 = bin_words[cur_pc] & 0xFFFF;
+        reg_sp = 0x000FFFC0 - ((cur_pc & 7) << 2);
+        if (src_cnt > 0) { cur_ln = (cur_ln + n) % src_cnt; }
+        return cur_pc;
+    }
+
+    func run_to_bp() {
+        for (var s = 0; s < MAX_SLN; s += 1) {
+            step_pc(); // calls step_pc(1) via ZLang 22.0 default parameter!
+            if (bp_flag[cur_ln] != 0) { return cur_ln; }
+        }
+        return cur_ln;
+    }
+
+    func toggle_bp(ln) {
+        if (ln >= 0 && ln < MAX_SLN) { bp_flag[ln] ^= 1; }
+    }
+
+    func get_line(i)    { return src_lines + i * 64; }
+    func get_src_cnt()  { return src_cnt; }
+    func get_cur_ln()   { return cur_ln; }
+    func get_bp(i)      { return bp_flag[i]; }
+    func get_bin_cnt()  { return bin_cnt; }
+    func get_word(i)    { return bin_words[i]; }
+    func get_cur_pc()   { return cur_pc; }
+    func get_reg_pc()   { return reg_pc; }
+    func get_reg_sp()   { return reg_sp; }
+    func get_reg_lr()   { return reg_lr; }
+    func get_reg_r1()   { return reg_r1; }
+    func get_reg_r2()   { return reg_r2; }
+    func get_fault_s()  { return fault_s; }
+    func get_fault_epc(){ return fault_epc; }
+    func get_fn_sym()   { return fn_sym; }
+    func get_tgt()      { return tgt_idx; }
+    func next_tgt()     { tgt_idx = (tgt_idx + 1) % 3; return tgt_idx; }
+
+    func format_clip() {
+        fmt::sprintf(clip_s, 94, "SCOPE [%s] PC=%x SP=%x LN=%d", fn_sym, reg_pc, reg_sp, cur_ln + 1);
+        return clip_s;
+    }
+}

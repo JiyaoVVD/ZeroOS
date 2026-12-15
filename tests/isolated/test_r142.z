@@ -1,0 +1,76 @@
+// =============================================================================
+// /src/tests/test_r142.z - Release 142 Verification (ZLang 22.0 + SCOPE)
+// =============================================================================
+#pragma once
+import fmt;
+import sdbg;
+
+func put_s(s) { var i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+func streq(a, b) {
+    var i = 0;
+    while (1) {
+        if (r8(a + i) != r8(b + i)) { return 0; }
+        if (r8(a + i) == 0) { return 1; }
+        i += 1;
+    }
+}
+
+// ZLang 22.0 Default Function Parameters
+func scale(x, mul = 2, bias = 0) {
+    return x * mul + bias;
+}
+
+func check_fn_macro() {
+    return __FUNC__;
+}
+
+byte dec_out[64];
+
+func main() {
+    var pass = 0;
+    put_s("=== Release 142 Verification (ZLang 22.0 + SCOPE Symbolic Debugger) ==="); put_nl();
+
+    // 1. __ZLANG__ == 220 & __FUNC__ macro
+    var fn1 = check_fn_macro();
+    var fn2 = __FUNC__;
+    if (__ZLANG__ == 220 && streq(fn1, "check_fn_macro") != 0 && streq(fn2, "main") != 0) {
+        pass += 1; put_s("[PASS 1/4] ZLang 22.0 (__ZLANG__ == 220) + __FUNC__ macro OK"); put_nl();
+    } else { put_s("[FAIL 1/4] ZLang 22.0 / __FUNC__"); put_nl(); }
+
+    // 2. Default Function Parameters (1-arg, 2-arg, 3-arg calls)
+    var r1 = scale(5);          // 5*2 + 0 = 10
+    var r2 = scale(5, 3);       // 5*3 + 0 = 15
+    var r3 = scale(5, 3, 7);    // 5*3 + 7 = 22
+    if (r1 == 10 && r2 == 15 && r3 == 22) {
+        pass += 1; put_s("[PASS 2/4] Default function params (10, 15, 22) OK"); put_nl();
+    } else { put_s("[FAIL 2/4] Default params"); put_nl(); }
+
+    // 3. SCOPE mod_dbg source symbol parse + breakpoint run_to_bp() + ZS-32 decoder
+    var sample_src = "// test\nfunc compute(x) {\n  var y = x + 1;\n  return y;\n}\n";
+    sdbg::load_source_buf(sample_src, fmt::len(sample_src));
+    var fake_bin[4];
+    fake_bin[0] = (16 << 26) | (1 << 22) | (0 << 18) | 42; // ADDI R1, R0, 42
+    fake_bin[1] = 0xA03C0000;                               // RET
+    fake_bin[2] = 0xAC000000;                               // ECALL
+    fake_bin[3] = 0x40000000;                               // NOP
+    sdbg::load_bin_buf(fake_bin, 16);
+    sdbg::decode_insn(fake_bin[0], 0x00080000, dec_out, 60);
+    sdbg::toggle_bp(3);
+    var bp_ln = sdbg::run_to_bp();
+    if (streq(sdbg::get_fn_sym(), "compute") != 0 && bp_ln == 3 && fmt::len(dec_out) > 10) {
+        pass += 1; put_s("[PASS 3/4] SCOPE symbol parse, BP run_to_bp() & ZS-32 disasm OK"); put_nl();
+    } else { put_s("[FAIL 3/4] SCOPE disasm/BP"); put_nl(); }
+
+    // 4. SCOPE /proc/last_fault EPC parsing
+    var flt = "PID=7 NAME=demo EPC=0x00080008 CAUSE=PAGE_FAULT";
+    var fp = sdbg::parse_fault_buf(flt, fmt::len(flt));
+    if (fp != 0 && sdbg::get_fault_epc() == 0x00080008 && sdbg::get_cur_pc() == 2) {
+        pass += 1; put_s("[PASS 4/4] SCOPE /proc/last_fault EPC=0x00080008 mapping OK"); put_nl();
+    } else { put_s("[FAIL 4/4] SCOPE fault parse"); put_nl(); }
+
+    if (pass == 4) { put_s("R142 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R142 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

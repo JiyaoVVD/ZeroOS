@@ -1,5 +1,5 @@
 // =============================================================================
-// /src/apps/ide/main.z - CODEX IDE 5.0 Self-Hosted Workbench (R123)
+// /src/apps/ide/main.z - CODEX IDE 5.5 Self-Hosted Workbench (R123)
 // Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/zide.app, 620x326)
 // =============================================================================
 
@@ -117,7 +117,7 @@ func main() {
 
     wg_init();
     codex::open_tab(0);
-    fmt::cpy(bld_msg, "CODEX IDE 5.0 | ZLang 17.0 + LOOM UI 2.0", 78);
+    fmt::cpy(bld_msg, "CODEX IDE 5.5 | ZLang 17.0 + LOOM UI 2.0", 78);
     fmt::cpy(run_msg, "Ready | Ctrl+S:Save Ctrl+B:Build Ctrl+R:Run Ctrl+F:Find", 78);
     do_real_build();
     if (built_sz > 0) { do_real_run(); }
@@ -179,8 +179,8 @@ func main() {
 
             // Top Header + LOOM UI 2.0 File Tabs
             loom::panel(4, 4, wg_w - 8, 44, 0x0B162C, 0x224472, 0x38BDF8, 0);
-            loom::q_glyph(12, 7, 13 | 0x10000, 0xFF38BDF8, "CODEX IDE 5.0");
-            loom::q_glyph(456, 8, 9 | 0x10000, 0xFF4ADE80, "ZLang 17.0 LIVE");
+            loom::q_glyph(12, 7, 13 | 0x10000, 0xFF38BDF8, "CODEX IDE 5.5");
+            loom::q_glyph(456, 8, 9 | 0x10000, 0xFF4ADE80, "ZLang 22.0 LIVE");
             fmt::clock(clk_s, cur_t);
             loom::q_glyph(wg_w - 60, 8, 10 | 0x10000, 0xFFFFD166, clk_s);
 
@@ -203,7 +203,8 @@ func main() {
             if (loom::btn(60, "BUILD", 0x102A44, 0x38BDF8) != 0) { do_real_build(); dirty = 1; }
             loom::row_end();
             loom::row_begin(12, 223, 19, 6);
-            if (loom::btn(124, "RUN (Ctrl+R)", 0x2E220C, 0xFACC15) != 0) { do_real_run(); dirty = 1; }
+            if (loom::btn(58, "RUN", 0x2E220C, 0xFACC15) != 0) { do_real_run(); dirty = 1; }
+            if (loom::btn(60, "DEBUG", 0x381428, 0xFB7185) != 0) { os_fs_write("/tmp/scope_target.txt", "/home/hello.z", 13, 0); os_spawn("/bin/scope.app", "/bin/scope.app"); fmt::cpy(bld_msg, "Launched SCOPE Debugger!", 78); dirty = 1; }
             loom::row_end();
             loom::row_begin(12, 246, 19, 6);
             if (loom::btn(58, "FIND", 0x241644, 0xC084FC) != 0) { find_mode ^= 1; dirty = 1; }

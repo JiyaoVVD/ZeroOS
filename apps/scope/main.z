@@ -1,0 +1,171 @@
+// =============================================================================
+// /src/apps/scope/main.z - SCOPE Native Symbolic Source Debugger (R142)
+// ZLang 22.0 + LOOM UI 4.0 Zero-Flicker + fmt::sprintf + ZS-32 Disassembler
+// =============================================================================
+#pragma once
+import fmt;
+import loom;
+import sdbg;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte io_src[4096];
+byte io_bin[512];
+byte flt_buf[128];
+byte tgt_buf[64];
+byte line_s[78];
+byte dis_s[64];
+byte status_s[78];
+
+func load_target_files(custom_src) {
+    var sp = (custom_src != 0 && r8(custom_src) == '/') ? custom_src : sdbg::target_src(sdbg::get_tgt());
+    var bp = sdbg::target_bin(sdbg::get_tgt());
+    var sn = os_fs_read(sp, io_src, 4000);
+    if (sn < 0) { sn = 0; }
+    w8(io_src + sn, 0);
+    sdbg::load_source_buf(io_src, sn);
+
+    var bn = os_fs_read(bp, io_bin, 256);
+    if (bn < 0) { bn = 0; }
+    sdbg::load_bin_buf(io_bin, bn);
+
+    var fn = os_fs_read("/proc/last_fault", flt_buf, 120);
+    if (fn > 0) { w8(flt_buf + fn, 0); }
+    sdbg::parse_fault_buf(flt_buf, fn > 0 ? fn : 0);
+
+    fmt::sprintf(status_s, 76, "Loaded %s (%dL) + %s (%d insns)", sp, sdbg::get_src_cnt(), bp, sdbg::get_bin_cnt());
+}
+
+func main() {
+    const SRC_X = 8;
+    const SRC_Y = 60;
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
+    var src_scr = 0; var dis_scr = 0; var dirty = 1; var last_rtc = 0;
+
+    wg_init();
+    var hn = os_fs_read("/tmp/scope_target.txt", tgt_buf, 60);
+    if (hn > 3) {
+        w8(tgt_buf + hn, 0);
+        load_target_files(tgt_buf);
+    } else {
+        load_target_files(0);
+    }
+
+    while (1) {
+        clk = 0; key = 0; whl = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key; whl = uev.wheel;
+            if (clk != 0 || key != 0 || whl != 0) { dirty = 1; }
+        }
+        var now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) { last_rtc = now_rtc; dirty = 1; }
+        if (whl != 0) {
+            src_scr += whl;
+            if (src_scr < 0) { src_scr = 0; }
+            if (src_scr > 36) { src_scr = 36; }
+            dis_scr = src_scr;
+        }
+        if (key == 's' || key == 'S' || key == ' ') { sdbg::step_pc(); }
+        else if (key == 'r' || key == 'R')          { sdbg::run_to_bp(); }
+        else if (key == 'b' || key == 'B')          { sdbg::toggle_bp(sdbg::get_cur_ln()); }
+        else if (key == 3)                          { clip_set(sdbg::format_clip()); fmt::cpy(status_s, "Copied SCOPE trace -> /dev/clip", 76); }
+
+        // Click left source pane row to toggle breakpoint!
+        if (clk != 0 && mx >= SRC_X && mx < SRC_X + 300 && my >= SRC_Y && my < SRC_Y + 150) {
+            var ln = src_scr + (my - SRC_Y) / 15;
+            if (ln < sdbg::get_src_cnt()) {
+                sdbg::toggle_bp(ln);
+                fmt::sprintf(status_s, 76, "Toggled Breakpoint at Line %d", ln + 1, 0, 0, 0);
+            }
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x050914);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "SCOPE | Symbolic Debugger");
+
+            loom::row_begin(214, 8, 20, 4);
+            if (loom::btn(48, "STEP",   0x0F3A26, 0x4ADE80) != 0) { sdbg::step_pc(); dirty = 1; }
+            if (loom::btn(60, "RUN>BP", 0x102A44, 0x38BDF8) != 0) { sdbg::run_to_bp(); dirty = 1; }
+            if (loom::btn(42, "BP",     0x3A1424, 0xFB7185) != 0) { sdbg::toggle_bp(sdbg::get_cur_ln()); dirty = 1; }
+            if (loom::btn(54, "FAULT",  0x2E220C, 0xFACC15) != 0) {
+                var fn = os_fs_read("/proc/last_fault", flt_buf, 120);
+                sdbg::parse_fault_buf(flt_buf, fn > 0 ? fn : 0);
+                fmt::cpy(status_s, sdbg::get_fault_s(), 76); dirty = 1;
+            }
+            if (loom::btn(62, "TARGET", 0x1E183C, 0xC084FC) != 0) {
+                sdbg::next_tgt(); load_target_files(0); src_scr = 0; dis_scr = 0; dirty = 1;
+            }
+            if (loom::btn(50, "COPY",   0x102640, 0x00E5CC) != 0) {
+                clip_set(sdbg::format_clip()); fmt::cpy(status_s, "Copied trace -> /dev/clip", 76); dirty = 1;
+            }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left Pane: ZLang Source with PC> & Breakpoint markers
+            loom::panel(6, 36, 304, 180, 0x071022, 0x204070, 0x38BDF8, "ZLANG SOURCE (CLICK=BP)");
+            var cln = sdbg::get_cur_ln();
+            if (cln < src_scr) { src_scr = cln; }
+            if (cln >= src_scr + 10) { src_scr = cln - 9; }
+            for (var r = 0; r < 10; r += 1) {
+                var li = src_scr + r;
+                if (li >= sdbg::get_src_cnt()) { break; }
+                var ry = SRC_Y + r * 15;
+                var is_pc = (li == cln);
+                var is_bp = (sdbg::get_bp(li) != 0);
+                if (is_pc != 0) { wg_fill_rect(10, ry - 1, 296, 14, 0x10324E); }
+                if (is_bp != 0) { wg_fill_rect(12, ry + 2, 7, 7, 0xF43F5E); }
+                fmt::sprintf(line_s, 48, "%d%s %s", li + 1, is_pc != 0 ? ">" : " ", sdbg::get_line(li), 0);
+                loom::q_glyph(23, ry, 8 | (is_pc != 0 ? 0x10000 : 0x20000), is_pc != 0 ? 0xFF4ADE80 : 0xFFE2E8F0, line_s);
+            }
+
+            // Right Pane: Real Decoded ZS-32 Disassembly
+            loom::panel(314, 36, 300, 180, 0x071022, 0x204070, 0xC084FC, "ZS-32 DISASSEMBLY (@ZSYM2)");
+            var cpc = sdbg::get_cur_pc();
+            if (cpc < dis_scr) { dis_scr = cpc; }
+            if (cpc >= dis_scr + 10) { dis_scr = cpc - 9; }
+            for (var d = 0; d < 10; d += 1) {
+                var di = dis_scr + d;
+                if (di >= sdbg::get_bin_cnt()) { break; }
+                var dy = SRC_Y + d * 15;
+                var is_cur = (di == cpc);
+                if (is_cur != 0) { wg_fill_rect(318, dy - 1, 292, 14, 0x221640); }
+                sdbg::decode_insn(sdbg::get_word(di), 0x00080000 + (di << 2), dis_s, 46);
+                loom::q_glyph(322, dy, 8 | (is_cur != 0 ? 0x10000 : 0x20000), is_cur != 0 ? 0xFFFACC15 : 0xFF94A3B8, dis_s);
+            }
+
+            // Bottom Strip: Registers/Stack + Hex Memory Dump
+            loom::panel(6, 222, 344, 72, 0x081224, 0x204070, 0x4ADE80, "REGISTERS & /proc/last_fault");
+            fmt::sprintf(line_s, 56, "PC:%x  SP:%x  SYM:%s", sdbg::get_reg_pc(), sdbg::get_reg_sp(), sdbg::get_fn_sym(), 0);
+            loom::q_glyph(14, 244, 8 | 0x10000, 0xFF38BDF8, line_s);
+            fmt::sprintf(line_s, 56, "LR:%x  R1:%d  R2:%d", sdbg::get_reg_lr(), sdbg::get_reg_r1(), sdbg::get_reg_r2(), 0);
+            loom::q_glyph(14, 260, 8, 0xFFE2E8F0, line_s);
+            loom::q_glyph(14, 276, 8 | 0x10000, 0xFF4ADE80, sdbg::get_fault_s());
+
+            loom::panel(356, 222, 258, 72, 0x081224, 0x204070, 0xFACC15, "HEX CODE DUMP");
+            var w0 = (cpc < sdbg::get_bin_cnt()) ? sdbg::get_word(cpc) : 0;
+            var w1 = (cpc + 1 < sdbg::get_bin_cnt()) ? sdbg::get_word(cpc + 1) : 0;
+            var w2 = (cpc + 2 < sdbg::get_bin_cnt()) ? sdbg::get_word(cpc + 2) : 0;
+            var w3 = (cpc + 3 < sdbg::get_bin_cnt()) ? sdbg::get_word(cpc + 3) : 0;
+            fmt::sprintf(line_s, 44, "%x %x", w0, w1, 0, 0);
+            loom::q_glyph(364, 246, 8 | 0x10000, 0xFFFACC15, line_s);
+            fmt::sprintf(line_s, 44, "%x %x", w2, w3, 0, 0);
+            loom::q_glyph(364, 266, 8, 0xFFC084FC, line_s);
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 22");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 6000; spin += 1) {}
+    }
+    return 0;
+}
