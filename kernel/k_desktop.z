@@ -41,6 +41,10 @@ func aura_glyph_draw(x, y, px_flags, argb, str) {
         spin_unlock();
         return out_w;
     }
+    if ((px_flags & 0xFFFF) >= 32) {
+        gfx_text(x, y + 6, str, argb & 0xFFFFFF, 4);
+        return strlen(str) * 32;
+    }
     gfx_text(x, y, str, argb & 0xFFFFFF, 1);
     return strlen(str) * 8;
 }

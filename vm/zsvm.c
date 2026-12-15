@@ -407,6 +407,10 @@ typedef struct VM {
     uint64_t total_cycles;
     uint64_t max_cycles;
     int      trace;
+    int      fpga_mode;
+    FILE    *trace_fp;
+    uint64_t trace_count;
+    uint64_t trace_max;
     int      use_mt;
     int      no_jit;
     volatile uint32_t tlb_global_gen;
@@ -2122,7 +2126,7 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_GFX2_H:         return hcr5_h;
         case MMIO_GFX2_RADIUS:    return hcr5_radius;
         case MMIO_GFX2_COLOR:     return hcr5_color;
-        case MMIO_GFX2_CAPS:      return 0x47465832u;
+        case MMIO_GFX2_CAPS:      return vm->fpga_mode ? 0u : 0x47465832u;
         case MMIO_GLYPH_FB_ADDR:  return hcr6_fb;
         case MMIO_GLYPH_STRIDE:   return hcr6_stride;
         case MMIO_GLYPH_X:        return hcr6_x;
@@ -2131,7 +2135,7 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_GLYPH_COLOR:    return hcr6_color;
         case MMIO_GLYPH_STR_ADDR: return hcr6_str_addr;
         case MMIO_GLYPH_OUT_W:    return hcr6_out_w;
-        case MMIO_GLYPH_CAPS:     return 0x474C5950u;
+        case MMIO_GLYPH_CAPS:     return vm->fpga_mode ? 0u : 0x474C5950u;
         case MMIO_IMGDEC_SRC_ADDR: return hcr7_src_addr;
         case MMIO_IMGDEC_SRC_LEN:  return hcr7_src_len;
         case MMIO_IMGDEC_DST_ADDR: return hcr7_dst_addr;
@@ -2140,7 +2144,7 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_IMGDEC_OUT_W:    return hcr7_out_w;
         case MMIO_IMGDEC_OUT_H:    return hcr7_out_h;
         case MMIO_IMGDEC_STATUS:   return hcr7_status;
-        case MMIO_IMGDEC_CAPS:     return 0x494D4731u;
+        case MMIO_IMGDEC_CAPS:     return vm->fpga_mode ? 0u : 0x494D4731u;
         case MMIO_GPU3D_FB:        return hcr8_fb;
         case MMIO_GPU3D_ZBUF:      return hcr8_zbuf;
         case MMIO_GPU3D_W:         return hcr8_w;
@@ -2150,7 +2154,7 @@ static uint32_t mmio_read(VM *vm, Core *cpu, uint32_t addr) {
         case MMIO_GPU3D_VBUF:      return hcr8_vbuf;
         case MMIO_GPU3D_TRI_CNT:   return hcr8_tri_cnt;
         case MMIO_GPU3D_PIX_OUT:   return hcr8_pix_out;
-        case MMIO_GPU3D_CAPS:      return 0x54495433u;
+        case MMIO_GPU3D_CAPS:      return vm->fpga_mode ? 0u : 0x54495433u;
         default: return 0;
     }
 }
@@ -3077,7 +3081,8 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
         uint32_t u14  = inst & 0x3FFFu;
         int32_t  s14  = sext14(u14);
 
-        if (vm->trace) {
+        uint32_t cur_pc = cpu->pc;
+        if (vm->trace && !vm->trace_fp) {
             fprintf(stderr, "C%u PC=%06X INST=%08X op=%02X rd=%u rs1=%u(%08X) rs2=%u(%08X) s14=%d\n",
                     cpu->id, cpu->pc, inst, op, rd, rs1, cpu->r[rs1], rs2, cpu->r[rs2], s14);
         }
@@ -3283,6 +3288,12 @@ static void step_core(VM *vm, Core *cpu, int max_steps) {
         if (!cpu->trapped_inst) {
             if (write_rd && rd != 0) cpu->r[rd] = res;
             cpu->r[0] = 0;
+            if (vm->trace_fp && (vm->trace_max == 0 || vm->trace_count < vm->trace_max)) {
+                fprintf(vm->trace_fp, "C%u PC=%06X INST=%08X OP=%02X W=%d RD=%02u VAL=%08X NEXT=%06X\n",
+                        cpu->id, cur_pc, inst, op, (write_rd && rd != 0) ? 1 : 0, rd,
+                        (write_rd && rd != 0) ? cpu->r[rd] : 0u, next_pc);
+                vm->trace_count++;
+            }
             cpu->pc = next_pc;
             /* Hardware Single-Step Trap check (PRIV_USER only, cause=5 after 1 inst!) */
             if (cpu->priv_mode == PRIV_USER && (cpu->dbg_step & 1u)) {
@@ -3467,6 +3478,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-jit") == 0) vm->no_jit = 1;
         else if (strcmp(argv[i], "--load-hex") == 0) load_hex = 1;
         else if (strcmp(argv[i], "--trace") == 0) vm->trace = 1;
+        else if (strcmp(argv[i], "--fpga-mode") == 0) vm->fpga_mode = 1;
+        else if (strcmp(argv[i], "--trace-file") == 0 && i + 1 < argc) {
+            const char *tfp = argv[++i];
+            vm->trace_fp = fopen(tfp, "w");
+            if (!vm->trace_fp) { fprintf(stderr, "[zsvm] Cannot open trace file: %s\n", tfp); return 1; }
+            vm->trace = 1;
+            vm->no_jit = 1;
+            if (vm->trace_max == 0) vm->trace_max = 50000ULL;
+        }
+        else if (strcmp(argv[i], "--trace-max") == 0 && i + 1 < argc) vm->trace_max = strtoull(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--no-audio") == 0) vm->no_audio = 1;
         else if (strcmp(argv[i], "--in") == 0 && i + 1 < argc) {
             if (vm->in_path_count < 32) vm->in_paths[vm->in_path_count++] = argv[++i];
@@ -3557,6 +3578,10 @@ int main(int argc, char **argv) {
 
     if (vm->ser_in && vm->ser_in_owns) fclose(vm->ser_in);
     if (vm->ser_out && vm->ser_out_owns) fclose(vm->ser_out);
+    if (vm->trace_fp) {
+        fprintf(stderr, "[zsvm] Golden trace written: %lu instructions\n", (unsigned long)vm->trace_count);
+        fclose(vm->trace_fp);
+    }
 
     net_shutdown(vm);
     if (!vm->headless) {

@@ -485,6 +485,37 @@ func kernel_build_z(src_name, out_path) {
     }
     return bin_len;
 }
+// Release 144 (FPGA-READY): Pure-software 8x8 bitmap fallback for SYS_GLYPH when HCR-006 is absent
+func k_sw_glyph_draw(fb, stride, max_h, gx, gy, rgb, str) {
+    var i = 0; var ch = 0; var row = 0; var bit = 0; var bits = 0; var base = 0;
+    var px = 0; var py = 0;
+    while (1) {
+        ch = r8(str + i);
+        if (ch == 0) { break; }
+        if (ch >= 97 && ch <= 122) { ch = ch - 97 + 100; }
+        else if (ch >= 123 && ch <= 126) { ch = ch - 123 + 96; }
+        if (ch >= 32 && ch <= 125) {
+            base = (ch - 32) << 3;
+            for (row = 0; row < 8; row += 1) {
+                py = gy + row;
+                if (py < 0 || py >= max_h) { continue; }
+                bits = font8x8[base + row];
+                if (bits == 0) { continue; }
+                for (bit = 0; bit < 8; bit += 1) {
+                    if ((bits & (128 >> bit)) != 0) {
+                        px = gx + i * 7 + bit;
+                        if (px >= 0 && px < stride) {
+                            w32(fb + ((py * stride + px) << 2), rgb);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return i * 7;
+}
+
 func kernel_syscall_locked(num, a1, a2, a3, a4) {
     var caller = 0;
     var slot = 0;
@@ -999,11 +1030,15 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
             }
             return 0;
         }
-        if (r32(MMIO_GLYPH_CAPS) != GLYPH_CAPS_MAGIC) { return -1; }
         if (copy_str_from_user(u_glyph_str, a4, 240) < 0) { return -1; }
         var g_fb = (win_glyph_busy[slot] != 0) ? (WIN_FB_BASE + (slot << 21) + ((win_front_idx[slot] ^ 1) << 20)) : wins[slot].fb;
         var g_st = (win_glyph_busy[slot] != 0) ? win_back_w[slot] : wins[slot].fb_w;
+        var g_hh = (win_glyph_busy[slot] != 0) ? win_back_h[slot] : wins[slot].fb_h;
         if (g_st <= 0) { g_st = wins[slot].w; }
+        if (g_hh <= 0) { g_hh = wins[slot].h; }
+        if (r32(MMIO_GLYPH_CAPS) != GLYPH_CAPS_MAGIC) {
+            return k_sw_glyph_draw(g_fb, g_st, g_hh, a1 & 0xFFFF, (a1 >>> 16) & 0xFFFF, a3 & 0xFFFFFF, u_glyph_str);
+        }
         w32(MMIO_GLYPH_FB,     g_fb);
         w32(MMIO_GLYPH_STRIDE, g_st);
         w32(MMIO_GLYPH_X,      a1 & 0xFFFF);
