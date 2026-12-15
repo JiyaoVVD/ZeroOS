@@ -1,0 +1,163 @@
+// =============================================================================
+// /src/apps/quanta/main.z - QUANTA 4-Qubit Quantum Simulator (#50, R151)
+// ZLang 24.0 + LOOM UI 4.0 + sdk/fmt.z + sdk/mf.z (/bin/quanta.app)
+// =============================================================================
+
+import fmt;
+import loom;
+import mf;
+import qsim;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte status_s[78];
+byte line_s[64];
+byte ket_s[8];
+byte pct_s[12];
+byte clip_s[128];
+
+var rng_s = 1337;
+
+func gate_col(g) {
+    switch (g) {
+        case 1: return 0x38BDF8; // H - cyan
+        case 2: return 0xFB7185; // X - rose
+        case 3: return 0xC084FC; // Z - violet
+        case 4: return 0xFACC15; // T - amber
+        case 5: return 0x4ADE80; // CNOT - emerald
+        default: return 0x1E3A64;
+    }
+}
+
+func do_measure_burst() {
+    for (var k : 0..10) {
+        rng_s = (rng_s * 1103515245 + 12345) & 0x7FFFFFFF;
+        qsim::measure(rng_s);
+    }
+    qsim::state_ket(ket_s, qsim::get_last_m());
+    fmt::sprintf(status_s, 76, "Measured 10 shots (total %d) | Last collapse: %s", qsim::get_tot_sh(), ket_s, 0, 0);
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+    var dirty = 1; var last_t = -1; var cur_t = 0;
+
+    wg_init();
+    qsim::load_preset(0); // 4-QUBIT GHZ (|0000>: 50%, |1111>: 50%)
+    do_measure_burst();
+    fmt::cpy(status_s, "4-QUBIT GHZ active (|0000> 50% + |1111> 50%) | Click gates to edit", 76);
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+            if (clk != 0 || key != 0) { dirty = 1; }
+        }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        // Click on 4x6 Quantum Circuit Grid (x=46..310, y=68..204)
+        if (clk != 0 && mx >= 46 && mx < 310 && my >= 68 && my < 204) {
+            var q = (my - 68) / 34;
+            var s = (mx - 46) / 44;
+            if (q >= 0 && q < 4 && s >= 0 && s < 6) {
+                var ng = qsim::cycle_gate(q, s);
+                fmt::sprintf(status_s, 76, "Set q%d step %d -> %s | Statevector updated", q, s, ng == 0 ? "I" : qsim::gate_name(ng), 0);
+                dirty = 1;
+            }
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Toolbar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "QUANTA Quantum #50");
+            loom::row_begin(186, 8, 20, 5);
+            if (loom::btn(64, "PRESET",  0x241644, 0xC084FC) != 0) {
+                qsim::load_preset((qsim::get_preset() + 1) % 3);
+                fmt::sprintf(status_s, 76, "Loaded Preset: %s", qsim::preset_name(qsim::get_preset()), 0, 0, 0);
+                dirty = 1;
+            }
+            if (loom::btn(68, "MEASURE", 0x0F3A26, 0x4ADE80) != 0) { do_measure_burst(); dirty = 1; }
+            if (loom::btn(50, "CLEAR",   0x3A1624, 0xF43F5E) != 0) { qsim::clear_circ(); qsim::run(); fmt::cpy(status_s, "Cleared circuit -> |0000> 100%", 76); dirty = 1; }
+            if (loom::btn(78, "COPY KET",0x2E220C, 0xFACC15) != 0) {
+                fmt::sprintf(clip_s, 124, "QUANTA %s |0000>=%d%% |1100>=%d%% |1111>=%d%%",
+                    qsim::preset_name(qsim::get_preset()), qsim::prob_pct(0), qsim::prob_pct(12), qsim::prob_pct(15));
+                clip_set(clip_s, fmt::len(clip_s));
+                fmt::cpy(status_s, "Copied statevector summary -> /dev/clip", 76);
+                dirty = 1;
+            }
+            loom::row_end();
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left Top: 4-Qubit x 6-Step Interactive Circuit Grid
+            loom::panel(6, 36, 326, 178, 0x081224, 0x204070, 0x38BDF8, "4-QUBIT CIRCUIT (CLICK CELL: I/H/X/Z/T/CNOT)");
+            for (var q : 0..4) {
+                var wy = 84 + q * 34;
+                fmt::sprintf(ket_s, 6, "q%d", q, 0, 0, 0);
+                loom::q_glyph(16, wy - 5, 10 | 0x10000, 0xFFFACC15, ket_s);
+                wg_fill_rect(42, wy, 276, 2, 0x244470);
+            }
+            for (var s : 0..6) {
+                for (var q : 0..4) {
+                    var cx = 48 + s * 44;
+                    var cy = 70 + q * 34;
+                    var g  = qsim::get_gate(q, s);
+                    if (g == 5 && q > 0) {
+                        // Draw CNOT entanglement vertical wire + control dot on q-1
+                        wg_fill_rect(cx + 18, cy - 20, 2, 34, 0x4ADE80);
+                        wg_fill_rect(cx + 15, cy - 23, 8, 8, 0x4ADE80);
+                    }
+                    if (g != 0) {
+                        var col = gate_col(g);
+                        wg_fill_rect(cx + 4, cy + 2, 30, 24, 0x0B162C);
+                        wg_rect(cx + 4, cy + 2, 30, 24, col);
+                        loom::q_glyph(cx + 15, cy + 8, 11 | 0x10000, 0xFF000000 | col, qsim::gate_name(g));
+                    } else {
+                        wg_rect(cx + 11, cy + 8, 16, 12, 0x13243E);
+                    }
+                }
+            }
+
+            // Left Bottom: Statevector & Shot Telemetry
+            loom::panel(6, 220, 326, 74, 0x081224, 0x204070, 0xC084FC, "STATEVECTOR TELEMETRY");
+            fmt::sprintf(line_s, 60, "Preset: %s | Unitary Norm: %d / 1024", qsim::preset_name(qsim::get_preset()), qsim::total_prob_q10(), 0, 0);
+            loom::q_glyph(16, 246, 9 | 0x10000, 0xFF38BDF8, line_s);
+            qsim::state_ket(ket_s, qsim::get_last_m());
+            fmt::sprintf(line_s, 60, "Shots: %d | Last Measure: %s | 16 Complex Amps", qsim::get_tot_sh(), ket_s, 0, 0);
+            loom::q_glyph(16, 268, 9, 0xFF4ADE80, line_s);
+
+            // Right: 16-State Measurement Probability Histogram
+            loom::panel(338, 36, 276, 258, 0x081224, 0x204070, 0x4ADE80, "16-STATE PROBABILITY (|0000>..|1111>)");
+            for (var st : 0..16) {
+                var ry = 60 + st * 14;
+                var pct = qsim::prob_pct(st);
+                qsim::state_ket(ket_s, st);
+                loom::q_glyph(346, ry, 8 | 0x10000, pct > 0 ? 0xFFF8FAFC : 0xFF475569, ket_s);
+                wg_fill_rect(396, ry + 1, 166, 10, 0x060D1E);
+                wg_rect(396, ry + 1, 166, 10, 0x162A48);
+                if (pct > 0) {
+                    var bw = (pct * 162) / 100;
+                    if (bw < 3) { bw = 3; }
+                    var bc = (pct >= 40) ? 0x38BDF8 : ((pct >= 15) ? 0xC084FC : 0x4ADE80);
+                    wg_fill_rect(398, ry + 3, bw, 6, bc);
+                }
+                fmt::sprintf(pct_s, 10, "%d%%", pct, 0, 0, 0);
+                loom::q_glyph(568, ry, 8 | 0x10000, pct > 0 ? 0xFFFACC15 : 0xFF475569, pct_s);
+            }
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 24");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 4000; spin++) {}
+    }
+    return 0;
+}

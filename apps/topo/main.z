@@ -1,0 +1,130 @@
+// =============================================================================
+// /src/apps/topo/main.z - TOPO 16-Core 3D Terrain & GIS Studio (#51, R151)
+// ZLang 24.0 + LOOM UI 4.0 + mp_pool 2.0 + sdk/draw2d.z + sdk/mf.z + sdk/fmt.z
+// =============================================================================
+
+import fmt;
+import loom;
+import mf;
+import d2d;
+import mp;
+import gis;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte status_s[78];
+byte line_s[64];
+byte bmp_buf[54500];
+byte obj_buf[4096];
+
+var view_mode = 0; // 0=3D Relief, 1=Contour GIS
+var gen_ms    = 1;
+
+func topo_worker(wid, y0, y1) {
+    return gis::gen_slice(y0, y1);
+}
+
+func rebuild_terrain() {
+    var t0 = os_time_ms();
+    mp::parallel_for(8, 96, &topo_worker);
+    if (view_mode == 0) { gis::render_3d(); }
+    else                { gis::render_contour(); }
+    gen_ms = os_time_ms() - t0;
+    if (gen_ms < 1) { gen_ms = 1; }
+}
+
+func do_exp_bmp() {
+    var sz = gis::export_bmp(bmp_buf);
+    os_fs_write("/home/terrain.bmp", bmp_buf, sz, 0);
+    fmt::sprintf(status_s, 76, "Exported /home/terrain.bmp (%d B, 160x112 24bpp)", sz, 0, 0, 0);
+}
+
+func do_exp_obj() {
+    var sz = gis::export_obj(obj_buf, 4000);
+    os_fs_write("/home/scene.obj", obj_buf, sz, 0);
+    fmt::sprintf(status_s, 76, "Exported /home/scene.obj (%d B, TITAN 3D ready)", sz, 0, 0, 0);
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var spin = 0;
+    var dirty = 1; var last_t = -1; var cur_t = 0;
+
+    wg_init();
+    d2d::bind(wg_canvas, wg_w, wg_h);
+    rebuild_terrain();
+    fmt::sprintf(status_s, 76, "8C SMP FBM Terrain ready (Seed %d, %d ms) | EXP BMP / EXP OBJ", gis::get_seed(), gen_ms, 0, 0);
+
+    while (1) {
+        clk = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked;
+            if (clk != 0) { dirty = 1; }
+        }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Toolbar + View Tabs
+            loom::panel(4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x4ADE80, 0);
+            loom::q_glyph(12, 7, 12 | 0x10000, 0xFF4ADE80, "TOPO 3D Terrain GIS #51");
+            loom::row_begin(256, 6, 18, 5);
+            if (loom::btn(66, "NEW SEED", 0x12324A, 0x38BDF8) != 0) { gis::next_seed(); rebuild_terrain(); dirty = 1; }
+            if (loom::btn(62, "EXP BMP",  0x0F3A26, 0x4ADE80) != 0) { do_exp_bmp(); dirty = 1; }
+            if (loom::btn(62, "EXP OBJ",  0x2E220C, 0xFACC15) != 0) { do_exp_obj(); dirty = 1; }
+            loom::row_end();
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 8, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            var th = loom::tabs(10, 26, 146, 18, view_mode, "1: 3D RELIEF", "2: CONTOUR GIS", 0, 0);
+            if (th >= 0 && th < 2) {
+                view_mode = th;
+                if (view_mode == 0) { gis::render_3d(); } else { gis::render_contour(); }
+                dirty = 1;
+            }
+
+            // Left: 2x Terrain Viewport via sdk/draw2d.z d2d::blit_2x (320x224)
+            wg_fill_rect(6, 52, 326, 240, 0x081224);
+            wg_rect(6, 52, 326, 240, 0x204070);
+            d2d::bind(wg_canvas, wg_w, wg_h);
+            d2d::blit_2x(gis::pix_ptr(), 160, 112, 9, 55);
+            wg_rect(8, 54, 322, 226, 0x4ADE80);
+            loom::q_glyph(14, 282, 8, 0xFF94A3B8, view_mode == 0 ? "Isometric Hypsometric 3D Relief (2x)" : "Top-Down Hillshaded Contour GIS (2x)");
+
+            // Right: LOOM UI 4.0 Terrain Parameters & Telemetry
+            loom::panel(338, 52, 276, 144, 0x081224, 0x204070, 0x38BDF8, "TERRAIN PARAMETERS (LOOM 4.0)");
+            loom::col_begin(346, 78, 260, 8);
+            var nr = loom::slider(260, "Roughness", gis::get_rough(), 4, 20, 0x38BDF8);
+            if (nr != gis::get_rough()) { gis::set_rough(nr); rebuild_terrain(); dirty = 1; }
+            var ns = loom::slider(260, "Sea Level", gis::get_sea(), 30, 160, 0x4ADE80);
+            if (ns != gis::get_sea()) { gis::set_sea(ns); rebuild_terrain(); dirty = 1; }
+            var na = loom::slider(260, "Sun Angle", gis::get_sun(), 0, 180, 0xFACC15);
+            if (na != gis::get_sun()) { gis::set_sun(na); rebuild_terrain(); dirty = 1; }
+            loom::col_end();
+
+            // Right Bottom: Hypsometric Legend & 8C SMP Stats
+            loom::panel(338, 202, 276, 90, 0x081224, 0x204070, 0xFACC15, "HYPSOMETRIC LEGEND & SMP");
+            wg_fill_rect(348, 228, 38, 12, 0x0C2660);
+            wg_fill_rect(388, 228, 38, 12, 0x146894);
+            wg_fill_rect(428, 228, 38, 12, 0x24A65C);
+            wg_fill_rect(468, 228, 38, 12, 0xC49240);
+            wg_fill_rect(508, 228, 38, 12, 0x8E98A8);
+            wg_fill_rect(548, 228, 38, 12, 0xF2F8FF);
+            loom::q_glyph(348, 244, 8, 0xFF94A3B8, "Ocean   Shore   Forest  High   Rock   Snow");
+            fmt::sprintf(line_s, 60, "8C SMP FBM: %d ms | Grid: 96x96 | Seed: %d", gen_ms, gis::get_seed(), 0, 0);
+            loom::q_glyph(348, 266, 9 | 0x10000, 0xFF4ADE80, line_s);
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 24");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 4000; spin++) {}
+    }
+    return 0;
+}

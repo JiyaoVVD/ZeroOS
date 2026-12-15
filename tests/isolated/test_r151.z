@@ -1,0 +1,82 @@
+// =============================================================================
+// /src/tests/test_r151.z - Release 151 50+ Flagship Milestone Suite
+// Tests: QUANTA 4-Qubit Quantum Simulator (#50) + TOPO 3D Terrain GIS (#51)
+// =============================================================================
+
+import fmt;
+import mf;
+import qsim;
+import gis;
+
+var ref_h[32];
+byte bmp_out[54500];
+byte obj_out[4096];
+byte rd_tmp[64];
+
+func put_str(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; }
+}
+func put_int(v) {
+    byte b[16]; fmt::i32(b, 0, 14, v); put_str(b);
+}
+
+func main() {
+    var pass = 0;
+    put_str("========================================\n");
+    put_str("  Release 151 QUANTA (#50) + TOPO (#51) \n");
+    put_str("========================================\n");
+
+    // 1. QUANTA Bell Pair & 4-Qubit GHZ Unitary Evolution
+    qsim::load_preset(1); // Bell Pair
+    var bell_ok = (qsim::prob_pct(0) == 50 && qsim::prob_pct(12) == 50);
+    qsim::load_preset(0); // 4-Qubit GHZ
+    var ghz_ok = (qsim::prob_pct(0) == 50 && qsim::prob_pct(15) == 50);
+    var norm = qsim::total_prob_q10();
+    qsim::load_preset(2); // Grover / Interference
+    var gnorm = qsim::total_prob_q10();
+    if (bell_ok != 0 && ghz_ok != 0 && norm >= 1020 && norm <= 1026 && gnorm >= 1010) {
+        put_str("[PASS] 1. QUANTA (#50) Bell + 4-Qubit GHZ (50%/50%) + Unitary Norm="); put_int(norm); put_str("/1024\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 1. QUANTA Quantum Sim\n");
+    }
+
+    // 2. TOPO 1C vs 4-Slice Parallel Heightmap Bit-Exact Parity
+    gis::gen_slice(0, 32);
+    for (var i : 0..32) { ref_h[i] = gis::h_at((i * 7) % 96, i); }
+    gis::gen_slice(0, 8); gis::gen_slice(8, 16); gis::gen_slice(16, 24); gis::gen_slice(24, 32);
+    var parity = 1;
+    for (var i : 0..32) {
+        if (gis::h_at((i * 7) % 96, i) != ref_h[i]) { parity = 0; }
+    }
+    gis::render_3d();
+    var p3d = r32(gis::pix_ptr() + (60 * 160 + 80) * 4);
+    if (parity != 0 && p3d != 0) {
+        put_str("[PASS] 2. TOPO (#51) 1C==4C Bit-Exact Parity + 3D Relief Render OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 2. TOPO Terrain\n");
+    }
+
+    // 3. TOPO 24-bit BMP (160x112) + Wavefront OBJ Export & ZeroFS Roundtrip
+    var bsz = gis::export_bmp(bmp_out);
+    var osz = gis::export_obj(obj_out, 4000);
+    var ok_bmp = (bsz == 53814 && mf::r32le(bmp_out + 18) == 160 && mf::r32le(bmp_out + 22) == 112 && mf::r16le(bmp_out + 28) == 24);
+    var ok_obj = (osz > 400 && r8(obj_out) == '#');
+    fs_format();
+    fs_mkdir("/home");
+    var wb = fs_write("/home/terrain.bmp", bmp_out, bsz, 1);
+    var wo = fs_write("/home/scene.obj",   obj_out, osz, 1);
+    var ro = fs_read("/home/scene.obj", rd_tmp, 32);
+    if (ok_bmp != 0 && ok_obj != 0 && wb == bsz && wo == osz && ro == 32) {
+        put_str("[PASS] 3. TOPO Export BMP ("); put_int(bsz); put_str(" B) + OBJ ("); put_int(osz); put_str(" B) + ZeroFS OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 3. TOPO Export\n");
+    }
+
+    put_str("RESULT: "); put_int(pass); put_str("/3 PASS\n");
+    if (pass == 3) { put_str("[R151 51/51 MILESTONE ALL PASS]\n"); }
+    return 0;
+}

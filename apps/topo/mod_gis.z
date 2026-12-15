@@ -1,0 +1,206 @@
+// =============================================================================
+// /src/apps/topo/mod_gis.z - TOPO 16-Core 3D Terrain & GIS Engine (#51, R151)
+// ZLang 24.0 + sdk/mf.z + sdk/fmt.z | Zero-Div Parallel FBM + Hypsometric + BMP/OBJ
+// =============================================================================
+#pragma once
+import fmt;
+import mf;
+
+module gis {
+    const GW = 96;
+    const GH = 96;
+    const RW = 160;
+    const RH = 112;
+
+    var hmap[9216];  // 96 * 96 elevation (0..255)
+    var pix[17920];  // 160 * 112 rendered RGB
+
+    var seed_v   = 42;
+    var rough    = 12; // 4..20
+    var sea_lvl  = 84; // 30..160
+    var sun_ang  = 45; // 0..180
+
+    func hash2(x, y, sd) {
+        var h = (x * 374761393 + y * 668265263 + sd * 1442695041);
+        h = (h ^ (h >>> 13)) * 1274126177;
+        return (h ^ (h >>> 16)) & 255;
+    }
+
+    // Zero-division power-of-two smooth value noise (sh = 4 -> 16, sh = 3 -> 8, sh = 2 -> 4)
+    func snoise_sh(px, py, sh, sd) {
+        var mask = (1 << sh) - 1;
+        var x0 = px >>> sh; var y0 = py >>> sh;
+        var fx = (px & mask) << (10 - sh);
+        var fy = (py & mask) << (10 - sh);
+        var n00 = hash2(x0,     y0,     sd);
+        var n10 = hash2(x0 + 1, y0,     sd);
+        var n01 = hash2(x0,     y0 + 1, sd);
+        var n11 = hash2(x0 + 1, y0 + 1, sd);
+        var nx0 = mf::lerp_q10(n00, n10, fx);
+        var nx1 = mf::lerp_q10(n01, n11, fx);
+        return mf::lerp_q10(nx0, nx1, fy);
+    }
+
+    // Thread-safe row slice [y0..y1) for mp_pool 2.0 parallel terrain generation
+    func gen_slice(y0, y1) {
+        var w2 = rough * 22;
+        var w3 = rough * 10;
+        for (var y : y0..y1) {
+            for (var x : 0..GW) {
+                var o1 = snoise_sh(x, y, 4, seed_v);
+                var o2 = snoise_sh(x, y, 3, seed_v + 17);
+                var o3 = snoise_sh(x, y, 2, seed_v + 53);
+                var v = (o1 >>> 1) + (o2 >>> 2);
+                var d = mf::dist2d(x - 48, y - 48);
+                var peak = mf::clamp(92 - ((d * 3) >>> 1), 0, 92);
+                hmap[y * GW + x] = mf::clamp(v + peak - 58, 0, 255);
+            }
+        }
+        return 0;
+    }
+
+    func hypso_col(h, shade) {
+        var r = 0; var g = 0; var b = 0;
+        if (h < sea_lvl - 18) {
+            r = 12; g = 38; b = 96;
+        } else if (h < sea_lvl) {
+            r = 20; g = 104; b = 148;
+        } else if (h < sea_lvl + 36) {
+            r = 36; g = 166; b = 92;
+        } else if (h < sea_lvl + 76) {
+            r = 196; g = 146; b = 64;
+        } else if (h < sea_lvl + 112) {
+            r = 142; g = 152; b = 168;
+        } else {
+            r = 242; g = 248; b = 255;
+        }
+        if (h >= sea_lvl) {
+            r = mf::clamp((r * shade) >> 8, 12, 255);
+            g = mf::clamp((g * shade) >> 8, 12, 255);
+            b = mf::clamp((b * shade) >> 8, 16, 255);
+        }
+        return (r << 16) | (g << 8) | b;
+    }
+
+    func hillshade(x, y) {
+        var x0 = mf::clamp(x - 1, 0, GW - 1);
+        var x1 = mf::clamp(x + 1, 0, GW - 1);
+        var y0 = mf::clamp(y - 1, 0, GH - 1);
+        var y1 = mf::clamp(y + 1, 0, GH - 1);
+        var dx = hmap[y * GW + x1] - hmap[y * GW + x0];
+        var dy = hmap[y1 * GW + x] - hmap[y0 * GW + x];
+        var sx = mf::cos_q10(sun_ang);
+        var sy = mf::sin_q10(sun_ang);
+        var dot = ((dx * sx + dy * sy) >> 8);
+        return mf::clamp(210 + dot * 3, 95, 320);
+    }
+
+    func render_3d() {
+        for (var y : 0..RH) {
+            var bg = (y < 42) ? 0x071022 : 0x050A16;
+            for (var x : 0..RW) { pix[y * RW + x] = bg; }
+        }
+        for (var gy : 0..48) {
+            for (var gx : 0..48) {
+                var hx = gx << 1; var hy = gy << 1;
+                var h  = hmap[hy * GW + hx];
+                var sh = hillshade(hx, hy);
+                var col = hypso_col(h, sh);
+                var elev = (h > sea_lvl) ? ((h - sea_lvl) >>> 3) : 0;
+                var sx = 80 + (((gx - gy) * 3) >> 1);
+                var sy = 36 + (((gx + gy) * 3) >> 2) - elev;
+                var base_y = 36 + (((gx + gy) * 3) >> 2);
+                if (sx >= 1 && sx < RW - 1) {
+                    var y0 = mf::clamp(sy, 2, RH - 1);
+                    var y1 = mf::clamp(base_y + 2, y0 + 1, RH);
+                    for (var py : y0..y1) {
+                        var c = (py == y0) ? col : ((col >>> 1) & 0x7F7F7F);
+                        pix[py * RW + sx] = c;
+                        pix[py * RW + sx + 1] = c;
+                    }
+                }
+            }
+        }
+    }
+
+    func render_contour() {
+        for (var y : 0..RH) {
+            var hy = (y * 96) / 112;
+            for (var x : 0..RW) {
+                var hx = (x * 96) / 160;
+                var h  = hmap[hy * GW + hx];
+                var sh = hillshade(hx, hy);
+                var col = hypso_col(h, sh);
+                if (h >= sea_lvl && (((h - sea_lvl) & 15) == 0)) {
+                    col = 0x0F172A;
+                } else if (h >= sea_lvl - 2 && h <= sea_lvl + 1) {
+                    col = 0x38BDF8;
+                }
+                pix[y * RW + x] = col;
+            }
+        }
+    }
+
+    func export_bmp(dst) {
+        const PIX_SZ = RW * RH * 3;
+        const TOT_SZ = 54 + PIX_SZ;
+        for (var i : 0..54) { w8(dst + i, 0); }
+        w8(dst + 0, 'B'); w8(dst + 1, 'M');
+        mf::w32le(dst + 2, TOT_SZ);
+        mf::w32le(dst + 10, 54);
+        mf::w32le(dst + 14, 40);
+        mf::w32le(dst + 18, RW);
+        mf::w32le(dst + 22, RH);
+        mf::w16le(dst + 26, 1);
+        mf::w16le(dst + 28, 24);
+        mf::w32le(dst + 34, PIX_SZ);
+
+        var off = 54;
+        for (var y : 0..RH) {
+            var sy = RH - 1 - y;
+            for (var x : 0..RW) {
+                var rgb = pix[sy * RW + x];
+                w8(dst + off,     rgb & 255);
+                w8(dst + off + 1, (rgb >>> 8) & 255);
+                w8(dst + off + 2, (rgb >>> 16) & 255);
+                off += 3;
+            }
+        }
+        return TOT_SZ;
+    }
+
+    func export_obj(dst, cap) {
+        var o = 0;
+        o = fmt::cat(dst, o, cap, "# TOPO 3D Terrain GIS Export (8x8 Mesh)\n");
+        for (var r : 0..8) {
+            for (var c : 0..8) {
+                var h = hmap[(r * 12) * GW + (c * 12)] >>> 4;
+                o = fmt::cat(dst, o, cap, "v ");
+                o = fmt::i32(dst, o, cap, c - 4); o = fmt::cat(dst, o, cap, " ");
+                o = fmt::i32(dst, o, cap, h);     o = fmt::cat(dst, o, cap, " ");
+                o = fmt::i32(dst, o, cap, r - 4); o = fmt::cat(dst, o, cap, "\n");
+            }
+        }
+        for (var r : 0..7) {
+            for (var c : 0..7) {
+                var v0 = r * 8 + c + 1;
+                o = fmt::cat(dst, o, cap, "f ");
+                o = fmt::i32(dst, o, cap, v0);     o = fmt::cat(dst, o, cap, " ");
+                o = fmt::i32(dst, o, cap, v0 + 1); o = fmt::cat(dst, o, cap, " ");
+                o = fmt::i32(dst, o, cap, v0 + 9); o = fmt::cat(dst, o, cap, "\n");
+            }
+        }
+        return o;
+    }
+
+    func h_at(x, y)   { return hmap[y * GW + x]; }
+    func pix_ptr()    { return pix; }
+    func get_seed()   { return seed_v; }
+    func next_seed()  { seed_v += 13; }
+    func get_rough()  { return rough; }
+    func set_rough(v) { rough = mf::clamp(v, 4, 20); }
+    func get_sea()    { return sea_lvl; }
+    func set_sea(v)   { sea_lvl = mf::clamp(v, 30, 160); }
+    func get_sun()    { return sun_ang; }
+    func set_sun(v)   { sun_ang = mf::clamp(v, 0, 180); }
+}

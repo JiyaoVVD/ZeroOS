@@ -1,0 +1,218 @@
+// =============================================================================
+// /src/apps/quanta/mod_qsim.z - QUANTA 4-Qubit Quantum Simulator (#50, R151)
+// ZLang 24.0 + sdk/mf.z | 16-Amplitude Complex Statevector (Q12 Fixed-Point)
+// =============================================================================
+#pragma once
+import mf;
+
+module qsim {
+    const NQ     = 4;
+    const NSTEPS = 6;
+    const NSTATE = 16;
+    const ONE_Q  = 4096;
+    const ISQRT2 = 2896; // round(4096 / sqrt(2))
+
+    // Gate codes: 0=I, 1=H, 2=X, 3=Z, 4=T, 5=CNOT(ctrl=q-1 -> tgt=q)
+    byte circ[24]; // 4 * 6
+    var  re[16];
+    var  im[16];
+    var  shots[16];
+    var  tot_shots = 0;
+    var  last_meas = 0;
+    var  preset_i  = 0;
+
+    func clear_circ() {
+        for (var i : 0..24) { w8(circ + i, 0); }
+        clear_shots();
+    }
+
+    func clear_shots() {
+        for (var i : 0..16) { shots[i] = 0; }
+        tot_shots = 0;
+    }
+
+    func set_gate(q, s, g) {
+        if (q >= 0 && q < NQ && s >= 0 && s < NSTEPS) {
+            w8(circ + q * NSTEPS + s, g);
+        }
+    }
+
+    func get_gate(q, s) {
+        if (q >= 0 && q < NQ && s >= 0 && s < NSTEPS) {
+            return r8(circ + q * NSTEPS + s);
+        }
+        return 0;
+    }
+
+    func cycle_gate(q, s) {
+        var g = get_gate(q, s);
+        var max_g = (q == 0) ? 4 : 5;
+        g = (g >= max_g) ? 0 : (g + 1);
+        set_gate(q, s, g);
+        run();
+        return g;
+    }
+
+    func gate_name(g) {
+        switch (g) {
+            case 1: return "H";
+            case 2: return "X";
+            case 3: return "Z";
+            case 4: return "T";
+            case 5: return "+";
+            default: return "";
+        }
+    }
+
+    func preset_name(p) {
+        if (p == 0) { return "4-QUBIT GHZ"; }
+        if (p == 1) { return "BELL PAIR  "; }
+        return "GROVER AMP ";
+    }
+
+    func apply_h(q) {
+        var bit = 1 << (3 - q);
+        for (var st : 0..16) {
+            if ((st & bit) == 0) {
+                var st1 = st | bit;
+                var ar = re[st];  var ai = im[st];
+                var br = re[st1]; var bi = im[st1];
+                re[st]  = ((ar + br) * ISQRT2) >> 12;
+                im[st]  = ((ai + bi) * ISQRT2) >> 12;
+                re[st1] = ((ar - br) * ISQRT2) >> 12;
+                im[st1] = ((ai - bi) * ISQRT2) >> 12;
+            }
+        }
+    }
+
+    func apply_x(q) {
+        var bit = 1 << (3 - q);
+        for (var st : 0..16) {
+            if ((st & bit) == 0) {
+                var st1 = st | bit;
+                var tr = re[st]; var ti = im[st];
+                re[st] = re[st1]; im[st] = im[st1];
+                re[st1] = tr;     im[st1] = ti;
+            }
+        }
+    }
+
+    func apply_z(q) {
+        var bit = 1 << (3 - q);
+        for (var st : 0..16) {
+            if ((st & bit) != 0) {
+                re[st] = 0 - re[st];
+                im[st] = 0 - im[st];
+            }
+        }
+    }
+
+    func apply_t(q) {
+        var bit = 1 << (3 - q);
+        for (var st : 0..16) {
+            if ((st & bit) != 0) {
+                var r0 = re[st]; var i0 = im[st];
+                re[st] = ((r0 - i0) * ISQRT2) >> 12;
+                im[st] = ((r0 + i0) * ISQRT2) >> 12;
+            }
+        }
+    }
+
+    func apply_cnot(ctrl, tgt) {
+        var cbit = 1 << (3 - ctrl);
+        var tbit = 1 << (3 - tgt);
+        for (var st : 0..16) {
+            if ((st & cbit) != 0 && (st & tbit) == 0) {
+                var st1 = st | tbit;
+                var tr = re[st]; var ti = im[st];
+                re[st] = re[st1]; im[st] = im[st1];
+                re[st1] = tr;     im[st1] = ti;
+            }
+        }
+    }
+
+    func run() {
+        for (var i : 0..16) { re[i] = 0; im[i] = 0; }
+        re[0] = ONE_Q;
+        for (var s : 0..NSTEPS) {
+            for (var q : 0..NQ) {
+                var g = get_gate(q, s);
+                if (g == 1)      { apply_h(q); }
+                else if (g == 2) { apply_x(q); }
+                else if (g == 3) { apply_z(q); }
+                else if (g == 4) { apply_t(q); }
+                else if (g == 5 && q > 0) { apply_cnot(q - 1, q); }
+            }
+        }
+    }
+
+    func prob_q10(st) {
+        var r = re[st]; var i = im[st];
+        return (r * r + i * i) >> 14; // 0..1024 (512 = 50%, 1024 = 100%)
+    }
+
+    func prob_pct(st) {
+        var p = (prob_q10(st) * 100 + 512) >> 10;
+        return mf::clamp(p, 0, 100);
+    }
+
+    func total_prob_q10() {
+        var sum = 0;
+        for (var st : 0..16) { sum += prob_q10(st); }
+        return sum;
+    }
+
+    func measure(seed) {
+        var tot = total_prob_q10();
+        if (tot <= 0) { tot = 1024; }
+        var r = (seed & 0x7FFFFFFF) % tot;
+        var acc = 0;
+        var res = 0;
+        for (var st : 0..16) {
+            acc += prob_q10(st);
+            if (r < acc) { res = st; break; }
+        }
+        shots[res] += 1;
+        tot_shots += 1;
+        last_meas = res;
+        return res;
+    }
+
+    func state_ket(dst, st) {
+        w8(dst + 0, '|');
+        w8(dst + 1, ((st >>> 3) & 1) + 48);
+        w8(dst + 2, ((st >>> 2) & 1) + 48);
+        w8(dst + 3, ((st >>> 1) & 1) + 48);
+        w8(dst + 4, (st & 1) + 48);
+        w8(dst + 5, '>');
+        w8(dst + 6, 0);
+    }
+
+    func load_preset(p) {
+        preset_i = p % 3;
+        clear_circ();
+        if (preset_i == 0) {
+            // 4-QUBIT GHZ: H(q0) -> CX(0->1) -> CX(1->2) -> CX(2->3)
+            set_gate(0, 0, 1);
+            set_gate(1, 1, 5);
+            set_gate(2, 2, 5);
+            set_gate(3, 3, 5);
+        } else if (preset_i == 1) {
+            // BELL PAIR: H(q0) -> CX(0->1)
+            set_gate(0, 0, 1);
+            set_gate(1, 1, 5);
+        } else {
+            // GROVER / INTERFERENCE AMPLIFICATION
+            set_gate(0, 0, 1); set_gate(1, 0, 1); set_gate(2, 0, 1); set_gate(3, 0, 1);
+            set_gate(1, 1, 3); set_gate(2, 1, 4); set_gate(3, 1, 5);
+            set_gate(0, 2, 1); set_gate(1, 2, 1); set_gate(2, 2, 2); set_gate(3, 2, 1);
+            set_gate(1, 3, 5); set_gate(2, 3, 5); set_gate(0, 4, 4); set_gate(3, 4, 1);
+        }
+        run();
+    }
+
+    func get_preset()  { return preset_i; }
+    func get_shots(st) { return shots[st]; }
+    func get_tot_sh()  { return tot_shots; }
+    func get_last_m()  { return last_meas; }
+}
