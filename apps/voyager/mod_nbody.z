@@ -1,0 +1,190 @@
+// =============================================================================
+// /src/apps/voyager/mod_nbody.z - Multi-Core FPU N-Body Galaxy Engine (R138)
+// Powered by ZLang 20.0 + mp_pool 2.0 mp::parallel_for(workers, n, &step_forces)
+// =============================================================================
+#pragma once
+typedef int i32;
+
+module nbody {
+    const MAX_B   = 48;
+    const TRAIL_N = 10;
+
+    enum Preset { P_GALAXY = 0, P_BINARY = 1, P_SOLAR = 2 };
+
+    float px[48];
+    float py[48];
+    float vx[48];
+    float vy[48];
+    float ax[48];
+    float ay[48];
+    float mass[48];
+    i32   col[48];
+    i32   rad[48];
+    i32   tx[48][10];
+    i32   ty[48][10];
+
+    i32 n_bodies = 0;
+    i32 preset   = 0;
+    i32 steps    = 0;
+    i32 t_head   = 0;
+    i32 last_ke  = 0;
+    i32 last_pe  = 0;
+    i32 workers  = 8;
+    i32 rng_s    = 1337;
+
+    func rnd() {
+        rng_s = (rng_s * 1103515245 + 12345) & 0x7FFFFFFF;
+        return rng_s;
+    }
+
+    // Fast fixed-table sin/cos approx in float via 16-segment lookup + linear interp
+    table SIN16 = { 0, 383, 707, 924, 1000, 924, 707, 383, 0, -383, -707, -924, -1000, -924, -707, -383 };
+
+    func fsin_idx(k) {
+        return itof(SIN16[k & 15]) * 0.001;
+    }
+    func fcos_idx(k) {
+        return itof(SIN16[(k + 4) & 15]) * 0.001;
+    }
+
+    func add_body(x, y, dvx, dvy, m, c, r) {
+        if (n_bodies >= MAX_B) { return; }
+        i32 i = n_bodies;
+        px[i] = x; py[i] = y;
+        vx[i] = dvx; vy[i] = dvy;
+        ax[i] = 0.0; ay[i] = 0.0;
+        mass[i] = m; col[i] = c; rad[i] = r;
+        i32 sx = ftoi(x); i32 sy = ftoi(y);
+        for (i32 k = 0; k < TRAIL_N; k += 1) {
+            tx[i][k] = sx; ty[i][k] = sy;
+        }
+        n_bodies += 1;
+    }
+
+    // mp_pool 2.0 parallel worker callback: computes pairwise softened gravity for i in [s..e)
+    func step_forces(wid, s, e) {
+        i32 n = n_bodies;
+        i32 ke_acc = 0;
+        for (i32 i = s; i < e; i += 1) {
+            float xi = px[i]; float yi = py[i];
+            float fx = 0.0; float fy = 0.0;
+            for (i32 j = 0; j < n; j += 1) {
+                if (i == j) { continue; }
+                float dx = px[j] - xi;
+                float dy = py[j] - yi;
+                float r2 = dx * dx + dy * dy + 144.0;
+                float inv_r = 1.0 / fsqrt(r2);
+                float inv_r3 = inv_r * inv_r * inv_r;
+                float fac = 14.0 * mass[j] * inv_r3;
+                fx = fx + dx * fac;
+                fy = fy + dy * fac;
+            }
+            ax[i] = fx;
+            ay[i] = fy;
+            float v2 = vx[i] * vx[i] + vy[i] * vy[i];
+            ke_acc += ftoi(mass[i] * v2 * 0.25);
+        }
+        mp::slot_add(wid, ke_acc);
+    }
+
+    func step_sim(nw) {
+        if (nw < 1) { nw = 1; }
+        workers = nw;
+        mp::parallel_for(workers, n_bodies, &step_forces);
+        last_ke = mp::reduce_sum();
+        float dt = 0.30;
+        t_head = (t_head + 1) % TRAIL_N;
+        i32 pe = 0;
+        for (i32 i = 0; i < n_bodies; i += 1) {
+            vx[i] = vx[i] + ax[i] * dt;
+            vy[i] = vy[i] + ay[i] * dt;
+            px[i] = px[i] + vx[i] * dt;
+            py[i] = py[i] + vy[i] * dt;
+            tx[i][t_head] = ftoi(px[i]);
+            ty[i][t_head] = ftoi(py[i]);
+            float d2 = px[i] * px[i] + py[i] * py[i] + 100.0;
+            pe += ftoi(mass[i] * 600.0 / fsqrt(d2));
+        }
+        last_pe = pe;
+        steps += 1;
+    }
+
+    func load_preset(p) {
+        preset = p % 3;
+        n_bodies = 0; steps = 0; t_head = 0; rng_s = 1337 + preset * 97;
+
+        if (preset == P_GALAXY) {
+            // Supermassive Golden Core + 35 swirling disk stars
+            add_body(0.0, 0.0, 0.0, 0.0, 260.0, 0xFACC15, 5);
+            for (i32 i = 0; i < 35; i += 1) {
+                i32 ang = (i * 3) & 15;
+                float r = 28.0 + itof(i) * 2.1;
+                float ca = fcos_idx(ang); float sa = fsin_idx(ang);
+                float v = fsqrt(14.0 * 260.0 / r) * 0.96;
+                i32 c = ((i & 3) == 0) ? 0x38BDF8 : (((i & 3) == 1) ? 0xC084FC : (((i & 3) == 2) ? 0x4ADE80 : 0xFB7185));
+                add_body(ca * r, sa * r, 0.0 - sa * v, ca * v, 1.5 + itof(i & 3) * 0.6, c, ((i & 5) == 0) ? 3 : 2);
+            }
+        } else if (preset == P_BINARY) {
+            // Two heavy counter-orbiting stars + 24 circumbinary planets
+            add_body(-32.0, 0.0, 0.0, -4.4, 180.0, 0x38BDF8, 5);
+            add_body( 32.0, 0.0, 0.0,  4.4, 180.0, 0xFB923C, 5);
+            for (i32 j = 0; j < 24; j += 1) {
+                i32 a2 = j & 15;
+                float r2 = 58.0 + itof(j) * 1.9;
+                float c2 = fcos_idx(a2); float s2 = fsin_idx(a2);
+                float v2 = fsqrt(14.0 * 360.0 / r2) * 0.95;
+                i32 col2 = ((j & 1) == 0) ? 0x4ADE80 : 0xC084FC;
+                add_body(c2 * r2, s2 * r2, 0.0 - s2 * v2, c2 * v2, 1.4, col2, 2);
+            }
+        } else {
+            // Solar System: Sun + 8 planets + 16 asteroid belt bodies
+            add_body(0.0, 0.0, 0.0, 0.0, 320.0, 0xFACC15, 6);
+            for (i32 k = 0; k < 8; k += 1) {
+                float rk = 24.0 + itof(k) * 10.5;
+                float ck = fcos_idx(k * 2); float sk = fsin_idx(k * 2);
+                float vk = fsqrt(14.0 * 320.0 / rk);
+                i32 pcol = (k == 2) ? 0x38BDF8 : ((k == 3) ? 0xFB7185 : ((k == 4) ? 0xFB923C : 0xA78BFA));
+                add_body(ck * rk, sk * rk, 0.0 - sk * vk, ck * vk, 2.0 + itof(k & 3), pcol, (k == 4 || k == 5) ? 4 : 3);
+            }
+            for (i32 m = 0; m < 16; m += 1) {
+                float rm = 62.0 + itof(m & 3) * 3.0;
+                float cm = fcos_idx(m); float sm = fsin_idx(m);
+                float vm = fsqrt(14.0 * 320.0 / rm);
+                add_body(cm * rm, sm * rm, 0.0 - sm * vm, cm * vm, 0.6, 0x94A3B8, 1);
+            }
+        }
+        // Pre-warm 8 steps so glowing orbital trails render immediately on launch
+        for (i32 w = 0; w < 8; w += 1) { step_sim(4); }
+    }
+
+    func launch_comet(wx, wy) {
+        if (n_bodies >= MAX_B) { n_bodies = MAX_B - 1; }
+        float x = itof(wx); float y = itof(wy);
+        float r = fsqrt(x * x + y * y + 100.0);
+        float v = fsqrt(14.0 * 240.0 / r) * 0.92;
+        float dvx = (0.0 - y / r) * v;
+        float dvy = (x / r) * v;
+        add_body(x, y, dvx, dvy, 6.0, 0xF472B6, 3);
+    }
+
+    func preset_name() {
+        switch (preset) {
+            case 0:  return "GALAXY RING (36B)";
+            case 1:  return "BINARY STARS (26B)";
+            default: return "SOLAR SYSTEM (25B)";
+        }
+    }
+
+    func get_n()      { return n_bodies; }
+    func get_preset() { return preset; }
+    func get_steps()  { return steps; }
+    func get_ke()     { return last_ke; }
+    func get_pe()     { return last_pe; }
+    func get_col(i)   { return col[i]; }
+    func get_rad(i)   { return rad[i]; }
+    func get_sx(i)    { return ftoi(px[i]); }
+    func get_sy(i)    { return ftoi(py[i]); }
+    func get_tx(i, k) { return tx[i][k]; }
+    func get_ty(i, k) { return ty[i][k]; }
+    func get_thead()  { return t_head; }
+}

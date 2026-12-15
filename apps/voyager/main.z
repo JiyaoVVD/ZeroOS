@@ -1,0 +1,189 @@
+// =============================================================================
+// /src/apps/voyager/main.z - VOYAGER 8-Core N-Body Galaxy Simulator (R138)
+// ZLang 20.0 + mp_pool 2.0 + LOOM UI 3.0 Zero-Flicker Atomic Double-Buffering
+// =============================================================================
+#pragma once
+import fmt;
+import loom;
+import mp;
+import nbody;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte line_s[78];
+byte status_s[78];
+
+var paused     = 0;
+var speed_mul  = 1;
+var show_trail = 1;
+var n_workers  = 8;
+
+func wg_pixel(x, y, col) { if (x >= 0 && x < wg_w && y >= 0 && y < wg_h) { w32(wg_canvas + ((y * wg_w + x) << 2), col); } }
+
+func draw_disc(cx, cy, r, col, vx0, vy0, vw, vh) {
+    for (var dy = -r; dy <= r; dy += 1) {
+        for (var dx = -r; dx <= r; dx += 1) {
+            if (dx * dx + dy * dy <= r * r) {
+                var px = cx + dx; var py = cy + dy;
+                if (px >= vx0 && px < vx0 + vw && py >= vy0 && py < vy0 + vh) {
+                    wg_pixel(px, py, col);
+                }
+            }
+        }
+    }
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+    var p = 0;
+    var VX = 10; var VY = 62; var VW = 386; var VH = 226;
+    var CX = VX + 193; var CY = VY + 113;
+
+    wg_init();
+    nbody::load_preset(0);
+    fmt::cpy(status_s, "Click space viewport to launch custom comet | mp_pool 2.0 8C", 76);
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+        }
+        if (key == ' ') { paused ^= 1; }
+        else if (key == '1') { nbody::load_preset(0); }
+        else if (key == '2') { nbody::load_preset(1); }
+        else if (key == '3') { nbody::load_preset(2); }
+        else if (key == 't' || key == 'T') { show_trail ^= 1; }
+        else if (key == 'r' || key == 'R') { nbody::load_preset(nbody::get_preset()); }
+
+        // Click inside space viewport launches a new comet!
+        if (clk != 0 && mx >= VX && mx < VX + VW && my >= VY && my < VY + VH) {
+            nbody::launch_comet(mx - CX, my - CY);
+            p = fmt::cat(status_s, 0, 76, "Launched comet at (");
+            p = fmt::i32(status_s, p, 76, mx - CX);
+            p = fmt::cat(status_s, p, 76, ", ");
+            p = fmt::i32(status_s, p, 76, my - CY);
+            fmt::cat(status_s, p, 76, ")!");
+        }
+
+        if (paused == 0) {
+            for (var s = 0; s < speed_mul; s += 1) {
+                nbody::step_sim(n_workers);
+            }
+        }
+
+        wg_clear(0x050914);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Header Bar
+        loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "VOYAGER | 8C N-Body Galaxy");
+
+        loom::row_begin(236, 8, 20, 4);
+        if (loom::btn(58, "PRESET", 0x102A44, 0x38BDF8) != 0) {
+            nbody::load_preset(nbody::get_preset() + 1);
+            fmt::cpy(status_s, nbody::preset_name(), 76);
+        }
+        if (loom::btn(52, (paused != 0) ? "PLAY" : "PAUSE", (paused != 0) ? 0x0F3A26 : 0x2E220C, (paused != 0) ? 0x4ADE80 : 0xFACC15) != 0) {
+            paused ^= 1;
+        }
+        if (loom::btn(40, (speed_mul == 1) ? "1x" : ((speed_mul == 2) ? "2x" : "4x"), 0x1E183C, 0xC084FC) != 0) {
+            speed_mul = (speed_mul == 1) ? 2 : ((speed_mul == 2) ? 4 : 1);
+        }
+        if (loom::btn(52, "TRAIL", (show_trail != 0) ? 0x0F3A26 : 0x182438, (show_trail != 0) ? 0x4ADE80 : 0x94A3B8) != 0) {
+            show_trail ^= 1;
+        }
+        if (loom::btn(54, "COMET", 0x3A1432, 0xF472B6) != 0) {
+            nbody::launch_comet(-90 + (nbody::get_steps() * 17) % 180, -65 + (nbody::get_steps() * 11) % 130);
+            fmt::cpy(status_s, "Comet injected into orbital gravity well!", 76);
+        }
+        if (loom::btn(44, "RST", 0x301420, 0xFB7185) != 0) {
+            nbody::load_preset(nbody::get_preset());
+            fmt::cpy(status_s, "Simulation reset", 76);
+        }
+        loom::row_end();
+
+        fmt::clock(clk_s, os_rtc_time());
+        loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        // Left: Deep Space Orbital Viewport
+        loom::panel(6, 38, 394, 256, 0x040814, 0x204070, 0x38BDF8, nbody::preset_name());
+        wg_fill_rect(VX, VY, VW, VH, 0x02050E);
+
+        // Subtle procedural background starfield
+        for (var st = 0; st < 28; st += 1) {
+            var sx = VX + ((st * 73 + 19) % (VW - 4)) + 2;
+            var sy = VY + ((st * 47 + 11) % (VH - 4)) + 2;
+            wg_pixel(sx, sy, ((st & 3) == 0) ? 0x334155 : 0x1E293B);
+        }
+
+        var nb = nbody::get_n();
+        var th = nbody::get_thead();
+
+        // Draw orbital trails
+        if (show_trail != 0) {
+            for (var i = 0; i < nb; i += 1) {
+                var bc = nbody::get_col(i);
+                var trc = ((bc >> 1) & 0x7F7F7F);
+                for (var k = 0; k < 10; k += 1) {
+                    var idx = (th + 1 + k) % 10;
+                    var px = CX + nbody::get_tx(i, idx);
+                    var py = CY + nbody::get_ty(i, idx);
+                    if (px >= VX && px < VX + VW - 1 && py >= VY && py < VY + VH - 1) {
+                        var dc = (k < 5) ? ((trc >> 1) & 0x3F3F3F) : trc;
+                        wg_pixel(px, py, dc);
+                        if (k >= 7) { wg_pixel(px + 1, py, dc); }
+                    }
+                }
+            }
+        }
+
+        // Draw celestial bodies
+        for (var b = 0; b < nb; b += 1) {
+            var bx = CX + nbody::get_sx(b);
+            var by = CY + nbody::get_sy(b);
+            var br = nbody::get_rad(b);
+            var bcol = nbody::get_col(b);
+            draw_disc(bx, by, br, bcol, VX, VY, VW, VH);
+            if (br >= 4 && bx >= VX && bx < VX + VW && by >= VY && by < VY + VH) {
+                wg_pixel(bx, by, 0xFFFFFF);
+            }
+        }
+
+        // Right: Telemetry & SMP Engine Panel
+        loom::panel(406, 38, 208, 256, 0x081224, 0x204070, 0x4ADE80, "ORBITAL TELEMETRY");
+
+        p = fmt::cat(line_s, 0, 44, "Bodies : "); p = fmt::i32(line_s, p, 44, nb); fmt::cat(line_s, p, 44, " / 48");
+        loom::q_glyph(418, 66, 10 | 0x10000, 0xFF38BDF8, line_s);
+
+        p = fmt::cat(line_s, 0, 44, "Steps  : "); fmt::i32(line_s, p, 44, nbody::get_steps());
+        loom::q_glyph(418, 88, 10, 0xFFE2E8F0, line_s);
+
+        p = fmt::cat(line_s, 0, 44, "Kinetic: "); fmt::i32(line_s, p, 44, nbody::get_ke());
+        loom::q_glyph(418, 110, 10, 0xFF4ADE80, line_s);
+
+        p = fmt::cat(line_s, 0, 44, "Potent.: "); fmt::i32(line_s, p, 44, nbody::get_pe());
+        loom::q_glyph(418, 132, 10, 0xFFFACC15, line_s);
+
+        wg_fill_rect(416, 154, 188, 1, 0x204070);
+        loom::q_glyph(418, 164, 10 | 0x10000, 0xFFC084FC, "mp_pool 2.0 SMP ENGINE");
+
+        p = fmt::cat(line_s, 0, 44, "Workers: "); p = fmt::i32(line_s, p, 44, mp::get_w());
+        p = fmt::cat(line_s, p, 44, "C | "); p = fmt::i32(line_s, p, 44, mp::get_ms()); fmt::cat(line_s, p, 44, " ms");
+        loom::q_glyph(418, 186, 10 | 0x10000, 0xFF4ADE80, line_s);
+
+        p = fmt::cat(line_s, 0, 44, "Scale  : "); p = fmt::i32(line_s, p, 44, speed_mul); fmt::cat(line_s, p, 44, "x FPU float");
+        loom::q_glyph(418, 208, 9, 0xFF94A3B8, line_s);
+
+        loom::q_glyph(418, 236, 9 | 0x10000, 0xFFF472B6, "CLICK SPACE -> COMET");
+        loom::q_glyph(418, 256, 9, 0xFF64748B, "Keys: 1/2/3 Space T R");
+
+        // Status Bar
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | mp_pool 2");
+
+        loom::end();
+        for (spin = 0; spin < 4000; spin += 1) {}
+    }
+    return 0;
+}

@@ -1,0 +1,128 @@
+// =============================================================================
+// /src/apps/cadence/mod_circ.z - Digital Logic Engine (R138, ZLang 20.0)
+// Showcases ZLang 20.0 function-pointer dispatch table gate_fn[type](a, b)
+// =============================================================================
+#pragma once
+typedef int i32;
+
+module circ {
+    enum GateType { G_AND = 0, G_OR = 1, G_XOR = 2, G_NOT = 3, G_NAND = 4, G_BUF = 5 };
+    enum Preset   { P_FULL = 0, P_HALF = 1, P_CNT4 = 2 };
+
+    i32 gate_fn[6];
+    i32 preset  = 0;
+    i32 in_a    = 1;
+    i32 in_b    = 0;
+    i32 in_c    = 1;
+    i32 cnt_val = 5;   // 4-bit counter state (0..15)
+    i32 clk_cnt = 0;
+    i32 eval_n  = 0;
+
+    // Live intermediate & output signals
+    i32 w_xor1  = 0;
+    i32 w_and1  = 0;
+    i32 w_and2  = 0;
+    i32 out_sum = 0;
+    i32 out_cry = 0;
+
+    func g_and(a, b)  { return (a & 1) & (b & 1); }
+    func g_or(a, b)   { return (a & 1) | (b & 1); }
+    func g_xor(a, b)  { return (a & 1) ^ (b & 1); }
+    func g_not(a, b)  { return (a & 1) ^ 1; }
+    func g_nand(a, b) { return ((a & 1) & (b & 1)) ^ 1; }
+    func g_buf(a, b)  { return a & 1; }
+
+    func eval_gate(gt, a, b) {
+        if (gt < 0 || gt > 5) { return 0; }
+        eval_n += 1;
+        return gate_fn[gt](a, b);
+    }
+
+    func update() {
+        if (preset == P_FULL) {
+            w_xor1  = eval_gate(G_XOR, in_a, in_b);
+            w_and1  = eval_gate(G_AND, in_a, in_b);
+            out_sum = eval_gate(G_XOR, w_xor1, in_c);
+            w_and2  = eval_gate(G_AND, w_xor1, in_c);
+            out_cry = eval_gate(G_OR,  w_and1, w_and2);
+        } else if (preset == P_HALF) {
+            w_xor1  = eval_gate(G_XOR, in_a, in_b);
+            w_and1  = eval_gate(G_AND, in_a, in_b);
+            out_sum = w_xor1;
+            out_cry = w_and1;
+            w_and2  = 0;
+        } else {
+            // 4-bit counter: expose Q0..Q3 via w_xor1/w_and1/w_and2/out_sum + carry=all1
+            w_xor1  = (cnt_val) & 1;
+            w_and1  = (cnt_val >> 1) & 1;
+            w_and2  = (cnt_val >> 2) & 1;
+            out_sum = (cnt_val >> 3) & 1;
+            out_cry = eval_gate(G_AND, eval_gate(G_AND, w_xor1, w_and1), eval_gate(G_AND, w_and2, out_sum));
+        }
+    }
+
+    func init() {
+        // ZLang 20.0 module-scoped &fn function pointers!
+        gate_fn[G_AND]  = &g_and;
+        gate_fn[G_OR]   = &g_or;
+        gate_fn[G_XOR]  = &g_xor;
+        gate_fn[G_NOT]  = &g_not;
+        gate_fn[G_NAND] = &g_nand;
+        gate_fn[G_BUF]  = &g_buf;
+        preset = P_FULL;
+        in_a = 1; in_b = 0; in_c = 1;
+        cnt_val = 5; clk_cnt = 0; eval_n = 0;
+        update();
+    }
+
+    func set_inputs(a, b, c) { in_a = a & 1; in_b = b & 1; in_c = c & 1; update(); }
+    func toggle_in(idx) {
+        if (idx == 0) { in_a ^= 1; }
+        else if (idx == 1) { in_b ^= 1; }
+        else { in_c ^= 1; }
+        update();
+    }
+
+    func step_clk() {
+        clk_cnt += 1;
+        if (preset == P_CNT4) {
+            cnt_val = (cnt_val + 1) & 15;
+        } else if (preset == P_FULL) {
+            var v = ((in_a << 2) | (in_b << 1) | in_c + 1) & 7;
+            in_a = (v >> 2) & 1; in_b = (v >> 1) & 1; in_c = v & 1;
+        } else {
+            var v2 = ((in_a << 1) | in_b + 1) & 3;
+            in_a = (v2 >> 1) & 1; in_b = v2 & 1;
+        }
+        update();
+    }
+
+    func set_preset(p) {
+        preset = p % 3;
+        if (preset == P_FULL) { in_a = 1; in_b = 0; in_c = 1; }
+        else if (preset == P_HALF) { in_a = 1; in_b = 1; in_c = 0; }
+        else { cnt_val = 5; }
+        update();
+    }
+
+    func preset_name() {
+        switch (preset) {
+            case 0:  return "FULL ADDER (5 GATES)";
+            case 1:  return "HALF ADDER (2 GATES)";
+            default: return "4-BIT SYNC COUNTER";
+        }
+    }
+
+    func get_preset() { return preset; }
+    func get_a()      { return in_a; }
+    func get_b()      { return in_b; }
+    func get_c()      { return in_c; }
+    func get_xor1()   { return w_xor1; }
+    func get_and1()   { return w_and1; }
+    func get_and2()   { return w_and2; }
+    func get_sum()    { return out_sum; }
+    func get_cry()    { return out_cry; }
+    func get_cnt()    { return cnt_val; }
+    func get_clks()   { return clk_cnt; }
+    func get_evals()  { return eval_n; }
+}

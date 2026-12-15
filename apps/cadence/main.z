@@ -1,0 +1,270 @@
+// =============================================================================
+// /src/apps/cadence/main.z - CADENCE Digital Logic Circuit Simulator (R138)
+// ZLang 20.0 + LOOM UI 3.0 Zero-Flicker Atomic Double-Buffering + sdk/fmt.z
+// =============================================================================
+#pragma once
+import fmt;
+import loom;
+import circ;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte line_s[78];
+byte status_s[78];
+
+var auto_clk = 0;
+
+func wire_col(v) { return (v != 0) ? 0x38BDF8 : 0x243B5E; }
+func wire_col2(v){ return (v != 0) ? 0x4ADE80 : 0x243B5E; }
+
+func draw_wire_h(x0, x1, y, v, green) {
+    var col = (green != 0) ? wire_col2(v) : wire_col(v);
+    var lx = (x0 < x1) ? x0 : x1;
+    var w = (x0 < x1) ? (x1 - x0 + 1) : (x0 - x1 + 1);
+    if (v != 0) { wg_fill_rect(lx, y - 1, w, 3, col); }
+    else        { wg_fill_rect(lx, y, w, 1, col); }
+}
+
+func draw_wire_v(x, y0, y1, v, green) {
+    var col = (green != 0) ? wire_col2(v) : wire_col(v);
+    var ty = (y0 < y1) ? y0 : y1;
+    var h = (y0 < y1) ? (y1 - y0 + 1) : (y0 - y1 + 1);
+    if (v != 0) { wg_fill_rect(x - 1, ty, 3, h, col); }
+    else        { wg_fill_rect(x, ty, 1, h, col); }
+}
+
+func draw_gate(x, y, w, h, lbl, active) {
+    var bg = (active != 0) ? 0x103048 : 0x0B162B;
+    var bd = (active != 0) ? 0x38BDF8 : 0x33507A;
+    wg_fill_rect(x, y, w, h, bg);
+    wg_rect(x, y, w, h, bd);
+    loom::q_glyph(x + 8, y + (h >> 1) - 5, 9 | 0x10000, (active != 0) ? 0xFFF8FAFC : 0xFF94A3B8, lbl);
+}
+
+func draw_led(x, y, lbl, v, col_hi) {
+    wg_fill_rect(x, y, 22, 22, (v != 0) ? 0x0D2824 : 0x091326);
+    wg_rect(x, y, 22, 22, (v != 0) ? col_hi : 0x2B446C);
+    if (v != 0) {
+        wg_fill_rect(x + 4, y + 4, 14, 14, col_hi);
+        wg_fill_rect(x + 8, y + 8, 6, 6, 0xFFFFFF);
+    } else {
+        wg_fill_rect(x + 6, y + 6, 10, 10, 0x182840);
+    }
+    loom::q_glyph(x + 28, y + 5, 10 | 0x10000, (v != 0) ? (0xFF000000 | col_hi) : 0xFF64748B, lbl);
+}
+
+func draw_switch(x, y, lbl, v, mx, my, clk) {
+    var hit = (clk != 0 && mx >= x && mx < x + 46 && my >= y && my < y + 26);
+    wg_fill_rect(x, y, 46, 26, (v != 0) ? 0x0E3A4A : 0x0C172B);
+    wg_rect(x, y, 46, 26, (v != 0) ? 0x38BDF8 : 0x33507A);
+    var p = fmt::cat(line_s, 0, 14, lbl);
+    p = fmt::cat(line_s, p, 14, "=");
+    fmt::i32(line_s, p, 14, v);
+    loom::q_glyph(x + 6, y + 7, 10 | 0x10000, (v != 0) ? 0xFF38BDF8 : 0xFF94A3B8, line_s);
+    return hit;
+}
+
+func copy_netlist() {
+    var p = fmt::cat(line_s, 0, 76, "CADENCE ");
+    p = fmt::cat(line_s, p, 76, circ::preset_name());
+    p = fmt::cat(line_s, p, 76, " A="); p = fmt::i32(line_s, p, 76, circ::get_a());
+    p = fmt::cat(line_s, p, 76, " B="); p = fmt::i32(line_s, p, 76, circ::get_b());
+    p = fmt::cat(line_s, p, 76, " C="); p = fmt::i32(line_s, p, 76, circ::get_c());
+    p = fmt::cat(line_s, p, 76, " SUM="); p = fmt::i32(line_s, p, 76, circ::get_sum());
+    p = fmt::cat(line_s, p, 76, " CRY="); fmt::i32(line_s, p, 76, circ::get_cry());
+    clip_set(line_s);
+    fmt::cpy(status_s, "Copied live netlist & signals -> /dev/clip", 76);
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+    var dirty = 1; var last_rtc = 0; var p = 0;
+
+    wg_init();
+    circ::init();
+    fmt::cpy(status_s, "Click switches A/B/Cin or CLK | ZLang 20.0 JALR Gate Table", 76);
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+            if (clk != 0 || key != 0) { dirty = 1; }
+        }
+        var now_rtc = os_rtc_time();
+        if (now_rtc != last_rtc) {
+            last_rtc = now_rtc;
+            if (auto_clk != 0) { circ::step_clk(); }
+            dirty = 1;
+        }
+        if (key == ' ') { circ::step_clk(); }
+        else if (key == '1') { circ::set_preset(0); }
+        else if (key == '2') { circ::set_preset(1); }
+        else if (key == '3') { circ::set_preset(2); }
+        else if (key == 3)   { copy_netlist(); }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Header Bar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "CADENCE | Logic Circuit Lab");
+
+            loom::row_begin(248, 8, 20, 5);
+            if (loom::btn(66, "PRESET", 0x102A44, 0x38BDF8) != 0) {
+                circ::set_preset(circ::get_preset() + 1);
+                fmt::cpy(status_s, circ::preset_name(), 76); dirty = 1;
+            }
+            if (loom::btn(50, "CLK", 0x0F3A26, 0x4ADE80) != 0) {
+                circ::step_clk(); dirty = 1;
+            }
+            if (loom::btn(58, (auto_clk != 0) ? "STOP" : "AUTO", (auto_clk != 0) ? 0x3E1420 : 0x2E220C, (auto_clk != 0) ? 0xFB7185 : 0xFACC15) != 0) {
+                auto_clk ^= 1; dirty = 1;
+            }
+            if (loom::btn(54, "COPY", 0x1E183C, 0xC084FC) != 0) {
+                copy_netlist(); dirty = 1;
+            }
+            loom::row_end();
+
+            fmt::clock(clk_s, now_rtc);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: Interactive Schematic Canvas
+            loom::panel(6, 38, 382, 256, 0x071022, 0x204070, 0x38BDF8, circ::preset_name());
+
+            var pr = circ::get_preset();
+            var va = circ::get_a(); var vb = circ::get_b(); var vc = circ::get_c();
+            var wx1 = circ::get_xor1(); var wa1 = circ::get_and1(); var wa2 = circ::get_and2();
+            var vsum = circ::get_sum(); var vcry = circ::get_cry();
+
+            if (pr == 0) {
+                // FULL ADDER SCHEMATIC
+                if (draw_switch(16, 74,  "A", va, mx, my, clk) != 0) { circ::toggle_in(0); dirty = 1; }
+                if (draw_switch(16, 134, "B", vb, mx, my, clk) != 0) { circ::toggle_in(1); dirty = 1; }
+                if (draw_switch(16, 210, "C", vc, mx, my, clk) != 0) { circ::toggle_in(2); dirty = 1; }
+
+                // Input wires A -> XOR1 & AND1; B -> XOR1 & AND1
+                draw_wire_h(62, 114, 87, va, 0);
+                draw_wire_v(84, 87, 178, va, 0); draw_wire_h(84, 114, 178, va, 0);
+                draw_wire_h(62, 114, 147, vb, 0);
+                draw_wire_v(96, 101, 147, vb, 0); draw_wire_h(96, 114, 101, vb, 0);
+                draw_wire_v(96, 147, 192, vb, 0); draw_wire_h(96, 114, 192, vb, 0);
+
+                // Stage 1 Gates
+                draw_gate(114, 76,  54, 34, "XOR1", wx1);
+                draw_gate(114, 168, 54, 34, "AND1", wa1);
+
+                // XOR1 -> XOR2 & AND2; Cin -> XOR2 & AND2
+                draw_wire_h(168, 212, 93, wx1, 0);
+                draw_wire_v(188, 93, 152, wx1, 0); draw_wire_h(188, 212, 152, wx1, 0);
+                draw_wire_h(62, 198, 223, vc, 0);
+                draw_wire_v(198, 107, 223, vc, 0);
+                draw_wire_h(198, 212, 107, vc, 0);
+                draw_wire_h(198, 212, 166, vc, 0);
+
+                // Stage 2 Gates
+                draw_gate(212, 82,  54, 34, "XOR2", vsum);
+                draw_gate(212, 142, 54, 34, "AND2", wa2);
+
+                // AND1 & AND2 -> OR1
+                draw_wire_h(168, 268, 185, wa1, 0);
+                draw_wire_v(268, 185, 224, wa1, 0); draw_wire_h(268, 276, 224, wa1, 0);
+                draw_wire_h(266, 282, 159, wa2, 0);
+                draw_wire_v(282, 159, 210, wa2, 0);
+
+                draw_gate(276, 200, 46, 34, "OR1", vcry);
+
+                // Output wires -> LEDs
+                draw_wire_h(266, 326, 99,  vsum, 1);
+                draw_wire_h(322, 326, 217, vcry, 1);
+                draw_led(326, 88,  "SUM", vsum, 0x4ADE80);
+                draw_led(326, 206, "CRY", vcry, 0xFACC15);
+            } else if (pr == 1) {
+                // HALF ADDER SCHEMATIC
+                if (draw_switch(20, 96,  "A", va, mx, my, clk) != 0) { circ::toggle_in(0); dirty = 1; }
+                if (draw_switch(20, 176, "B", vb, mx, my, clk) != 0) { circ::toggle_in(1); dirty = 1; }
+                draw_wire_h(66, 150, 109, va, 0);
+                draw_wire_v(104, 109, 174, va, 0); draw_wire_h(104, 150, 174, va, 0);
+                draw_wire_h(66, 150, 189, vb, 0);
+                draw_wire_v(120, 125, 189, vb, 0); draw_wire_h(120, 150, 125, vb, 0);
+                draw_gate(150, 98,  66, 38, "XOR", vsum);
+                draw_gate(150, 164, 66, 38, "AND", vcry);
+                draw_wire_h(216, 296, 117, vsum, 1);
+                draw_wire_h(216, 296, 183, vcry, 1);
+                draw_led(296, 106, "SUM", vsum, 0x4ADE80);
+                draw_led(296, 172, "CRY", vcry, 0xFACC15);
+            } else {
+                // 4-BIT SYNC COUNTER
+                var cv = circ::get_cnt();
+                for (var b = 0; b < 4; b += 1) {
+                    var bitv = (cv >> (3 - b)) & 1;
+                    var bx = 28 + b * 86;
+                    draw_gate(bx, 96, 62, 46, (b == 0) ? "DFF3" : ((b == 1) ? "DFF2" : ((b == 2) ? "DFF1" : "DFF0")), bitv);
+                    draw_wire_v(bx + 31, 142, 186, bitv, 1);
+                    draw_led(bx + 20, 186, (b == 0) ? "Q3" : ((b == 1) ? "Q2" : ((b == 2) ? "Q1" : "Q0")), bitv, 0x38BDF8);
+                    if (b < 3) { draw_wire_h(bx + 62, bx + 86, 119, 1, 0); }
+                }
+                p = fmt::cat(line_s, 0, 50, "DEC = "); p = fmt::i32(line_s, p, 50, cv);
+                p = fmt::cat(line_s, p, 50, "   |   CLK PULSES = "); fmt::i32(line_s, p, 50, circ::get_clks());
+                loom::q_glyph(28, 244, 11 | 0x10000, 0xFFFACC15, line_s);
+            }
+
+            // Right: Live Truth Table & Signal Inspector
+            loom::panel(394, 38, 220, 256, 0x081224, 0x204070, 0x4ADE80, "TRUTH TABLE & SIGNALS");
+            if (pr == 0) {
+                loom::q_glyph(406, 64, 9 | 0x10000, 0xFF38BDF8, " A  B Cin | SUM CRY");
+                wg_fill_rect(404, 78, 200, 1, 0x204070);
+                for (var r = 0; r < 8; r += 1) {
+                    var ra = (r >> 2) & 1; var rb = (r >> 1) & 1; var rc = r & 1;
+                    var rs = ra ^ rb ^ rc; var rcr = ((ra & rb) | (rc & (ra ^ rb))) & 1;
+                    var cur = (ra == va && rb == vb && rc == vc);
+                    var ry = 84 + r * 18;
+                    if (cur != 0) { wg_fill_rect(404, ry - 2, 200, 16, 0x12324A); wg_rect(404, ry - 2, 200, 16, 0x4ADE80); }
+                    p = fmt::cat(line_s, 0, 40, " "); p = fmt::i32(line_s, p, 40, ra);
+                    p = fmt::cat(line_s, p, 40, "  "); p = fmt::i32(line_s, p, 40, rb);
+                    p = fmt::cat(line_s, p, 40, "  "); p = fmt::i32(line_s, p, 40, rc);
+                    p = fmt::cat(line_s, p, 40, "  |  "); p = fmt::i32(line_s, p, 40, rs);
+                    p = fmt::cat(line_s, p, 40, "   "); fmt::i32(line_s, p, 40, rcr);
+                    loom::q_glyph(408, ry, 9 | 0x10000, (cur != 0) ? 0xFF4ADE80 : 0xFF94A3B8, line_s);
+                }
+            } else if (pr == 1) {
+                loom::q_glyph(406, 64, 9 | 0x10000, 0xFF38BDF8, " A  B | SUM CRY");
+                wg_fill_rect(404, 78, 200, 1, 0x204070);
+                for (var r2 = 0; r2 < 4; r2 += 1) {
+                    var ha = (r2 >> 1) & 1; var hb = r2 & 1;
+                    var cur2 = (ha == va && hb == vb);
+                    var ry2 = 86 + r2 * 22;
+                    if (cur2 != 0) { wg_fill_rect(404, ry2 - 2, 200, 18, 0x12324A); wg_rect(404, ry2 - 2, 200, 18, 0x4ADE80); }
+                    p = fmt::cat(line_s, 0, 40, " "); p = fmt::i32(line_s, p, 40, ha);
+                    p = fmt::cat(line_s, p, 40, "  "); p = fmt::i32(line_s, p, 40, hb);
+                    p = fmt::cat(line_s, p, 40, " |  "); p = fmt::i32(line_s, p, 40, ha ^ hb);
+                    p = fmt::cat(line_s, p, 40, "   "); fmt::i32(line_s, p, 40, ha & hb);
+                    loom::q_glyph(408, ry2, 9 | 0x10000, (cur2 != 0) ? 0xFF4ADE80 : 0xFF94A3B8, line_s);
+                }
+            } else {
+                loom::q_glyph(406, 70, 10 | 0x10000, 0xFF38BDF8, "4-BIT COUNTER STATE");
+                p = fmt::cat(line_s, 0, 40, "Value : "); fmt::i32(line_s, p, 40, circ::get_cnt());
+                loom::q_glyph(406, 98, 10, 0xFF4ADE80, line_s);
+                p = fmt::cat(line_s, 0, 40, "Carry : "); fmt::i32(line_s, p, 40, vcry);
+                loom::q_glyph(406, 120, 10, 0xFFFACC15, line_s);
+                loom::q_glyph(406, 150, 9, 0xFF94A3B8, "Press Space/CLK or AUTO");
+            }
+
+            // Bottom telemetry inside right panel
+            wg_fill_rect(404, 236, 200, 1, 0x204070);
+            p = fmt::cat(line_s, 0, 48, "JALR Gate Evals: "); fmt::i32(line_s, p, 48, circ::get_evals());
+            loom::q_glyph(406, 246, 9 | 0x10000, 0xFFC084FC, line_s);
+            loom::q_glyph(406, 266, 9, 0xFF94A3B8, "Dispatch: gate_fn[t](a,b)");
+
+            // Status Bar
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 3.0 | ZLang 20");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 8000; spin += 1) {}
+    }
+    return 0;
+}
