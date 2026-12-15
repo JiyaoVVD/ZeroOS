@@ -1,12 +1,14 @@
 // =============================================================================
-// /src/apps/files/fm35.z - Files 3.5 Format Inspector & Launcher (R137)
+// /src/apps/files/fm35.z - Files 4.0 Format Inspector & Launcher (R146)
+// ZLang 23.0 + sdk/fmt.z + sdk/mathf.z (safe unaligned mf::r16le / mf::r32le)
 // =============================================================================
 #pragma once
 import fmt;
+import mf;
 
 module fm35 {
     const NFILES = 12;
-    var  cur_kind = 0; // 0=text, 1=wav, 2=zspr, 3=bmp
+    var  cur_kind = 0; // 0=text, 1=wav, 2=zspr, 3=bmp, 4=rom
     byte title_s[48];
     byte l1_s[64];
     byte l2_s[64];
@@ -16,7 +18,7 @@ module fm35 {
     func ends_with(s, suf) {
         var sl = fmt::len(s); var fl = fmt::len(suf);
         if (sl < fl) { return 0; }
-        for (var i = 0; i < fl; i += 1) {
+        for (var i : 0..fl) {
             if (r8(s + sl - fl + i) != r8(suf + i)) { return 0; }
         }
         return 1;
@@ -24,18 +26,18 @@ module fm35 {
 
     func file_path(idx) {
         switch (idx) {
-            case 0:  return "/home/hello.z";
+            case 0:  return "/home/kaleido.bmp";
             case 1:  return "/home/track.wav";
             case 2:  return "/home/hero.zspr";
             case 3:  return "/home/prism.bmp";
-            case 4:  return "/home/shot.bmp";
-            case 5:  return "/home/export.csv";
-            case 6:  return "/home/note_1.md";
-            case 7:  return "/home/scene.obj";
-            case 8:  return "/home/track.sym";
-            case 9:  return "/home/finance.csv";
-            case 10: return "/etc/aura.cfg";
-            default: return "/docs/README.md";
+            case 4:  return "/home/test_r145.z";
+            case 5:  return "/home/test_r142.rom";
+            case 6:  return "/home/untitled.txt";
+            case 7:  return "/home/export.csv";
+            case 8:  return "/home/note_1.md";
+            case 9:  return "/home/scene.obj";
+            case 10: return "/home/track.sym";
+            default: return "/etc/aura.cfg";
         }
     }
 
@@ -43,7 +45,9 @@ module fm35 {
         if (ends_with(path, ".bmp"))  { return "BMP"; }
         if (ends_with(path, ".wav"))  { return "WAV"; }
         if (ends_with(path, ".zspr")) { return "SPR"; }
+        if (ends_with(path, ".rom"))  { return "ROM"; }
         if (ends_with(path, ".z"))    { return "ZLG"; }
+        if (ends_with(path, ".txt"))  { return "TXT"; }
         if (ends_with(path, ".csv"))  { return "CSV"; }
         if (ends_with(path, ".md"))   { return "MD "; }
         if (ends_with(path, ".obj"))  { return "3D "; }
@@ -55,6 +59,7 @@ module fm35 {
         if (ends_with(path, ".bmp"))  { return "/bin/canvas.app"; }
         if (ends_with(path, ".wav"))  { return "/bin/sonic.app"; }
         if (ends_with(path, ".zspr")) { return "/bin/spectra.app"; }
+        if (ends_with(path, ".rom"))  { return "/bin/scope.app"; }
         if (ends_with(path, ".z"))    { return "/bin/zide.app"; }
         if (ends_with(path, ".csv"))  { return "/bin/ledger.app"; }
         if (ends_with(path, ".md"))   { return "/bin/chronicle.app"; }
@@ -63,35 +68,81 @@ module fm35 {
         return "/bin/zide.app";
     }
 
+    // Safe guard: only allow deleting /home/ files
+    func can_delete(path) {
+        return (r8(path) == '/' && r8(path + 1) == 'h' && r8(path + 2) == 'o' &&
+                r8(path + 3) == 'm' && r8(path + 4) == 'e' && r8(path + 5) == '/') ? 1 : 0;
+    }
+
+    // Generate a vivid 24-bit Plasma BMP (96x64) using sdk/mathf.z
+    func gen_kaleido_bmp(dst) {
+        const W = 96;
+        const H = 64;
+        const PIX_SZ = W * H * 3;
+        const TOT_SZ = 54 + PIX_SZ;
+        for (var i : 0..54) { w8(dst + i, 0); }
+        w8(dst + 0, 'B'); w8(dst + 1, 'M');
+        mf::w32le(dst + 2, TOT_SZ);
+        mf::w32le(dst + 10, 54);
+        mf::w32le(dst + 14, 40);
+        mf::w32le(dst + 18, W);
+        mf::w32le(dst + 22, H);
+        mf::w16le(dst + 26, 1);
+        mf::w16le(dst + 28, 24);
+        mf::w32le(dst + 34, PIX_SZ);
+
+        var off = 54;
+        for (var y : 0..H) {
+            var yy = H - 1 - y;
+            for (var x : 0..W) {
+                var s1 = mf::sin_q10((x * 5 + yy * 3) & 255);
+                var s2 = mf::cos_q10((x * 3 - yy * 5) & 255);
+                var d  = mf::dist2d(x - 48, yy - 32);
+                var s3 = mf::sin_q10((d * 7) & 255);
+                var r = mf::clamp(((s1 + s3) >> 4) + 128, 20, 250);
+                var g = mf::clamp(((s2 - s1) >> 4) + 120, 30, 245);
+                var b = mf::clamp(((s3 + 1024) >> 3), 80, 255);
+                w8(dst + off, b); w8(dst + off + 1, g); w8(dst + off + 2, r);
+                off += 3;
+            }
+        }
+        return TOT_SZ;
+    }
+
     func inspect_buf(path, buf, len) {
-        var p = 0;
         cur_kind = 0;
         fmt::cpy(title_s, "TEXT / SOURCE INSPECTOR", 46);
-        p = fmt::cat(l1_s, 0, 62, "Size: "); p = fmt::i32(l1_s, p, 62, len); fmt::cat(l1_s, p, 62, " bytes");
-        p = fmt::cat(l2_s, 0, 62, "Handler: "); fmt::cat(l2_s, p, 62, assoc_app(path));
-        fmt::cpy(l3_s, "ZeroFS 2.5 Clean Inode Verified", 62);
-        fmt::cpy(l4_s, "Press Enter or OPEN to launch", 62);
+        fmt::sprintf(l1_s, 62, "Size: %d bytes", len, 0, 0, 0);
+        fmt::sprintf(l2_s, 62, "Handler: %s", assoc_app(path), 0, 0, 0);
+        fmt::cpy(l3_s, len > 0 ? "ZeroFS 2.5 Clean Inode Verified" : "File empty / not yet created", 62);
+        fmt::cpy(l4_s, "Press Enter/OPEN | +NEW | DEL", 62);
 
         if (ends_with(path, ".bmp")) {
             cur_kind = 3;
             fmt::cpy(title_s, "24-BIT BMP IMAGE INSPECTOR", 46);
             if (len >= 54 && r8(buf) == 'B' && r8(buf + 1) == 'M') {
-                var bw = r32(buf + 18); var bh = r32(buf + 22);
+                var bw = mf::r32le(buf + 18);
+                var bh = mf::r32le(buf + 22);
+                var bpp = mf::r16le(buf + 28);
                 if (bh < 0) { bh = 0 - bh; }
-                p = fmt::cat(l1_s, 0, 62, "BMP 24bpp: "); p = fmt::i32(l1_s, p, 62, bw);
-                p = fmt::cat(l1_s, p, 62, "x"); fmt::i32(l1_s, p, 62, bh);
+                fmt::sprintf(l1_s, 62, "BMP %dbpp: %dx%d (%d B)", bpp, bw, bh, len);
             }
         } else if (ends_with(path, ".wav")) {
             cur_kind = 1;
             fmt::cpy(title_s, "RIFF PCM AUDIO INSPECTOR", 46);
             if (len >= 44 && r8(buf) == 'R' && r8(buf + 1) == 'I') {
-                var sr = r32(buf + 24);
-                p = fmt::cat(l1_s, 0, 62, "RIFF PCM 16-bit @ "); p = fmt::i32(l1_s, p, 62, sr); fmt::cat(l1_s, p, 62, " Hz");
+                var sr = mf::r32le(buf + 24);
+                var bps = mf::r16le(buf + 34);
+                fmt::sprintf(l1_s, 62, "RIFF PCM %d-bit @ %d Hz", bps, sr, 0, 0);
             }
         } else if (ends_with(path, ".zspr")) {
             cur_kind = 2;
             fmt::cpy(title_s, "ZSPR 8-FRAME SPRITE INSPECTOR", 46);
             fmt::cpy(l1_s, "Format: 8 Frames x 16x16 Indexed", 62);
+        } else if (ends_with(path, ".rom")) {
+            cur_kind = 4;
+            fmt::cpy(title_s, "ZS-32 EXECUTABLE ROM INSPECTOR", 46);
+            fmt::sprintf(l1_s, 62, "ZS-32 Binary: %d bytes -> SCOPE", len, 0, 0, 0);
         }
         return cur_kind;
     }

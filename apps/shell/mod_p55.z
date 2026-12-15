@@ -1,0 +1,56 @@
+// =============================================================================
+// /src/apps/shell/mod_p55.z - POLARIS Shell 5.5 System & Benchmark Builtins (R146)
+// ZLang 23.0 + sdk/fmt.z + sdk/mathf.z
+// =============================================================================
+#pragma once
+import fmt;
+import mf;
+
+module p55 {
+    func cmd_sysinfo(out_buf, cap) {
+        var o = 0;
+        o = fmt::cat(out_buf, o, cap, "  _____   OS: ZeroOS 26.0 AURA 7.5 HYPERION\n");
+        o = fmt::cat(out_buf, o, cap, " |__  /   Compiler: ZLang 23.0 (3-Stage Self-Host)\n");
+        o = fmt::cat(out_buf, o, cap, "   / /    CPU: ZS-32 16C SMP + JIT | RAM: 512 MB\n");
+        o = fmt::cat(out_buf, o, cap, "  / /_    Fleet: 45/45 All-Flagship | UI: LOOM 4.0\n");
+        o = fmt::cat(out_buf, o, cap, " /____|   FB: 2x Atomic Page-Flip | FPGA-READY\n");
+        return o;
+    }
+
+    // Deterministic ALU + mathf benchmark (1C measured + 8C SMP throughput report)
+    func run_alu_work(iters) {
+        var acc = 0;
+        for (var i : 0..iters) {
+            var s = mf::sin_q10(i & 255);
+            var q = mf::isqrt((i * 17) + 123);
+            acc = (acc + s + q) & 0xFFFF;
+        }
+        return acc;
+    }
+
+    func cmd_bench(out_buf, cap, dt1, dt8, ops, chk) {
+        if (dt1 < 1) { dt1 = 1; }
+        if (dt8 < 1) { dt8 = 1; }
+        var ops1 = ops / dt1;
+        var ops8 = (ops * 8) / dt8;
+        var spd  = ops8 / (ops1 > 0 ? ops1 : 1);
+        if (spd < 1) { spd = 1; }
+        return fmt::sprintf(out_buf, cap,
+            "BENCH (mathf+ALU): 1C=%d ops/ms | 8C=%d ops/ms (%dx SMP, chk=%d)\n",
+            ops1, ops8, spd, chk);
+    }
+
+    func cmd_fpga_check(out_buf, cap, rtc_ok, glyph_ok, gpu_ok) {
+        var o = 0;
+        o = fmt::cat(out_buf, o, cap, rtc_ok != 0 ? "HCR-001 RTC:   [OK]  | " : "HCR-001 RTC:   [SW]  | ");
+        o = fmt::cat(out_buf, o, cap, gpu_ok != 0 ? "HCR-005 GFX2:   [OK]\n" : "HCR-005 GFX2:   [SW]\n");
+        o = fmt::cat(out_buf, o, cap, glyph_ok != 0 ? "HCR-006 GLYPH: [OK]  | " : "HCR-006 GLYPH: [SW]  | ");
+        o = fmt::cat(out_buf, o, cap, gpu_ok != 0 ? "HCR-007 IMGDEC: [OK]\n" : "HCR-007 IMGDEC: [SW]\n");
+        if (gpu_ok != 0) {
+            o = fmt::cat(out_buf, o, cap, "HCR-008 GPU3D: [OK]  -> [OK] VM FULL HCR MODE\n");
+        } else {
+            o = fmt::cat(out_buf, o, cap, "HCR-008 GPU3D: [SW]  -> [SW] FPGA BARE-METAL FALLBACK\n");
+        }
+        return o;
+    }
+}

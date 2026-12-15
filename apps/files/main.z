@@ -1,11 +1,12 @@
 // =============================================================================
-// /src/apps/files/main.z - Files 3.5 Full-Format Explorer & Launcher (R125)
-// ZLang 17.0 + LOOM UI 2.0 + sdk/fmt.z + .wav/.zspr/.bmp Metadata & OPEN Router
+// /src/apps/files/main.z - Files 4.0 Full-Format Explorer & Manager (R146)
+// ZLang 23.0 + LOOM UI 4.0 + sdk/fmt.z + sdk/mathf.z + +NEW/DEL + OPEN Router
 // =============================================================================
 
-#define FILES_VER 35
+#define FILES_VER 40
 import fmt;
 import loom;
+import mf;
 import fm35;
 
 struct UiEvent uev;
@@ -19,6 +20,14 @@ var scroll_i = 0;
 var cur_len  = 0;
 var bmp_ok   = 0;
 
+func ensure_kaleido() {
+    var n = os_fs_read("/home/kaleido.bmp", io_buf, 39900);
+    if (n <= 54) {
+        var sz = fm35::gen_kaleido_bmp(io_buf);
+        os_fs_write("/home/kaleido.bmp", io_buf, sz, 0);
+    }
+}
+
 func load_selected() {
     var path = fm35::file_path(sel_i);
     bmp_ok = 0;
@@ -27,8 +36,7 @@ func load_selected() {
     w8(io_buf + cur_len, 0);
     var k = fm35::inspect_buf(path, io_buf, cur_len);
     if (k == 3 && img_parse_bmp(io_buf, cur_len, &bmp_inf) != 0) { bmp_ok = 1; }
-    var p = fmt::cat(status_s, 0, 76, "Selected "); p = fmt::cat(status_s, p, 76, path);
-    p = fmt::cat(status_s, p, 76, " ("); p = fmt::i32(status_s, p, 76, cur_len); fmt::cat(status_s, p, 76, " B)");
+    fmt::sprintf(status_s, 76, "Selected %s (%d B)", path, cur_len, 0, 0);
 }
 
 func do_open_assoc() {
@@ -36,16 +44,39 @@ func do_open_assoc() {
     var app = fm35::assoc_app(path);
     if (fm35::ends_with(path, ".bmp") != 0) {
         os_fs_write("/tmp/open_bmp.txt", path, fmt::len(path), 0);
+    } else if (fm35::ends_with(path, ".rom") != 0) {
+        os_fs_write("/tmp/scope_target.txt", path, fmt::len(path), 0);
     }
     os_spawn(app, app);
-    var p = fmt::cat(status_s, 0, 76, "Launched "); p = fmt::cat(status_s, p, 76, app);
-    p = fmt::cat(status_s, p, 76, " for "); fmt::cat(status_s, p, 76, path);
+    fmt::sprintf(status_s, 76, "Launched %s for %s", app, path, 0, 0);
+}
+
+func do_new_file() {
+    var txt = "// Created by Files 4.0 (ZeroOS 26.0 AURA 7.5)\nHello from ZeroFS!\n";
+    os_fs_write("/home/untitled.txt", txt, fmt::len(txt), 0);
+    sel_i = 6;
+    if (sel_i < scroll_i) { scroll_i = sel_i; }
+    if (sel_i >= scroll_i + 8) { scroll_i = sel_i - 7; }
+    load_selected();
+    fmt::cpy(status_s, "Created /home/untitled.txt on ZeroFS!", 76);
+}
+
+func do_del_file() {
+    var path = fm35::file_path(sel_i);
+    if (fm35::can_delete(path) == 0) {
+        fmt::cpy(status_s, "Protected system file (cannot delete)!", 76);
+        return;
+    }
+    os_fs_delete(path);
+    load_selected();
+    fmt::sprintf(status_s, 76, "Deleted %s from ZeroFS", path, 0, 0, 0);
 }
 
 func main() {
     var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
     var dirty = 1; var last_rtc = 0;
     wg_init();
+    ensure_kaleido();
     load_selected();
 
     while (1) {
@@ -63,7 +94,11 @@ func main() {
             load_selected();
         }
         if (key == 10 || key == 13) { do_open_assoc(); }
-        else if (key == 3) { clip_set(fm35::file_path(sel_i)); fmt::cpy(status_s, "Copied path -> /dev/clip", 76); }
+        else if (key == 3) {
+            var fp = fm35::file_path(sel_i);
+            clip_set(fp, fmt::len(fp));
+            fmt::cpy(status_s, "Copied path -> /dev/clip", 76);
+        }
 
         if (dirty != 0) {
             dirty = 0;
@@ -72,21 +107,28 @@ func main() {
 
             // Header Bar
             loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
-            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "Files 3.5 | Full-Format Explorer");
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "Files 4.0 | Explorer");
 
-            loom::row_begin(270, 8, 20, 5);
-            if (loom::btn(56, "OPEN",  0x0F3A26, 0x4ADE80) != 0) { do_open_assoc(); dirty = 1; }
-            if (loom::btn(66, "RELOAD",0x102A44, 0x38BDF8) != 0) { load_selected(); dirty = 1; }
-            if (loom::btn(80, "COPY PATH", 0x2E220C, 0xFACC15) != 0) { clip_set(fm35::file_path(sel_i)); fmt::cpy(status_s, "Copied path -> /dev/clip", 76); dirty = 1; }
+            loom::row_begin(204, 8, 20, 4);
+            if (loom::btn(48, "OPEN",   0x0F3A26, 0x4ADE80) != 0) { do_open_assoc(); dirty = 1; }
+            if (loom::btn(50, "+ NEW",  0x12324A, 0x38BDF8) != 0) { do_new_file(); dirty = 1; }
+            if (loom::btn(40, "DEL",    0x3A1624, 0xF43F5E) != 0) { do_del_file(); dirty = 1; }
+            if (loom::btn(58, "RELOAD", 0x102A44, 0x38BDF8) != 0) { load_selected(); dirty = 1; }
+            if (loom::btn(48, "COPY",   0x2E220C, 0xFACC15) != 0) {
+                var fp = fm35::file_path(sel_i);
+                clip_set(fp, fmt::len(fp));
+                fmt::cpy(status_s, "Copied path -> /dev/clip", 76);
+                dirty = 1;
+            }
             loom::row_end();
 
             fmt::clock(clk_s, now_rtc);
             loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
 
-            // Left: ZeroFS File List via LOOM UI 2.0 list_item()
-            loom::panel(6, 38, 286, 256, 0x081224, 0x204070, 0x38BDF8, "ZEROFS FILES (WHEEL/CLICK)");
+            // Left: ZeroFS File List via LOOM UI 4.0
+            loom::panel(6, 38, 286, 256, 0x081224, 0x204070, 0x38BDF8, "ZEROFS FILES (WHEEL / CLICK)");
             loom::col_begin(14, 64, 270, 5);
-            for (var i = 0; i < 8; i++) {
+            for (var i : 0..8) {
                 var idx = scroll_i + i;
                 if (idx >= 12) { break; }
                 var fp = fm35::file_path(idx);
@@ -96,7 +138,7 @@ func main() {
             }
             loom::col_end();
 
-            // Right: Full-Format Metadata Inspector & BMP/WAV Preview
+            // Right: Full-Format Metadata Inspector & BMP/WAV/ROM Preview
             loom::panel(298, 38, 316, 256, 0x081224, 0x204070, 0x4ADE80, fm35::get_t());
             loom::q_glyph(310, 66,  10 | 0x10000, 0xFFFACC15, fm35::file_path(sel_i));
             loom::q_glyph(310, 88,   9 | 0x10000, 0xFF38BDF8, fm35::get_l1());
@@ -109,13 +151,13 @@ func main() {
                 wg_rect(310, 162, 184, 114, 0x38BDF8);
                 img_blit_bmp(wg_canvas, wg_w, wg_h, 312, 164, 180, 110, io_buf, &bmp_inf);
             } else if (fm35::get_kind() == 1) {
-                // Visual WAV waveform preview strip
                 wg_fill_rect(310, 168, 290, 64, 0x050A16);
                 wg_rect(310, 168, 290, 64, 0x4ADE80);
                 wg_fill_rect(312, 200, 286, 1, 0x142A4C);
-                for (var x = 0; x < 70; x++) {
+                for (var x : 0..70) {
                     var off = 44 + x * 112;
-                    var s16 = (off + 1 < cur_len) ? ((r8(io_buf + off) & 255) | (r8(io_buf + off + 1) << 8)) : 0;
+                    var s16 = (off + 1 < cur_len) ? mf::r16le(io_buf + off) : 0;
+                    if (s16 >= 32768) { s16 = s16 - 65536; }
                     if (s16 < 0) { s16 = 0 - s16; }
                     var amp = (s16 >> 10) + 4;
                     if (amp > 26) { amp = 26; }
@@ -125,11 +167,14 @@ func main() {
             } else if (fm35::get_kind() == 2) {
                 loom::q_glyph(310, 180, 10 | 0x10000, 0xFFC084FC, "ZSPR 8-Frame Sprite Resource Verified!");
                 loom::q_glyph(310, 202, 9, 0xFF94A3B8, "Ready for SPECTRA Studio & SPARK 2D Engine");
+            } else if (fm35::get_kind() == 4) {
+                loom::q_glyph(310, 180, 10 | 0x10000, 0xFFFB7185, "ZS-32 Executable ROM Ready!");
+                loom::q_glyph(310, 202, 9, 0xFF94A3B8, "Click OPEN -> SCOPE Symbolic Debugger");
             }
 
             loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
             loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
-            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 23");
 
             loom::end();
         }

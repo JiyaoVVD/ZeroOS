@@ -1,0 +1,101 @@
+// =============================================================================
+// /src/tests/test_r146.z - Release 146 Automated Verification Suite
+// Tests: CODEX IDE 6.0 Outline, POLARIS Shell 5.5 Builtins, Files 4.0 +NEW/DEL
+// =============================================================================
+// Compiled with: sys.z fs.z fmt.z mathf.z mod_outline.z mod_p55.z fm35.z
+
+import fmt;
+import mf;
+import ide_out;
+import p55;
+import fm35;
+
+byte t_buf[512];
+byte bmp_buf[20000];
+
+func put_str(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; }
+}
+func put_int(v) {
+    byte b[16]; fmt::i32(b, 0, 14, v); put_str(b);
+}
+func contains_str(hay, ndl) {
+    var hl = fmt::len(hay); var nl = fmt::len(ndl);
+    if (nl <= 0 || hl < nl) { return 0; }
+    for (var i : 0..(hl - nl + 1)) {
+        var ok = 1;
+        for (var j : 0..nl) {
+            if (r8(hay + i + j) != r8(ndl + j)) { ok = 0; break; }
+        }
+        if (ok != 0) { return 1; }
+    }
+    return 0;
+}
+
+func main() {
+    var pass = 0;
+    put_str("========================================\n");
+    put_str("  Release 146 Daily-Driver Trio Suite   \n");
+    put_str("========================================\n");
+
+    // 1. CODEX IDE 6.0 Live Outline Parser
+    var sample = "// header\nfunc init_sys() {\n    return 1;\n}\n  func compute_sum(a, b) {\n    return a + b;\n}\nfunc main() { return 0; }\n";
+    var cnt = ide_out::scan(sample, fmt::len(sample));
+    if (cnt == 3 && ide_out::line_at(0) == 1 && ide_out::line_at(1) == 4 && ide_out::line_at(2) == 7 &&
+        contains_str(ide_out::name_at(1), "compute_sum") != 0) {
+        put_str("[PASS] 1. CODEX IDE 6.0 Outline Parser (3 funcs: L2, L5, L8)\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 1. CODEX IDE 6.0 Outline Parser\n");
+    }
+
+    // 2. POLARIS Shell 5.5 Builtins (sysinfo, bench, fpga-check)
+    p55::cmd_sysinfo(t_buf, 500);
+    var ok_info = (contains_str(t_buf, "AURA 7.5") != 0 && contains_str(t_buf, "ZLang 23.0") != 0);
+    var chk = p55::run_alu_work(200);
+    p55::cmd_bench(t_buf, 500, 10, 2, 4000, chk);
+    var ok_bench = (contains_str(t_buf, "1C=400 ops/ms") != 0 && contains_str(t_buf, "8C=16000 ops/ms") != 0);
+    p55::cmd_fpga_check(t_buf, 500, 1, 1, 0);
+    var ok_fpga = (contains_str(t_buf, "FPGA BARE-METAL FALLBACK") != 0);
+    if (ok_info != 0 && ok_bench != 0 && ok_fpga != 0) {
+        put_str("[PASS] 2. POLARIS Shell 5.5 (sysinfo + bench + fpga-check)\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 2. POLARIS Shell 5.5\n");
+    }
+
+    // 3. Files 4.0 mathf BMP/WAV Header Parsing & Smart Routing
+    var bsz = fm35::gen_kaleido_bmp(bmp_buf);
+    var k = fm35::inspect_buf("/home/kaleido.bmp", bmp_buf, bsz);
+    var ok_bmp = (k == 3 && bsz == 18486 && contains_str(fm35::get_l1(), "BMP 24bpp: 96x64") != 0);
+    var ok_rom = (contains_str(fm35::assoc_app("/home/test_r142.rom"), "/bin/scope.app") != 0);
+    var ok_grd = (fm35::can_delete("/home/untitled.txt") == 1 && fm35::can_delete("/etc/aura.cfg") == 0);
+    if (ok_bmp != 0 && ok_rom != 0 && ok_grd != 0) {
+        put_str("[PASS] 3. Files 4.0 mathf BMP (96x64) + .rom->SCOPE + Delete Guard\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 3. Files 4.0 Inspector\n");
+    }
+
+    // 4. ZeroFS +NEW / DEL / Recreate Lifecycle (Scratch Disk)
+    fs_format();
+    fs_mkdir("/home");
+    var wrc = fs_write("/home/untitled.txt", "R146_OK", 7, 1);
+    var rrc = fs_read("/home/untitled.txt", t_buf, 32);
+    var drc = fs_delete("/home/untitled.txt");
+    var w2  = fs_write("/home/untitled.txt", "R146_NEW2", 9, 1);
+    var r2  = fs_read("/home/untitled.txt", t_buf, 32);
+    if (wrc == 7 && rrc == 7 && drc == 0 && w2 == 9 && r2 == 9) {
+        put_str("[PASS] 4. ZeroFS +NEW -> DEL -> Recreate Lifecycle Verified\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 4. ZeroFS w="); put_int(wrc); put_str(" r="); put_int(rrc);
+        put_str(" d="); put_int(drc); put_str(" w2="); put_int(w2);
+        put_str(" r2="); put_int(r2); put_str("\n");
+    }
+
+    put_str("RESULT: "); put_int(pass); put_str("/4 PASS\n");
+    if (pass == 4) { put_str("[R146 ALL PASS]\n"); }
+    return 0;
+}

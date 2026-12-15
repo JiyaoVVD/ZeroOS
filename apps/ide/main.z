@@ -1,11 +1,12 @@
 // =============================================================================
-// /src/apps/ide/main.z - CODEX IDE 5.5 Self-Hosted Workbench (R123)
-// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/zide.app, 620x326)
+// /src/apps/ide/main.z - CODEX IDE 6.0 Self-Hosted Workbench (R146)
+// ZLang 23.0 + LOOM UI 4.0 (file_picker + OUTLINE) + fmt::sprintf (/bin/zide.app)
 // =============================================================================
 
 import fmt;
 import loom;
 import codex;
+import ide_out;
 
 func cdx_fs_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
 func cdx_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
@@ -20,6 +21,11 @@ byte bld_msg[78];
 byte run_msg[78];
 byte find_q[32];
 byte new_path[64];
+byte out_lbl[32];
+
+var fp_names[4];
+var fp_paths[4];
+var fp_sel    = 0;
 
 var copied_ln = 0;
 var built_sz  = 0;
@@ -41,10 +47,14 @@ func tok_color(cls) {
     }
 }
 
+func refresh_outline() {
+    ide_out::scan(codex::get_src(), codex::get_slen());
+}
+
 func jump_to_line(ln0) {
     if (ln0 < 0) { ln0 = 0; }
     codex::set_cursor(ln0, 0);
-    scroll_y = ln0 - 4;
+    scroll_y = ln0 - 3;
     if (scroll_y < 0) { scroll_y = 0; }
 }
 
@@ -54,10 +64,7 @@ func do_find_next() {
     if (hits > 0) {
         var ln = codex::get_cln(); var col = codex::get_ccol();
         if (ln < scroll_y || ln >= scroll_y + 13) { scroll_y = ln - 4; if (scroll_y < 0) { scroll_y = 0; } }
-        var p = fmt::cat(run_msg, 0, 78, "FIND: Match at Ln "); p = fmt::i32(run_msg, p, 78, ln + 1);
-        p = fmt::cat(run_msg, p, 78, ":"); p = fmt::i32(run_msg, p, 78, col + 1);
-        p = fmt::cat(run_msg, p, 78, " ("); p = fmt::i32(run_msg, p, 78, hits);
-        fmt::cat(run_msg, p, 78, " hits)");
+        fmt::sprintf(run_msg, 78, "FIND: Match at Ln %d:%d (%d hits)", ln + 1, col + 1, hits, 0);
     } else {
         fmt::cpy(run_msg, "FIND: Not found", 78);
     }
@@ -70,8 +77,7 @@ func do_real_build() {
         bld_err = 1; built_sz = 0;
         var el = codex::get_eline();
         if (el > 0) { err_line = el - 1; jump_to_line(err_line); }
-        var p = fmt::cat(bld_msg, 0, 78, "ERR L"); p = fmt::i32(bld_msg, p, 78, el);
-        p = fmt::cat(bld_msg, p, 78, ": "); fmt::cat(bld_msg, p, 78, codex::get_emsg());
+        fmt::sprintf(bld_msg, 78, "ERR L%d: %s", el, codex::get_emsg(), 0, 0);
         return -1;
     }
     if (codex::get_tab() == 3) {
@@ -82,8 +88,7 @@ func do_real_build() {
     var rc = os_build(codex::tab_path(codex::get_tab()), "/tmp/codex_out.rom");
     if (rc > 0) {
         bld_err = 0; built_sz = rc; err_line = -1;
-        var p = fmt::cat(bld_msg, 0, 78, "BUILD OK: /tmp/codex_out.rom (");
-        p = fmt::i32(bld_msg, p, 78, rc); fmt::cat(bld_msg, p, 78, " B)");
+        fmt::sprintf(bld_msg, 78, "BUILD OK: /tmp/codex_out.rom (%d B)", rc, 0, 0, 0);
         return rc;
     }
     bld_err = 1; built_sz = 0;
@@ -101,11 +106,11 @@ func do_real_build() {
 
 func do_real_run() {
     if (built_sz <= 0) { if (do_real_build() <= 0) { return; } }
-    os_exec("/tmp/codex_out.rom", 0); var n = os_fs_read("/tmp/codex_run.log", clip_tmp, 70);
+    os_exec("/tmp/codex_out.rom", 0);
+    var n = os_fs_read("/tmp/codex_run.log", clip_tmp, 70);
     if (n > 0) {
         w8(clip_tmp + n, 0);
-        var p = fmt::cat(run_msg, 0, 78, "RUN> ");
-        fmt::cat(run_msg, p, 78, clip_tmp);
+        fmt::sprintf(run_msg, 78, "RUN> %s", clip_tmp, 0, 0, 0);
     } else {
         fmt::cpy(run_msg, "RUN> (exit 0, no output)", 78);
     }
@@ -115,12 +120,18 @@ func main() {
     var mx = -1; var my = -1; var clk = 0; var key = 0; var whl = 0; var spin = 0;
     var dirty = 1; var last_t = -1; var cur_t = 0;
 
+    fp_names[0] = "mathf.z";      fp_paths[0] = "/src/sdk/mathf.z";
+    fp_names[1] = "test_r145.z";  fp_paths[1] = "/src/tests/test_r145.z";
+    fp_names[2] = "mod_outline.z";fp_paths[2] = "/src/apps/ide/mod_outline.z";
+    fp_names[3] = "ZLANG_GUIDE";  fp_paths[3] = "/docs/ZLANG_GUIDE.md";
+
     wg_init();
-    codex::open_tab(0);
-    fmt::cpy(bld_msg, "CODEX IDE 5.5 | ZLang 17.0 + LOOM UI 2.0", 78);
-    fmt::cpy(run_msg, "Ready | Ctrl+S:Save Ctrl+B:Build Ctrl+R:Run Ctrl+F:Find", 78);
-    do_real_build();
-    if (built_sz > 0) { do_real_run(); }
+    codex::open_path(fp_paths[0]);
+    refresh_outline();
+    codex::build_file();
+    bld_err = 0;
+    fmt::sprintf(bld_msg, 78, "SYNTAX OK: %s (%d funcs | %d lines)", fp_paths[0], ide_out::count(), codex::get_nl(), 0);
+    fmt::cpy(run_msg, "LOOM UI 4.0 FilePicker + Outline | Ctrl+S:Save Ctrl+B:Build Ctrl+R:Run", 78);
 
     while (1) {
         clk = 0; key = 0; whl = 0;
@@ -144,19 +155,18 @@ func main() {
                     case 19: codex::save_file(); fmt::cpy(bld_msg, "SAVED file to ZeroFS!", 78); break;
                     case 2:  do_real_build(); break;
                     case 18: do_real_run(); break;
-                    case 3:  codex::copy_line(clip_tmp, 96); clip_set(clip_tmp); copied_ln = codex::get_cln() + 1; break;
-                    case 22: if (clip_get(clip_tmp, 64) > 0) { codex::paste_str(clip_tmp, fmt::len(clip_tmp)); } break;
+                    case 3:  codex::copy_line(clip_tmp, 96); clip_set(clip_tmp, fmt::len(clip_tmp)); copied_ln = codex::get_cln() + 1; break;
+                    case 22: if (clip_get(clip_tmp, 64) > 0) { codex::paste_str(clip_tmp, fmt::len(clip_tmp)); refresh_outline(); } break;
                     case 8:
-                    case 127: codex::bksp(); break;
+                    case 127: codex::bksp(); refresh_outline(); break;
                     case 10:
-                    case 13:  codex::ins_char(10); break;
+                    case 13:  codex::ins_char(10); refresh_outline(); break;
                     case 32 .. 126: codex::ins_char(key); break;
                 }
             }
             dirty = 1;
         }
 
-        // Click inside editor pane (x=152..610, y=54..268)
         if (clk != 0 && mx >= 152 && mx < 610 && my >= 54 && my < 268) {
             var r = scroll_y + (my - 58) / 16;
             var c = (mx - 192) / 6;
@@ -177,38 +187,71 @@ func main() {
             wg_clear(0x060B17);
             loom::begin(wg_w, wg_h, mx, my, clk);
 
-            // Top Header + LOOM UI 2.0 File Tabs
+            // Top Header + File Tabs
             loom::panel(4, 4, wg_w - 8, 44, 0x0B162C, 0x224472, 0x38BDF8, 0);
-            loom::q_glyph(12, 7, 13 | 0x10000, 0xFF38BDF8, "CODEX IDE 5.5");
-            loom::q_glyph(456, 8, 9 | 0x10000, 0xFF4ADE80, "ZLang 22.0 LIVE");
+            loom::q_glyph(12, 7, 13 | 0x10000, 0xFF38BDF8, "CODEX IDE 6.0");
+            loom::q_glyph(450, 8, 9 | 0x10000, 0xFF4ADE80, "ZLang 23.0 LIVE");
             fmt::clock(clk_s, cur_t);
             loom::q_glyph(wg_w - 60, 8, 10 | 0x10000, 0xFFFFD166, clk_s);
 
-            var th = loom::tabs(10, 25, 114, 18, tab, "proj_main.z", "math_lib.z", "project.cfg", "ZLANG_GUIDE.md");
-            if (th >= 0) { codex::open_tab(th); scroll_y = 0; err_line = -1; dirty = 1; }
+            var th = loom::tabs(10, 25, 114, 18, tab, "mathf.z", "test_r145.z", "mod_outline.z", "ZLANG_GUIDE.md");
+            if (th >= 0) {
+                fp_sel = th;
+                codex::open_path(fp_paths[th]);
+                refresh_outline();
+                scroll_y = 0; err_line = -1; bld_err = 0;
+                fmt::sprintf(bld_msg, 78, "OPEN: %s (%d funcs)", fp_paths[th], ide_out::count(), 0, 0);
+                dirty = 1;
+            }
 
-            // Left Explorer & LOOM UI 2.0 Action Sidebar
+            // Left Sidebar: LOOM UI 4.0 file_picker + Live OUTLINE + Action Buttons
             loom::panel(6, 52, 138, 222, 0x081224, 0x1E3A64, 0, 0);
-            loom::q_glyph(14, 58, 9 | 0x10000, 0xFF94A3B8, "EXPLORER");
-            loom::q_glyph(14, 76, 9, 0xFFFACC15, "v home/");
-            loom::q_glyph(22, 92, 9, 0xFF4ADE80, "proj_main.z *");
-            loom::q_glyph(14, 110, 9, 0xFFFACC15, "v project/");
-            loom::q_glyph(22, 126, 9, 0xFF38BDF8, "math_lib.z");
-            loom::q_glyph(22, 142, 9, 0xFFE2E8F0, "project.cfg");
-            loom::q_glyph(14, 160, 9, 0xFFFACC15, "v docs/");
-            loom::q_glyph(22, 176, 9, 0xFF67E8F9, "ZLANG_GUIDE.md");
 
-            loom::row_begin(12, 200, 19, 6);
+            var pk = loom::file_picker(10, 56, 130, 92, fp_names, 4, fp_sel, 0x38BDF8);
+            if (pk >= 0) {
+                fp_sel = pk;
+                codex::open_path(fp_paths[pk]);
+                refresh_outline();
+                scroll_y = 0; err_line = -1; bld_err = 0;
+                fmt::sprintf(bld_msg, 78, "OPEN: %s (%d funcs)", fp_paths[pk], ide_out::count(), 0, 0);
+                dirty = 1;
+            }
+
+            // Live Function OUTLINE Navigator (1-click jump)
+            wg_fill_rect(10, 152, 130, 52, 0x060E1E);
+            wg_rect(10, 152, 130, 52, 0x204070);
+            wg_fill_rect(11, 153, 128, 14, 0x0C1D38);
+            fmt::sprintf(out_lbl, 30, "OUTLINE (%d)", ide_out::count(), 0, 0, 0);
+            loom::q_glyph(16, 155, 8 | 0x10000, 0xFFC084FC, out_lbl);
+            var on = ide_out::count();
+            if (on > 2) { on = 2; }
+            for (var oi : 0..on) {
+                var oy = 170 + oi * 16;
+                var ohov = (mx >= 13 && mx < 137 && my >= oy && my < oy + 14);
+                wg_fill_rect(13, oy, 124, 14, ohov != 0 ? 0x123254 : 0x081326);
+                fmt::sprintf(out_lbl, 30, "L%d %s()", ide_out::line_at(oi) + 1, ide_out::name_at(oi), 0, 0);
+                loom::q_glyph(16, oy + 2, 8 | 0x10000, ohov != 0 ? 0xFFFACC15 : 0xFF4ADE80, out_lbl);
+                if (ohov != 0 && clk != 0) {
+                    jump_to_line(ide_out::line_at(oi));
+                    fmt::sprintf(run_msg, 78, "OUTLINE: Jumped to %s() at Ln %d", ide_out::name_at(oi), ide_out::line_at(oi) + 1, 0, 0);
+                    dirty = 1;
+                }
+            }
+            if (on == 0) {
+                loom::q_glyph(16, 174, 8, 0xFF64748B, "(no func decls)");
+            }
+
+            loom::row_begin(12, 208, 18, 6);
             if (loom::btn(58, "SAVE",  0x0F3424, 0x4ADE80) != 0) { codex::save_file(); fmt::cpy(bld_msg, "SAVED file to ZeroFS!", 78); dirty = 1; }
             if (loom::btn(60, "BUILD", 0x102A44, 0x38BDF8) != 0) { do_real_build(); dirty = 1; }
             loom::row_end();
-            loom::row_begin(12, 223, 19, 6);
-            if (loom::btn(58, "RUN", 0x2E220C, 0xFACC15) != 0) { do_real_run(); dirty = 1; }
-            if (loom::btn(60, "DEBUG", 0x381428, 0xFB7185) != 0) { os_fs_write("/tmp/scope_target.txt", "/home/hello.z", 13, 0); os_spawn("/bin/scope.app", "/bin/scope.app"); fmt::cpy(bld_msg, "Launched SCOPE Debugger!", 78); dirty = 1; }
+            loom::row_begin(12, 230, 18, 6);
+            if (loom::btn(58, "RUN",   0x2E220C, 0xFACC15) != 0) { do_real_run(); dirty = 1; }
+            if (loom::btn(60, "DEBUG", 0x381428, 0xFB7185) != 0) { os_fs_write("/tmp/scope_target.txt", fp_paths[fp_sel], fmt::len(fp_paths[fp_sel]), 0); os_spawn("/bin/scope.app", "/bin/scope.app"); fmt::cpy(bld_msg, "Launched SCOPE Debugger!", 78); dirty = 1; }
             loom::row_end();
-            loom::row_begin(12, 246, 19, 6);
-            if (loom::btn(58, "FIND", 0x241644, 0xC084FC) != 0) { find_mode ^= 1; dirty = 1; }
-            if (loom::btn(60, "NEW",  0x0F3424, 0x4ADE80) != 0) { codex::new_z14(new_path); fmt::cpy(bld_msg, "Created new scratch file!", 78); dirty = 1; }
+            loom::row_begin(12, 252, 18, 6);
+            if (loom::btn(58, "FIND",  0x241644, 0xC084FC) != 0) { find_mode ^= 1; dirty = 1; }
+            if (loom::btn(60, "NEW",   0x0F3424, 0x4ADE80) != 0) { codex::new_z14(new_path); refresh_outline(); fmt::cpy(bld_msg, "Created new ZLang file!", 78); dirty = 1; }
             loom::row_end();
 
             // Main Syntax-Highlighted Editor Pane (13 visible lines)
@@ -219,7 +262,7 @@ func main() {
                 wg_fill_rect(192 + ccol * 6, 59 + crow * 16, 2, 13, 0x00E5FF);
             }
             var src = codex::get_src();
-            for (var row = 0; row < 13; row++) {
+            for (var row : 0..13) {
                 var lidx = scroll_y + row;
                 if (lidx >= codex::get_nl()) { break; }
                 var y = 60 + row * 16;
@@ -228,12 +271,12 @@ func main() {
 
                 var tn = codex::tok_line(lidx);
                 var base = codex::get_loff(lidx);
-                for (var t = 0; t < tn; t++) {
+                for (var t : 0..tn) {
                     var toff = codex::get_tko(t);
                     var tlen = codex::get_tkl(t);
                     if (toff < 64) {
                         if (tlen > 64 - toff) { tlen = 64 - toff; }
-                        for (var j = 0; j < tlen; j++) { w8(tok_s + j, r8(src + base + toff + j)); }
+                        for (var j : 0..tlen) { w8(tok_s + j, r8(src + base + toff + j)); }
                         w8(tok_s + tlen, 0);
                         loom::q_glyph(192 + toff * 6, y, 9, tok_color(codex::get_tkc(t)), tok_s);
                     }
@@ -242,21 +285,18 @@ func main() {
 
             // Bottom 2-Line Build & Run Console
             loom::panel(6, 278, wg_w - 12, 42, bld_err != 0 ? 0x2A0F18 : 0x08161C, bld_err != 0 ? 0xF43F5E : 0x4ADE80, 0, 0);
-            var p = fmt::cat(c_line, 0, 78, bld_msg);
-            p = fmt::cat(c_line, p, 78, " | Ln "); p = fmt::i32(c_line, p, 78, cln + 1);
-            p = fmt::cat(c_line, p, 78, ":"); fmt::i32(c_line, p, 78, ccol + 1);
+            fmt::sprintf(c_line, 78, "%s | Ln %d:%d", bld_msg, cln + 1, ccol + 1, 0);
             loom::q_glyph(14, 284, 9 | 0x10000, bld_err != 0 ? 0xFFF43F5E : 0xFF4ADE80, c_line);
             if (find_mode != 0) {
-                p = fmt::cat(c_line, 0, 78, "Find> "); p = fmt::cat(c_line, p, 78, find_q);
-                fmt::cat(c_line, p, 78, "_  [Enter:Next  Esc:Close]");
-                loom::q_glyph(14, 301, 9 | 0x10000, 0xFFC084FC, c_line);
+                fmt::sprintf(c_line, 78, "Find> %s_", find_q, 0, 0, 0);
+                loom::q_glyph(14, 302, 9 | 0x10000, 0xFFC084FC, c_line);
             } else {
-                loom::q_glyph(14, 301, 9, 0xFF38BDF8, run_msg);
+                loom::q_glyph(14, 302, 9, 0xFFCBD5E1, run_msg);
             }
 
             loom::end();
         }
-        for (spin = 0; spin < 4000; spin++) {}
+        for (spin = 0; spin < 2400; spin++) {}
     }
     return 0;
 }

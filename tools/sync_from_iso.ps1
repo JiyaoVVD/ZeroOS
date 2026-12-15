@@ -81,7 +81,8 @@ $extraPaths = @(
     "/src/tests/test_r141.z",
     "/src/tests/test_r142.z",
     "/src/tests/test_r143.z",
-    "/src/tests/test_r145.z"
+    "/src/tests/test_r145.z",
+    "/src/tests/test_r146.z"
 )
 foreach ($gPath in $extraPaths) {
     $hPath = Map-HostPath $gPath

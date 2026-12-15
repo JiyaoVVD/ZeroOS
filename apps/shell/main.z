@@ -1,11 +1,14 @@
 // =============================================================================
-// /src/apps/shell/main.z - POLARIS Shell 5.0 Retina Terminal (R124)
-// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/wshell.app)
+// /src/apps/shell/main.z - POLARIS Shell 5.5 Retina Terminal (R146)
+// ZLang 23.0 + LOOM UI 4.0 + sdk/fmt.z + sdk/mathf.z + mp_pool 2.0 (/bin/wshell.app)
 // =============================================================================
 
 import fmt;
 import loom;
+import mf;
+import mp;
 import polaris;
+import p55;
 
 struct UiEvent uev;
 byte clk_s[12];
@@ -17,6 +20,8 @@ var  term_scr = 0;
 byte inp_buf[80];
 var  inp_len = 0;
 byte prompt_line[112];
+byte p55_out[512];
+var  bench_chk[8];
 
 func pol_io_read(path, dst, maxl) { return os_fs_read(path, dst, maxl); }
 func pol_io_write(path, src, len) { return os_fs_write(path, src, len, 0); }
@@ -25,12 +30,28 @@ func pol_io_build(src_p, out_p)   { return os_build(src_p, out_p); }
 func pol_io_theme(t)              { return os_theme_cfg(1, t, 0, 0); }
 func pol_io_pmm(out4)             { return os_pmm_info(out4, 0); }
 
+func bench_worker(wid, s, e) {
+    bench_chk[wid & 7] = p55::run_alu_work(4000);
+    return 0;
+}
+
+func str_eq(a, b) {
+    var i = 0;
+    while (i < 32) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i += 1;
+    }
+    return 1;
+}
+
 func term_clear() { term_cnt = 0; term_scr = 0; }
 
 func term_push_line(s, col) {
     if (term_cnt >= 32) {
-        for (var r = 0; r < 31; r++) {
-            for (var i = 0; i < 80; i++) { w8(term_lines + r * 80 + i, r8(term_lines + (r + 1) * 80 + i)); }
+        for (var r : 0..31) {
+            for (var i : 0..80) { w8(term_lines + r * 80 + i, r8(term_lines + (r + 1) * 80 + i)); }
             term_cols[r] = term_cols[r + 1];
         }
         term_cnt = 31;
@@ -64,12 +85,35 @@ func term_push_multi(text, col) {
 
 func run_cmd(cmd) {
     byte pfx[112];
-    var p = fmt::cat(pfx, 0, 110, "zero@zeroos:");
-    p = fmt::cat(pfx, p, 110, polaris::cwd_ptr());
-    p = fmt::cat(pfx, p, 110, "$ ");
-    fmt::cat(pfx, p, 110, cmd);
+    fmt::sprintf(pfx, 110, "zero@zeroos:%s$ %s", polaris::cwd_ptr(), cmd, 0, 0);
     term_push_line(pfx, 0xFF4ADE80);
     polaris::hist_push(cmd);
+
+    if (str_eq(cmd, "sysinfo") != 0) {
+        p55::cmd_sysinfo(p55_out, 500);
+        term_push_multi(p55_out, 0xFF38BDF8);
+        return;
+    }
+    if (str_eq(cmd, "bench") != 0) {
+        var t0 = os_time_ms();
+        var c1 = p55::run_alu_work(4000);
+        var dt1 = os_time_ms() - t0;
+        var t1 = os_time_ms();
+        mp::parallel_for(8, 8, &bench_worker);
+        var dt8 = os_time_ms() - t1;
+        p55::cmd_bench(p55_out, 500, dt1, dt8, 4000, (c1 + bench_chk[0]) & 0xFFFF);
+        term_push_multi(p55_out, 0xFFFACC15);
+        return;
+    }
+    if (str_eq(cmd, "fpga-check") != 0) {
+        var rtc_ok = (os_rtc_time() > 0) ? 1 : 0;
+        var gly_ok = (os_win_glyph(0, 0, 9, 0xFF000000, "") >= 0) ? 1 : 0;
+        var gpu_ok = (os_gpu3d_submit(0, 0, 1, 1, 0, 0, 0) >= 0) ? 1 : 0;
+        p55::cmd_fpga_check(p55_out, 500, rtc_ok, gly_ok, gpu_ok);
+        term_push_multi(p55_out, 0xFF4ADE80);
+        return;
+    }
+
     polaris::exec_line(cmd);
     if (polaris::clr_flag() != 0) { polaris::clr_reset(); term_clear(); return; }
     if (polaris::out_len() > 0)   { term_push_multi(polaris::out_ptr(), 0xFFE2E8F0); }
@@ -77,7 +121,8 @@ func run_cmd(cmd) {
 
 func paste_clip() {
     var n = clip_get(clip_tmp, 64);
-    for (var i = 0; i < n && inp_len < 62; i++) {
+    for (var i : 0..n) {
+        if (inp_len >= 62) { break; }
         var c = r8(clip_tmp + i);
         if (c >= 32 && c < 127) { w8(inp_buf + inp_len, c); inp_len += 1; }
     }
@@ -91,8 +136,8 @@ func main() {
     wg_init();
     w8(inp_buf, 0); inp_len = 0;
     polaris::init();
-    run_cmd("free");
-    run_cmd("selfhost kernel");
+    run_cmd("sysinfo");
+    run_cmd("fpga-check");
 
     while (1) {
         clk = 0; key = 0;
@@ -135,17 +180,17 @@ func main() {
             wg_clear(0x060B16);
             loom::begin(wg_w, wg_h, mx, my, clk);
 
-            // Top Toolbar via LOOM UI 2.0
+            // Top Toolbar via LOOM UI 4.0
             loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x4ADE80, 0);
-            loom::q_glyph(12, 10, 12 | 0x10000, 0xFF4ADE80, "POLARIS Shell 5.0");
-            loom::row_begin(204, 9, 18, 4);
-            if (loom::btn(48, "HIST^", 0x12324A, 0x38BDF8) != 0) { inp_len = polaris::hist_prev(inp_buf); dirty = 1; }
-            if (loom::btn(48, "HISTv", 0x12324A, 0x38BDF8) != 0) { inp_len = polaris::hist_next(inp_buf); dirty = 1; }
-            if (loom::btn(38, "TAB",   0x102E24, 0x4ADE80) != 0) { inp_len = polaris::tab_comp(inp_buf, inp_len); dirty = 1; }
+            loom::q_glyph(12, 10, 12 | 0x10000, 0xFF4ADE80, "POLARIS Shell 5.5");
+            loom::row_begin(192, 9, 18, 4);
+            if (loom::btn(44, "INFO",  0x12324A, 0x38BDF8) != 0) { run_cmd("sysinfo"); dirty = 1; }
+            if (loom::btn(48, "BENCH", 0x2E220C, 0xFACC15) != 0) { run_cmd("bench"); dirty = 1; }
+            if (loom::btn(44, "FPGA",  0x102E24, 0x4ADE80) != 0) { run_cmd("fpga-check"); dirty = 1; }
             if (loom::btn(48, "PASTE", 0x2A1A48, 0xC084FC) != 0) { paste_clip(); dirty = 1; }
             if (loom::btn(36, "CLR",   0x3A1624, 0xF43F5E) != 0) { term_clear(); dirty = 1; }
             loom::row_end();
-            loom::q_glyph(456, 12, 9 | 0x10000, 0xFF4ADE80, "ZLang 17.0");
+            loom::q_glyph(456, 12, 9 | 0x10000, 0xFF4ADE80, "ZLang 23.0");
             fmt::clock(clk_s, cur_t);
             loom::q_glyph(wg_w - 60, 11, 10 | 0x10000, 0xFF38BDF8, clk_s);
 
@@ -154,19 +199,16 @@ func main() {
             var vis = term_cnt > 12 ? 12 : term_cnt;
             var srow = term_cnt - vis - term_scr;
             if (srow < 0) { srow = 0; }
-            for (var i = 0; i < vis && srow + i < term_cnt; i++) {
+            for (var i : 0..vis) {
+                if (srow + i >= term_cnt) { break; }
                 loom::q_glyph(14, 44 + i * 18, 9, term_cols[srow + i], term_lines + (srow + i) * 80);
             }
-            var p = fmt::cat(prompt_line, 0, 108, "zero@zeroos:");
-            p = fmt::cat(prompt_line, p, 108, polaris::cwd_ptr());
-            p = fmt::cat(prompt_line, p, 108, "$ ");
-            p = fmt::cat(prompt_line, p, 108, inp_buf);
-            fmt::cat(prompt_line, p, 108, "_");
+            fmt::sprintf(prompt_line, 108, "zero@zeroos:%s$ %s_", polaris::cwd_ptr(), inp_buf, 0, 0);
             loom::q_glyph(14, 44 + vis * 18, 9 | 0x10000, 0xFF38BDF8, prompt_line);
 
             // Footer
             loom::panel(4, wg_h - 28, wg_w - 8, 24, 0x0C1A32, 0x2A4870, 0, 0);
-            loom::q_glyph(14, wg_h - 21, 9 | 0x10000, 0xFF4ADE80, "LOOM UI 2.0 | Tab Complete | Ctrl+P/N Hist | Ctrl+V Clip | Wheel");
+            loom::q_glyph(14, wg_h - 21, 9 | 0x10000, 0xFF4ADE80, "LOOM UI 4.0 | sysinfo | bench (8C) | fpga-check | selfhost kernel");
 
             loom::end();
         }

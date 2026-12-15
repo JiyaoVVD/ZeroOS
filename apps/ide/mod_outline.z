@@ -1,0 +1,53 @@
+// =============================================================================
+// /src/apps/ide/mod_outline.z - CODEX IDE 6.0 Live Function Outline Parser (R146)
+// Built with ZLang 23.0 range loops
+// =============================================================================
+#pragma once
+
+module ide_out {
+    const MAX_OUT = 12;
+    var  o_ln[12];
+    byte o_nm[240]; // 12 * 20
+    var  o_cnt = 0;
+
+    func scan(src, slen) {
+        o_cnt = 0;
+        var ln = 0;
+        var i = 0;
+        while (i < slen && o_cnt < MAX_OUT) {
+            var ls = i;
+            while (i < slen && r8(src + i) != 10) { i += 1; }
+            var le = i;
+            if (i < slen && r8(src + i) == 10) { i += 1; }
+
+            var p = ls;
+            while (p < le && (r8(src + p) == 32 || r8(src + p) == 9)) { p += 1; }
+            if (p + 5 < le &&
+                r8(src + p) == 'f' && r8(src + p + 1) == 'u' &&
+                r8(src + p + 2) == 'n' && r8(src + p + 3) == 'c' &&
+                r8(src + p + 4) == 32) {
+                p += 5;
+                while (p < le && r8(src + p) == 32) { p += 1; }
+                var k = 0;
+                var dst = o_nm + o_cnt * 20;
+                while (p < le && k < 16) {
+                    var c = r8(src + p);
+                    if (c == '(' || c == 32 || c == '{' || c == 13) { break; }
+                    w8(dst + k, c);
+                    k += 1; p += 1;
+                }
+                if (k > 0) {
+                    w8(dst + k, 0);
+                    o_ln[o_cnt] = ln;
+                    o_cnt += 1;
+                }
+            }
+            ln += 1;
+        }
+        return o_cnt;
+    }
+
+    func count()     { return o_cnt; }
+    func line_at(i)  { return (i >= 0 && i < o_cnt) ? o_ln[i] : 0; }
+    func name_at(i)  { return (i >= 0 && i < o_cnt) ? (o_nm + i * 20) : ""; }
+}
