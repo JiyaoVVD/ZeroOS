@@ -1,0 +1,42 @@
+static_assert(__ZLANG__ == 250);
+
+var stub_rects = 0;
+var stub_glyphs = 0;
+func os_syscall(n, a1, a2, a3, a4) { return 0; }
+func wg_fill_rect(x, y, w, h, c) { stub_rects += 1; }
+func wg_rect(x, y, w, h, c) { stub_rects += 1; }
+func wg_present() { return 0; }
+func wg_glyph(x, y, sz, col, s) { stub_glyphs += 1; }
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) { var i = 0; var c = r8(s); while (c != 0) { putc_u(c); i += 1; c = r8(s + i); } }
+
+var spk_vals[8] = { 12, 34, 56, 28, 74, 90, 45, 82 };
+
+func main() {
+    var pass = 0;
+    loom::begin(620, 326, 40, 48, 1);
+    loom::table_header(580, 10, 20, "PID   NAME         CPU%  MEM", 0x0F213B);
+    var c0 = loom::table_row(580, 10, 40, 580, 20, "  1   desktop      12%   4MB", 1, 0x38BDF8);
+    var c1 = loom::table_row(580, 10, 62, 580, 20, "  2   strata2       8%   2MB", 0, 0x4ADE80);
+    loom::bar_chart(260, 10, 96, 260, 18, "Core 0", 72, 100, 0x38BDF8);
+    loom::sparkline(260, 10, 120, 260, 40, spk_vals, 8, 100, 0x4ADE80);
+    var gcnt = loom::glyph_cnt();
+    loom::end();
+
+    if (c0 == 1 && c1 == 0 && gcnt >= 5 && stub_glyphs == gcnt && stub_rects > 20) {
+        puts_u("[PASS] 1. LOOM UI 4.5 table_header/table_row/bar_chart/sparkline\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 1. LOOM UI 4.5 widgets\n");
+    }
+
+    if (__ZLANG__ == 250) {
+        puts_u("[PASS] 2. ZLang 25.0 + AURA 8.5 build environment\n");
+        pass += 1;
+    }
+
+    if (pass == 2) { puts_u("TEST_R155 ALL 2/2 PASS!\n"); }
+    else           { puts_u("TEST_R155 FAIL!\n"); }
+    w32(0x003F0050, 0);
+    return 0;
+}

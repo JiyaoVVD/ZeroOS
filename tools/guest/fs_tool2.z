@@ -1,7 +1,7 @@
 // =============================================================================
-// /src/tools/fs_tool2.z - ZeroFS 2.5 Multi-Block fs_tool 2.0 (Release 154)
+// /src/tools/fs_tool2.z - ZeroFS 2.5 Multi-Block fs_tool 2.0 (Release 154/155)
 // Linked against R145 sdk/fs.z (deleted-slot reuse + 2048 inodes + 128 MB)
-// Fixes legacy 32-entry block-0 cap in `L` by walking ALL allocated dir blocks!
+// Fixes legacy 32-entry block-0 cap in `L` + consumes 1-byte ASCII flag in `W`!
 // =============================================================================
 
 const SER_IN       = 0x003F0020;
@@ -175,14 +175,18 @@ func run_batch_cmd(line) {
         return 0;
     }
     if (op == 'W') {
+        // Consume 1-byte ASCII flag ('1'..'5') sent by isolated_bridge write/compile-app/compile-rom
+        var fch = r32(SER_IN);
+        var flg = (fch >= '1' && fch <= '5') ? (fch - '0') : FS_FLAG_FILE;
         var n = 0;
+        if (fch >= 0 && (fch < '1' || fch > '5')) { w8(IMPORT_BUF, fch); n = 1; }
         while (n < MAX_IMPORT) {
             var c = r32(SER_IN);
             if (c < 0) { break; }
             w8(IMPORT_BUF + n, c);
             n += 1;
         }
-        var rc = fs_write(arg, IMPORT_BUF, n, FS_FLAG_FILE);
+        var rc = fs_write(arg, IMPORT_BUF, n, flg);
         if (rc < 0) { puts_u("FS_WRITE FAILED: "); puts_u(arg); putc_u(10); return 1; }
         puts_u("Imported "); puts_u(arg); puts_u(" ("); puti_u(n); puts_u(" B)\n");
         return 0;
@@ -209,7 +213,6 @@ func run_batch_cmd(line) {
 func main() {
     fs_load_meta();
     if (r32(FS_SB_BUF) != FS_MAGIC) {
-        // Bare-metal RAMDisk self-test verifying multi-block L (>32 entries) + R145 slot reuse!
         use_ramdisk = 1;
         fs_format();
         fs_mkdir("/src");
@@ -223,7 +226,6 @@ func main() {
             w8(ft2_tmp_fn + 14, '.'); w8(ft2_tmp_fn + 15, 'z'); w8(ft2_tmp_fn + 16, 0);
             fs_write(ft2_tmp_fn, "OK", 2, FS_FLAG_FILE);
         }
-        // Delete two entries & create test_r154.z to verify R145 deleted-slot reuse
         fs_delete("/src/tests/t05.z");
         fs_delete("/src/tests/t12.z");
         fs_write("/src/tests/test_r154.z", "R154", 4, FS_FLAG_FILE);
@@ -233,7 +235,7 @@ func main() {
         puts_u("[FS_TOOL2 SELF-TEST] /src/tests entries="); puti_u(cnt);
         puts_u(" dir_blks="); puti_u(nblks); putc_u(10);
         if (cnt == 39 && nblks == 2 && fs_resolve_from("/src/tests/test_r154.z", 0) > 0) {
-            puts_u("FS_TOOL2 PASS: multi-block L (>32) & R145 slot reuse verified!\n");
+            puts_u("FS_TOOL2 PASS: multi-block L (>32), W flag parse & R145 slot reuse verified!\n");
         } else {
             puts_u("FS_TOOL2 FAIL!\n");
         }

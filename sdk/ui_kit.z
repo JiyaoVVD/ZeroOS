@@ -317,6 +317,98 @@ module loom {
         return (hov != 0 && clk != 0) ? 1 : 0;
     }
 
+    // LOOM UI 4.5: Table Header, Table Row, Horizontal Bar Chart & Live Sparkline
+    byte bc_num[16];
+    func u_itoa(v, dst) {
+        var p = 0; var neg = 0;
+        if (v < 0) { neg = 1; v = 0 - v; }
+        if (v == 0) { w8(dst, 48); w8(dst + 1, 0); return 1; }
+        byte tmp[12]; var n = 0;
+        while (v > 0 && n < 11) { w8(tmp + n, 48 + (v % 10)); v = v / 10; n += 1; }
+        if (neg != 0) { w8(dst, 45); p = 1; }
+        while (n > 0) { n -= 1; w8(dst + p, r8(tmp + n)); p += 1; }
+        w8(dst + p, 0);
+        return p;
+    }
+
+    func table_header(w, x, y, cols_str, bg) {
+        var tw = (w > 0) ? w : cur_w;
+        var fill = (bg != 0) ? bg : 0x0F213B;
+        wg_fill_rect(x, y, tw, 18, fill);
+        wg_rect(x, y, tw, 18, 0x264470);
+        if (cols_str != 0 && r8(cols_str) != 0) {
+            q_glyph(x + 6, y + 4, 8 | 0x10000, 0xFF38BDF8, cols_str);
+        }
+    }
+
+    func table_row(w, x, y, width, h, text, selected, col) {
+        var rw = (width > 0) ? width : w;
+        var rh = (h > 10) ? h : 18;
+        var hov = hit(x, y, rw, rh);
+        var bg = selected != 0 ? 0x132D4F : (hov != 0 ? 0x0D1E36 : 0x071122);
+        var bd = selected != 0 ? col : 0x172A47;
+        wg_fill_rect(x, y, rw, rh, bg);
+        wg_rect(x, y, rw, rh, bd);
+        if (selected != 0) { wg_fill_rect(x + 1, y + 1, 3, rh - 2, col); }
+        if (text != 0 && r8(text) != 0) {
+            q_glyph(x + 7, y + ((rh - 10) >> 1), 8 | (selected != 0 ? 0x10000 : 0x20000),
+                    selected != 0 ? 0xFFF8FAFC : 0xFFE2E8F0, text);
+        }
+        return (hov != 0 && clk != 0) ? 1 : 0;
+    }
+
+    func bar_chart(w, x, y, width, h, label, val, max_val, fill_col) {
+        var bw = (width > 0) ? width : w;
+        var bh = (h > 10) ? h : 16;
+        var lbl_w = 72;
+        var val_w = 34;
+        var track_x = x + lbl_w;
+        var track_w = bw - lbl_w - val_w - 4;
+        if (track_w < 24) { track_w = 24; }
+        if (label != 0 && r8(label) != 0) {
+            q_glyph(x + 2, y + ((bh - 10) >> 1), 8 | 0x20000, 0xFFCBD5E1, label);
+        }
+        wg_fill_rect(track_x, y + 2, track_w, bh - 4, 0x081326);
+        wg_rect(track_x, y + 2, track_w, bh - 4, 0x1D3557);
+        var mv = (max_val > 0) ? max_val : 1;
+        var v = val;
+        if (v < 0) { v = 0; }
+        if (v > mv) { v = mv; }
+        var fw = ((track_w - 2) * v) / mv;
+        if (fw > 0) { wg_fill_rect(track_x + 1, y + 3, fw, bh - 6, fill_col); }
+        u_itoa(val, bc_num);
+        q_glyph(track_x + track_w + 4, y + ((bh - 10) >> 1), 8 | 0x10000, 0xFFF8FAFC, bc_num);
+    }
+
+    func sparkline(w, x, y, width, h, ptr_vals, count, max_val, col) {
+        var sw = (width > 0) ? width : w;
+        var sh = (h > 16) ? h : 32;
+        wg_fill_rect(x, y, sw, sh, 0x050C1A);
+        wg_rect(x, y, sw, sh, 0x1D3557);
+        wg_fill_rect(x + 2, y + (sh >> 1), sw - 4, 1, 0x10203A);
+        if (ptr_vals == 0 || count <= 0) { return; }
+        var mv = (max_val > 0) ? max_val : 1;
+        var iw = sw - 6;
+        var ih = sh - 6;
+        var step = iw / count;
+        if (step < 2) { step = 2; }
+        var bar_w = step - 1;
+        if (bar_w < 1) { bar_w = 1; }
+        for (var i = 0; i < count; i += 1) {
+            var bx = x + 3 + i * step;
+            if (bx + bar_w > x + sw - 2) { break; }
+            var v = r32(ptr_vals + (i << 2));
+            if (v < 0) { v = 0; }
+            if (v > mv) { v = mv; }
+            var bh = (ih * v) / mv;
+            if (bh < 1 && v > 0) { bh = 1; }
+            if (bh > 0) {
+                wg_fill_rect(bx, y + sh - 3 - bh, bar_w, bh, col);
+                wg_fill_rect(bx, y + sh - 3 - bh, bar_w, 2, 0xF8FAFC);
+            }
+        }
+    }
+
     func end() {
         os_syscall(69, -1, 1, 0, 0);
         wg_present();
