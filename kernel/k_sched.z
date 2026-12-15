@@ -455,9 +455,13 @@ func spawn_user_app_locked(filename, x, y, w, h, accent, title, pname) {
     wins[slot].y       = wy;
     wins[slot].w       = w;
     wins[slot].h       = h;
-    wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
-    wins[slot].fb_w    = w;
-    wins[slot].fb_h    = h;
+    win_front_idx[slot]  = 0;
+    win_glyph_busy[slot] = 0;
+    win_back_w[slot]     = w;
+    win_back_h[slot]     = h;
+    wins[slot].fb        = WIN_FB_BASE + (slot << 21);
+    wins[slot].fb_w      = w;
+    wins[slot].fb_h      = h;
     wins[slot].minimized = 0;
     wins[slot].pid     = pid;
     wins[slot].accent  = accent;

@@ -75,9 +75,13 @@ func kernel_fork_locked(parent_pid) {
     wins[slot].y       = wy;
     wins[slot].w       = ww;
     wins[slot].h       = wh;
-    wins[slot].fb      = WIN_FB_BASE + slot * WIN_FB_STRIDE;
-    wins[slot].fb_w    = ww;
-    wins[slot].fb_h    = wh;
+    win_front_idx[slot]  = 0;
+    win_glyph_busy[slot] = 0;
+    win_back_w[slot]     = ww;
+    win_back_h[slot]     = wh;
+    wins[slot].fb        = WIN_FB_BASE + (slot << 21);
+    wins[slot].fb_w      = ww;
+    wins[slot].fb_h      = wh;
     wins[slot].minimized = 0;
     wins[slot].pid     = child_pid;
     wins[slot].accent  = COL_GREEN;

@@ -515,9 +515,16 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         }
         nbytes = (wins[slot].w * wins[slot].h) << 2;
         if (nbytes > 851968) { nbytes = 851968; }
-        if (copy_from_user(wins[slot].fb, a1, nbytes) < 0) { return -1; }
-        wins[slot].fb_w = wins[slot].w;
-        wins[slot].fb_h = wins[slot].h;
+        var back_fb = WIN_FB_BASE + (slot << 21) + ((win_front_idx[slot] ^ 1) << 20);
+        if (copy_from_user(back_fb, a1, nbytes) < 0) { return -1; }
+        win_back_w[slot] = wins[slot].w;
+        win_back_h[slot] = wins[slot].h;
+        if (win_glyph_busy[slot] == 0) {
+            win_front_idx[slot] ^= 1;
+            wins[slot].fb_w = wins[slot].w;
+            wins[slot].fb_h = wins[slot].h;
+            wins[slot].fb   = back_fb;
+        }
         return val;
     }
     if (num == SYS_WIN_POLL) {
@@ -978,11 +985,27 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
     if (num == SYS_GLYPH) {
         slot = procs[caller].win_slot;
         if (slot < 0 || slot >= MAX_WINS || wins[slot].active == 0) { return -1; }
-        if (a1 == -1) { win_glyph_busy[slot] = a2; return 0; }
+        if (a1 == -1) {
+            if (a2 == 1) {
+                win_glyph_busy[slot] = 1;
+            } else if (win_glyph_busy[slot] != 0) {
+                var nidx = win_front_idx[slot] ^ 1;
+                var nfb  = WIN_FB_BASE + (slot << 21) + (nidx << 20);
+                wins[slot].fb_w = win_back_w[slot];
+                wins[slot].fb_h = win_back_h[slot];
+                win_front_idx[slot] = nidx;
+                wins[slot].fb   = nfb;
+                win_glyph_busy[slot] = 0;
+            }
+            return 0;
+        }
         if (r32(MMIO_GLYPH_CAPS) != GLYPH_CAPS_MAGIC) { return -1; }
         if (copy_str_from_user(u_glyph_str, a4, 240) < 0) { return -1; }
-        w32(MMIO_GLYPH_FB,     wins[slot].fb);
-        w32(MMIO_GLYPH_STRIDE, wins[slot].w);
+        var g_fb = (win_glyph_busy[slot] != 0) ? (WIN_FB_BASE + (slot << 21) + ((win_front_idx[slot] ^ 1) << 20)) : wins[slot].fb;
+        var g_st = (win_glyph_busy[slot] != 0) ? win_back_w[slot] : wins[slot].fb_w;
+        if (g_st <= 0) { g_st = wins[slot].w; }
+        w32(MMIO_GLYPH_FB,     g_fb);
+        w32(MMIO_GLYPH_STRIDE, g_st);
         w32(MMIO_GLYPH_X,      a1 & 0xFFFF);
         w32(MMIO_GLYPH_Y,      (a1 >>> 16) & 0xFFFF);
         w32(MMIO_GLYPH_SIZE,   a2);

@@ -1,0 +1,76 @@
+// =============================================================================
+// /src/tests/test_r136.z - Release 136 Verification (AURA 6.6 ZERO-FLICKER)
+// Verifies Physical Double-Buffered Window Page-Flip Invariants & Back Isolation
+// =============================================================================
+
+#pragma once
+typedef int  i32;
+typedef byte u8;
+
+const SIM_FB_BASE = 0x01800000;
+const SIM_STRIDE  = 0x00200000; // 2 MB per window slot (1 MB front + 1 MB back)
+
+i32 front_idx[12];
+i32 busy[12];
+i32 front_fb[12];
+i32 back_w[12];
+i32 back_h[12];
+
+func put_s(s) { i32 i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+func sim_back_fb(slot) {
+    return SIM_FB_BASE + (slot << 21) + ((front_idx[slot] ^ 1) << 20);
+}
+
+func sim_begin_atomic(slot) { busy[slot] = 1; }
+func sim_commit_atomic(slot) {
+    if (busy[slot] != 0) {
+        i32 nidx = front_idx[slot] ^ 1;
+        front_idx[slot] = nidx;
+        front_fb[slot]  = SIM_FB_BASE + (slot << 21) + (nidx << 20);
+        busy[slot] = 0;
+    }
+}
+
+func main() {
+    i32 pass = 0; i32 b0 = 0; i32 f0 = 0; i32 b1 = 0; i32 f1 = 0;
+    put_s("=== Release 136 Verification (AURA 6.6 ZERO-FLICKER) ==="); put_nl();
+
+    // 1. Initial front/back physical separation (exactly 1 MB apart inside 2 MB stride)
+    front_idx[0] = 0; busy[0] = 0;
+    front_fb[0]  = SIM_FB_BASE;
+    b0 = sim_back_fb(0);
+    if (b0 - front_fb[0] == 0x00100000 && b0 + 0x00100000 == SIM_FB_BASE + SIM_STRIDE) {
+        pass += 1; put_s("[PASS 1/4] Physical 1 MB Front/Back separation inside 2 MB stride OK"); put_nl();
+    } else { put_s("[FAIL 1/4] stride"); put_nl(); }
+
+    // 2. Atomic staging isolation: writes to BACK never modify FRONT before commit!
+    w32(front_fb[0], 0x11223344);
+    sim_begin_atomic(0);
+    f0 = front_fb[0];
+    w32(sim_back_fb(0), 0xAABBCCDD);
+    if (r32(f0) == 0x11223344 && front_fb[0] == f0 && busy[0] == 1) {
+        pass += 1; put_s("[PASS 2/4] BACK writes isolated from FRONT during atomic staging OK"); put_nl();
+    } else { put_s("[FAIL 2/4] isolation"); put_nl(); }
+
+    // 3. Atomic page flip: single pointer swap exposes complete new frame
+    sim_commit_atomic(0);
+    f1 = front_fb[0];
+    b1 = sim_back_fb(0);
+    if (f1 == b0 && r32(f1) == 0xAABBCCDD && b1 == f0 && front_idx[0] == 1 && busy[0] == 0) {
+        pass += 1; put_s("[PASS 3/4] Atomic page flip (0 -> 1) exposes complete frame OK"); put_nl();
+    } else { put_s("[FAIL 3/4] flip 0->1"); put_nl(); }
+
+    // 4. Second flip returns cleanly to index 0 (zero leak across repeated frames)
+    sim_begin_atomic(0);
+    w32(sim_back_fb(0), 0x55667788);
+    sim_commit_atomic(0);
+    if (front_idx[0] == 0 && front_fb[0] == f0 && r32(front_fb[0]) == 0x55667788) {
+        pass += 1; put_s("[PASS 4/4] Second atomic flip (1 -> 0) zero-leak ping-pong OK"); put_nl();
+    } else { put_s("[FAIL 4/4] flip 1->0"); put_nl(); }
+
+    if (pass == 4) { put_s("R136 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R136 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}
