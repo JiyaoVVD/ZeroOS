@@ -1,0 +1,275 @@
+// =============================================================================
+// /src/apps/origami/mod_vec2d.z - ORIGAMI Vector & SVG Engine (#47, R147)
+// ZLang 23.0 + sdk/fmt.z + sdk/mf.z | RECT, CIRCLE, TRIANGLE, CUBIC BEZIER
+// =============================================================================
+#pragma once
+import fmt;
+import mf;
+
+module vec2d {
+    const CW = 160;
+    const CH = 120;
+    const MAX_LAYERS = 16;
+
+    const SH_RECT = 0;
+    const SH_CIRC = 1;
+    const SH_TRI  = 2;
+    const SH_BEZ  = 3;
+
+    var pix[19200]; // 160 * 120 RGB (0x00RRGGBB)
+    var l_cnt = 0;
+    var l_type[16];
+    var l_x0[16]; var l_y0[16];
+    var l_x1[16]; var l_y1[16];
+    var l_x2[16]; var l_y2[16];
+    var l_x3[16]; var l_y3[16];
+    var l_col[16];
+
+    func clear_layers() { l_cnt = 0; }
+
+    func add_rect(x, y, w, h, col) {
+        if (l_cnt >= MAX_LAYERS) { return -1; }
+        var i = l_cnt; l_cnt += 1;
+        l_type[i] = SH_RECT; l_x0[i] = x; l_y0[i] = y; l_x1[i] = w; l_y1[i] = h;
+        l_col[i] = col & 0xFFFFFF;
+        return i;
+    }
+
+    func add_circ(cx, cy, r, col) {
+        if (l_cnt >= MAX_LAYERS) { return -1; }
+        var i = l_cnt; l_cnt += 1;
+        l_type[i] = SH_CIRC; l_x0[i] = cx; l_y0[i] = cy; l_x1[i] = r;
+        l_col[i] = col & 0xFFFFFF;
+        return i;
+    }
+
+    func add_tri(x0, y0, x1, y1, x2, y2, col) {
+        if (l_cnt >= MAX_LAYERS) { return -1; }
+        var i = l_cnt; l_cnt += 1;
+        l_type[i] = SH_TRI;
+        l_x0[i] = x0; l_y0[i] = y0; l_x1[i] = x1; l_y1[i] = y1; l_x2[i] = x2; l_y2[i] = y2;
+        l_col[i] = col & 0xFFFFFF;
+        return i;
+    }
+
+    func add_bez(x0, y0, x1, y1, x2, y2, col) {
+        if (l_cnt >= MAX_LAYERS) { return -1; }
+        var i = l_cnt; l_cnt += 1;
+        l_type[i] = SH_BEZ;
+        l_x0[i] = x0; l_y0[i] = y0; l_x1[i] = x1; l_y1[i] = y1;
+        l_x2[i] = x2; l_y2[i] = y2; l_x3[i] = 160 - x0; l_y3[i] = 120 - y0;
+        l_col[i] = col & 0xFFFFFF;
+        return i;
+    }
+
+    func del_layer(idx) {
+        if (idx < 0 || idx >= l_cnt) { return 0; }
+        for (var i : idx..(l_cnt - 1)) {
+            l_type[i] = l_type[i + 1];
+            l_x0[i] = l_x0[i + 1]; l_y0[i] = l_y0[i + 1];
+            l_x1[i] = l_x1[i + 1]; l_y1[i] = l_y1[i + 1];
+            l_x2[i] = l_x2[i + 1]; l_y2[i] = l_y2[i + 1];
+            l_x3[i] = l_x3[i + 1]; l_y3[i] = l_y3[i + 1];
+            l_col[i] = l_col[i + 1];
+        }
+        l_cnt -= 1;
+        return 1;
+    }
+
+    func set_color(idx, col) {
+        if (idx >= 0 && idx < l_cnt) { l_col[idx] = col & 0xFFFFFF; }
+    }
+
+    func seed_emblem() {
+        clear_layers();
+        add_rect(10, 10, 140, 100, 0x0E2240);
+        add_circ(80, 60, 44, 0x38BDF8);
+        add_circ(80, 60, 34, 0x161B3E);
+        add_tri(80, 20, 44, 86, 116, 86, 0xC084FC);
+        add_tri(80, 36, 58, 78, 102, 78, 0x4ADE80);
+        add_bez(16, 98, 50, 18, 110, 102, 0xFACC15);
+        add_bez(16, 22, 54, 102, 106, 18, 0xFB7185);
+    }
+
+    func put_px(x, y, col) {
+        if (x >= 0 && x < CW && y >= 0 && y < CH) {
+            pix[y * CW + x] = col;
+        }
+    }
+
+    func draw_dot(cx, cy, col) {
+        for (var dy : -1..2) {
+            for (var dx : -1..2) { put_px(cx + dx, cy + dy, col); }
+        }
+    }
+
+    func edge_fn(ax, ay, bx, by, px, py) {
+        return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+    }
+
+    func render() {
+        for (var y : 0..CH) {
+            for (var x : 0..CW) {
+                var g = (((x & 15) == 0) || ((y & 15) == 0)) ? 0x0B182E : 0x060C1A;
+                pix[y * CW + x] = g;
+            }
+        }
+        for (var i : 0..l_cnt) {
+            var tp = l_type[i]; var col = l_col[i];
+            if (tp == SH_RECT) {
+                var x0 = mf::clamp(l_x0[i], 0, CW);
+                var y0 = mf::clamp(l_y0[i], 0, CH);
+                var x1 = mf::clamp(l_x0[i] + l_x1[i], 0, CW);
+                var y1 = mf::clamp(l_y0[i] + l_y1[i], 0, CH);
+                for (var y : y0..y1) {
+                    for (var x : x0..x1) { pix[y * CW + x] = col; }
+                }
+            } else if (tp == SH_CIRC) {
+                var cx = l_x0[i]; var cy = l_y0[i]; var r = l_x1[i];
+                var r2 = r * r;
+                var y0 = mf::clamp(cy - r, 0, CH);
+                var y1 = mf::clamp(cy + r + 1, 0, CH);
+                var x0 = mf::clamp(cx - r, 0, CW);
+                var x1 = mf::clamp(cx + r + 1, 0, CW);
+                for (var y : y0..y1) {
+                    var dy = y - cy; var dy2 = dy * dy;
+                    for (var x : x0..x1) {
+                        var dx = x - cx;
+                        if (dx * dx + dy2 <= r2) { pix[y * CW + x] = col; }
+                    }
+                }
+            } else if (tp == SH_TRI) {
+                var ax = l_x0[i]; var ay = l_y0[i];
+                var bx = l_x1[i]; var by = l_y1[i];
+                var cx = l_x2[i]; var cy = l_y2[i];
+                var minx = ax; if (bx < minx) { minx = bx; } if (cx < minx) { minx = cx; }
+                var maxx = ax; if (bx > maxx) { maxx = bx; } if (cx > maxx) { maxx = cx; }
+                var miny = ay; if (by < miny) { miny = by; } if (cy < miny) { miny = cy; }
+                var maxy = ay; if (by > maxy) { maxy = by; } if (cy > maxy) { maxy = cy; }
+                minx = mf::clamp(minx, 0, CW); maxx = mf::clamp(maxx + 1, 0, CW);
+                miny = mf::clamp(miny, 0, CH); maxy = mf::clamp(maxy + 1, 0, CH);
+                for (var y : miny..maxy) {
+                    for (var x : minx..maxx) {
+                        var e0 = edge_fn(ax, ay, bx, by, x, y);
+                        var e1 = edge_fn(bx, by, cx, cy, x, y);
+                        var e2 = edge_fn(cx, cy, ax, ay, x, y);
+                        if ((e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0)) {
+                            pix[y * CW + x] = col;
+                        }
+                    }
+                }
+            } else if (tp == SH_BEZ) {
+                for (var s : 0..65) {
+                    var t = s; var u = 64 - s;
+                    var u3 = u * u * u;
+                    var u2t = 3 * u * u * t;
+                    var ut2 = 3 * u * t * t;
+                    var t3 = t * t * t;
+                    var bx = (u3 * l_x0[i] + u2t * l_x1[i] + ut2 * l_x2[i] + t3 * l_x3[i]) >>> 18;
+                    var by = (u3 * l_y0[i] + u2t * l_y1[i] + ut2 * l_y2[i] + t3 * l_y3[i]) >>> 18;
+                    draw_dot(bx, by, col);
+                }
+            }
+        }
+    }
+
+    func fmt_hex6(dst, o, cap, col) {
+        var hex = "0123456789ABCDEF";
+        if (o + 7 >= cap) { return o; }
+        w8(dst + o, '#'); o += 1;
+        for (var k : 0..6) {
+            var nib = (col >>> (20 - k * 4)) & 15;
+            w8(dst + o, r8(hex + nib)); o += 1;
+        }
+        w8(dst + o, 0);
+        return o;
+    }
+
+    func export_svg(dst, cap) {
+        var o = 0; byte hc[10];
+        o = fmt::cat(dst, o, cap, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"160\" height=\"120\">\n");
+        for (var i : 0..l_cnt) {
+            fmt_hex6(hc, 0, 10, l_col[i]);
+            var tp = l_type[i];
+            if (tp == SH_RECT) {
+                o = fmt::cat(dst, o, cap, "  <rect x=\""); o = fmt::i32(dst, o, cap, l_x0[i]);
+                o = fmt::cat(dst, o, cap, "\" y=\""); o = fmt::i32(dst, o, cap, l_y0[i]);
+                o = fmt::cat(dst, o, cap, "\" width=\""); o = fmt::i32(dst, o, cap, l_x1[i]);
+                o = fmt::cat(dst, o, cap, "\" height=\""); o = fmt::i32(dst, o, cap, l_y1[i]);
+                o = fmt::cat(dst, o, cap, "\" fill=\""); o = fmt::cat(dst, o, cap, hc);
+                o = fmt::cat(dst, o, cap, "\"/>\n");
+            } else if (tp == SH_CIRC) {
+                o = fmt::cat(dst, o, cap, "  <circle cx=\""); o = fmt::i32(dst, o, cap, l_x0[i]);
+                o = fmt::cat(dst, o, cap, "\" cy=\""); o = fmt::i32(dst, o, cap, l_y0[i]);
+                o = fmt::cat(dst, o, cap, "\" r=\""); o = fmt::i32(dst, o, cap, l_x1[i]);
+                o = fmt::cat(dst, o, cap, "\" fill=\""); o = fmt::cat(dst, o, cap, hc);
+                o = fmt::cat(dst, o, cap, "\"/>\n");
+            } else if (tp == SH_TRI) {
+                o = fmt::cat(dst, o, cap, "  <polygon points=\"");
+                o = fmt::i32(dst, o, cap, l_x0[i]); o = fmt::cat(dst, o, cap, ","); o = fmt::i32(dst, o, cap, l_y0[i]);
+                o = fmt::cat(dst, o, cap, " ");
+                o = fmt::i32(dst, o, cap, l_x1[i]); o = fmt::cat(dst, o, cap, ","); o = fmt::i32(dst, o, cap, l_y1[i]);
+                o = fmt::cat(dst, o, cap, " ");
+                o = fmt::i32(dst, o, cap, l_x2[i]); o = fmt::cat(dst, o, cap, ","); o = fmt::i32(dst, o, cap, l_y2[i]);
+                o = fmt::cat(dst, o, cap, "\" fill=\""); o = fmt::cat(dst, o, cap, hc);
+                o = fmt::cat(dst, o, cap, "\"/>\n");
+            } else if (tp == SH_BEZ) {
+                o = fmt::cat(dst, o, cap, "  <path d=\"M");
+                o = fmt::i32(dst, o, cap, l_x0[i]); o = fmt::cat(dst, o, cap, " "); o = fmt::i32(dst, o, cap, l_y0[i]);
+                o = fmt::cat(dst, o, cap, " C");
+                o = fmt::i32(dst, o, cap, l_x1[i]); o = fmt::cat(dst, o, cap, " "); o = fmt::i32(dst, o, cap, l_y1[i]);
+                o = fmt::cat(dst, o, cap, ",");
+                o = fmt::i32(dst, o, cap, l_x2[i]); o = fmt::cat(dst, o, cap, " "); o = fmt::i32(dst, o, cap, l_y2[i]);
+                o = fmt::cat(dst, o, cap, ",");
+                o = fmt::i32(dst, o, cap, l_x3[i]); o = fmt::cat(dst, o, cap, " "); o = fmt::i32(dst, o, cap, l_y3[i]);
+                o = fmt::cat(dst, o, cap, "\" fill=\"none\" stroke=\""); o = fmt::cat(dst, o, cap, hc);
+                o = fmt::cat(dst, o, cap, "\" stroke-width=\"3\"/>\n");
+            }
+        }
+        o = fmt::cat(dst, o, cap, "</svg>\n");
+        return o;
+    }
+
+    func export_bmp(dst) {
+        const PIX_SZ = CW * CH * 3;
+        const TOT_SZ = 54 + PIX_SZ;
+        for (var i : 0..54) { w8(dst + i, 0); }
+        w8(dst + 0, 'B'); w8(dst + 1, 'M');
+        mf::w32le(dst + 2, TOT_SZ);
+        mf::w32le(dst + 10, 54);
+        mf::w32le(dst + 14, 40);
+        mf::w32le(dst + 18, CW);
+        mf::w32le(dst + 22, CH);
+        mf::w16le(dst + 26, 1);
+        mf::w16le(dst + 28, 24);
+        mf::w32le(dst + 34, PIX_SZ);
+
+        var off = 54;
+        for (var y : 0..CH) {
+            var sy = CH - 1 - y;
+            for (var x : 0..CW) {
+                var rgb = pix[sy * CW + x];
+                w8(dst + off,     rgb & 255);
+                w8(dst + off + 1, (rgb >>> 8) & 255);
+                w8(dst + off + 2, (rgb >>> 16) & 255);
+                off += 3;
+            }
+        }
+        return TOT_SZ;
+    }
+
+    func type_name(tp) {
+        switch (tp) {
+            case 0: return "RECT";
+            case 1: return "CIRC";
+            case 2: return "TRI ";
+            case 3: return "BEZ ";
+            default: return "OBJ ";
+        }
+    }
+
+    func pix_ptr()      { return pix; }
+    func count()        { return l_cnt; }
+    func get_type(i)    { return l_type[i]; }
+    func get_col(i)     { return l_col[i]; }
+}

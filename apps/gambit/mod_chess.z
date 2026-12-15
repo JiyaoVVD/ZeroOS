@@ -1,0 +1,392 @@
+// =============================================================================
+// /src/apps/gambit/mod_chess.z - GAMBIT Multi-Core Chess Engine (R147)
+// ZLang 23.0 + sdk/fmt.z | Thread-safe per-worker Alpha-Beta root search
+// =============================================================================
+#pragma once
+import fmt;
+
+module chess {
+    const MAX_HIST = 64;
+    const INF_SC   = 90000;
+
+    // Board: 0=empty, 1..6=White P,N,B,R,Q,K, -1..-6=Black p,n,b,r,q,k
+    var bd[64];
+    var turn = 1; // 1=White, -1=Black
+    var hist_mv[64];
+    var hist_n = 0;
+    var last_from = -1;
+    var last_to   = -1;
+
+    // Parallel root search buffers (up to 8 SMP workers)
+    var root_mvs[96];
+    var root_cnt = 0;
+    var root_sc[96];
+    var w_bd[512];     // 8 * 64 private worker boards
+    var w_nodes[8];
+    var ai_depth = 2;
+    var ai_nodes = 0;
+    var ai_eval  = 0;
+
+    table PIECE_VAL = { 0, 100, 320, 330, 500, 900, 20000 };
+    table KN_DR = { -2, -2, -1, -1,  1,  1,  2,  2 };
+    table KN_DC = { -1,  1, -2,  2, -2,  2, -1,  1 };
+    table KG_DR = { -1, -1, -1,  0,  0,  1,  1,  1 };
+    table KG_DC = { -1,  0,  1, -1,  1, -1,  0,  1 };
+    table SL_DR = { -1,  1,  0,  0, -1, -1,  1,  1 };
+    table SL_DC = {  0,  0, -1,  1, -1,  1, -1,  1 };
+
+    func pack_mv(fr, to, cap) {
+        return (fr & 63) | ((to & 63) << 6) | (((cap + 8) & 31) << 12);
+    }
+    func mv_from(m) { return m & 63; }
+    func mv_to(m)   { return (m >>> 6) & 63; }
+    func mv_cap(m)  { return ((m >>> 12) & 31) - 8; }
+
+    func reset() {
+        for (var i : 0..64) { bd[i] = 0; }
+        bd[0] = -4; bd[1] = -2; bd[2] = -3; bd[3] = -5; bd[4] = -6; bd[5] = -3; bd[6] = -2; bd[7] = -4;
+        for (var c : 0..8) { bd[8 + c] = -1; bd[48 + c] = 1; }
+        bd[56] = 4; bd[57] = 2; bd[58] = 3; bd[59] = 5; bd[60] = 6; bd[61] = 3; bd[62] = 2; bd[63] = 4;
+        turn = 1;
+        hist_n = 0;
+        last_from = -1; last_to = -1;
+        ai_nodes = 0; ai_eval = 0;
+    }
+
+    func sq_attacked(b, sq, by_side) {
+        var r = sq >>> 3; var c = sq & 7;
+        // Pawn attacks
+        var pr = (by_side > 0) ? (r + 1) : (r - 1);
+        if (pr >= 0 && pr < 8) {
+            if (c > 0 && r32(b + ((pr * 8 + c - 1) << 2)) == by_side) { return 1; }
+            if (c < 7 && r32(b + ((pr * 8 + c + 1) << 2)) == by_side) { return 1; }
+        }
+        // Knight attacks
+        for (var k : 0..8) {
+            var nr = r + KN_DR[k]; var nc = c + KN_DC[k];
+            if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                if (r32(b + ((nr * 8 + nc) << 2)) == by_side * 2) { return 1; }
+            }
+        }
+        // King attacks
+        for (var k : 0..8) {
+            var nr = r + KG_DR[k]; var nc = c + KG_DC[k];
+            if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                if (r32(b + ((nr * 8 + nc) << 2)) == by_side * 6) { return 1; }
+            }
+        }
+        // Rook/Queen (dirs 0..3) and Bishop/Queen (dirs 4..7)
+        for (var d : 0..8) {
+            var dr = SL_DR[d]; var dc = SL_DC[d];
+            var nr = r + dr; var nc = c + dc;
+            while (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                var p = r32(b + ((nr * 8 + nc) << 2));
+                if (p != 0) {
+                    if ((by_side > 0 && p > 0) || (by_side < 0 && p < 0)) {
+                        var ap = (p < 0) ? (0 - p) : p;
+                        if (d < 4 && (ap == 4 || ap == 5)) { return 1; }
+                        if (d >= 4 && (ap == 3 || ap == 5)) { return 1; }
+                    }
+                    break;
+                }
+                nr += dr; nc += dc;
+            }
+        }
+        return 0;
+    }
+
+    func in_check_b(b, side) {
+        var ksq = -1;
+        for (var i : 0..64) {
+            if (r32(b + (i << 2)) == side * 6) { ksq = i; break; }
+        }
+        if (ksq < 0) { return 1; }
+        return sq_attacked(b, ksq, 0 - side);
+    }
+
+    func in_check(side) { return in_check_b(bd, side); }
+
+    func try_add_mv(b, side, fr, to, out_mv, cnt) {
+        if (cnt >= 92) { return cnt; }
+        var p = r32(b + (fr << 2));
+        var cap = r32(b + (to << 2));
+        w32(b + (fr << 2), 0);
+        w32(b + (to << 2), p);
+        var ok = (in_check_b(b, side) == 0);
+        w32(b + (fr << 2), p);
+        w32(b + (to << 2), cap);
+        if (ok != 0) {
+            w32(out_mv + (cnt << 2), pack_mv(fr, to, cap));
+            cnt += 1;
+        }
+        return cnt;
+    }
+
+    func gen_legal_b(b, side, out_mv) {
+        var cnt = 0;
+        for (var sq : 0..64) {
+            var p = r32(b + (sq << 2));
+            if (p == 0) { continue; }
+            if (side > 0 && p < 0) { continue; }
+            if (side < 0 && p > 0) { continue; }
+            var ap = (p < 0) ? (0 - p) : p;
+            var r = sq >>> 3; var c = sq & 7;
+
+            if (ap == 1) {
+                var dir = (side > 0) ? -1 : 1;
+                var nr = r + dir;
+                if (nr >= 0 && nr < 8) {
+                    var fwd = nr * 8 + c;
+                    if (r32(b + (fwd << 2)) == 0) {
+                        cnt = try_add_mv(b, side, sq, fwd, out_mv, cnt);
+                        var start_r = (side > 0) ? 6 : 1;
+                        if (r == start_r) {
+                            var fwd2 = (r + dir * 2) * 8 + c;
+                            if (r32(b + (fwd2 << 2)) == 0) {
+                                cnt = try_add_mv(b, side, sq, fwd2, out_mv, cnt);
+                            }
+                        }
+                    }
+                    if (c > 0) {
+                        var t = nr * 8 + c - 1;
+                        var tp = r32(b + (t << 2));
+                        if (tp != 0 && ((side > 0 && tp < 0) || (side < 0 && tp > 0))) {
+                            cnt = try_add_mv(b, side, sq, t, out_mv, cnt);
+                        }
+                    }
+                    if (c < 7) {
+                        var t = nr * 8 + c + 1;
+                        var tp = r32(b + (t << 2));
+                        if (tp != 0 && ((side > 0 && tp < 0) || (side < 0 && tp > 0))) {
+                            cnt = try_add_mv(b, side, sq, t, out_mv, cnt);
+                        }
+                    }
+                }
+            } else if (ap == 2) {
+                for (var k : 0..8) {
+                    var nr = r + KN_DR[k]; var nc = c + KN_DC[k];
+                    if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                        var t = nr * 8 + nc;
+                        var tp = r32(b + (t << 2));
+                        if (tp == 0 || (side > 0 && tp < 0) || (side < 0 && tp > 0)) {
+                            cnt = try_add_mv(b, side, sq, t, out_mv, cnt);
+                        }
+                    }
+                }
+            } else if (ap == 6) {
+                for (var k : 0..8) {
+                    var nr = r + KG_DR[k]; var nc = c + KG_DC[k];
+                    if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                        var t = nr * 8 + nc;
+                        var tp = r32(b + (t << 2));
+                        if (tp == 0 || (side > 0 && tp < 0) || (side < 0 && tp > 0)) {
+                            cnt = try_add_mv(b, side, sq, t, out_mv, cnt);
+                        }
+                    }
+                }
+            } else {
+                var d0 = (ap == 3) ? 4 : 0;
+                var d1 = (ap == 4) ? 4 : 8;
+                for (var d : d0..d1) {
+                    var dr = SL_DR[d]; var dc = SL_DC[d];
+                    var nr = r + dr; var nc = c + dc;
+                    while (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                        var t = nr * 8 + nc;
+                        var tp = r32(b + (t << 2));
+                        if (tp == 0) {
+                            cnt = try_add_mv(b, side, sq, t, out_mv, cnt);
+                        } else {
+                            if ((side > 0 && tp < 0) || (side < 0 && tp > 0)) {
+                                cnt = try_add_mv(b, side, sq, t, out_mv, cnt);
+                            }
+                            break;
+                        }
+                        nr += dr; nc += dc;
+                    }
+                }
+            }
+        }
+        return cnt;
+    }
+
+    func gen_legal(side, out_mv) { return gen_legal_b(bd, side, out_mv); }
+
+    func apply_b(b, mv) {
+        var fr = mv_from(mv); var to = mv_to(mv);
+        var p = r32(b + (fr << 2));
+        w32(b + (fr << 2), 0);
+        if (p == 1 && (to >>> 3) == 0)  { p = 5; }
+        if (p == -1 && (to >>> 3) == 7) { p = -5; }
+        w32(b + (to << 2), p);
+    }
+
+    func make_move(mv) {
+        var fr = mv_from(mv); var to = mv_to(mv);
+        var cap = bd[to];
+        var pm = pack_mv(fr, to, cap);
+        apply_b(bd, pm);
+        if (hist_n < MAX_HIST) { hist_mv[hist_n] = pm; hist_n += 1; }
+        last_from = fr; last_to = to;
+        turn = 0 - turn;
+        return 1;
+    }
+
+    func make_sq(fr, to) {
+        var mvs[96];
+        var n = gen_legal(turn, mvs);
+        for (var i : 0..n) {
+            if (mv_from(mvs[i]) == fr && mv_to(mvs[i]) == to) {
+                return make_move(mvs[i]);
+            }
+        }
+        return 0;
+    }
+
+    func undo() {
+        if (hist_n <= 0) { return 0; }
+        hist_n -= 1;
+        var mv = hist_mv[hist_n];
+        var fr = mv_from(mv); var to = mv_to(mv); var cap = mv_cap(mv);
+        bd[fr] = bd[to];
+        bd[to] = cap;
+        turn = 0 - turn;
+        if (hist_n > 0) {
+            last_from = mv_from(hist_mv[hist_n - 1]);
+            last_to   = mv_to(hist_mv[hist_n - 1]);
+        } else {
+            last_from = -1; last_to = -1;
+        }
+        return 1;
+    }
+
+    func eval_board(b) {
+        var sc = 0;
+        for (var sq : 0..64) {
+            var p = r32(b + (sq << 2));
+            if (p == 0) { continue; }
+            var ap = (p < 0) ? (0 - p) : p;
+            var r = sq >>> 3; var c = sq & 7;
+            var ctr = ((r >= 2 && r <= 5 && c >= 2 && c <= 5) ? 18 : 0) +
+                      ((r >= 3 && r <= 4 && c >= 3 && c <= 4) ? 20 : 0);
+            var v = PIECE_VAL[ap] + ctr;
+            if (p > 0) { sc += v; } else { sc -= v; }
+        }
+        return sc;
+    }
+
+    func material_score() { return eval_board(bd); }
+
+    func negamax(b, depth, alpha, beta, side, wid) {
+        w_nodes[wid] = w_nodes[wid] + 1;
+        if (depth <= 0) {
+            var ev = eval_board(b);
+            return (side > 0) ? ev : (0 - ev);
+        }
+        var mvs[96];
+        var n = gen_legal_b(b, side, mvs);
+        if (n == 0) {
+            return (in_check_b(b, side) != 0) ? (-50000 - depth * 10) : 0;
+        }
+        var best = -INF_SC;
+        for (var i : 0..n) {
+            var mv = mvs[i];
+            var fr = mv_from(mv); var to = mv_to(mv);
+            var old_f = r32(b + (fr << 2));
+            var old_t = r32(b + (to << 2));
+            apply_b(b, mv);
+            var sc = 0 - negamax(b, depth - 1, 0 - beta, 0 - alpha, 0 - side, wid);
+            w32(b + (fr << 2), old_f);
+            w32(b + (to << 2), old_t);
+            if (sc > best) { best = sc; }
+            if (sc > alpha) { alpha = sc; }
+            if (alpha >= beta) { break; }
+        }
+        return best;
+    }
+
+    // Prepare root moves for parallel worker evaluation
+    func ai_prepare(depth) {
+        ai_depth = depth;
+        if (ai_depth < 1) { ai_depth = 1; }
+        if (ai_depth > 3) { ai_depth = 3; }
+        root_cnt = gen_legal(turn, root_mvs);
+        for (var i : 0..8) { w_nodes[i] = 0; }
+        for (var i : 0..root_cnt) { root_sc[i] = -INF_SC; }
+        return root_cnt;
+    }
+
+    // Thread-safe worker slice: evaluates root moves [s..e) on private board w_bd[wid]
+    func ai_eval_slice(wid, s, e) {
+        var wb = w_bd + ((wid & 7) * 256);
+        for (var idx : s..e) {
+            for (var k : 0..64) { w32(wb + (k << 2), bd[k]); }
+            apply_b(wb, root_mvs[idx]);
+            var sc = 0 - negamax(wb, ai_depth - 1, -INF_SC, INF_SC, 0 - turn, wid & 7);
+            root_sc[idx] = sc;
+        }
+        return 0;
+    }
+
+    // Commit best root move after parallel_for (or sync) finishes
+    func ai_commit() {
+        ai_nodes = 0;
+        for (var i : 0..8) { ai_nodes += w_nodes[i]; }
+        if (root_cnt <= 0) { return 0; }
+        var best_i = 0;
+        var best_s = root_sc[0];
+        for (var i : 1..root_cnt) {
+            if (root_sc[i] > best_s) { best_s = root_sc[i]; best_i = i; }
+        }
+        ai_eval = (turn > 0) ? best_s : (0 - best_s);
+        return make_move(root_mvs[best_i]);
+    }
+
+    func ai_move_sync(depth) {
+        var n = ai_prepare(depth);
+        if (n <= 0) { return 0; }
+        ai_eval_slice(0, 0, n);
+        return ai_commit();
+    }
+
+    func sq_name(dst, sq) {
+        w8(dst, 'a' + (sq & 7));
+        w8(dst + 1, '8' - (sq >>> 3));
+        w8(dst + 2, 0);
+    }
+
+    func format_pgn(dst, cap) {
+        var o = 0; byte s1[4]; byte s2[4];
+        w8(dst, 0);
+        for (var i : 0..hist_n) {
+            if ((i & 1) == 0) {
+                o = fmt::i32(dst, o, cap, (i >>> 1) + 1);
+                o = fmt::cat(dst, o, cap, ". ");
+            }
+            sq_name(s1, mv_from(hist_mv[i]));
+            sq_name(s2, mv_to(hist_mv[i]));
+            o = fmt::cat(dst, o, cap, s1);
+            o = fmt::cat(dst, o, cap, s2);
+            o = fmt::cat(dst, o, cap, " ");
+        }
+        return o;
+    }
+
+    func seed_italian() {
+        reset();
+        make_sq(52, 36); // e2-e4
+        make_sq(12, 28); // e7-e5
+        make_sq(62, 45); // g1-f3
+        make_sq(1,  18); // b8-c6
+        make_sq(61, 34); // f1-c4
+    }
+
+    func piece_at(sq)   { return bd[sq]; }
+    func get_turn()     { return turn; }
+    func get_hist_n()   { return hist_n; }
+    func get_hist_mv(i) { return hist_mv[i]; }
+    func get_lfrom()    { return last_from; }
+    func get_lto()      { return last_to; }
+    func get_nodes()    { return ai_nodes; }
+    func get_eval()     { return ai_eval; }
+    func get_depth()    { return ai_depth; }
+}

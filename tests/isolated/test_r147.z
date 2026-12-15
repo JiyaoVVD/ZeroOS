@@ -1,0 +1,109 @@
+// =============================================================================
+// /src/tests/test_r147.z - Release 147 Automated Verification Suite
+// Tests: GAMBIT Chess Engine + ORIGAMI Vector/SVG/BMP Studio
+// =============================================================================
+
+import fmt;
+import mf;
+import chess;
+import vec2d;
+
+byte svg_out[2048];
+byte bmp_out[58000];
+byte rd_tmp[128];
+
+func put_str(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; }
+}
+func put_int(v) {
+    byte b[16]; fmt::i32(b, 0, 14, v); put_str(b);
+}
+func contains_str(hay, ndl) {
+    var hl = fmt::len(hay); var nl = fmt::len(ndl);
+    if (nl <= 0 || hl < nl) { return 0; }
+    for (var i : 0..(hl - nl + 1)) {
+        var ok = 1;
+        for (var j : 0..nl) {
+            if (r8(hay + i + j) != r8(ndl + j)) { ok = 0; break; }
+        }
+        if (ok != 0) { return 1; }
+    }
+    return 0;
+}
+
+func main() {
+    var pass = 0;
+    put_str("========================================\n");
+    put_str("  Release 147 GAMBIT + ORIGAMI Suite    \n");
+    put_str("========================================\n");
+
+    // 1. GAMBIT Chess Legal Move Gen (=20) + Alpha-Beta AI + UNDO
+    var mvs[96];
+    chess::reset();
+    var n0 = chess::gen_legal(1, mvs);
+    chess::seed_italian();
+    var hn_before = chess::get_hist_n();
+    var ai_ok = chess::ai_move_sync(2);
+    var hn_after = chess::get_hist_n();
+    var nds = chess::get_nodes();
+    chess::undo();
+    var hn_undo = chess::get_hist_n();
+    if (n0 == 20 && ai_ok == 1 && hn_after == hn_before + 1 && hn_undo == hn_before && nds > 20) {
+        put_str("[PASS] 1. GAMBIT Chess (20 start moves, D2 AI nodes="); put_int(nds); put_str(", UNDO OK)\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 1. GAMBIT Chess\n");
+    }
+
+    // 2. ORIGAMI Layer Add/Delete & Rasterizer
+    vec2d::seed_emblem();
+    var c0 = vec2d::count();
+    vec2d::add_rect(10, 10, 20, 20, 0x38BDF8);
+    var c1 = vec2d::count();
+    vec2d::del_layer(c1 - 1);
+    var c2 = vec2d::count();
+    vec2d::render();
+    var center_px = r32(vec2d::pix_ptr() + (60 * 160 + 80) * 4);
+    if (c0 == 7 && c1 == 8 && c2 == 7 && center_px != 0) {
+        put_str("[PASS] 2. ORIGAMI Vector Layers (7->8->7) & Rasterizer OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 2. ORIGAMI Layers\n");
+    }
+
+    // 3. ORIGAMI W3C SVG & 24-bit BMP Export (mathf unaligned check)
+    var slen = vec2d::export_svg(svg_out, 2000);
+    var ok_svg = (contains_str(svg_out, "<svg ") != 0 &&
+                  contains_str(svg_out, "<rect ") != 0 &&
+                  contains_str(svg_out, "<circle ") != 0 &&
+                  contains_str(svg_out, "<path d=\"M") != 0 &&
+                  contains_str(svg_out, "</svg>") != 0);
+    var blen = vec2d::export_bmp(bmp_out);
+    var bw = mf::r32le(bmp_out + 18);
+    var bh = mf::r32le(bmp_out + 22);
+    var bpp = mf::r16le(bmp_out + 28);
+    if (ok_svg != 0 && slen > 200 && blen == 57654 && bw == 160 && bh == 120 && bpp == 24) {
+        put_str("[PASS] 3. ORIGAMI Export SVG ("); put_int(slen); put_str(" B) + BMP 160x120 24bpp ("); put_int(blen); put_str(" B)\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 3. ORIGAMI Export\n");
+    }
+
+    // 4. ZeroFS Export Roundtrip (/home/design.svg & /home/design.bmp)
+    fs_format();
+    fs_mkdir("/home");
+    var ws = fs_write("/home/design.svg", svg_out, slen, 1);
+    var wb = fs_write("/home/design.bmp", bmp_out, blen, 1);
+    var rs = fs_read("/home/design.svg", rd_tmp, 64);
+    if (ws == slen && wb == blen && rs == 64 && r8(rd_tmp) == '<' && r8(rd_tmp + 1) == 's') {
+        put_str("[PASS] 4. ZeroFS SVG + BMP Export Roundtrip Verified\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 4. ZeroFS Roundtrip\n");
+    }
+
+    put_str("RESULT: "); put_int(pass); put_str("/4 PASS\n");
+    if (pass == 4) { put_str("[R147 ALL PASS]\n"); }
+    return 0;
+}

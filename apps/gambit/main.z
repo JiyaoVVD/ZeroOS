@@ -1,0 +1,240 @@
+// =============================================================================
+// /src/apps/gambit/main.z - GAMBIT Multi-Core Chess AI (#46 Flagship, R147)
+// ZLang 23.0 + LOOM UI 4.0 + mp_pool 2.0 + sdk/fmt.z (/bin/gambit.app)
+// =============================================================================
+
+import fmt;
+import loom;
+import mp;
+import chess;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte status_s[78];
+byte pgn_buf[256];
+byte line_s[64];
+byte lbl_s[8];
+
+var sel_sq     = -1;
+var leg_mvs[96];
+var leg_cnt    = 0;
+var ai_depth   = 2;
+var last_ai_ms = 0;
+
+func gambit_worker(wid, s, e) {
+    return chess::ai_eval_slice(wid, s, e);
+}
+
+func piece_ch(ap) {
+    switch (ap) {
+        case 1: return 'P';
+        case 2: return 'N';
+        case 3: return 'B';
+        case 4: return 'R';
+        case 5: return 'Q';
+        case 6: return 'K';
+        default: return ' ';
+    }
+}
+
+func refresh_legal() {
+    leg_cnt = chess::gen_legal(chess::get_turn(), leg_mvs);
+}
+
+func is_legal_target(fr, to) {
+    for (var i : 0..leg_cnt) {
+        if (chess::mv_from(leg_mvs[i]) == fr && chess::mv_to(leg_mvs[i]) == to) { return 1; }
+    }
+    return 0;
+}
+
+func do_ai_move() {
+    var n = chess::ai_prepare(ai_depth);
+    if (n <= 0) {
+        fmt::cpy(status_s, chess::in_check(chess::get_turn()) != 0 ? "CHECKMATE!" : "STALEMATE!", 76);
+        return;
+    }
+    var t0 = os_time_ms();
+    var w = (n < 8) ? n : 8;
+    mp::parallel_for(w, n, &gambit_worker);
+    chess::ai_commit();
+    last_ai_ms = os_time_ms() - t0;
+    if (last_ai_ms < 1) { last_ai_ms = 1; }
+    sel_sq = -1;
+    refresh_legal();
+    byte s1[4]; byte s2[4];
+    chess::sq_name(s1, chess::get_lfrom());
+    chess::sq_name(s2, chess::get_lto());
+    fmt::sprintf(status_s, 76, "AI (8C D%d): %s->%s | %d nodes in %d ms", ai_depth, s1, s2, chess::get_nodes());
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+    var dirty = 1; var last_t = -1; var cur_t = 0;
+
+    wg_init();
+    chess::seed_italian();
+    do_ai_move();
+    sel_sq = 45; // Pre-select White Knight on f3 to showcase legal target highlights!
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+            if (clk != 0 || key != 0) { dirty = 1; }
+        }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        // Click on 8x8 Chess Board (x=22..262, y=40..280, 30px per square)
+        if (clk != 0 && mx >= 22 && mx < 262 && my >= 40 && my < 280) {
+            var bc = (mx - 22) / 30;
+            var br = (my - 40) / 30;
+            var sq = br * 8 + bc;
+            var p = chess::piece_at(sq);
+            var trn = chess::get_turn();
+            if (sel_sq >= 0 && is_legal_target(sel_sq, sq) != 0) {
+                chess::make_sq(sel_sq, sq);
+                sel_sq = -1;
+                refresh_legal();
+                do_ai_move();
+            } else if ((trn > 0 && p > 0) || (trn < 0 && p < 0)) {
+                sel_sq = sq;
+                byte sn[4]; chess::sq_name(sn, sq);
+                fmt::sprintf(status_s, 76, "Selected %s | Click emerald target square to move", sn, 0, 0, 0);
+            } else {
+                sel_sq = -1;
+            }
+            dirty = 1;
+        }
+
+        if (key == 3) {
+            chess::format_pgn(pgn_buf, 250);
+            clip_set(pgn_buf, fmt::len(pgn_buf));
+            fmt::cpy(status_s, "Copied PGN move history -> /dev/clip", 76);
+            dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Toolbar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFACC15, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFFFACC15, "GAMBIT Chess AI");
+            loom::row_begin(186, 8, 20, 5);
+            if (loom::btn(64, "AI MOVE", 0x0F3A26, 0x4ADE80) != 0) { do_ai_move(); dirty = 1; }
+            if (loom::btn(48, "UNDO",    0x12324A, 0x38BDF8) != 0) { chess::undo(); sel_sq = -1; refresh_legal(); fmt::cpy(status_s, "Undid last move", 76); dirty = 1; }
+            if (loom::btn(46, "NEW",     0x3A1624, 0xF43F5E) != 0) { chess::reset(); sel_sq = -1; refresh_legal(); fmt::cpy(status_s, "New game started (White to move)", 76); dirty = 1; }
+            if (loom::btn(70, "COPY PGN",0x2E220C, 0xFACC15) != 0) {
+                chess::format_pgn(pgn_buf, 250);
+                clip_set(pgn_buf, fmt::len(pgn_buf));
+                fmt::cpy(status_s, "Copied PGN move history -> /dev/clip", 76);
+                dirty = 1;
+            }
+            loom::row_end();
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFF38BDF8, clk_s);
+
+            // Left: 8x8 Chess Board
+            wg_fill_rect(6, 36, 264, 258, 0x081224);
+            wg_rect(6, 36, 264, 258, 0x204070);
+            var lf = chess::get_lfrom(); var lt = chess::get_lto();
+            for (var r : 0..8) {
+                w8(lbl_s, '8' - r); w8(lbl_s + 1, 0);
+                loom::q_glyph(10, 49 + r * 30, 9, 0xFF64748B, lbl_s);
+                for (var c : 0..8) {
+                    var sq = r * 8 + c;
+                    var sx = 22 + c * 30;
+                    var sy = 40 + r * 30;
+                    var dark = ((r + c) & 1);
+                    var bg = (dark != 0) ? 0x13243E : 0x243E63;
+                    if (sq == lf || sq == lt) { bg = (dark != 0) ? 0x2B2A14 : 0x3D3A18; }
+                    if (sq == sel_sq) { bg = 0x104A6E; }
+                    wg_fill_rect(sx, sy, 30, 30, bg);
+                    if (sq == sel_sq) { wg_rect(sx, sy, 30, 30, 0x38BDF8); }
+
+                    // Legal target indicator
+                    if (sel_sq >= 0 && is_legal_target(sel_sq, sq) != 0) {
+                        wg_rect(sx + 2, sy + 2, 26, 26, 0x4ADE80);
+                        if (chess::piece_at(sq) == 0) {
+                            wg_fill_rect(sx + 11, sy + 11, 8, 8, 0x4ADE80);
+                        }
+                    }
+
+                    // Piece tile + glyph
+                    var p = chess::piece_at(sq);
+                    if (p != 0) {
+                        var ap = (p < 0) ? (0 - p) : p;
+                        var ch = piece_ch(ap);
+                        w8(lbl_s, (p > 0) ? ch : (ch + 32));
+                        w8(lbl_s + 1, 0);
+                        wg_fill_rect(sx + 5, sy + 5, 20, 20, (p > 0) ? 0xE2E8F0 : 0x0B1528);
+                        wg_rect(sx + 5, sy + 5, 20, 20, (p > 0) ? 0xFACC15 : 0x38BDF8);
+                        loom::q_glyph(sx + 11, sy + 8, 11 | 0x10000, (p > 0) ? 0xFF0F172A : 0xFF38BDF8, lbl_s);
+                    }
+                }
+            }
+            for (var c : 0..8) {
+                w8(lbl_s, 'a' + c); w8(lbl_s + 1, 0);
+                loom::q_glyph(33 + c * 30, 282, 9, 0xFF64748B, lbl_s);
+            }
+
+            // Right Top: Multi-Core AI Engine Telemetry
+            loom::panel(276, 36, 338, 124, 0x081224, 0x204070, 0x4ADE80, "AI ENGINE (mp_pool 2.0 | 8C ALPHA-BETA)");
+            loom::row_begin(286, 62, 20, 6);
+            loom::q_glyph(286, 66, 9 | 0x10000, 0xFF94A3B8, "DEPTH:");
+            loom::row_end();
+            loom::row_begin(342, 60, 20, 6);
+            if (loom::btn(54, "D1 FAST", ai_depth == 1 ? 0x12324A : 0x0B162C, ai_depth == 1 ? 0x4ADE80 : 0x38BDF8) != 0) { ai_depth = 1; dirty = 1; }
+            if (loom::btn(58, "D2 BAL ", ai_depth == 2 ? 0x12324A : 0x0B162C, ai_depth == 2 ? 0x4ADE80 : 0x38BDF8) != 0) { ai_depth = 2; dirty = 1; }
+            if (loom::btn(58, "D3 DEEP", ai_depth == 3 ? 0x12324A : 0x0B162C, ai_depth == 3 ? 0x4ADE80 : 0x38BDF8) != 0) { ai_depth = 3; dirty = 1; }
+            loom::row_end();
+
+            var nps = chess::get_nodes() / (last_ai_ms > 0 ? last_ai_ms : 1);
+            fmt::sprintf(line_s, 62, "Nodes: %d  |  Time: %d ms  (%d n/ms)", chess::get_nodes(), last_ai_ms, nps, 0);
+            loom::q_glyph(286, 88, 9 | 0x10000, 0xFF38BDF8, line_s);
+            fmt::sprintf(line_s, 62, "Eval: %d cp  |  Material: %d  |  Legal: %d", chess::get_eval(), chess::material_score(), leg_cnt, 0);
+            loom::q_glyph(286, 108, 9, 0xFFE2E8F0, line_s);
+            var trn = chess::get_turn();
+            var chk = chess::in_check(trn);
+            fmt::sprintf(line_s, 62, "Turn: %s  |  Status: %s", trn > 0 ? "WHITE" : "BLACK", chk != 0 ? "IN CHECK!" : "PLAYABLE", 0, 0);
+            loom::q_glyph(286, 128, 9 | 0x10000, chk != 0 ? 0xFFF43F5E : 0xFF4ADE80, line_s);
+
+            // Right Bottom: Move History (PGN)
+            loom::panel(276, 166, 338, 128, 0x081224, 0x204070, 0xC084FC, "MOVE HISTORY (PGN)");
+            var hn = chess::get_hist_n();
+            var rows = (hn + 1) >>> 1;
+            var start_r = (rows > 5) ? (rows - 5) : 0;
+            for (var ri : 0..5) {
+                var ridx = start_r + ri;
+                if (ridx >= rows) { break; }
+                var mi = ridx * 2;
+                byte w1[4]; byte w2[4]; byte b1[4]; byte b2[4];
+                chess::sq_name(w1, chess::mv_from(chess::get_hist_mv(mi)));
+                chess::sq_name(w2, chess::mv_to(chess::get_hist_mv(mi)));
+                if (mi + 1 < hn) {
+                    chess::sq_name(b1, chess::mv_from(chess::get_hist_mv(mi + 1)));
+                    chess::sq_name(b2, chess::mv_to(chess::get_hist_mv(mi + 1)));
+                    fmt::sprintf(line_s, 62, "%d.  %s-%s    %s-%s", ridx + 1, w1, w2, b1);
+                    var lp = fmt::len(line_s);
+                    lp = fmt::cat(line_s, lp, 62, "-");
+                    fmt::cat(line_s, lp, 62, b2);
+                } else {
+                    fmt::sprintf(line_s, 62, "%d.  %s-%s", ridx + 1, w1, w2, 0);
+                }
+                loom::q_glyph(288, 192 + ri * 18, 9, (ridx == rows - 1) ? 0xFFFACC15 : 0xFFE2E8F0, line_s);
+            }
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 23");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 4000; spin++) {}
+    }
+    return 0;
+}

@@ -1,0 +1,167 @@
+// =============================================================================
+// /src/apps/origami/main.z - ORIGAMI Vector & SVG Design Studio (#47, R147)
+// ZLang 23.0 + LOOM UI 4.0 + sdk/fmt.z + sdk/mf.z (/bin/origami.app)
+// =============================================================================
+
+import fmt;
+import loom;
+import mf;
+import vec2d;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte status_s[78];
+byte svg_buf[2048];
+byte bmp_buf[58000];
+byte row_lbl[32];
+
+table PAL = { 0x38BDF8, 0xC084FC, 0x4ADE80, 0xFACC15, 0xFB7185, 0x0E2240 };
+
+var sel_l   = 5;
+var add_seq = 0;
+
+func blit_vec_2x(dx, dy) {
+    var src = vec2d::pix_ptr();
+    for (var y : 0..120) {
+        var r0 = wg_canvas + ((dy + y * 2) * wg_w + dx) * 4;
+        var r1 = wg_canvas + ((dy + y * 2 + 1) * wg_w + dx) * 4;
+        var sr = src + y * 160 * 4;
+        for (var x : 0..160) {
+            var c = r32(sr + x * 4);
+            var o = x * 8;
+            w32(r0 + o, c); w32(r0 + o + 4, c);
+            w32(r1 + o, c); w32(r1 + o + 4, c);
+        }
+    }
+}
+
+func do_export_svg() {
+    var n = vec2d::export_svg(svg_buf, 2000);
+    os_fs_write("/home/design.svg", svg_buf, n, 0);
+    fmt::sprintf(status_s, 76, "Exported /home/design.svg (%d B, %d layers)", n, vec2d::count(), 0, 0);
+}
+
+func do_export_bmp() {
+    var n = vec2d::export_bmp(bmp_buf);
+    os_fs_write("/home/design.bmp", bmp_buf, n, 0);
+    fmt::sprintf(status_s, 76, "Exported /home/design.bmp (%d B, 160x120 24bpp)", n, 0, 0, 0);
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+    var dirty = 1; var last_t = -1; var cur_t = 0;
+
+    wg_init();
+    vec2d::seed_emblem();
+    vec2d::render();
+    fmt::sprintf(status_s, 76, "Cyber Emblem loaded (%d layers) | EXP SVG / EXP BMP ready", vec2d::count(), 0, 0, 0);
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+            if (clk != 0 || key != 0) { dirty = 1; }
+        }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (key == 3) {
+            var n = vec2d::export_svg(svg_buf, 2000);
+            clip_set(svg_buf, n > 240 ? 240 : n);
+            fmt::cpy(status_s, "Copied SVG markup preview -> /dev/clip", 76);
+            dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Toolbar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xC084FC, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFFC084FC, "ORIGAMI Studio");
+            loom::row_begin(148, 8, 20, 4);
+            if (loom::btn(50, "+RECT",   0x12324A, 0x38BDF8) != 0) {
+                var off = (add_seq & 3) * 14; add_seq += 1;
+                sel_l = vec2d::add_rect(24 + off, 20 + off, 36, 26, PAL[add_seq % 5]);
+                vec2d::render(); fmt::cpy(status_s, "Added RECT layer", 76); dirty = 1;
+            }
+            if (loom::btn(50, "+CIRC",   0x241644, 0xC084FC) != 0) {
+                var off = (add_seq & 3) * 12; add_seq += 1;
+                sel_l = vec2d::add_circ(56 + off, 48 + off, 18, PAL[add_seq % 5]);
+                vec2d::render(); fmt::cpy(status_s, "Added CIRCLE layer", 76); dirty = 1;
+            }
+            if (loom::btn(48, "+BEZ",    0x2E220C, 0xFACC15) != 0) {
+                var off = (add_seq & 3) * 8; add_seq += 1;
+                sel_l = vec2d::add_bez(18, 30 + off, 60, 100 - off, 100, 16 + off, PAL[add_seq % 5]);
+                vec2d::render(); fmt::cpy(status_s, "Added CUBIC BEZIER layer", 76); dirty = 1;
+            }
+            if (loom::btn(38, "DEL",     0x3A1624, 0xF43F5E) != 0) {
+                vec2d::del_layer(sel_l);
+                if (sel_l >= vec2d::count()) { sel_l = vec2d::count() - 1; }
+                vec2d::render(); fmt::cpy(status_s, "Deleted selected layer", 76); dirty = 1;
+            }
+            if (loom::btn(60, "EXP SVG", 0x0F3A26, 0x4ADE80) != 0) { do_export_svg(); dirty = 1; }
+            if (loom::btn(60, "EXP BMP", 0x102A44, 0x38BDF8) != 0) { do_export_bmp(); dirty = 1; }
+            loom::row_end();
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Left: 2x Vector Preview Canvas (320x240)
+            wg_fill_rect(6, 36, 326, 258, 0x081224);
+            wg_rect(6, 36, 326, 258, 0x204070);
+            blit_vec_2x(9, 44);
+            wg_rect(8, 43, 322, 242, 0x38BDF8);
+            loom::q_glyph(12, 286, 8, 0xFF94A3B8, "160x120 Vector Canvas (2x) | Click Layer & Swatch");
+
+            // Right Top: Layer List
+            fmt::sprintf(row_lbl, 30, "VECTOR LAYERS (%d/16)", vec2d::count(), 0, 0, 0);
+            loom::panel(338, 36, 276, 198, 0x081224, 0x204070, 0x38BDF8, row_lbl);
+            loom::col_begin(344, 62, 264, 4);
+            var n = vec2d::count();
+            var vis = (n > 7) ? 7 : n;
+            for (var i : 0..vis) {
+                var tp = vec2d::get_type(i);
+                var nm = vec2d::type_name(tp);
+                fmt::sprintf(row_lbl, 28, "L%d  %s  #%x", i, nm, vec2d::get_col(i), 0);
+                if (loom::list_item(20, row_lbl, nm, i == sel_l, i == sel_l ? 1 : 0, vec2d::get_col(i)) != 0) {
+                    sel_l = i;
+                    fmt::sprintf(status_s, 76, "Selected Layer L%d (%s)", i, nm, 0, 0);
+                    dirty = 1;
+                }
+            }
+            loom::col_end();
+
+            // Right Bottom: Color Swatch Picker
+            loom::panel(338, 240, 276, 54, 0x081224, 0x204070, 0x4ADE80, "LAYER COLOR SWATCH");
+            for (var ci : 0..6) {
+                var sx = 348 + ci * 34;
+                var sy = 264;
+                var hov = (mx >= sx && mx < sx + 26 && my >= sy && my < sy + 20);
+                wg_fill_rect(sx, sy, 26, 20, PAL[ci]);
+                wg_rect(sx, sy, 26, 20, hov != 0 ? 0xFFFFFF : 0x1E3A64);
+                if (hov != 0 && clk != 0) {
+                    vec2d::set_color(sel_l, PAL[ci]);
+                    vec2d::render();
+                    fmt::sprintf(status_s, 76, "Updated L%d color -> #%x", sel_l, PAL[ci], 0, 0);
+                    dirty = 1;
+                }
+            }
+            loom::row_begin(556, 264, 20, 4);
+            if (loom::btn(50, "RESET", 0x12324A, 0x38BDF8) != 0) {
+                vec2d::seed_emblem(); sel_l = 5; vec2d::render();
+                fmt::cpy(status_s, "Reset Cyber Emblem artwork", 76); dirty = 1;
+            }
+            loom::row_end();
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 23");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 4000; spin++) {}
+    }
+    return 0;
+}
