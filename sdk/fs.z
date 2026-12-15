@@ -311,13 +311,18 @@ func fs_dir_lookup(dir_ino, name) {
 }
 
 func fs_dir_add(dir_ino, name, child_ino) {
-    if (fs_dir_lookup(dir_ino, name) > 0) { return -1; }
+    var ex_ino = fs_dir_lookup(dir_ino, name);
+    if (ex_ino > 0) {
+        if (r32(fs_inode_ptr(ex_ino)) == FS_FLAG_FREE) { fs_dir_remove(dir_ino, name); }
+        else { return -1; }
+    }
     var dp = fs_inode_ptr(dir_ino);
     var nb = r32(dp + 12);
     var b = 0;
     var blk = 0;
     var i = 0;
     var ent = 0;
+    var c_ino = 0;
 
     for (b = 0; b < nb; b++) {
         blk = fs_inode_get_blk(dir_ino, b);
@@ -325,7 +330,8 @@ func fs_dir_add(dir_ino, name, child_ino) {
         fs_read_blk(blk, FS_DIR_BLK);
         for (i = 0; i < 32; i++) {
             ent = FS_DIR_BLK + (i << 5);
-            if (r32(ent + 28) == 0) {
+            c_ino = r32(ent + 28);
+            if (c_ino == 0 || r32(fs_inode_ptr(c_ino)) == FS_FLAG_FREE) {
                 memset8(ent, 0, FS_DENT_SZ);
                 for (b = 0; b < 27 && r8(name + b) != 0; b++) { w8(ent + b, r8(name + b)); }
                 w32(ent + 28, child_ino);

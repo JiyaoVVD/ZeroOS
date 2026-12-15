@@ -1,0 +1,92 @@
+// =============================================================================
+// /src/sdk/mathf.z - Unified Math & Unaligned-Safe Little-Endian SDK (R145)
+// Built for ZLang 23.0 (#pragma once, module mf)
+// =============================================================================
+#pragma once
+typedef int i32;
+
+module mf {
+    // Quarter-wave Q10 sine table (0..90 deg in 5-deg steps, 19 entries, 0..1024)
+    table SIN_Q = {
+           0,   89,  178,  265,  350,  433,  512,  587,  658,  724,
+         784,  839,  887,  928,  962,  989, 1008, 1020, 1024
+    };
+
+    func abs(v) { return (v < 0) ? (0 - v) : v; }
+
+    func clamp(v, lo, hi) {
+        if (v < lo) { return lo; }
+        if (v > hi) { return hi; }
+        return v;
+    }
+
+    func lerp_q10(a, b, t_q10) {
+        return a + (((b - a) * t_q10) >> 10);
+    }
+
+    // 360-degree Q10 sine (-1024..+1024) with linear interpolation
+    func sin_q10(deg) {
+        i32 d = deg % 360;
+        if (d < 0) { d += 360; }
+        i32 neg = 0;
+        if (d >= 180) { d -= 180; neg = 1; }
+        if (d > 90)   { d = 180 - d; }
+        i32 idx = d / 5;
+        i32 rem = d - idx * 5;
+        i32 v0 = SIN_Q[idx];
+        i32 v1 = (idx < 18) ? SIN_Q[idx + 1] : 1024;
+        i32 v  = v0 + ((v1 - v0) * rem) / 5;
+        return (neg != 0) ? (0 - v) : v;
+    }
+
+    func cos_q10(deg) {
+        return sin_q10(deg + 90);
+    }
+
+    // Fast zero-division bit-by-bit integer square root
+    func isqrt(n) {
+        if (n <= 0) { return 0; }
+        i32 res = 0;
+        i32 bit = 1 << 30;
+        while (bit > n) { bit = bit >>> 2; }
+        while (bit != 0) {
+            if (n >= res + bit) {
+                n -= res + bit;
+                res = (res >>> 1) + bit;
+            } else {
+                res = res >>> 1;
+            }
+            bit = bit >>> 2;
+        }
+        return res;
+    }
+
+    // Fast zero-division 2D distance approximation
+    func dist2d(dx, dy) {
+        i32 ax = abs(dx);
+        i32 ay = abs(dy);
+        return (ax > ay) ? (ax + (ay >> 1)) : (ay + (ax >> 1));
+    }
+
+    // Unaligned-safe little-endian 16-bit & 32-bit readers/writers
+    func r16le(ptr) {
+        return (r8(ptr) & 255) | ((r8(ptr + 1) & 255) << 8);
+    }
+
+    func r32le(ptr) {
+        return (r8(ptr) & 255) | ((r8(ptr + 1) & 255) << 8) |
+               ((r8(ptr + 2) & 255) << 16) | ((r8(ptr + 3) & 255) << 24);
+    }
+
+    func w16le(ptr, v) {
+        w8(ptr,     v & 255);
+        w8(ptr + 1, (v >>> 8) & 255);
+    }
+
+    func w32le(ptr, v) {
+        w8(ptr,     v & 255);
+        w8(ptr + 1, (v >>> 8) & 255);
+        w8(ptr + 2, (v >>> 16) & 255);
+        w8(ptr + 3, (v >>> 24) & 255);
+    }
+}

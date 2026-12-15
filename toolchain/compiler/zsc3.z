@@ -647,6 +647,10 @@ func peep_try_pair(a, b) {
     if (z_streq(a, "  MOV R2, R1") && z_streq(b, "  MOV R1, R2")) {
         return 1;
     }
+    // ZLang 23.0 Peephole 5.0: Redundant identical LDW R1, FP, <off>
+    if (z_startswith(a, "  LDW R1, FP, ") && z_streq(a, b)) {
+        return 1;
+    }
     if (peep_try_brz_pair(a, b)) { return 1; }
     if (peep_try_reg_dest_pair(a, b)) { return 1; }
     return 0;
@@ -1241,7 +1245,7 @@ func next_tok() {
         if (z_streq(tok_str, "static_assert")) { cur_tok = TK_SASSERT; return; }
         if (z_streq(tok_str, "typedef"))  { cur_tok = TK_TYPEDEF; return; }
         if (z_streq(tok_str, "__LINE__")) { tok_val = line_no; cur_tok = TK_NUM; return; }
-        if (z_streq(tok_str, "__FILE__")) { z_strcpy(tok_str, "zlang22.z"); cur_tok = TK_STR; return; }
+        if (z_streq(tok_str, "__FILE__")) { z_strcpy(tok_str, "zlang23.z"); cur_tok = TK_STR; return; }
         if (z_streq(tok_str, "__FUNC__")) { z_strcpy(tok_str, cur_fn_name); cur_tok = TK_STR; return; }
         var tdk = td_find(tok_str);
         if (tdk != 0) { cur_tok = tdk; return; }
@@ -1953,6 +1957,16 @@ func parse_call_after(name) {
         expect(','); parse_expr(); expect(')');
         emit_s("  POP R2\n  VDOT4 R1, R2, R1\n"); return;
     }
+    if (z_streq(name, "udiv")) {
+        next_tok(); parse_expr(); emit_s("  PUSH R1\n");
+        expect(','); parse_expr(); expect(')');
+        emit_s("  POP R2\n  UDIV R1, R2, R1\n"); return;
+    }
+    if (z_streq(name, "umod")) {
+        next_tok(); parse_expr(); emit_s("  PUSH R1\n");
+        expect(','); parse_expr(); expect(')');
+        emit_s("  POP R2\n  UMOD R1, R2, R1\n"); return;
+    }
     next_tok();
     while (cur_tok != ')' && cur_tok != TK_EOF) {
         parse_expr();
@@ -2072,7 +2086,7 @@ func parse_primary() {
     }
 
     // Postfix loop: [idx], .field, ->field, (args) indirect call
-    while (cur_tok == '[' || cur_tok == '.' || cur_tok == TK_ARROW || cur_tok == '(') {
+    while (cur_tok == '[' || (cur_tok == '.' && r8(src_p) != '.') || cur_tok == TK_ARROW || cur_tok == '(') {
         if (cur_tok == '(') {
             ssz = 0;
             emit_s("  PUSH R1\n");
@@ -3154,7 +3168,53 @@ func parse_stmt() {
         var sv_lsym = lsym_n;
         var sv_loc  = loc_off;
         next_tok(); expect('(');
-        if (cur_tok == TK_VAR || cur_tok == TK_FLOAT) {
+        if (cur_tok == TK_VAR) {
+            // ZLang 23.0: Check for concise range loop: for (var i : A..B)
+            var rf_src = src_p; var rf_tok = cur_tok; var rf_val = tok_val; var rf_ln = line_no; var rf_pp = pp_sp;
+            var rf_name = alloc_name();
+            next_tok();
+            if (cur_tok == TK_IDENT) {
+                z_strcpy(rf_name, tok_str);
+                next_tok();
+                if (cur_tok == ':') {
+                    var i_off = 0; var e_off = 0;
+                    next_tok();
+                    parse_expr();
+                    i_off = loc_off; loc_off -= 4;
+                    lsym_add(rf_name, i_off, 0);
+                    emit_s("  PUSH R1\n");
+                    expect('.'); expect('.');
+                    parse_expr();
+                    e_off = loc_off; loc_off -= 4;
+                    emit_s("  PUSH R1\n");
+                    expect(')');
+                    l1 = new_lbl(); l2 = new_lbl(); l4 = new_lbl();
+                    loop_cnt[loop_sp] = l2; loop_brk[loop_sp] = l4; loop_loc[loop_sp] = loc_off; loop_sp += 1;
+                    emit_lbl_def(l1);
+                    emit_s("  LDW R1, FP, "); emit_num(i_off); emit_nl();
+                    emit_s("  LDW R2, FP, "); emit_num(e_off); emit_nl();
+                    emit_s("  BGE R1, R2, "); emit_lbl(l4); emit_nl();
+                    parse_stmt();
+                    emit_lbl_def(l2);
+                    emit_s("  LDW R1, FP, "); emit_num(i_off); emit_nl();
+                    emit_s("  ADDI R1, R1, 1\n");
+                    emit_s("  STW R1, FP, "); emit_num(i_off); emit_nl();
+                    emit_s("  JMP "); emit_lbl(l1); emit_nl();
+                    emit_lbl_def(l4);
+                    loop_sp -= 1;
+                    if (loc_off != sv_loc) {
+                        emit_s("  ADDI SP, SP, "); emit_num(sv_loc - loc_off); emit_nl();
+                    }
+                    loc_off = sv_loc; lsym_n = sv_lsym;
+                    free_name();
+                    last_was_ret = 0;
+                    return;
+                }
+            }
+            free_name();
+            src_p = rf_src; cur_tok = rf_tok; tok_val = rf_val; line_no = rf_ln; pp_sp = rf_pp;
+            parse_local_var();
+        } else if (cur_tok == TK_FLOAT) {
             parse_local_var();
         } else {
             if (cur_tok != ';') { parse_simple_stmt(); }
@@ -3609,7 +3669,7 @@ func main() {
     var i = 0;
 
     gsym_n = 0; lsym_n = 0; stab_n = 0; ftab_n = 0;
-    gsym_add("__ZLANG__", GK_CONST, 220, 0);
+    gsym_add("__ZLANG__", GK_CONST, 230, 0);
     dfn_cnt = 0; z_strcpy(cur_fn_name, "<global>");
     lbl_id = 0; str_id = 0;
     data_p = Z3_DATA_BUF;
@@ -3632,7 +3692,7 @@ func main() {
         c = (c ^ (r8(i) & 255)) * 16777619;
         i += 1;
     }
-    emit_s("; Generated by ZeroStack ZLang 22.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
+    emit_s("; Generated by ZeroStack ZLang 23.0 Optimizing Compiler (zsc3)\n;@ZSYM2 hash=0x");
     i = 28;
     while (i >= 0) {
         p = (c >>> i) & 15;
