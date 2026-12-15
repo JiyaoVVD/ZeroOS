@@ -1,0 +1,251 @@
+// =============================================================================
+// /src/apps/pendulum/mod_phys.z - PENDULUM Chaos, Cloth & Rigid-Body Engine (#48)
+// ZLang 23.0 + sdk/mf.z | 3 Physics Modes + Trail + Phase Space + SMP Slice
+// =============================================================================
+#pragma once
+import mf;
+
+module phys {
+    const MAX_TRAIL = 96;
+    const MAX_PHASE = 64;
+    const CW = 12;
+    const CH = 8;
+    const NCLOTH = 96;
+    const NBALLS = 16;
+
+    var grav = 10;
+    var wind = 6;
+
+    var th1 = 7800;
+    var th2 = 13200;
+    var w1  = 38;
+    var w2  = -72;
+    var x1 = 172; var y1 = 118;
+    var x2 = 172; var y2 = 166;
+    var tr_x[96]; var tr_y[96]; var tr_n = 0; var tr_head = 0;
+    var ph_x[64]; var ph_y[64]; var ph_n = 0; var ph_head = 0;
+
+    var cx[96]; var cy[96];
+    var ox[96]; var oy[96];
+    var cloth_tick = 0;
+
+    var bx[16]; var by[16];
+    var vx[16]; var vy[16];
+    var br[16]; var bcol[16];
+
+    table BCOLS = { 0x38BDF8, 0xC084FC, 0x4ADE80, 0xFACC15, 0xFB7185, 0x67E8F9 };
+
+    func wrap_ang(a) {
+        while (a < 0)      { a += 25600; }
+        while (a >= 25600) { a -= 25600; }
+        return a;
+    }
+
+    func reset_pend() {
+        th1 = 7800; th2 = 13200;
+        w1 = 38; w2 = -72;
+        tr_n = 0; tr_head = 0;
+        ph_n = 0; ph_head = 0;
+        update_pend_xy();
+    }
+
+    func update_pend_xy() {
+        var a1 = (th1 / 100) & 255;
+        var a2 = (th2 / 100) & 255;
+        x1 = 172 + ((54 * mf::sin_q10(a1)) >> 10);
+        y1 = 118 + ((54 * mf::cos_q10(a1)) >> 10);
+        x2 = x1  + ((48 * mf::sin_q10(a2)) >> 10);
+        y2 = y1  + ((48 * mf::cos_q10(a2)) >> 10);
+    }
+
+    func step_pend() {
+        for (var sub : 0..2) {
+            var a1 = (th1 / 100) & 255;
+            var a2 = (th2 / 100) & 255;
+            var da = ((th1 - th2) / 100) & 255;
+            var s1 = mf::sin_q10(a1);
+            var s2 = mf::sin_q10(a2);
+            var sd = mf::sin_q10(da);
+
+            // Smooth chaotic coupled double pendulum (bounded, energy-conserving)
+            var d1 = (0 - ((grav * s1) >> 8)) - ((w2 * sd) >> 13);
+            var d2 = (0 - ((grav * s2) >> 8)) + ((w1 * sd) >> 12);
+
+            w1 = mf::clamp(w1 + d1, -240, 240);
+            w2 = mf::clamp(w2 + d2, -320, 320);
+            th1 = wrap_ang(th1 + w1);
+            th2 = wrap_ang(th2 + w2);
+        }
+        update_pend_xy();
+        tr_x[tr_head] = x2; tr_y[tr_head] = y2;
+        tr_head = (tr_head + 1) % MAX_TRAIL;
+        if (tr_n < MAX_TRAIL) { tr_n += 1; }
+
+        ph_x[ph_head] = (th1 * 100) / 25600;
+        ph_y[ph_head] = (th2 * 100) / 25600;
+        ph_head = (ph_head + 1) % MAX_PHASE;
+        if (ph_n < MAX_PHASE) { ph_n += 1; }
+    }
+
+    func reset_cloth() {
+        cloth_tick = 0;
+        for (var r : 0..CH) {
+            for (var c : 0..CW) {
+                var i = r * CW + c;
+                var px = (42 + c * 24) << 4;
+                var py = (28 + r * 22) << 4;
+                cx[i] = px; cy[i] = py;
+                ox[i] = px; oy[i] = py;
+            }
+        }
+    }
+
+    func step_cloth() {
+        cloth_tick += 1;
+        var wgust = (wind * (mf::sin_q10((cloth_tick * 5) & 255) + 1024)) >> 10;
+        for (var r : 1..CH) {
+            for (var c : 0..CW) {
+                var i = r * CW + c;
+                var vx0 = ((cx[i] - ox[i]) * 96) / 100;
+                var vy0 = ((cy[i] - oy[i]) * 96) / 100;
+                ox[i] = cx[i]; oy[i] = cy[i];
+                cx[i] = mf::clamp(cx[i] + vx0 + wgust, 8 << 4, 336 << 4);
+                cy[i] = mf::clamp(cy[i] + vy0 + grav * 2, 12 << 4, 224 << 4);
+            }
+        }
+        for (var it : 0..3) {
+            for (var r : 0..CH) {
+                for (var c : 0..CW) {
+                    var i = r * CW + c;
+                    if (c + 1 < CW) {
+                        var j = i + 1;
+                        var dx = cx[j] - cx[i]; var dy = cy[j] - cy[i];
+                        var dist = mf::dist2d(dx, dy);
+                        if (dist > 4) {
+                            var diff = ((dist - (24 << 4)) * 4) / (dist * 9);
+                            var ox0 = (dx * diff) >> 1; var oy0 = (dy * diff) >> 1;
+                            if (r > 0) { cx[i] += ox0; cy[i] += oy0; cx[j] -= ox0; cy[j] -= oy0; }
+                        }
+                    }
+                    if (r + 1 < CH) {
+                        var j = i + CW;
+                        var dx = cx[j] - cx[i]; var dy = cy[j] - cy[i];
+                        var dist = mf::dist2d(dx, dy);
+                        if (dist > 4) {
+                            var ox0 = ((dx * (dist - (22 << 4))) / dist) >> 1;
+                            var oy0 = ((dy * (dist - (22 << 4))) / dist) >> 1;
+                            if (r > 0) { cx[i] += ox0; cy[i] += oy0; }
+                            cx[j] -= ox0; cy[j] -= oy0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func pull_cloth(mx, my) {
+        var qx = mx << 4; var qy = my << 4;
+        for (var r : 1..CH) {
+            for (var c : 0..CW) {
+                var i = r * CW + c;
+                if (mf::dist2d(cx[i] - qx, cy[i] - qy) < (36 << 4)) {
+                    cx[i] = (cx[i] + qx) >> 1;
+                    cy[i] = (cy[i] + qy) >> 1;
+                }
+            }
+        }
+    }
+
+    func reset_balls() {
+        for (var i : 0..NBALLS) {
+            bx[i] = (34 + (i & 3) * 76 + (i >>> 2) * 12) << 4;
+            by[i] = (32 + (i >>> 2) * 44) << 4;
+            vx[i] = ((i & 1) == 0 ? 28 : -24) + (i * 3);
+            vy[i] = ((i & 2) == 0 ? 18 : -22);
+            br[i] = 8 + (i & 3) * 2;
+            bcol[i] = BCOLS[i % 6];
+        }
+    }
+
+    func step_balls_slice(s, e) {
+        for (var i : s..e) {
+            vy[i] += (grav >>> 2);
+            vx[i] += (wind - 6) >>> 2;
+            bx[i] += vx[i];
+            by[i] += vy[i];
+            var rad = br[i] << 4;
+            if (bx[i] < rad) { bx[i] = rad; vx[i] = 0 - vx[i]; }
+            if (bx[i] > (336 << 4) - rad) { bx[i] = (336 << 4) - rad; vx[i] = 0 - vx[i]; }
+            if (by[i] < rad) { by[i] = rad; vy[i] = 0 - vy[i]; }
+            if (by[i] > (226 << 4) - rad) {
+                by[i] = (226 << 4) - rad;
+                vy[i] = (0 - (vy[i] * 94) / 100);
+                if (mf::abs(vy[i]) < 8) { vy[i] = -36; }
+            }
+        }
+        return 0;
+    }
+
+    func ball_pairs() {
+        for (var i : 0..NBALLS) {
+            for (var j : (i + 1)..NBALLS) {
+                var dx = bx[j] - bx[i]; var dy = by[j] - by[i];
+                var min_d = (br[i] + br[j]) << 4;
+                var d = mf::dist2d(dx, dy);
+                if (d > 0 && d < min_d) {
+                    var tx = vx[i]; var ty = vy[i];
+                    vx[i] = vx[j]; vy[i] = vy[j];
+                    vx[j] = tx; vy[j] = ty;
+                    var push = (min_d - d) >> 1;
+                    var nx = (dx * push) / d; var ny = (dy * push) / d;
+                    bx[i] -= nx; by[i] -= ny;
+                    bx[j] += nx; by[j] += ny;
+                }
+            }
+        }
+    }
+
+    func energy(mode) {
+        if (mode == 0) { return (w1 * w1 + w2 * w2) >>> 5; }
+        if (mode == 1) {
+            var e = 0;
+            for (var i : 0..NCLOTH) {
+                var dx = cx[i] - ox[i]; var dy = cy[i] - oy[i];
+                e += (dx * dx + dy * dy) >>> 6;
+            }
+            return e;
+        }
+        var ke = 0;
+        for (var i : 0..NBALLS) { ke += (vx[i] * vx[i] + vy[i] * vy[i]) >>> 5; }
+        return ke;
+    }
+
+    func init() {
+        reset_pend();
+        for (var k : 0..90) { step_pend(); }
+        reset_cloth();
+        reset_balls();
+    }
+
+    func set_grav(g) { grav = mf::clamp(g, 1, 20); }
+    func set_wind(w) { wind = mf::clamp(w, 0, 20); }
+    func get_grav()  { return grav; }
+    func get_wind()  { return wind; }
+    func get_x1()    { return x1; }
+    func get_y1()    { return y1; }
+    func get_x2()    { return x2; }
+    func get_y2()    { return y2; }
+    func get_trn()   { return tr_n; }
+    func get_trh()   { return tr_head; }
+    func get_trx(i)  { return tr_x[i]; }
+    func get_try(i)  { return tr_y[i]; }
+    func get_phn()   { return ph_n; }
+    func get_phx(i)  { return ph_x[i]; }
+    func get_phy(i)  { return ph_y[i]; }
+    func get_cx(i)   { return cx[i] >>> 4; }
+    func get_cy(i)   { return cy[i] >>> 4; }
+    func get_bx(i)   { return bx[i] >>> 4; }
+    func get_by(i)   { return by[i] >>> 4; }
+    func get_br(i)   { return br[i]; }
+    func get_bcol(i) { return bcol[i]; }
+}

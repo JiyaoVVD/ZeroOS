@@ -1,0 +1,223 @@
+// =============================================================================
+// /src/apps/pendulum/main.z - PENDULUM Physics Sandbox (#48 Flagship, R148)
+// ZLang 23.0 + LOOM UI 4.0 + mp_pool 2.0 + sdk/mf.z + sdk/fmt.z
+// =============================================================================
+
+import fmt;
+import loom;
+import mf;
+import mp;
+import phys;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte status_s[78];
+byte line_s[64];
+
+var mode      = 0;
+var paused    = 0;
+var show_trl  = 1;
+var smp_ms    = 1;
+var step_cnt  = 0;
+
+func balls_worker(wid, s, e) {
+    return phys::step_balls_slice(s, e);
+}
+
+func draw_line(x0, y0, x1, y1, col) {
+    var dx = mf::abs(x1 - x0);
+    var dy = mf::abs(y1 - y0);
+    var sx = (x0 < x1) ? 1 : -1;
+    var sy = (y0 < y1) ? 1 : -1;
+    var err = dx - dy;
+    var steps = 0;
+    while (steps < 400) {
+        if (x0 >= 8 && x0 < 350 && y0 >= 52 && y0 < 290) {
+            wg_fill_rect(x0, y0, 2, 2, col);
+        }
+        if (x0 == x1 && y0 == y1) { break; }
+        var e2 = err << 1;
+        if (e2 > (0 - dy)) { err -= dy; x0 += sx; }
+        if (e2 < dx)       { err += dx; y0 += sy; }
+        steps += 1;
+    }
+}
+
+func draw_ball(cx, cy, r, col) {
+    var r2 = r * r;
+    for (var dy : (0 - r)..(r + 1)) {
+        var py = cy + dy;
+        if (py < 52 || py >= 290) { continue; }
+        for (var dx : (0 - r)..(r + 1)) {
+            if (dx * dx + dy * dy <= r2) {
+                var px = cx + dx;
+                if (px >= 8 && px < 350) {
+                    w32(wg_canvas + (py * wg_w + px) * 4, col);
+                }
+            }
+        }
+    }
+}
+
+func trail_color(age, tot) {
+    if (tot <= 1) { return 0x38BDF8; }
+    var q = (age * 4) / tot;
+    if (q == 0) { return 0x1E3A5F; }
+    if (q == 1) { return 0x38BDF8; }
+    if (q == 2) { return 0xC084FC; }
+    return 0xFACC15;
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var held = 0; var spin = 0;
+    var last_t = -1; var cur_t = 0;
+
+    wg_init();
+    phys::init();
+    fmt::cpy(status_s, "Chaos Double Pendulum | Drag cloth / tune Gravity & Wind sliders", 76);
+
+    while (1) {
+        clk = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; held = uev.held;
+            if (mode == 1 && held != 0 && mx >= 8 && mx < 350 && my >= 52 && my < 290) {
+                phys::pull_cloth(mx - 8, my - 52);
+            }
+        }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; }
+
+        if (paused == 0) {
+            var t0 = os_time_ms();
+            if (mode == 0) {
+                phys::step_pend();
+            } else if (mode == 1) {
+                phys::step_cloth();
+            } else {
+                mp::parallel_for(4, 16, &balls_worker);
+                phys::ball_pairs();
+            }
+            smp_ms = os_time_ms() - t0;
+            if (smp_ms < 1) { smp_ms = 1; }
+            step_cnt += 1;
+        }
+
+        wg_clear(0x060B17);
+        loom::begin(wg_w, wg_h, mx, my, clk);
+
+        // Top Header + Mode Tabs
+        loom::panel(4, 4, wg_w - 8, 44, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
+        loom::q_glyph(12, 7, 12 | 0x10000, 0xFF38BDF8, "PENDULUM Physics Lab");
+        loom::row_begin(236, 6, 18, 6);
+        if (loom::btn(62, paused != 0 ? "PLAY" : "PAUSE", paused != 0 ? 0x0F3A26 : 0x2E220C, paused != 0 ? 0x4ADE80 : 0xFACC15) != 0) {
+            paused ^= 1;
+        }
+        if (loom::btn(54, "RESET", 0x3A1624, 0xF43F5E) != 0) {
+            if (mode == 0) { phys::reset_pend(); }
+            else if (mode == 1) { phys::reset_cloth(); }
+            else { phys::reset_balls(); }
+            fmt::cpy(status_s, "Simulation reset", 76);
+        }
+        loom::row_end();
+        fmt::clock(clk_s, cur_t);
+        loom::q_glyph(wg_w - 60, 8, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+        var th = loom::tabs(10, 26, 132, 18, mode, "1: DOUBLE PEND", "2: CLOTH MESH", "3: RIGID BALLS", 0);
+        if (th >= 0 && th < 3) {
+            mode = th;
+            fmt::sprintf(status_s, 76, "Switched to Physics Mode %d", mode + 1, 0, 0, 0);
+        }
+
+        // Left Simulation Viewport (346x242)
+        loom::panel(6, 50, 346, 242, 0x050A16, 0x204070, 0, 0);
+        for (var gx : 0..8) { wg_fill_rect(12 + gx * 48, 52, 1, 238, 0x0B162C); }
+        for (var gy : 0..5) { wg_fill_rect(8, 58 + gy * 48, 342, 1, 0x0B162C); }
+
+        if (mode == 0) {
+            var ox = 8; var oy = 52;
+            var px0 = ox + 172; var py0 = oy + 118;
+            var px1 = ox + phys::get_x1(); var py1 = oy + phys::get_y1();
+            var px2 = ox + phys::get_x2(); var py2 = oy + phys::get_y2();
+
+            if (show_trl != 0) {
+                var tn = phys::get_trn();
+                var thd = phys::get_trh();
+                var start = (tn < 96) ? 0 : thd;
+                for (var k : 1..tn) {
+                    var i0 = (start + k - 1) % 96;
+                    var i1 = (start + k) % 96;
+                    draw_line(ox + phys::get_trx(i0), oy + phys::get_try(i0),
+                              ox + phys::get_trx(i1), oy + phys::get_try(i1), trail_color(k, tn));
+                }
+            }
+            draw_line(px0, py0, px1, py1, 0x94A3B8);
+            draw_line(px1, py1, px2, py2, 0xE2E8F0);
+            draw_ball(px0, py0, 4, 0xFACC15);
+            draw_ball(px1, py1, 7, 0x38BDF8);
+            draw_ball(px2, py2, 9, 0xFB7185);
+            loom::q_glyph(14, 56, 8 | 0x10000, 0xFF38BDF8, "CHAOTIC DOUBLE PENDULUM (96-PT TRAIL)");
+        } else if (mode == 1) {
+            var ox = 8; var oy = 52;
+            for (var r : 0..8) {
+                for (var c : 0..12) {
+                    var i = r * 12 + c;
+                    var x0 = ox + phys::get_cx(i); var y0 = oy + phys::get_cy(i);
+                    if (c + 1 < 12) {
+                        draw_line(x0, y0, ox + phys::get_cx(i + 1), oy + phys::get_cy(i + 1), 0x38BDF8);
+                    }
+                    if (r + 1 < 8) {
+                        draw_line(x0, y0, ox + phys::get_cx(i + 12), oy + phys::get_cy(i + 12), 0xC084FC);
+                    }
+                    if (r == 0) { wg_fill_rect(x0 - 2, y0 - 2, 5, 5, 0xFACC15); }
+                }
+            }
+            loom::q_glyph(14, 56, 8 | 0x10000, 0xFFC084FC, "12x8 VERLET CLOTH MESH (DRAG WITH MOUSE)");
+        } else {
+            var ox = 8; var oy = 52;
+            for (var i : 0..16) {
+                draw_ball(ox + phys::get_bx(i), oy + phys::get_by(i), phys::get_br(i), phys::get_bcol(i));
+            }
+            loom::q_glyph(14, 56, 8 | 0x10000, 0xFF4ADE80, "16 ELASTIC RIGID BALLS (mp_pool 2.0 4C)");
+        }
+
+        // Right Top: LOOM UI 4.0 Controls
+        loom::panel(358, 50, 256, 124, 0x081224, 0x204070, 0x4ADE80, "PHYSICS PARAMETERS (LOOM 4.0)");
+        loom::col_begin(366, 74, 240, 6);
+        var ng = loom::slider(240, "Gravity", phys::get_grav(), 1, 20, 0x38BDF8);
+        if (ng != phys::get_grav()) { phys::set_grav(ng); }
+        var nw = loom::slider(240, "Wind", phys::get_wind(), 0, 20, 0xC084FC);
+        if (nw != phys::get_wind()) { phys::set_wind(nw); }
+        if (loom::toggle(240, "Glow Trail History", show_trl, 0x4ADE80) != 0) { show_trl ^= 1; }
+        loom::col_end();
+
+        fmt::sprintf(line_s, 62, "Energy: %d  |  Step: %d ms  |  T:%d", phys::energy(mode), smp_ms, step_cnt, 0);
+        loom::q_glyph(366, 156, 9 | 0x10000, 0xFFFACC15, line_s);
+
+        // Right Bottom: Live Phase Space Plot (th1 vs th2)
+        loom::panel(358, 180, 256, 112, 0x081224, 0x204070, 0xC084FC, "PHASE PORTRAIT (th1 vs th2)");
+        wg_fill_rect(368, 204, 112, 80, 0x050A16);
+        wg_rect(368, 204, 112, 80, 0x1E3A64);
+        wg_fill_rect(368, 244, 112, 1, 0x122644);
+        wg_fill_rect(424, 204, 1, 80, 0x122644);
+        var pn = phys::get_phn();
+        for (var k : 0..pn) {
+            var px = 372 + phys::get_phx(k);
+            var py = 208 + ((phys::get_phy(k) * 72) / 100);
+            wg_fill_rect(px, py, 2, 2, trail_color(k, pn));
+        }
+        loom::q_glyph(488, 208, 9 | 0x10000, 0xFF38BDF8, "Attractor Map");
+        loom::q_glyph(488, 226, 8, 0xFF94A3B8, "X: theta1 (0..2pi)");
+        loom::q_glyph(488, 242, 8, 0xFF94A3B8, "Y: theta2 (0..2pi)");
+        fmt::sprintf(line_s, 30, "Pts: %d / 64", pn, 0, 0, 0);
+        loom::q_glyph(488, 260, 9 | 0x10000, 0xFF4ADE80, line_s);
+
+        // Footer
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 23");
+
+        loom::end();
+        for (spin = 0; spin < 6000; spin++) {}
+    }
+    return 0;
+}

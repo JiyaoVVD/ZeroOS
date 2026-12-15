@@ -1,0 +1,93 @@
+// =============================================================================
+// /src/tests/test_r148.z - Release 148 Automated Verification Suite
+// Tests: PENDULUM Physics Sandbox + HARMONIA Piano Roll & WAV Synth
+// =============================================================================
+
+import fmt;
+import mf;
+import phys;
+import piano;
+
+byte wav_out[32500];
+byte rd_tmp[64];
+
+func put_str(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; }
+}
+func put_int(v) {
+    byte b[16]; fmt::i32(b, 0, 14, v); put_str(b);
+}
+
+func main() {
+    var pass = 0;
+    put_str("========================================\n");
+    put_str("  Release 148 PENDULUM + HARMONIA Suite \n");
+    put_str("========================================\n");
+
+    // 1. PENDULUM Chaotic Double Pendulum + Trail + Phase Space
+    phys::init();
+    var tn = phys::get_trn();
+    var pn = phys::get_phn();
+    var e0 = phys::energy(0);
+    phys::step_pend();
+    if (tn == 90 && pn == 64 && e0 > 0) {
+        put_str("[PASS] 1. PENDULUM Double Pendulum (trail="); put_int(tn);
+        put_str(", phase="); put_int(pn); put_str(", E="); put_int(e0); put_str(")\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 1. PENDULUM Double Pendulum\n");
+    }
+
+    // 2. PENDULUM Cloth Gravity Sag + Rigid-Body Elastic Balls
+    var top_y0 = phys::get_cy(0);
+    var bot_y0 = phys::get_cy(7 * 12 + 6);
+    for (var k : 0..10) { phys::step_cloth(); }
+    var top_y1 = phys::get_cy(0);
+    var bot_y1 = phys::get_cy(7 * 12 + 6);
+    for (var k : 0..10) { phys::step_balls_slice(0, 16); phys::ball_pairs(); }
+    var be = phys::energy(2);
+    if (top_y0 == top_y1 && bot_y1 > bot_y0 && be > 0) {
+        put_str("[PASS] 2. PENDULUM Cloth Sag ("); put_int(bot_y0); put_str("->"); put_int(bot_y1);
+        put_str(") + 16 Rigid Balls (KE="); put_int(be); put_str(")\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 2. PENDULUM Cloth / Balls\n");
+    }
+
+    // 3. HARMONIA Piano Roll Presets & Note Toggle
+    piano::load_preset(0);
+    var c0 = piano::count_notes();
+    piano::toggle(0, 0);
+    var c1 = piano::count_notes();
+    piano::toggle(0, 0);
+    var c2 = piano::count_notes();
+    if (c0 == 20 && c1 == 21 && c2 == 20) {
+        put_str("[PASS] 3. HARMONIA Piano Roll (SYNTHWAVE=20 notes, toggle 20->21->20)\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 3. HARMONIA Piano Roll\n");
+    }
+
+    // 4. HARMONIA 8000Hz 16-bit RIFF PCM WAV Export & ZeroFS Roundtrip
+    var wsz = piano::export_wav(wav_out);
+    var sr  = mf::r32le(wav_out + 24);
+    var bps = mf::r16le(wav_out + 34);
+    var ok_hdr = (r8(wav_out) == 'R' && r8(wav_out + 1) == 'I' &&
+                  r8(wav_out + 8) == 'W' && r8(wav_out + 9) == 'A' &&
+                  sr == 8000 && bps == 16 && wsz == 32044);
+    fs_format();
+    fs_mkdir("/home");
+    var ww = fs_write("/home/harmonia.wav", wav_out, wsz, 1);
+    var wr = fs_read("/home/harmonia.wav", rd_tmp, 44);
+    if (ok_hdr != 0 && ww == wsz && wr == 44 && mf::r32le(rd_tmp + 24) == 8000) {
+        put_str("[PASS] 4. HARMONIA WAV Export ("); put_int(wsz); put_str(" B, 8000Hz 16-bit PCM) + ZeroFS OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 4. HARMONIA WAV Export\n");
+    }
+
+    put_str("RESULT: "); put_int(pass); put_str("/4 PASS\n");
+    if (pass == 4) { put_str("[R148 ALL PASS]\n"); }
+    return 0;
+}

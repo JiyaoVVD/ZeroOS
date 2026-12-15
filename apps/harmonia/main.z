@@ -1,0 +1,193 @@
+// =============================================================================
+// /src/apps/harmonia/main.z - HARMONIA Interactive Piano Roll (#49, R148)
+// ZLang 23.0 + LOOM UI 4.0 + sdk/mf.z + sdk/fmt.z + HCR-004 FM Synth
+// =============================================================================
+
+import fmt;
+import loom;
+import mf;
+import piano;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte status_s[78];
+byte info_s[64];
+byte wav_buf[32500];
+
+var playing   = 1;
+var last_ms   = 0;
+var lit_row   = -1;
+
+func trigger_note(ch, r) {
+    var hz = piano::freq_at(r);
+    os_audio_ch(ch & 7, 1, hz, 80);
+    lit_row = r;
+}
+
+func key_to_row(k) {
+    switch (k) {
+        case 'a': case 'A': return 11;
+        case 'w': case 'W': return 10;
+        case 's': case 'S': return 9;
+        case 'e': case 'E': return 8;
+        case 'd': case 'D': return 7;
+        case 'f': case 'F': return 6;
+        case 't': case 'T': return 5;
+        case 'g': case 'G': return 4;
+        case 'y': case 'Y': return 3;
+        case 'h': case 'H': return 2;
+        case 'u': case 'U': return 1;
+        case 'j': case 'J': return 0;
+        case 'k': case 'K': return 11;
+        default: return -1;
+    }
+}
+
+func row_color(r) {
+    if (r < 3)  { return 0xFB7185; }
+    if (r < 6)  { return 0xC084FC; }
+    if (r < 9)  { return 0x38BDF8; }
+    return 0x4ADE80;
+}
+
+func do_export_wav() {
+    var sz = piano::export_wav(wav_buf);
+    os_fs_write("/home/harmonia.wav", wav_buf, sz, 0);
+    fmt::sprintf(status_s, 76, "Exported /home/harmonia.wav (%d B, 8000Hz 16-bit PCM)", sz, 0, 0, 0);
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
+    var dirty = 1; var last_t = -1; var cur_t = 0;
+
+    wg_init();
+    piano::load_preset(0);
+    piano::set_step(4);
+    last_ms = os_time_ms();
+    fmt::cpy(status_s, "SYNTHWAVE loaded (20 notes) | Click grid or keys A-K | EXP WAV", 76);
+
+    while (1) {
+        clk = 0; key = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
+            if (clk != 0 || key != 0) { dirty = 1; }
+        }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (key != 0) {
+            if (key == 32) { playing ^= 1; }
+            else {
+                var kr = key_to_row(key);
+                if (kr >= 0) {
+                    trigger_note(3, kr);
+                    fmt::sprintf(status_s, 76, "Live Synth: %s (%d Hz)", piano::note_name(kr), piano::freq_at(kr), 0, 0);
+                }
+            }
+        }
+
+        var now_ms = os_time_ms();
+        var step_ms = 15000 / piano::get_bpm();
+        if (playing != 0 && now_ms - last_ms >= step_ms) {
+            last_ms = now_ms;
+            var ns = (piano::get_step() + 1) & 15;
+            piano::set_step(ns);
+            var ch = 0;
+            for (var r : 0..12) {
+                if (piano::get_cell(r, ns) != 0 && ch < 4) {
+                    trigger_note(ch, r);
+                    ch += 1;
+                }
+            }
+            dirty = 1;
+        }
+
+        if (clk != 0 && mx >= 10 && mx < 58 && my >= 68 && my < 284) {
+            var r = (my - 68) / 18;
+            if (r >= 0 && r < 12) {
+                trigger_note(0, r);
+                fmt::sprintf(status_s, 76, "Audition Key: %s (%d Hz)", piano::note_name(r), piano::freq_at(r), 0, 0);
+                dirty = 1;
+            }
+        }
+
+        if (clk != 0 && mx >= 62 && mx < 606 && my >= 68 && my < 284) {
+            var r = (my - 68) / 18;
+            var s = (mx - 62) / 34;
+            if (r >= 0 && r < 12 && s >= 0 && s < 16) {
+                var v = piano::toggle(r, s);
+                if (v != 0) { trigger_note(0, r); }
+                fmt::sprintf(status_s, 76, "%s note %s at Step %d (Total: %d)", v != 0 ? "Added" : "Removed", piano::note_name(r), s + 1, piano::count_notes());
+                dirty = 1;
+            }
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Toolbar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xC084FC, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFFC084FC, "HARMONIA Piano Roll");
+            loom::row_begin(206, 8, 20, 5);
+            if (loom::btn(56, playing != 0 ? "STOP" : "PLAY", playing != 0 ? 0x2E220C : 0x0F3A26, playing != 0 ? 0xFACC15 : 0x4ADE80) != 0) { playing ^= 1; dirty = 1; }
+            if (loom::btn(66, "PRESET", 0x241644, 0xC084FC) != 0) {
+                piano::load_preset((piano::get_preset() + 1) % 3);
+                fmt::sprintf(status_s, 76, "Loaded Preset: %s (%d notes)", piano::preset_name(piano::get_preset()), piano::count_notes(), 0, 0);
+                dirty = 1;
+            }
+            if (loom::btn(52, "CLEAR",  0x3A1624, 0xF43F5E) != 0) { piano::clear_grid(); fmt::cpy(status_s, "Cleared all notes", 76); dirty = 1; }
+            if (loom::btn(66, "EXP WAV",0x102A44, 0x38BDF8) != 0) { do_export_wav(); dirty = 1; }
+            loom::row_end();
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // Control Strip: LOOM UI 4.0 BPM Slider + Preset & Notes Telemetry
+            loom::panel(4, 36, wg_w - 8, 26, 0x081224, 0x204070, 0, 0);
+            loom::row_begin(12, 40, 18, 8);
+            var nbpm = loom::slider(210, "BPM", piano::get_bpm(), 60, 200, 0x38BDF8);
+            if (nbpm != piano::get_bpm()) { piano::set_bpm(nbpm); dirty = 1; }
+            loom::row_end();
+            fmt::sprintf(info_s, 62, "Preset: %s | Notes: %d | Step: %d/16 | Keys A-K",
+                piano::preset_name(piano::get_preset()), piano::count_notes(), piano::get_step() + 1, 0);
+            loom::q_glyph(232, 44, 9 | 0x10000, 0xFF4ADE80, info_s);
+
+            // 12x16 Piano Roll Matrix
+            wg_fill_rect(6, 65, 608, 226, 0x070E1C);
+            wg_rect(6, 65, 608, 226, 0x204070);
+            var cur_s = piano::get_step();
+            for (var r : 0..12) {
+                var ry = 68 + r * 18;
+                var blk = piano::is_black(r);
+                var kbg = (r == lit_row) ? 0x38BDF8 : (blk != 0 ? 0x0B1528 : 0xDCE6F2);
+                wg_fill_rect(10, ry, 46, 16, kbg);
+                wg_rect(10, ry, 46, 16, blk != 0 ? 0x38BDF8 : 0x64748B);
+                loom::q_glyph(16, ry + 3, 9 | 0x10000, (r == lit_row) ? 0xFF060B17 : (blk != 0 ? 0xFF38BDF8 : 0xFF0F172A), piano::note_name(r));
+
+                for (var s : 0..16) {
+                    var sx = 62 + s * 34;
+                    var on = piano::get_cell(r, s);
+                    var beat = ((s & 3) == 0);
+                    var cbg = (s == cur_s) ? 0x102A44 : (beat != 0 ? 0x0D1B32 : (blk != 0 ? 0x070E1C : 0x0A1528));
+                    wg_fill_rect(sx, ry, 32, 16, cbg);
+                    wg_rect(sx, ry, 32, 16, (s == cur_s) ? 0x38BDF8 : 0x162946);
+                    if (on != 0) {
+                        var nc = row_color(r);
+                        wg_fill_rect(sx + 2, ry + 2, 28, 12, (s == cur_s) ? 0xFACC15 : nc);
+                        wg_rect(sx + 2, ry + 2, 28, 12, 0xFFFFFF);
+                    }
+                }
+            }
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 23");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 4000; spin++) {}
+    }
+    return 0;
+}
