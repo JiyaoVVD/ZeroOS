@@ -1,101 +1,122 @@
 // =============================================================================
-// /src/sdk/fmt.z - ZeroOS 26.0 Unified Formatting & String SDK (Release 121)
-// Pure zero-dependency module fmt: works in Ring3 apps & standalone ROM tests!
+// /src/sdk/fmt.z - Shared String/Number/Hex/Clock Formatting SDK (ZLang 17.0)
 // =============================================================================
 
 module fmt {
     func len(s) {
-        if (s == 0) { return 0; }
         var n = 0;
         while (r8(s + n) != 0) { n += 1; }
         return n;
     }
 
-    func eq(a, b) {
-        if (a == 0 || b == 0) { return 0; }
+    func cpy(dst, src, maxl) {
         var i = 0;
-        while (1) {
-            var ca = r8(a + i);
-            var cb = r8(b + i);
-            if (ca != cb) { return 0; }
-            if (ca == 0)  { return 1; }
-            i += 1;
-        }
-    }
-
-    func cpy(dst, src, cap) {
-        if (cap <= 0) { return 0; }
-        var i = 0;
-        if (src != 0) {
-            while (i + 1 < cap) {
-                var c = r8(src + i);
-                if (c == 0) { break; }
-                w8(dst + i, c);
-                i += 1;
-            }
-        }
+        while (r8(src + i) != 0 && i < maxl - 1) { w8(dst + i, r8(src + i)); i += 1; }
         w8(dst + i, 0);
         return i;
     }
 
-    func cat(dst, pos, cap, s) {
-        if (s == 0 || cap <= 0) { return pos; }
+    func cat(dst, pos, maxl, src) {
         var i = 0;
-        while (pos + 1 < cap) {
-            var c = r8(s + i);
-            if (c == 0) { break; }
-            w8(dst + pos, c);
-            pos += 1;
-            i += 1;
+        while (r8(src + i) != 0 && pos < maxl - 1) {
+            w8(dst + pos, r8(src + i));
+            pos += 1; i += 1;
         }
         w8(dst + pos, 0);
         return pos;
     }
 
-    func i32(dst, pos, cap, v) {
-        byte dig[16];
+    func ch(dst, pos, maxl, c) {
+        if (pos < maxl - 1) { w8(dst + pos, c); pos += 1; }
+        w8(dst + pos, 0);
+        return pos;
+    }
+
+    func i32(dst, pos, maxl, v) {
+        byte tmp[16];
         var n = 0;
         if (v < 0) {
-            if (pos + 1 < cap) { w8(dst + pos, 45); pos += 1; }
+            if (pos < maxl - 1) { w8(dst + pos, 45); pos += 1; }
             v = 0 - v;
         }
         if (v == 0) {
-            if (pos + 1 < cap) { w8(dst + pos, 48); pos += 1; }
+            if (pos < maxl - 1) { w8(dst + pos, 48); pos += 1; }
             w8(dst + pos, 0);
             return pos;
         }
         while (v > 0 && n < 12) {
-            w8(dig + n, 48 + (v % 10));
+            w8(tmp + n, 48 + (v % 10));
             v = v / 10;
             n += 1;
         }
-        while (n > 0 && pos + 1 < cap) {
+        while (n > 0 && pos < maxl - 1) {
             n -= 1;
-            w8(dst + pos, r8(dig + n));
+            w8(dst + pos, r8(tmp + n));
             pos += 1;
         }
         w8(dst + pos, 0);
         return pos;
     }
 
-    func hex32(dst, pos, cap, v) {
-        for (var i = 7; i >= 0; i--) {
-            if (pos + 1 >= cap) { break; }
-            var nib = (v >>> (i * 4)) & 15;
-            w8(dst + pos, nib < 10 ? (48 + nib) : (55 + nib));
-            pos += 1;
+    func hex8(dst, pos, maxl, v) {
+        var shift = 28;
+        while (shift >= 0 && pos < maxl - 1) {
+            var d = (v >> shift) & 15;
+            w8(dst + pos, d < 10 ? (48 + d) : (55 + d));
+            pos += 1; shift -= 4;
         }
         w8(dst + pos, 0);
         return pos;
     }
 
-    func clock(dst, rtc_val) {
-        var hh = (rtc_val >>> 16) & 255;
-        var mm = (rtc_val >>> 8) & 255;
-        var ss = rtc_val & 255;
-        w8(dst + 0, 48 + (hh / 10)); w8(dst + 1, 48 + (hh % 10)); w8(dst + 2, 58);
-        w8(dst + 3, 48 + (mm / 10)); w8(dst + 4, 48 + (mm % 10)); w8(dst + 5, 58);
-        w8(dst + 6, 48 + (ss / 10)); w8(dst + 7, 48 + (ss % 10)); w8(dst + 8, 0);
-        return 8;
+    func hex(dst, pos, maxl, v) {
+        pos = cat(dst, pos, maxl, "0x");
+        return hex8(dst, pos, maxl, v);
+    }
+
+    func pad2(dst, pos, maxl, v) {
+        if (v < 0) { v = 0; }
+        if (v < 10) { pos = ch(dst, pos, maxl, 48); }
+        return i32(dst, pos, maxl, v);
+    }
+
+    func clock(dst, rtc_packed) {
+        var hh = (rtc_packed >> 16) & 255;
+        var mm = (rtc_packed >> 8) & 255;
+        var ss = rtc_packed & 255;
+        var p = pad2(dst, 0, 12, hh);
+        p = ch(dst, p, 12, 58);
+        p = pad2(dst, p, 12, mm);
+        p = ch(dst, p, 12, 58);
+        return pad2(dst, p, 12, ss);
+    }
+    // ZLang 21.0: Printf-style formatter (%d, %x, %s, %c, %%) with up to 4 args
+    func sprintf(dst, maxl, fstr, a0, a1, a2, a3) {
+        var args[4];
+        args[0] = a0; args[1] = a1; args[2] = a2; args[3] = a3;
+        var pos = 0; var fi = 0; var ai = 0;
+        while (r8(fstr + fi) != 0 && pos < maxl - 1) {
+            var c = r8(fstr + fi);
+            if (c == 37 && r8(fstr + fi + 1) != 0) {
+                var spec = r8(fstr + fi + 1);
+                fi += 2;
+                if (spec == 37) {
+                    pos = ch(dst, pos, maxl, 37);
+                } else {
+                    var av = (ai < 4) ? args[ai] : 0;
+                    ai += 1;
+                    if (spec == 100)      { pos = i32(dst, pos, maxl, av); }
+                    else if (spec == 120) { pos = hex(dst, pos, maxl, av); }
+                    else if (spec == 115) { if (av != 0) { pos = cat(dst, pos, maxl, av); } }
+                    else if (spec == 99)  { pos = ch(dst, pos, maxl, av); }
+                    else                  { pos = ch(dst, pos, maxl, spec); }
+                }
+            } else {
+                pos = ch(dst, pos, maxl, c);
+                fi += 1;
+            }
+        }
+        w8(dst + pos, 0);
+        return pos;
     }
 }

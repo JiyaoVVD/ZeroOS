@@ -133,23 +133,23 @@ module loom {
         return res;
     }
 
-    // LOOM UI 2.0: Interactive horizontal slider (returns updated value in [min_v..max_v])
+    // LOOM UI 4.0: Enhanced horizontal slider with hover border & right-aligned value badge
     func slider(w, lbl, val, min_v, max_v, acc) {
         var x = cur_x; var y = cur_y; var h = cur_h;
-        if (h < 14) { h = 16; }
+        if (h < 16) { h = 18; }
         var rng = max_v - min_v;
         if (rng <= 0) { rng = 1; }
+        var hov = hit(x, y, w, h);
         var nv = val;
-        if (hit(x, y, w, h) != 0 && clk != 0) {
-            nv = min_v + ((mx - x) * rng) / w;
+        if (hov != 0 && clk != 0) {
+            nv = min_v + ((mx - x) * rng + (w >> 1)) / w;
         }
         if (nv < min_v) { nv = min_v; }
         if (nv > max_v) { nv = max_v; }
         var fw = ((nv - min_v) * (w - 4)) / rng;
         wg_fill_rect(x, y, w, h, 0x081326);
-        wg_rect(x, y, w, h, 0x224472);
+        wg_rect(x, y, w, h, hov != 0 ? 0xFACC15 : 0x224472);
         if (fw > 0) { wg_fill_rect(x + 2, y + 2, fw, h - 4, acc); }
-        // Thumb indicator
         var kx = x + 2 + fw - 2;
         if (kx < x + 2) { kx = x + 2; }
         if (kx > x + w - 6) { kx = x + w - 6; }
@@ -157,9 +157,68 @@ module loom {
         if (lbl != 0 && r8(lbl) != 0) {
             q_glyph(x + 6, y + ((h - 10) >> 1), 9 | 0x10000, 0xFFF8FAFC, lbl);
         }
+        // Right-aligned value badge
+        byte vb[12]; var vn = 0; var vv = nv;
+        if (vv < 0) { w8(vb, 45); vn = 1; vv = 0 - vv; }
+        if (vv == 0) { w8(vb + vn, 48); vn += 1; }
+        else {
+            byte vt[12]; var tk = 0;
+            while (vv > 0 && tk < 10) { w8(vt + tk, 48 + (vv % 10)); vv = vv / 10; tk += 1; }
+            while (tk > 0) { tk -= 1; w8(vb + vn, r8(vt + tk)); vn += 1; }
+        }
+        w8(vb + vn, 0);
+        q_glyph(x + w - vn * 6 - 6, y + ((h - 10) >> 1), 9 | 0x10000, 0xFFFACC15, vb);
         if (mode == 1)      { cur_x += w + gap; }
         else if (mode == 2) { cur_y += h + gap; }
         return nv;
+    }
+
+    // LOOM UI 4.0: Interactive pill ON/OFF toggle switch (returns 1 if clicked)
+    func toggle(w, lbl, state, acc) {
+        var x = cur_x; var y = cur_y; var h = cur_h;
+        if (h < 18) { h = 20; }
+        var hov = hit(x, y, w, h);
+        wg_fill_rect(x, y, w, h, hov != 0 ? 0x0E223C : 0x081326);
+        wg_rect(x, y, w, h, hov != 0 ? 0xFACC15 : (state != 0 ? acc : 0x203C64));
+        if (lbl != 0 && r8(lbl) != 0) {
+            q_glyph(x + 6, y + ((h - 10) >> 1), 9 | 0x10000, state != 0 ? 0xFFF8FAFC : 0xFF94A3B8, lbl);
+        }
+        var pw = 34; var ph = h - 6;
+        var px = x + w - pw - 5; var py = y + 3;
+        wg_fill_rect(px, py, pw, ph, state != 0 ? acc : 0x1A2B48);
+        wg_rect(px, py, pw, ph, state != 0 ? 0xFFFFFF : 0x334E78);
+        var kw = 12;
+        var kx = (state != 0) ? (px + pw - kw - 2) : (px + 2);
+        wg_fill_rect(kx, py + 2, kw, ph - 4, 0xFFFFFF);
+        if (mode == 1)      { cur_x += w + gap; }
+        else if (mode == 2) { cur_y += h + gap; }
+        return (hov != 0 && clk != 0) ? 1 : 0;
+    }
+
+    // LOOM UI 4.0: Reusable clickable file selector panel
+    // names_arr: array of string pointers (cnt entries). Returns clicked index or -1.
+    func file_picker(x, y, w, h, names_arr, cnt, sel_idx, acc) {
+        var clicked_i = -1;
+        wg_fill_rect(x, y, w, h, 0x060E1E);
+        wg_rect(x, y, w, h, 0x204070);
+        wg_fill_rect(x + 1, y + 1, w - 2, 16, 0x0C1D38);
+        q_glyph(x + 6, y + 4, 8 | 0x10000, 0xFF000000 | acc, "FILE PICKER");
+        var rh = 18;
+        var max_vis = (h - 22) / rh;
+        if (max_vis < 1) { max_vis = 1; }
+        for (var i = 0; i < cnt && i < max_vis; i += 1) {
+            var ry = y + 20 + i * rh;
+            var hov = hit(x + 3, ry, w - 6, rh - 2);
+            var act = (i == sel_idx);
+            wg_fill_rect(x + 3, ry, w - 6, rh - 2, act != 0 ? 0x123254 : (hov != 0 ? 0x0E223C : 0x081326));
+            wg_rect(x + 3, ry, w - 6, rh - 2, act != 0 ? acc : (hov != 0 ? 0xFACC15 : 0x1A3054));
+            var fn_p = r32(names_arr + (i << 2));
+            if (fn_p != 0) {
+                q_glyph(x + 8, ry + 3, 9 | (act != 0 ? 0x10000 : 0x20000), act != 0 ? 0xFF4ADE80 : 0xFFE2E8F0, fn_p);
+            }
+            if (hov != 0 && clk != 0) { clicked_i = i; }
+        }
+        return clicked_i;
     }
 
     // LOOM UI 2.0: Styled progress bar (pct 0..100)

@@ -1,9 +1,9 @@
 // =============================================================================
-// /src/apps/canvas/main.z - CANVAS 2.0 Pixel Paint & BMP Filter Studio (R123)
-// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/canvas.app)
+// /src/apps/canvas/main.z - CANVAS 3.0 Paint & BMP Studio (R139, LOOM UI 4.0)
+// Showcases ZLang 21.0 local const, fmt::sprintf, loom::slider & file_picker!
 // =============================================================================
 
-#define CANVAS_VER  22
+#define CANVAS_VER  30
 #define BMP_IO_BUF  0x00200000
 #define BMP_IO_CAP  196608
 
@@ -17,6 +17,8 @@ byte status_s[78];
 byte tmp_path[64];
 
 var pal[8] = { 0x38BDF8, 0x4ADE80, 0xFACC15, 0xC084FC, 0xF43F5E, 0xFB923C, 0xFFFFFF, 0x060B17 };
+var bmp_files[4];
+var sel_file = 0;
 var cur_col  = 0;
 var cur_tool = 0; // 0=BRUSH, 1=RECT, 2=ERASE
 var brush_r  = 2;
@@ -26,36 +28,36 @@ var prev_y   = -1;
 func load_bmp_file(path) {
     var n = os_fs_read(path, BMP_IO_BUF, BMP_IO_CAP);
     if (n > 54 && paint::decode_bmp(BMP_IO_BUF, n) != 0) {
-        var p = fmt::cat(status_s, 0, 76, "Loaded ");
-        p = fmt::cat(status_s, p, 76, path);
-        p = fmt::cat(status_s, p, 76, " (");
-        p = fmt::i32(status_s, p, 76, n);
-        fmt::cat(status_s, p, 76, " B)");
+        fmt::sprintf(status_s, 76, "Loaded %s (%d B)", path, n, 0, 0);
         return 1;
     }
-    fmt::cpy(status_s, "BMP not found - canvas ready to paint!", 76);
+    fmt::sprintf(status_s, 76, "%s not found - ready to paint", path, 0, 0, 0);
     return 0;
 }
 
 func save_art_bmp() {
     var n = paint::encode_bmp(BMP_IO_BUF);
     os_fs_write("/home/art.bmp", BMP_IO_BUF, n, 0);
-    var p = fmt::cat(status_s, 0, 76, "Saved /home/art.bmp (");
-    p = fmt::i32(status_s, p, 76, n);
-    fmt::cat(status_s, p, 76, " B, 128x96 24-bit)");
+    fmt::sprintf(status_s, 76, "Saved /home/art.bmp (%d B, 128x96 24b)", n, 0, 0, 0);
 }
 
 func main() {
+    const CX0 = 10;
+    const CY0 = 40;
     var mx = -1; var my = -1; var clk = 0; var held = 0; var key = 0; var whl = 0; var spin = 0;
     wg_init();
+    bmp_files[0] = "/home/prism.bmp";
+    bmp_files[1] = "/home/shot.bmp";
+    bmp_files[2] = "/home/art.bmp";
+    bmp_files[3] = "/home/plot.bmp";
     paint::clear(0x081020);
-    // Check if Files 3.0 handed off a .bmp path via /tmp/open_bmp.txt
+
     var hn = os_fs_read("/tmp/open_bmp.txt", tmp_path, 60);
     if (hn > 4) {
         w8(tmp_path + hn, 0);
-        if (load_bmp_file(tmp_path) == 0) { load_bmp_file("/home/prism.bmp"); }
+        if (load_bmp_file(tmp_path) == 0) { load_bmp_file(bmp_files[0]); }
     } else {
-        load_bmp_file("/home/prism.bmp");
+        load_bmp_file(bmp_files[0]);
     }
 
     while (1) {
@@ -66,10 +68,9 @@ func main() {
         if (whl != 0) { cur_col = (cur_col + (whl > 0 ? 1 : 7)) & 7; }
         if (key == 3) { clip_set(status_s); }
 
-        // Interactive 128x96 3x-scaled canvas (x=10..394, y=40..328 -> 384x256 clipped at y=296)
-        if ((held != 0 || clk != 0) && mx >= 10 && mx < 394 && my >= 40 && my < 296) {
-            var cx = (mx - 10) / 3;
-            var cy = (my - 40) / 3;
+        if ((held != 0 || clk != 0) && mx >= CX0 && mx < CX0 + 384 && my >= CY0 && my < CY0 + 256) {
+            var cx = (mx - CX0) / 3;
+            var cy = (my - CY0) / 3;
             var col = (cur_tool == 2) ? 0x081020 : pal[cur_col];
             if (cur_tool == 1 && clk != 0) {
                 paint::stamp_rect(cx - 8, cy - 6, 16, 12, col);
@@ -82,8 +83,7 @@ func main() {
             prev_x = -1; prev_y = -1;
         }
 
-        // 8-Color Palette Click (x=408..600, y=132..154)
-        if (clk != 0 && mx >= 408 && mx < 600 && my >= 132 && my < 154) {
+        if (clk != 0 && mx >= 408 && mx < 600 && my >= 124 && my < 146) {
             var ci = (mx - 408) / 24;
             if (ci >= 0 && ci < 8) { cur_col = ci; if (cur_tool == 2) { cur_tool = 0; } }
         }
@@ -93,15 +93,14 @@ func main() {
 
         // Header Bar
         loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFF50C8, 0);
-        loom::q_glyph(12, 11, 11 | 0x10000, 0xFFFF50C8, "CANVAS 2.0");
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFFFF50C8, "CANVAS 3.0");
 
-        loom::row_begin(108, 8, 20, 4);
+        loom::row_begin(112, 8, 20, 4);
         if (loom::btn(54, "BRUSH", cur_tool == 0 ? 0x103854 : 0x0E1E36, 0x38BDF8) != 0) { cur_tool = 0; }
         if (loom::btn(48, "RECT",  cur_tool == 1 ? 0x241644 : 0x0E1E36, 0xC084FC) != 0) { cur_tool = 1; }
         if (loom::btn(52, "ERASE", cur_tool == 2 ? 0x361420 : 0x0E1E36, 0xF43F5E) != 0) { cur_tool = 2; }
-        if (loom::btn(58, "PRISM", 0x102A44, 0x38BDF8) != 0) { load_bmp_file("/home/prism.bmp"); }
-        if (loom::btn(52, "SHOT",  0x0F3424, 0x4ADE80) != 0) { load_bmp_file("/home/shot.bmp"); }
-        if (loom::btn(64, "SAVE",  0x2E220C, 0xFACC15) != 0) { save_art_bmp(); }
+        if (loom::btn(56, "CLEAR", 0x361420, 0xF43F5E) != 0) { paint::clear(0x081020); fmt::cpy(status_s, "Canvas cleared", 76); }
+        if (loom::btn(60, "SAVE",  0x2E220C, 0xFACC15) != 0) { save_art_bmp(); }
         loom::row_end();
 
         fmt::clock(clk_s, os_rtc_time());
@@ -109,37 +108,40 @@ func main() {
 
         // Left: 3x Scaled Pixel Canvas
         wg_rect(9, 39, 386, 256, 0x264A80);
-        paint::blit_3x(wg_canvas, wg_w, 10, 40);
+        paint::blit_3x(wg_canvas, wg_w, CX0, CY0);
 
-        // Right: Filters, Palette & Brush Panel
-        loom::panel(402, 38, 212, 256, 0x081224, 0x204070, 0x38BDF8, "FILTERS & PALETTE");
-        loom::row_begin(410, 66, 20, 6);
+        // Right: Filters, Brush Slider, Palette & LOOM UI 4.0 File Picker
+        loom::panel(402, 38, 212, 256, 0x081224, 0x204070, 0x38BDF8, "FILTERS & LOOM 4.0");
+        loom::row_begin(410, 64, 20, 5);
         if (loom::btn(60, "SOBEL",  0x102A44, 0x38BDF8) != 0) { paint::filter_edge();   fmt::cpy(status_s, "Applied 3x3 Sobel Edge Filter", 76); }
         if (loom::btn(60, "GRAY",   0x241644, 0xC084FC) != 0) { paint::filter_gray();   fmt::cpy(status_s, "Applied Grayscale Filter", 76); }
-        if (loom::btn(60, "INVERT", 0x2E220C, 0xFACC15) != 0) { paint::filter_invert(); fmt::cpy(status_s, "Applied Invert Filter", 76); }
+        if (loom::btn(62, "INVERT", 0x2E220C, 0xFACC15) != 0) { paint::filter_invert(); fmt::cpy(status_s, "Applied Invert Filter", 76); }
         loom::row_end();
 
-        loom::row_begin(410, 94, 20, 6);
-        if (loom::btn(94, "CLEAR", 0x361420, 0xF43F5E) != 0) { paint::clear(0x081020); fmt::cpy(status_s, "Canvas cleared", 76); }
-        if (loom::btn(94, "BRUSH+", 0x0F3424, 0x4ADE80) != 0) { brush_r = (brush_r % 4) + 1; }
+        loom::row_begin(410, 92, 20, 6);
+        brush_r = loom::slider(194, "Brush Size", brush_r, 1, 6, 0x4ADE80);
         loom::row_end();
 
-        for (var i = 0; i < 8; i++) {
-            wg_fill_rect(408 + i * 24, 132, 20, 20, pal[i]);
-            wg_rect(408 + i * 24, 132, 20, 20, i == cur_col ? 0xFFFFFF : 0x244068);
+        for (var i = 0; i < 8; i += 1) {
+            wg_fill_rect(408 + i * 24, 124, 20, 20, pal[i]);
+            wg_rect(408 + i * 24, 124, 20, 20, i == cur_col ? 0xFFFFFF : 0x244068);
         }
-        loom::q_glyph(410, 166, 9, 0xFF94A3B8, "Canvas: 128x96 RGB (3x)");
-        loom::q_glyph(410, 184, 9, 0xFF38BDF8, "Open: prism.bmp / shot.bmp");
-        loom::q_glyph(410, 202, 9, 0xFF4ADE80, "Save: /home/art.bmp (24b)");
-        loom::q_glyph(410, 224, 9, 0xFFFACC15, "Wheel: Cycle Palette Color");
+
+        // LOOM UI 4.0 Reusable File Picker for /home/*.bmp!
+        var fp_hit = loom::file_picker(410, 156, 194, 102, bmp_files, 4, sel_file, 0x38BDF8);
+        if (fp_hit >= 0) {
+            sel_file = fp_hit;
+            load_bmp_file(bmp_files[sel_file]);
+        }
+        loom::q_glyph(410, 268, 9, 0xFF94A3B8, "128x96 RGB | Wheel: Color");
 
         // Footer
         loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
         loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
-        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 21");
 
         loom::end();
-        for (spin = 0; spin < 4000; spin++) {}
+        for (spin = 0; spin < 4000; spin += 1) {}
     }
     return 0;
 }
