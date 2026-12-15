@@ -1,0 +1,70 @@
+// =============================================================================
+// /src/apps/watchdog/mod_audit.z - WATCHDOG Kernel Audit & Risk Engine (#53)
+// ZLang 24.0 + sdk/fmt.z | Live Process Scoring, AEGIS Policy & Audit Reports
+// =============================================================================
+#pragma once
+import fmt;
+
+module wdaud {
+    const MAX_ROWS = 10;
+
+    var  n_rows = 0;
+    var  r_pid[10];
+    var  r_state[10];
+    var  r_core[10];
+    var  r_ticks[10];
+    var  r_cap[10];
+    var  r_risk[10]; // 0=SAFE, 1=WATCH, 2=ISOLATED
+    byte r_name[160]; // 10 * 16
+
+    func reset() { n_rows = 0; }
+
+    func add_proc(pid, state, core, ticks, cap, name) {
+        if (n_rows >= MAX_ROWS) { return -1; }
+        var i = n_rows;
+        r_pid[i]   = pid;
+        r_state[i] = state;
+        r_core[i]  = core;
+        r_ticks[i] = ticks;
+        r_cap[i]   = cap;
+        var risk = 0;
+        if (state == 3 || cap == 0) { risk = 2; }
+        else if (ticks > 50000 || (cap & 32) != 0) { risk = 1; }
+        r_risk[i] = risk;
+        fmt::cpy(r_name + i * 16, name, 14);
+        n_rows += 1;
+        return i;
+    }
+
+    func risk_str(rk) {
+        if (rk == 2) { return "ISOL"; }
+        if (rk == 1) { return "ELEV"; }
+        return "SAFE";
+    }
+
+    func state_str(st) {
+        if (st == 3) { return "STOP"; }
+        if (st == 1) { return "RUN "; }
+        return "KERN";
+    }
+
+    func build_report(dst, cap, fault_s, aeg_blk, pmm_used) {
+        var o = 0;
+        o = fmt::cat(dst, o, cap, "=== WATCHDOG KERNEL AUDIT REPORT ===\n");
+        o = fmt::cat(dst, o, cap, "Procs: "); o = fmt::i32(dst, o, cap, n_rows);
+        o = fmt::cat(dst, o, cap, " | AEGIS Blocks: "); o = fmt::i32(dst, o, cap, aeg_blk);
+        o = fmt::cat(dst, o, cap, " | PMM Fr: "); o = fmt::i32(dst, o, cap, pmm_used);
+        o = fmt::cat(dst, o, cap, "\nLast Fault: "); o = fmt::cat(dst, o, cap, fault_s);
+        o = fmt::cat(dst, o, cap, "\n");
+        return o;
+    }
+
+    func count()      { return n_rows; }
+    func pid_at(i)    { return (i >= 0 && i < n_rows) ? r_pid[i] : 0; }
+    func state_at(i)  { return (i >= 0 && i < n_rows) ? r_state[i] : 0; }
+    func core_at(i)   { return (i >= 0 && i < n_rows) ? r_core[i] : 0; }
+    func ticks_at(i)  { return (i >= 0 && i < n_rows) ? r_ticks[i] : 0; }
+    func cap_at(i)    { return (i >= 0 && i < n_rows) ? r_cap[i] : 0; }
+    func risk_at(i)   { return (i >= 0 && i < n_rows) ? r_risk[i] : 0; }
+    func name_at(i)   { return (i >= 0 && i < n_rows) ? (r_name + i * 16) : ""; }
+}

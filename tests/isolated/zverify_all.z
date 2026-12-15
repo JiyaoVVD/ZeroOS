@@ -6,7 +6,7 @@
 
 #define R102_MAGIC 102
 #define R102_EXPECT_ZLANG 240
-#define FLAGSHIP_CNT 51
+#define FLAGSHIP_CNT 53
 
 import snap;
 
@@ -151,7 +151,9 @@ func app_path(i) {
     if (i == 47) { return "/bin/pendulum.app"; }
     if (i == 48) { return "/bin/harmonia.app"; }
     if (i == 49) { return "/bin/quanta.app"; }
-    return "/bin/topo.app";
+    if (i == 50) { return "/bin/topo.app"; }
+    if (i == 51) { return "/bin/enigma.app"; }
+    return "/bin/watchdog.app";
 }
 
 func desk_path(i) {
@@ -205,7 +207,9 @@ func desk_path(i) {
     if (i == 47) { return "/etc/apps/pendulum.desktop"; }
     if (i == 48) { return "/etc/apps/harmonia.desktop"; }
     if (i == 49) { return "/etc/apps/quanta.desktop"; }
-    return "/etc/apps/topo.desktop";
+    if (i == 50) { return "/etc/apps/topo.desktop"; }
+    if (i == 51) { return "/etc/apps/enigma.desktop"; }
+    return "/etc/apps/watchdog.desktop";
 }
 
 func seed_ramdisk_fs() {
@@ -267,7 +271,7 @@ func main() {
     mnt = fs_mount();
     if (mnt == 0) { seed_ramdisk_fs(); }
 
-    puts_u("=== ZeroOS 26.0 Release 151 Full-Stack Verification ===\n");
+    puts_u("=== ZeroOS 26.0 Release 153 Full-Stack Verification ===\n");
 
     // [1/8] ZLang 17.0 Language, Preprocessor & Initializer Lists
     ok = 0;
@@ -312,7 +316,7 @@ func main() {
         if (fsize(app_path(i)) > 0 && fsize(desk_path(i)) > 0) { cnt = cnt + 1; }
     }
     ok = (cnt == FLAGSHIP_CNT && fsize("/bin/lumen.app") > 20000 && fsize("/bin/zsettings.app") > 15000);
-    puts_u("[4/8] 51/51 All-Flagship Milestone (+QUANTA#50,+TOPO#51)... ");
+    puts_u("[4/8] 53/53 All-Flagship Fleet (+ENIGMA#52,+WATCHDOG#53)... ");
     passed += print_res(ok);
 
     // [5/8] ZSO 2.0 Shared Libraries
@@ -348,7 +352,7 @@ func main() {
 
     puts_u("RESULT: "); puti_u(passed); puts_u("/8 PASS");
     if (passed == 8) {
-        puts_u(" -- ZEROOS 26.0 RELEASE 151 (51/51 MILESTONE + AURA 8.0) VERIFIED!\n");
+        puts_u(" -- ZEROOS 26.0 RELEASE 153 (53/53 FLEET + AURA 8.0) VERIFIED!\n");
     } else {
         puts_u(" -- VERIFICATION INCOMPLETE!\n");
     }

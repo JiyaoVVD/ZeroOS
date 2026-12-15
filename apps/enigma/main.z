@@ -1,0 +1,155 @@
+// =============================================================================
+// /src/apps/enigma/main.z - ENIGMA Cryptography Lab (#52 Flagship, R153)
+// ZLang 24.0 + LOOM UI 4.0 + sdk/fmt.z | 3-Rotor Enigma + RC4 + SHA-256 Heatmap
+// =============================================================================
+
+import fmt;
+import loom;
+import cryp;
+
+struct UiEvent uev;
+byte clk_s[12];
+byte status_s[78];
+byte plain_s[48];
+byte en_ct[64];
+byte en_dec[64];
+byte rc_ct[64];
+byte line_s[64];
+byte r_ch[4];
+byte h_snip[44];
+
+var pre_i    = 0;
+var fbit_i   = 0;
+var inv_ok   = 1;
+
+func str_eq(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i += 1;
+    }
+}
+
+func load_preset(idx) {
+    pre_i = idx % 3;
+    if (pre_i == 0)      { fmt::cpy(plain_s, "ZEROOS AURA HYPERION", 44); }
+    else if (pre_i == 1) { fmt::cpy(plain_s, "QUANTUM ENIGMA CIPHER", 44); }
+    else                 { fmt::cpy(plain_s, "HELLO ZLANG TWENTY FOUR", 44); }
+}
+
+func recompute() {
+    cryp::enigma_run(plain_s, en_ct);
+    cryp::enigma_run(en_ct, en_dec);
+    inv_ok = str_eq(plain_s, en_dec);
+    cryp::stream_hex(plain_s, "ZEROOS26", rc_ct);
+    cryp::run_avalanche(plain_s, fbit_i);
+    fmt::sprintf(status_s, 76, "Enigma Involution: %s | SHA-256 Avalanche: %d/256 bits (%d%%)",
+        inv_ok != 0 ? "PASS" : "FAIL", cryp::get_diff(), cryp::get_pct(), 0);
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var spin = 0;
+    var dirty = 1; var last_t = -1; var cur_t = 0;
+
+    wg_init();
+    load_preset(0);
+    recompute();
+
+    while (1) {
+        clk = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked;
+            if (clk != 0) { dirty = 1; }
+        }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Toolbar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFACC15, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFFFACC15, "ENIGMA Crypto Lab #52");
+            loom::row_begin(206, 8, 20, 5);
+            if (loom::btn(60, "PRESET",   0x241644, 0xC084FC) != 0) { load_preset(pre_i + 1); recompute(); dirty = 1; }
+            if (loom::btn(68, "FLIP BIT", 0x12324A, 0x38BDF8) != 0) { fbit_i = (fbit_i + 7) & 63; recompute(); dirty = 1; }
+            if (loom::btn(68, "DECRYPT",  0x0F3A26, 0x4ADE80) != 0) { recompute(); dirty = 1; }
+            if (loom::btn(76, "COPY SHA", 0x2E220C, 0xFACC15) != 0) {
+                clip_set(cryp::get_hex1(), 64);
+                fmt::cpy(status_s, "Copied 64-char SHA-256 hex digest -> /dev/clip", 76);
+                dirty = 1;
+            }
+            loom::row_end();
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFF38BDF8, clk_s);
+
+            // Left Panel: 3-Rotor Enigma Machine + RC4 Stream Comparison
+            loom::panel(6, 36, 298, 258, 0x081224, 0x204070, 0xFACC15, "3-ROTOR ENIGMA I (ROTORS I-II-III + REFL B)");
+            for (var ri : 0..3) {
+                var rx = 18 + ri * 94;
+                wg_fill_rect(rx, 62, 84, 54, 0x0B162C);
+                wg_rect(rx, 62, 84, 54, 0xFACC15);
+                fmt::sprintf(r_ch, 4, "R%d", ri + 1, 0, 0, 0);
+                loom::q_glyph(rx + 6, 66, 8 | 0x10000, 0xFF94A3B8, r_ch);
+                w8(r_ch, 'A' + cryp::get_r(ri)); w8(r_ch + 1, 0);
+                loom::q_glyph(rx + 36, 70, 15 | 0x10000, 0xFFFACC15, r_ch);
+                loom::row_begin(rx + 6, 94, 18, 4);
+                if (loom::btn(34, "-", 0x102A44, 0x38BDF8) != 0) { cryp::step_r(ri, -1); recompute(); dirty = 1; }
+                if (loom::btn(34, "+", 0x102A44, 0x38BDF8) != 0) { cryp::step_r(ri, 1);  recompute(); dirty = 1; }
+                loom::row_end();
+            }
+
+            loom::q_glyph(16, 126, 8 | 0x10000, 0xFF94A3B8, "PLAINTEXT (INPUT):");
+            loom::q_glyph(16, 140, 9 | 0x10000, 0xFFE2E8F0, plain_s);
+            loom::q_glyph(16, 160, 8 | 0x10000, 0xFF38BDF8, "ENIGMA CIPHERTEXT:");
+            loom::q_glyph(16, 174, 9 | 0x10000, 0xFFFACC15, en_ct);
+            loom::q_glyph(16, 194, 8 | 0x10000, 0xFF4ADE80, "INVOLUTION DEC(ENC(M)):");
+            loom::q_glyph(16, 208, 9 | 0x10000, inv_ok != 0 ? 0xFF4ADE80 : 0xFFF43F5E, en_dec);
+
+            wg_fill_rect(14, 228, 282, 56, 0x050B16);
+            wg_rect(14, 228, 282, 56, 0x204070);
+            loom::q_glyph(20, 234, 8 | 0x10000, 0xFFC084FC, "RC4 STREAM CIPHER (KEY='ZEROOS26'):");
+            fmt::cpy(h_snip, rc_ct, 40);
+            loom::q_glyph(20, 250, 8, 0xFF7DD3FC, h_snip);
+            loom::q_glyph(20, 266, 8, 0xFF94A3B8, "Polyalphabetic Rotor vs Modern S-Box Stream");
+
+            // Right Panel: Real SHA-256 256-Bit Avalanche Effect Heatmap (32x8)
+            loom::panel(310, 36, 304, 258, 0x081224, 0x204070, 0x38BDF8, "SHA-256 AVALANCHE HEATMAP (32x8 = 256 BITS)");
+            for (var r : 0..8) {
+                for (var c : 0..32) {
+                    var bidx = r * 32 + c;
+                    var flp = cryp::bit_diff(bidx);
+                    var bx = 320 + c * 9;
+                    var by = 64 + r * 14;
+                    var col = (flp != 0) ? (((r + c) & 1) == 0 ? 0x38BDF8 : 0xFACC15) : 0x0C1A32;
+                    wg_fill_rect(bx, by, 7, 11, col);
+                }
+            }
+            fmt::sprintf(line_s, 60, "Hamming Diff: %d / 256 bits (%d%%) | Flip Bit #%d",
+                cryp::get_diff(), cryp::get_pct(), cryp::get_fbit(), 0);
+            loom::q_glyph(320, 184, 9 | 0x10000, 0xFF4ADE80, line_s);
+
+            loom::q_glyph(320, 206, 8 | 0x10000, 0xFF94A3B8, "SHA-256(M):");
+            fmt::cpy(h_snip, cryp::get_hex1(), 42);
+            loom::q_glyph(320, 220, 8, 0xFF38BDF8, h_snip);
+
+            loom::q_glyph(320, 240, 8 | 0x10000, 0xFF94A3B8, "SHA-256(M ^ 1-bit):");
+            fmt::cpy(h_snip, cryp::get_hex2(), 42);
+            loom::q_glyph(320, 254, 8, 0xFFFACC15, h_snip);
+            loom::q_glyph(320, 272, 8, 0xFF64748B, "FIPS 180-4 64-Round Real SHA-256 (~50% ideal)");
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 24");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 4000; spin++) {}
+    }
+    return 0;
+}

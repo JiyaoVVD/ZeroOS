@@ -1,0 +1,85 @@
+// =============================================================================
+// /src/tests/test_r153.z - Release 153 Security & Cryptography Suite
+// Tests: ENIGMA (#52) Involution + FIPS 180-4 SHA-256 Avalanche + WATCHDOG (#53)
+// =============================================================================
+
+import fmt;
+import cryp;
+import wdaud;
+
+byte ct_buf[64];
+byte dec_buf[64];
+byte rc_buf[64];
+byte sha_raw[32];
+byte sha_hex[68];
+byte rep_buf[256];
+
+func put_str(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; }
+}
+func put_int(v) {
+    byte b[16]; fmt::i32(b, 0, 14, v); put_str(b);
+}
+func str_eq(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i += 1;
+    }
+}
+
+func main() {
+    var pass = 0;
+    put_str("========================================\n");
+    put_str("  Release 153 ENIGMA (#52) + WATCHDOG   \n");
+    put_str("========================================\n");
+
+    // 1. ENIGMA 3-Rotor Exact Involution Round-Trip + RC4 Stream
+    var plain = "ZEROOS AURA HYPERION";
+    cryp::set_rotors(0, 12, 4);
+    cryp::enigma_run(plain, ct_buf);
+    cryp::enigma_run(ct_buf, dec_buf);
+    var rcl = cryp::stream_hex(plain, "ZEROOS26", rc_buf);
+    if (str_eq(plain, ct_buf) == 0 && str_eq(plain, dec_buf) != 0 && rcl == 40) {
+        put_str("[PASS] 1. ENIGMA 3-Rotor Involution (ENC='"); put_str(ct_buf); put_str("', DEC==PLAIN) + RC4 OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 1. ENIGMA 3-Rotor\n");
+    }
+
+    // 2. Real FIPS 180-4 SHA-256 ("abc" NIST vector) + 1-Bit Avalanche Effect
+    cryp::sha256_one("abc", 3, sha_raw);
+    cryp::to_hex32(sha_raw, sha_hex);
+    var nist_ok = (r8(sha_hex) == 'b' && r8(sha_hex + 1) == 'a' && r8(sha_hex + 2) == '7' && r8(sha_hex + 3) == '8' &&
+                   r8(sha_hex + 4) == '1' && r8(sha_hex + 5) == '6' && r8(sha_hex + 6) == 'b' && r8(sha_hex + 7) == 'f');
+    var diff = cryp::run_avalanche(plain, 0);
+    var pct  = cryp::get_pct();
+    if (nist_ok != 0 && diff >= 85 && diff <= 170) {
+        put_str("[PASS] 2. FIPS 180-4 SHA-256 NIST ('ba7816bf...') + Avalanche=");
+        put_int(diff); put_str("/256 bits ("); put_int(pct); put_str("%)\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 2. SHA-256 NIST/Avalanche\n");
+    }
+
+    // 3. WATCHDOG Kernel Audit Engine & Report Builder
+    wdaud::reset();
+    wdaud::add_proc(0, 0, 0, 1000,  0x3F, "desktop");
+    wdaud::add_proc(1, 1, 2, 12000, 0x0F, "Monitor");
+    wdaud::add_proc(2, 3, 4, 8000,  0x00, "jailed");
+    var rlen = wdaud::build_report(rep_buf, 250, "NONE (F: 0)", 0, 420);
+    if (wdaud::count() == 3 && wdaud::risk_at(1) == 0 && wdaud::risk_at(2) == 2 && rlen > 60) {
+        put_str("[PASS] 3. WATCHDOG (#53) Audit Table (3 procs, SAFE/ELEV/ISOL) + Report (");
+        put_int(rlen); put_str(" B) OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 3. WATCHDOG Audit\n");
+    }
+
+    put_str("RESULT: "); put_int(pass); put_str("/3 PASS\n");
+    if (pass == 3) { put_str("[R153 53/53 FLEET ALL PASS]\n"); }
+    return 0;
+}

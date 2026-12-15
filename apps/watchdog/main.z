@@ -1,0 +1,186 @@
+// =============================================================================
+// /src/apps/watchdog/main.z - WATCHDOG Real-Time Kernel Audit Console (#53)
+// ZLang 24.0 + LOOM UI 4.0 + sdk/fmt.z | AEGIS + /proc/last_fault + SIGSTOP/JAIL
+// =============================================================================
+
+import fmt;
+import loom;
+import wdaud;
+
+struct PCB {
+    regs[16]; pc; ptbr; priv; pid; state; ticks; win_slot; task_kind; arena_phys; byte name[16];
+};
+
+struct PCB wd_pcb;
+struct UiEvent uev;
+var  smp_st[20];
+var  aeg_st[4];
+var  pmm4[4];
+byte clk_s[12];
+byte fault_s[48];
+byte status_s[78];
+byte row_s[64];
+byte card_s[48];
+byte rep_buf[256];
+
+var sel_row  = 1;
+var my_pid   = 0;
+
+func poll_audit() {
+    os_smp_info(smp_st);
+    wdaud::reset();
+    for (var p : 0..17) {
+        if (os_proc_info(p, &wd_pcb) != 0) {
+            var cap = os_aegis_get_cap(p);
+            if (cap < 0) { cap = 0x3F; }
+            var cid = 0;
+            if (p > 0) {
+                cid = (p < 9) ? smp_st[10 + p] : (1 + (p % 15));
+                if (cid < 1 || cid > 15) { cid = 1; }
+            }
+            var nm = wd_pcb.name;
+            if (r8(nm) == 0) { nm = (p == 0) ? "desktop" : "proc"; }
+            wdaud::add_proc(p, wd_pcb.state, cid, wd_pcb.ticks, cap, nm);
+        }
+    }
+    if (sel_row >= wdaud::count()) { sel_row = wdaud::count() - 1; }
+    if (sel_row < 0) { sel_row = 0; }
+
+    os_aegis_stats(aeg_st);
+    os_pmm_info(pmm4, 0);
+
+    var fn = os_fs_read("/proc/last_fault", fault_s, 44);
+    if (fn <= 0) {
+        fmt::cpy(fault_s, "NONE (F: 0 CLEAN)", 44);
+    } else {
+        w8(fault_s + fn, 0);
+        for (var i : 0..fn) { if (r8(fault_s + i) == 10 || r8(fault_s + i) == 13) { w8(fault_s + i, 0); break; } }
+    }
+}
+
+func act_signal(sig, lbl) {
+    var pid = wdaud::pid_at(sel_row);
+    if (pid <= 0 || pid == my_pid) {
+        fmt::sprintf(status_s, 76, "Protected PID %d (cannot %s kernel/self)", pid, lbl, 0, 0);
+        return;
+    }
+    os_kill_sig(pid, sig);
+    poll_audit();
+    fmt::sprintf(status_s, 76, "Sent %s (sig=%d) to PID %d (%s)", lbl, sig, pid, wdaud::name_at(sel_row));
+}
+
+func act_jail() {
+    var pid = wdaud::pid_at(sel_row);
+    if (pid <= 0 || pid == my_pid) {
+        fmt::sprintf(status_s, 76, "Protected PID %d (cannot JAIL kernel/self)", pid, 0, 0, 0);
+        return;
+    }
+    os_aegis_jail(pid);
+    poll_audit();
+    fmt::sprintf(status_s, 76, "AEGIS JAILED PID %d (%s) -> cap_mask=0x0", pid, wdaud::name_at(sel_row), 0, 0);
+}
+
+func main() {
+    var mx = -1; var my = -1; var clk = 0; var spin = 0;
+    var dirty = 1; var last_t = -1; var cur_t = 0;
+
+    wg_init();
+    my_pid = os_getpid();
+    poll_audit();
+    fmt::sprintf(status_s, 76, "WATCHDOG active (PID %d) | Monitoring %d live processes & AEGIS", my_pid, wdaud::count(), 0, 0);
+
+    while (1) {
+        clk = 0;
+        if (ui_poll_event(&uev) != 0) {
+            mx = uev.mx; my = uev.my; clk = uev.clicked;
+            if (clk != 0) { dirty = 1; }
+        }
+        cur_t = os_rtc_time();
+        if (cur_t != last_t) {
+            last_t = cur_t;
+            poll_audit();
+            fmt::sprintf(status_s, 76, "WATCHDOG active (PID %d) | Monitoring %d live processes & AEGIS", my_pid, wdaud::count(), 0, 0);
+            dirty = 1;
+        }
+
+        if (dirty != 0) {
+            dirty = 0;
+            wg_clear(0x060B17);
+            loom::begin(wg_w, wg_h, mx, my, clk);
+
+            // Top Toolbar
+            loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xFB7185, 0);
+            loom::q_glyph(12, 11, 11 | 0x10000, 0xFFFB7185, "WATCHDOG Audit #53");
+            loom::row_begin(186, 8, 20, 4);
+            if (loom::btn(60, "SIGSTOP", 0x3A1624, 0xF43F5E) != 0) { act_signal(SIGSTOP, "SIGSTOP"); dirty = 1; }
+            if (loom::btn(58, "RESUME",  0x0F3A26, 0x4ADE80) != 0) { act_signal(SIGCONT, "SIGCONT"); dirty = 1; }
+            if (loom::btn(44, "JAIL",    0x2E220C, 0xFACC15) != 0) { act_jail(); dirty = 1; }
+            if (loom::btn(60, "REFRESH", 0x12324A, 0x38BDF8) != 0) { poll_audit(); fmt::sprintf(status_s, 76, "Refreshed: %d live processes & AEGIS policy", wdaud::count(), 0, 0, 0); dirty = 1; }
+            if (loom::btn(78, "EXPORT CLIP", 0x241644, 0xC084FC) != 0) {
+                var rn = wdaud::build_report(rep_buf, 250, fault_s, aeg_st[0], pmm4[2]);
+                clip_set(rep_buf, rn);
+                fmt::sprintf(status_s, 76, "Exported audit report (%d B) -> /dev/clip", rn, 0, 0, 0);
+                dirty = 1;
+            }
+            loom::row_end();
+            fmt::clock(clk_s, cur_t);
+            loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
+
+            // 3 Live Security Telemetry Cards
+            loom::panel(6, 36, 198, 50, 0x081224, 0x204070, 0xFACC15, 0);
+            loom::q_glyph(14, 42, 8 | 0x10000, 0xFF94A3B8, "AEGIS SANDBOX ENGINE");
+            fmt::sprintf(card_s, 44, "Blocks: %d | ENFORCING", aeg_st[0], 0, 0, 0);
+            loom::q_glyph(14, 60, 10 | 0x10000, 0xFFFACC15, card_s);
+
+            loom::panel(210, 36, 200, 50, 0x081224, 0x204070, 0x4ADE80, 0);
+            loom::q_glyph(218, 42, 8 | 0x10000, 0xFF94A3B8, "/proc/last_fault MONITOR");
+            loom::q_glyph(218, 60, 10 | 0x10000, 0xFF4ADE80, fault_s);
+
+            loom::panel(416, 36, 198, 50, 0x081224, 0x204070, 0x38BDF8, 0);
+            loom::q_glyph(424, 42, 8 | 0x10000, 0xFF94A3B8, "KERNEL PROCS & PMM");
+            fmt::sprintf(card_s, 44, "Procs: %d | PMM: %d Fr", wdaud::count(), pmm4[2], 0, 0);
+            loom::q_glyph(424, 60, 10 | 0x10000, 0xFF38BDF8, card_s);
+
+            // Live Process Security Audit Table
+            loom::panel(6, 92, 608, 200, 0x081224, 0x204070, 0xFB7185, "LIVE KERNEL PROCESS AUDIT TABLE (CLICK ROW TO SELECT TARGET)");
+            loom::q_glyph(16, 114, 8 | 0x10000, 0xFF94A3B8, "PID   PROCESS         CORE   STATE   TICKS      CAP_MASK   RISK");
+            wg_fill_rect(14, 127, 592, 1, 0x1E3A64);
+
+            var cnt = wdaud::count();
+            var vis = (cnt > 7) ? 7 : cnt;
+            for (var i : 0..vis) {
+                var ry = 132 + i * 22;
+                var sel = (i == sel_row);
+                var hov = (mx >= 14 && mx < 606 && my >= ry && my < ry + 20);
+                var rk  = wdaud::risk_at(i);
+                var rcol = (rk == 2) ? 0xFFF43F5E : ((rk == 1) ? 0xFFFACC15 : 0xFF4ADE80);
+                wg_fill_rect(14, ry, 592, 20, sel != 0 ? 0x162C4E : (hov != 0 ? 0x0F203A : 0x071020));
+                wg_rect(14, ry, 592, 20, sel != 0 ? 0xFB7185 : 0x152744);
+                if (hov != 0 && clk != 0) {
+                    sel_row = i;
+                    fmt::sprintf(status_s, 76, "Selected PID %d (%s) | Ready for SIGSTOP / RESUME / JAIL", wdaud::pid_at(i), wdaud::name_at(i), 0, 0);
+                    dirty = 1;
+                }
+                fmt::sprintf(row_s, 62, "P%d   %s", wdaud::pid_at(i), wdaud::name_at(i), 0, 0);
+                loom::q_glyph(20,  ry + 4, 9 | 0x10000, sel != 0 ? 0xFFF8FAFC : 0xFFCBD5E1, row_s);
+                fmt::sprintf(row_s, 16, "C%d", wdaud::core_at(i), 0, 0, 0);
+                loom::q_glyph(182, ry + 4, 9, 0xFF38BDF8, row_s);
+                loom::q_glyph(232, ry + 4, 9 | 0x10000, wdaud::state_at(i) == 3 ? 0xFFF43F5E : 0xFF4ADE80, wdaud::state_str(wdaud::state_at(i)));
+                fmt::sprintf(row_s, 16, "%d", wdaud::ticks_at(i), 0, 0, 0);
+                loom::q_glyph(296, ry + 4, 9, 0xFFE2E8F0, row_s);
+                fmt::sprintf(row_s, 16, "%x", wdaud::cap_at(i), 0, 0, 0);
+                loom::q_glyph(388, ry + 4, 9, 0xFFC084FC, row_s);
+                loom::q_glyph(520, ry + 4, 9 | 0x10000, rcol, wdaud::risk_str(rk));
+            }
+
+            // Footer
+            loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
+            loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
+            loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 24");
+
+            loom::end();
+        }
+        for (spin = 0; spin < 4000; spin++) {}
+    }
+    return 0;
+}
