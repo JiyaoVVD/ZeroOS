@@ -1,9 +1,9 @@
 // =============================================================================
-// /src/apps/titan/main.z - TITAN 3D 3.0 Hardware Z-Buffer Workbench (R124)
-// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/titan.app)
+// /src/apps/titan/main.z - TITAN 3D 4.0 8-Core Z-Buffer Workbench (R141)
+// ZLang 21.0 + mp_pool 2.0 8C Vertex Lighting + LOOM UI 4.0 + fmt::sprintf
 // =============================================================================
 
-#define TITAN_VER  31
+#define TITAN_VER  40
 #define TITAN_VBUF 0x00200000
 #define VP_X       12
 #define VP_Y       60
@@ -12,7 +12,9 @@
 
 import fmt;
 import loom;
+import mp;
 import scene;
+
 var t3d_s64[64] = {
       0,  25,  50,  74,  98, 121, 142, 162, 181, 198, 213, 226, 237, 245, 251, 255,
     256, 255, 251, 245, 237, 226, 213, 198, 181, 162, 142, 121,  98,  74,  50,  25,
@@ -24,8 +26,8 @@ func t3d_build_torus(vb, w, h, ax, ay, cz) { return scene::build(4, vb, w, h, ax
 func t3d_s(a) { return t3d_sin(a); }
 func t3d_c(a) { return t3d_cos(a); }
 func t3d_pack_xy(x, y) { return (x & 0xFFFF) | ((y & 0xFFFF) << 16); }
-func t3d_sin(a) { return t3d_s64[(a >> 2) & 63]; }
-func t3d_cos(a) { return t3d_s64[((a >> 2) + 16) & 63]; }
+func t3d_sin(a) { return t3d_s64[(a >> 2) & 63] << 2; }
+func t3d_cos(a) { return t3d_s64[((a >> 2) + 16) & 63] << 2; }
 func t3d_shade(hue, lum) {
     var r = 64; var g = 180; var b = 255;
     if (hue == 1)      { r = 200; g = 120; b = 255; }
@@ -44,21 +46,44 @@ byte exp_msg[48];
 byte clip_s[96];
 byte obj_buf[4096];
 
-var mesh_id    = 4; // Default: ORBITAL multi-object Z-Buffer scene!
+var mesh_id    = 4; // Default: ORBITAL multi-object Z-Buffer scene
 var shade_mode = 3; // Default: WIRE+SOLID
 var ang_x      = 24;
 var ang_y      = 0;
 var cam_z      = 360;
-var light_ang  = 40;
+var light_ang  = 48;
+var spin_spd   = 2;
 var auto_spin  = 1;
+var wire_on    = 1;
 var dragging   = 0;
 var drag_lx    = 0;
 var drag_ly    = 0;
 var last_tris  = 0;
 var last_pix   = 0;
+var mp_v_ms    = 1;
 var fps_val    = 60;
 var fps_frames = 0;
 var fps_t0     = 0;
+
+// mp_pool 2.0 8-core parallel vertex lighting & rim-boost pass on TITAN_VBUF
+func titan_lit_cb(wid, s, e) {
+    var boost = 224 + ((t3d_sin(light_ang) + 256) >> 4);
+    var cnt = 0;
+    for (var ti = s; ti < e; ti += 1) {
+        var base = TITAN_VBUF + ti * 36;
+        for (var v = 0; v < 3; v += 1) {
+            var vp = base + v * 12;
+            var c = r32(vp + 8);
+            var rr = (((c >> 16) & 255) * boost) >> 8;
+            var gg = (((c >> 8)  & 255) * boost) >> 8;
+            var bb = ((c & 255) * boost) >> 8;
+            if (rr > 255) { rr = 255; } if (gg > 255) { gg = 255; } if (bb > 255) { bb = 255; }
+            w32(vp + 8, (rr << 16) | (gg << 8) | bb);
+        }
+        cnt += 3;
+    }
+    mp::slot_add(wid, cnt);
+}
 
 func mesh_name(m) {
     switch (m) {
@@ -82,14 +107,11 @@ func shade_name(s) {
 func do_export_obj() {
     var n = scene::export_obj(mesh_id, obj_buf, 4090);
     os_fs_write("/home/scene.obj", obj_buf, n, 0);
-    var p = fmt::cat(exp_msg, 0, 46, "/home/scene.obj (");
-    p = fmt::i32(exp_msg, p, 46, n); fmt::cat(exp_msg, p, 46, " B)");
+    fmt::sprintf(exp_msg, 46, "/home/scene.obj (%d B)", n, 0, 0, 0);
 }
 
 func do_copy() {
-    var p = fmt::cat(clip_s, 0, 94, "TITAN 3.0: "); p = fmt::cat(clip_s, p, 94, mesh_name(mesh_id));
-    p = fmt::cat(clip_s, p, 94, " | "); p = fmt::cat(clip_s, p, 94, shade_name(shade_mode));
-    p = fmt::cat(clip_s, p, 94, " | Tris="); fmt::i32(clip_s, p, 94, last_tris);
+    fmt::sprintf(clip_s, 94, "TITAN 4.0: %s | %s | Tris=%d | 8C=%dms", mesh_name(mesh_id), shade_name(shade_mode), last_tris, mp_v_ms);
     clip_set(clip_s);
 }
 
@@ -101,6 +123,7 @@ func main() {
     t3d_init_lut();
     for (var i = 0; i < 32768; i += 4096) { w8(TITAN_VBUF + i, 0); }
     last_tris = scene::build(mesh_id, TITAN_VBUF, VP_W, VP_H, ang_x, ang_y, cam_z, light_ang, shade_mode);
+    mp_v_ms = mp::parallel_for(8, last_tris, &titan_lit_cb);
     fmt::cpy(exp_msg, "/home/scene.obj ready", 46);
 
     while (1) {
@@ -123,21 +146,15 @@ func main() {
             case 49 .. 53: mesh_id = key - 49; dirty = 1; break;
             case 76:
             case 108: light_ang = (light_ang + 32) & 255; dirty = 1; break;
-            case 87:
-            case 119: ang_x = (ang_x - 8) & 255; auto_spin = 0; dirty = 1; break;
-            case 83:
-            case 115: ang_x = (ang_x + 8) & 255; auto_spin = 0; dirty = 1; break;
-            case 65:
-            case 97:  ang_y = (ang_y - 8) & 255; auto_spin = 0; dirty = 1; break;
-            case 68:
-            case 100: ang_y = (ang_y + 8) & 255; auto_spin = 0; dirty = 1; break;
             case 69:
             case 101: do_export_obj(); dirty = 1; break;
             case 3:   do_copy(); break;
         }
         if (clk != 0) { dirty = 1; }
-        if (auto_spin != 0) { ang_y = (ang_y + 2) & 255; }
+        if (auto_spin != 0) { ang_y = (ang_y + spin_spd) & 255; }
+        shade_mode = (wire_on != 0) ? 3 : 0;
         last_tris = scene::build(mesh_id, TITAN_VBUF, VP_W, VP_H, ang_x, ang_y, cam_z, light_ang, shade_mode);
+        mp_v_ms = mp::parallel_for(8, last_tris, &titan_lit_cb);
 
         cur_t = os_rtc_time();
         if (cur_t != last_t) { last_t = cur_t; dirty = 1; }
@@ -147,51 +164,54 @@ func main() {
             wg_clear(0x060B17);
             loom::begin(wg_w, wg_h, mx, my, clk);
 
-            // Top Toolbar via LOOM UI 2.0
+            // Top Toolbar
             loom::panel(4, 4, wg_w - 8, 46, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
-            loom::q_glyph(12, 7, 13 | 0x10000, 0xFF38BDF8, "TITAN 3D 3.0 Workbench | HCR-008");
+            loom::q_glyph(12, 7, 12 | 0x10000, 0xFF38BDF8, "TITAN 3D 4.0 | 8C Vertex + HCR-008");
             fmt::clock(clk_s, cur_t);
             loom::q_glyph(wg_w - 60, 8, 10 | 0x10000, 0xFFFFD166, clk_s);
 
             loom::row_begin(12, 26, 18, 5);
             if (loom::btn(58, "MESH",   0x102A48, 0x38BDF8) != 0) { mesh_id = (mesh_id + 1) % 5; dirty = 1; }
-            if (loom::btn(60, "SHADE",  0x241644, 0xC084FC) != 0) { shade_mode = (shade_mode + 1) & 3; dirty = 1; }
-            if (loom::btn(56, "LIGHT",  0x32220C, 0xFACC15) != 0) { light_ang = (light_ang + 32) & 255; dirty = 1; }
-            if (loom::btn(54, "AUTO",   auto_spin != 0 ? 0x0F3A26 : 0x101E34, 0x4ADE80) != 0) { auto_spin ^= 1; dirty = 1; }
             if (loom::btn(66, "EXPORT", 0x102A44, 0x00E5CC) != 0) { do_export_obj(); dirty = 1; }
+            if (loom::btn(50, "COPY",   0x241644, 0xC084FC) != 0) { do_copy(); dirty = 1; }
             loom::row_end();
-            loom::q_glyph(340, 29, 9, 0xFF94A3B8, "Drag:Orbit | Wheel:Zoom | 1-5:Mesh");
+            loom::q_glyph(210, 29, 9, 0xFF94A3B8, "Drag:Orbit | Wheel:Zoom | 1-5:Mesh");
 
             // Left 3D Viewport Bezel
             wg_rect(VP_X - 1, VP_Y - 1, VP_W + 2, VP_H + 2, 0x38BDF8);
 
-            // Right GPU3D Telemetry Panel
-            loom::panel(388, 58, wg_w - 398, 256, 0x081224, 0x2A4870, 0xFACC15, "GPU3D HW Z-BUFFER");
-            var p = fmt::cat(line_s, 0, 60, "Mesh : "); fmt::cat(line_s, p, 60, mesh_name(mesh_id));
-            loom::q_glyph(398, 88, 10 | 0x10000, 0xFFF1F5F9, line_s);
-            p = fmt::cat(line_s, 0, 60, "Tris : "); p = fmt::i32(line_s, p, 60, last_tris);
-            p = fmt::cat(line_s, p, 60, " | "); p = fmt::i32(line_s, p, 60, fps_val); fmt::cat(line_s, p, 60, " FPS");
-            loom::q_glyph(398, 108, 10 | 0x10000, 0xFF38BDF8, line_s);
-            p = fmt::cat(line_s, 0, 60, "Mode : "); fmt::cat(line_s, p, 60, shade_name(shade_mode));
-            loom::q_glyph(398, 128, 10, 0xFFC084FC, line_s);
-            p = fmt::cat(line_s, 0, 60, "Zoom : "); p = fmt::i32(line_s, p, 60, cam_z);
-            p = fmt::cat(line_s, p, 60, " L="); fmt::i32(line_s, p, 60, (light_ang * 360) >> 8);
-            loom::q_glyph(398, 148, 10, 0xFF4ADE80, line_s);
-            p = fmt::cat(line_s, 0, 60, "ZPass: "); p = fmt::i32(line_s, p, 60, last_pix); fmt::cat(line_s, p, 60, " px");
-            loom::q_glyph(398, 168, 10, 0xFFFFD166, line_s);
-            loom::q_glyph(398, 200, 10 | 0x10000, 0xFF00E5CC, "Wavefront Export:");
-            loom::q_glyph(398, 218, 9, 0xFF4ADE80, exp_msg);
-            loom::q_glyph(398, 250, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
-            loom::q_glyph(398, 270, 9, 0xFFC084FC, "Ctrl+C -> /dev/clip");
+            // Right GPU3D + LOOM UI 4.0 Controls Panel
+            loom::panel(388, 58, wg_w - 398, 256, 0x081224, 0x2A4870, 0xFACC15, "8C GPU3D & LOOM 4.0");
+
+            fmt::sprintf(line_s, 60, "Mesh: %s | %d Tris", mesh_name(mesh_id), last_tris, 0, 0);
+            loom::q_glyph(398, 84, 9 | 0x10000, 0xFFF1F5F9, line_s);
+            fmt::sprintf(line_s, 60, "8C Lit: %dms | %d FPS", mp_v_ms, fps_val, 0, 0);
+            loom::q_glyph(398, 102, 9 | 0x10000, 0xFF4ADE80, line_s);
+
+            loom::row_begin(398, 124, 20, 4);
+            if (loom::toggle(202, "Auto Spin", auto_spin, 0x4ADE80) != 0) { auto_spin ^= 1; dirty = 1; }
+            loom::row_end();
+            loom::row_begin(398, 148, 20, 4);
+            if (loom::toggle(202, "Wire+Solid", wire_on, 0xC084FC) != 0) { wire_on ^= 1; dirty = 1; }
+            loom::row_end();
+            loom::row_begin(398, 174, 18, 4);
+            light_ang = loom::slider(202, "Light Ang", light_ang, 0, 255, 0xFACC15);
+            loom::row_end();
+            loom::row_begin(398, 198, 18, 4);
+            spin_spd = loom::slider(202, "Spin Spd", spin_spd, 1, 6, 0x38BDF8);
+            loom::row_end();
+
+            fmt::sprintf(line_s, 60, "Verts: %d | Z:%d px", mp::reduce_sum(), last_pix, 0, 0);
+            loom::q_glyph(398, 226, 9, 0xFF38BDF8, line_s);
+            loom::q_glyph(398, 246, 9, 0xFF4ADE80, exp_msg);
+            loom::q_glyph(398, 270, 9, 0xFF94A3B8, "LOOM UI 4.0 | mp_pool 2");
 
             loom::end();
         }
 
         // Submit Hardware GPU3D Rasterization
         os_gpu3d_submit(VP_X, VP_Y, VP_W, VP_H, 0x00070D1C, 1, 0);
-        if (shade_mode == 2) {
-            last_pix = os_gpu3d_submit(VP_X, VP_Y, VP_W, VP_H, TITAN_VBUF, 3, last_tris);
-        } else if (shade_mode == 3) {
+        if (shade_mode == 3) {
             last_pix = os_gpu3d_submit(VP_X, VP_Y, VP_W, VP_H, TITAN_VBUF, 2, last_tris);
             os_gpu3d_submit(VP_X, VP_Y, VP_W, VP_H, TITAN_VBUF, 3, last_tris);
         } else {
@@ -206,7 +226,7 @@ func main() {
             if (fps_val < 1) { fps_val = 1; }
             fps_frames = 0; fps_t0 = now_ms; dirty = 1;
         }
-        for (spin = 0; spin < 1800; spin++) {}
+        for (spin = 0; spin < 1800; spin += 1) {}
     }
     return 0;
 }

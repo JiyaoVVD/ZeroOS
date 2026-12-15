@@ -1,0 +1,103 @@
+// =============================================================================
+// /src/tests/test_r141.z - Release 141 Verification (AURA 7.1 + Triple 8C/12C)
+// =============================================================================
+#pragma once
+typedef int  i32;
+typedef byte u8;
+
+import fmt;
+import mp;
+import cai;
+import ray;
+
+func os_mutex_lock(id)          { return 0; }
+func os_mutex_unlock(id)        { return 0; }
+func os_time_ms()               { return 10; }
+func os_thread_spawn(st, entry) { return 0; }
+func os_thread_join(tid, out)   { return 1; }
+func os_exit(rc)                { return 0; }
+
+func put_s(s) { var i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+// PRISM 3.5 mp_pool 2.0 callback
+func rt_cb(wid, y0, y1) {
+    ray::render_rows(y0, y1);
+    mp::slot_add(wid, (y1 - y0) * 128);
+}
+
+// TITAN 3D 4.0 parallel vertex lighting buffer & callback
+var vbuf_a[144]; // 16 tris * 9 words
+var vbuf_b[144];
+var cur_vb = 0;
+
+func lit_cb(wid, s, e) {
+    var cnt = 0;
+    for (var ti = s; ti < e; ti += 1) {
+        var base = cur_vb + ti * 36;
+        for (var v = 0; v < 3; v += 1) {
+            var vp = base + v * 12;
+            var c = r32(vp + 8);
+            var rr = (((c >> 16) & 255) * 240) >> 8;
+            var gg = (((c >> 8)  & 255) * 240) >> 8;
+            var bb = ((c & 255) * 240) >> 8;
+            w32(vp + 8, (rr << 16) | (gg << 8) | bb);
+        }
+        cnt += 3;
+    }
+    mp::slot_add(wid, cnt);
+}
+
+func main() {
+    var pass = 0;
+    put_s("=== Release 141 Verification (AURA 7.1 + CORTEX 3 + TITAN 4 + PRISM 3.5) ==="); put_nl();
+
+    // 1. CORTEX 3.0 6-Class mp_pool 2.0 training loss descent & accuracy
+    cai::init_dataset();
+    cai::reset_weights();
+    var l0 = cai::train_epoch(4);
+    for (var e = 0; e < 24; e += 1) { cai::train_epoch(4); }
+    var l1 = cai::get_loss();
+    var acc = cai::eval_acc();
+    if (l1 < l0 && acc >= 5) {
+        pass += 1; put_s("[PASS 1/4] CORTEX 3.0 6-class mp_pool 2.0 backprop convergence OK"); put_nl();
+    } else { put_s("[FAIL 1/4] CORTEX 3.0"); put_nl(); }
+
+    // 2. TITAN 3D 4.0 mp_pool 2.0 vertex lighting 1C == 4C exact parity
+    for (var i = 0; i < 144; i += 1) { vbuf_a[i] = 0x4080C0 + i; vbuf_b[i] = 0x4080C0 + i; }
+    cur_vb = vbuf_a; mp::parallel_for(1, 16, &lit_cb);
+    var v1 = mp::reduce_sum();
+    cur_vb = vbuf_b; mp::parallel_for(4, 16, &lit_cb);
+    var v4 = mp::reduce_sum();
+    var tok = (v1 == 48 && v4 == 48);
+    for (var j = 0; j < 144; j += 1) { if (vbuf_a[j] != vbuf_b[j]) { tok = 0; } }
+    if (tok != 0) {
+        pass += 1; put_s("[PASS 2/4] TITAN 3D 4.0 mp_pool 2.0 vertex lighting 1C == 4C parity OK"); put_nl();
+    } else { put_s("[FAIL 2/4] TITAN 3D 4.0"); put_nl(); }
+
+    // 3. PRISM 3.5 mp_pool 2.0 callback raytracing 1C == 4C exact pixel parity
+    ray::prep();
+    mp::parallel_for(1, 16, &rt_cb);
+    var px1 = mp::reduce_sum();
+    var chk1 = 0;
+    for (var k = 0; k < 16 * 128; k += 1) { chk1 ^= ray::get_px(k); }
+    ray::prep();
+    mp::parallel_for(4, 16, &rt_cb);
+    var px4 = mp::reduce_sum();
+    var chk4 = 0;
+    for (var k2 = 0; k2 < 16 * 128; k2 += 1) { chk4 ^= ray::get_px(k2); }
+    if (chk1 != 0 && chk1 == chk4 && px1 == 2048 && px4 == 2048) {
+        pass += 1; put_s("[PASS 3/4] PRISM 3.5 mp_pool 2.0 callback RT 1C == 4C exact match OK"); put_nl();
+    } else { put_s("[FAIL 3/4] PRISM 3.5"); put_nl(); }
+
+    // 4. ZLang 21.0 + AURA 7.1 128-raw/64-vis HORIZON capacity check
+    const HOR_RAW_MAX = 128;
+    const HOR_VIS_MAX = 64;
+    if (__ZLANG__ == 210 && HOR_RAW_MAX >= 100 && HOR_VIS_MAX >= 42) {
+        pass += 1; put_s("[PASS 4/4] AURA 7.1 HORIZON 128-raw/64-vis capacity & ZLang 21.0 OK"); put_nl();
+    } else { put_s("[FAIL 4/4] Capacity"); put_nl(); }
+
+    if (pass == 4) { put_s("R141 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R141 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

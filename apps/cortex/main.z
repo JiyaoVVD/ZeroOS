@@ -1,17 +1,22 @@
 // =============================================================================
-// /src/apps/cortex/main.z - CORTEX 2.0 MLP Lab (LOOM UI 2.0 + mod_ai + fmt)
-// Clean decoupled presentation layer for /bin/cortex.app (620x326)
+// /src/apps/cortex/main.z - CORTEX 3.0 8-Core MLP Studio (R141, LOOM UI 4.0)
+// ZLang 21.0 + mp_pool 2.0 + LOOM UI 4.0 (slider/toggle) + fmt::sprintf
 // =============================================================================
 
 import fmt;
 import loom;
+import mp;
 import cai;
 
 struct UiEvent uev;
 byte clk_s[12];
 byte line_s[64];
+byte nn_buf[160];
+var  use_8c = 1;
 
 func main() {
+    const GX0 = 16;
+    const GY0 = 64;
     var mx = -1; var my = -1; var clk = 0; var held = 0; var key = 0; var whl = 0; var spin = 0;
     wg_init();
     cai::init();
@@ -24,89 +29,89 @@ func main() {
         if (whl != 0) { cai::next_sample(whl); }
         if (key == 3) { clip_set(cai::format_clip()); }
 
-        // Interactive 8x8 Grid Paint (x=16..208, y=64..256, 24x24 cells)
-        if ((held != 0 || clk != 0) && mx >= 16 && mx < 208 && my >= 64 && my < 256) {
-            cai::paint((my - 64) / 24, (mx - 16) / 24);
+        if ((held != 0 || clk != 0) && mx >= GX0 && mx < GX0 + 192 && my >= GY0 && my < GY0 + 192) {
+            cai::paint((my - GY0) / 24, (mx - GX0) / 24);
         }
 
         wg_clear(0x060B17);
         loom::begin(wg_w, wg_h, mx, my, clk);
 
-        // Top Toolbar
+        // Header Bar
         loom::panel(4, 4, wg_w - 8, 30, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
-        loom::q_glyph(12, 11, 12 | 0x10000, 0xFF38BDF8, "CORTEX 2.0 | MLP Lab");
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "CORTEX 3.0 | 8C MLP Lab");
 
-        loom::row_begin(206, 9, 20, 5);
-        if (loom::btn(74, "TRAIN +10", 0x0F3A26, 0x4ADE80) != 0) { cai::train_more(10); }
-        if (loom::btn(58, "SAMPLE",    0x102A48, 0x38BDF8) != 0) { cai::next_sample(1); }
-        if (loom::btn(52, "CLEAR",     0x241644, 0xC084FC) != 0) { cai::clear_grid(); }
-        if (loom::btn(52, "RESET",     0x32220C, 0xFACC15) != 0) { cai::reset_net(); }
+        loom::row_begin(204, 9, 20, 4);
+        if (loom::btn(72, "TRAIN +10", 0x0F3A26, 0x4ADE80) != 0) { cai::train_more(10, use_8c != 0 ? 8 : 1); }
+        if (loom::btn(56, "SAMPLE",    0x102A48, 0x38BDF8) != 0) { cai::next_sample(1); }
+        if (loom::btn(48, "CLEAR",     0x241644, 0xC084FC) != 0) { cai::clear_grid(); }
+        if (loom::btn(56, "SAVE NN",   0x2E220C, 0xFACC15) != 0) {
+            var n = cai::serialize_nn(nn_buf, 150);
+            os_fs_write("/home/model.nn", nn_buf, n, 0);
+        }
         if (loom::btn(48, "COPY",      0x102640, 0x00E5CC) != 0) { clip_set(cai::format_clip()); }
         loom::row_end();
 
         fmt::clock(clk_s, os_rtc_time());
-        loom::q_glyph(wg_w - 64, 13, 10 | 0x10000, 0xFFFFD166, clk_s);
+        loom::q_glyph(wg_w - 60, 13, 10 | 0x10000, 0xFFFFD166, clk_s);
 
-        // Left Pane: 8x8 Interactive Draw Grid
-        loom::panel(6, 40, 208, 254, 0x081224, 0x24426C, 0x38BDF8, "8x8 INPUT GRID (DRAW)");
-        for (var r = 0; r < 8; r++) {
-            for (var c = 0; c < 8; c++) {
-                var gx = 16 + c * 24; var gy = 64 + r * 24;
-                wg_fill_rect(gx, gy, 22, 22, cai::get_cell(r, c) != 0 ? 0x38BDF8 : 0x060D1C);
-                wg_rect(gx, gy, 22, 22, 0x1E3A5F);
+        // Left: 8x8 Draw Grid
+        loom::panel(6, 40, 208, 254, 0x081224, 0x24426C, 0x38BDF8, "8x8 INPUT (6 CLASSES)");
+        for (var r = 0; r < 8; r += 1) {
+            for (var c = 0; c < 8; c += 1) {
+                wg_fill_rect(GX0 + c * 24, GY0 + r * 24, 22, 22, cai::get_cell(r, c) != 0 ? 0x38BDF8 : 0x060D1C);
+                wg_rect(GX0 + c * 24, GY0 + r * 24, 22, 22, 0x1E3A5F);
             }
         }
-        var p = fmt::cat(line_s, 0, 60, "Pred: "); fmt::cat(line_s, p, 60, cai::cls_name(cai::get_pred()));
+        fmt::sprintf(line_s, 60, "Pred: %s", cai::cls_name(cai::get_pred()), 0, 0, 0);
         loom::q_glyph(16, 266, 11 | 0x10000, 0xFF4ADE80, line_s);
 
-        // Middle Pane: 12-Neuron Hidden Heatmap + LOOM UI 2.0 Confidence Progress Bars
-        loom::panel(220, 40, 198, 254, 0x081224, 0x24426C, 0xC084FC, "HIDDEN (12 ReLU) & PROBS");
-        for (var i = 0; i < 12; i++) {
-            var hx = 232 + (i & 3) * 44; var hy = 66 + (i >> 2) * 26;
-            wg_fill_rect(hx, hy, 38, 20, cai::heat_col(cai::get_hid(i)));
-            wg_rect(hx, hy, 38, 20, 0x38BDF8);
+        // Middle: 12-Neuron Heatmap + 6-Class Confidence Bars
+        loom::panel(220, 40, 198, 254, 0x081224, 0x24426C, 0xC084FC, "12 ReLU & 6-CLASS PROBS");
+        for (var i = 0; i < 12; i += 1) {
+            wg_fill_rect(232 + (i & 3) * 44, 62 + (i >> 2) * 22, 38, 17, cai::heat_col(cai::get_hid(i)));
+            wg_rect(232 + (i & 3) * 44, 62 + (i >> 2) * 22, 38, 17, 0x38BDF8);
         }
-        loom::q_glyph(230, 152, 10 | 0x10000, 0xFFFFD166, "Output Confidence:");
-        loom::col_begin(230, 174, 176, 8);
-        for (var i = 0; i < 4; i++) {
-            var pr = cai::get_prob(i);
-            p = fmt::cat(line_s, 0, 40, cai::cls_name(i));
-            p = fmt::cat(line_s, p, 40, "  ");
-            p = fmt::i32(line_s, p, 40, pr);
-            fmt::cat(line_s, p, 40, "%");
-            loom::progress(176, pr, i == cai::get_pred() ? 0x4ADE80 : 0x38BDF8, line_s);
+        loom::col_begin(230, 136, 176, 5);
+        for (var k = 0; k < 6; k += 1) {
+            var pr = cai::get_prob(k);
+            fmt::sprintf(line_s, 40, "%s %d%%", cai::cls_name(k), pr, 0, 0);
+            loom::progress(176, pr, k == cai::get_pred() ? 0x4ADE80 : 0x38BDF8, line_s);
         }
         loom::col_end();
 
-        // Right Pane: Backprop Loss Descent Curve
-        loom::panel(424, 40, 190, 254, 0x081224, 0x24426C, 0xFACC15, "BACKPROP LOSS CURVE");
-        wg_fill_rect(432, 66, 174, 128, 0x050914);
-        wg_rect(432, 66, 174, 128, 0x24426C);
+        // Right: Loss Curve + LOOM UI 4.0 LR Slider & 8C Toggle
+        loom::panel(424, 40, 190, 254, 0x081224, 0x24426C, 0xFACC15, "8C LOSS & CONTROLS");
+        wg_fill_rect(432, 62, 174, 96, 0x050914);
+        wg_rect(432, 62, 174, 96, 0x24426C);
         var nh = cai::get_hcnt();
         var max_l = 1;
-        for (var i = 0; i < nh; i++) { if (cai::get_hval(i) > max_l) { max_l = cai::get_hval(i); } }
-        for (var i = 0; i < nh; i++) {
-            var bh = (cai::get_hval(i) * 114) / max_l;
+        for (var h = 0; h < nh; h += 1) { if (cai::get_hval(h) > max_l) { max_l = cai::get_hval(h); } }
+        for (var h2 = 0; h2 < nh; h2 += 1) {
+            var bh = (cai::get_hval(h2) * 86) / max_l;
             if (bh < 3) { bh = 3; }
-            wg_fill_rect(438 + i * 7, 190 - bh, 5, bh, i == nh - 1 ? 0x4ADE80 : 0xFACC15);
+            wg_fill_rect(438 + h2 * 7, 155 - bh, 5, bh, h2 == nh - 1 ? 0x4ADE80 : 0xFACC15);
         }
-        p = fmt::cat(line_s, 0, 48, "Epochs: "); fmt::i32(line_s, p, 48, cai::get_epochs());
-        loom::q_glyph(434, 204, 10, 0xFF38BDF8, line_s);
-        p = fmt::cat(line_s, 0, 48, "Loss  : "); fmt::i32(line_s, p, 48, cai::get_loss());
-        loom::q_glyph(434, 224, 10, 0xFFFACC15, line_s);
-        p = fmt::cat(line_s, 0, 48, "Acc   : "); p = fmt::i32(line_s, p, 48, cai::get_acc());
-        p = fmt::cat(line_s, p, 48, "/4 ("); p = fmt::i32(line_s, p, 48, cai::get_acc() * 25);
-        fmt::cat(line_s, p, 48, "%)");
-        loom::q_glyph(434, 244, 10 | 0x10000, 0xFF4ADE80, line_s);
-        loom::q_glyph(434, 268, 9, 0xFF94A3B8, "64->12->4 Q8 MLP");
+        loom::row_begin(432, 166, 18, 4);
+        cai::set_lr(loom::slider(174, "LearnRate", cai::get_lr(), 1, 8, 0x38BDF8));
+        loom::row_end();
+
+        loom::row_begin(432, 190, 20, 4);
+        if (loom::toggle(174, "8C mp_pool", use_8c, 0x4ADE80) != 0) { use_8c ^= 1; }
+        loom::row_end();
+
+        fmt::sprintf(line_s, 48, "Ep:%d | Loss:%d", cai::get_epochs(), cai::get_loss(), 0, 0);
+        loom::q_glyph(434, 218, 9 | 0x10000, 0xFF38BDF8, line_s);
+        fmt::sprintf(line_s, 48, "Acc:%d/6 | 8C:%dms", cai::get_acc(), cai::get_ms8(), 0, 0);
+        loom::q_glyph(434, 238, 9 | 0x10000, 0xFF4ADE80, line_s);
+        loom::q_glyph(434, 260, 9, 0xFF94A3B8, "Export: /home/model.nn");
 
         // Footer
         loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
         loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, cai::status_ptr());
-        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | mp_pool 2");
 
         loom::end();
-        for (spin = 0; spin < 2200; spin++) {}
+        for (spin = 0; spin < 2200; spin += 1) {}
     }
     return 0;
 }
