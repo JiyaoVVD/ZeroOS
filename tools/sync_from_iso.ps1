@@ -58,6 +58,7 @@ $extraPaths = @(
     "/src/sdk/mp_pool.z",
     "/src/sdk/mathf.z",
     "/src/sdk/mf.z",
+    "/src/sdk/draw2d.z",
     "/src/tools/zfsck.z",
     "/src/tests/test_r121.z",
     "/src/tests/test_r122.z",
@@ -85,7 +86,8 @@ $extraPaths = @(
     "/src/tests/test_r145.z",
     "/src/tests/test_r146.z",
     "/src/tests/test_r147.z",
-    "/src/tests/test_r148.z"
+    "/src/tests/test_r148.z",
+    "/src/tests/test_r149.z"
 )
 foreach ($gPath in $extraPaths) {
     $hPath = Map-HostPath $gPath

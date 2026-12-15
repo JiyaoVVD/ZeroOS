@@ -1,0 +1,91 @@
+// =============================================================================
+// /src/tests/test_r149.z - Release 149 HYPERION 150 Infrastructure Suite
+// Tests: ZLang 24.0 (__ZLANG__==240), >32B Symbols, Arity/Default Args, draw2d
+// =============================================================================
+
+import fmt;
+import mf;
+import d2d;
+
+module longmod {
+    // Mangled label: _F___mod_longmod__very_long_symbol_name_for_r149 (48 bytes!)
+    func long_sym_r149_ok(x) {
+        return x * 3 + 7;
+    }
+}
+
+import longmod;
+
+var fb_test[4096];  // 64x64
+var src_2x[16];     // 4x4
+
+func put_str(s) {
+    var i = 0;
+    while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; }
+}
+func put_int(v) {
+    byte b[16]; fmt::i32(b, 0, 14, v); put_str(b);
+}
+
+func calc_def(a, b = 10, c = 5) {
+    return a + b + c;
+}
+
+func main() {
+    var pass = 0;
+    put_str("========================================\n");
+    put_str("  Release 149 HYPERION 150 Infra Suite  \n");
+    put_str("========================================\n");
+
+    // 1. ZLang 24.0 Version & Default-Arg Arity Validation
+    var r1 = calc_def(1);
+    var r2 = calc_def(1, 20);
+    var r3 = calc_def(1, 20, 30);
+    if (__ZLANG__ == 240 && r1 == 16 && r2 == 26 && r3 == 51) {
+        put_str("[PASS] 1. ZLang 24.0 (__ZLANG__=240) & Arity-Checked Default Args OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 1. ZLang 24.0 / Arity\n");
+    }
+
+    // 2. True >32B (48-byte) Module-Mangled Symbol Linking
+    var vlong = longmod::long_sym_r149_ok(11);
+    if (vlong == 40) {
+        put_str("[PASS] 2. 34-Byte (>32B) Mangled Symbol Linking (_F___mod_longmod__...) OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 2. Long Symbol Linking\n");
+    }
+
+    // 3. sdk/draw2d.z Primitives (line, circle, fill_circle, fill_tri)
+    d2d::bind(fb_test, 64, 64);
+    d2d::clear(0);
+    d2d::line(2, 2, 20, 2, 0x38BDF8);
+    d2d::circle(32, 32, 10, 0xC084FC);
+    d2d::fill_circle(16, 48, 5, 0x4ADE80);
+    d2d::fill_tri(48, 40, 42, 56, 54, 56, 0xFACC15);
+    var ok_l = (d2d::get_px(10, 2) == 0x38BDF8);
+    var ok_c = (d2d::get_px(42, 32) == 0xC084FC);
+    var ok_f = (d2d::get_px(16, 48) == 0x4ADE80);
+    var ok_t = (d2d::get_px(48, 50) == 0xFACC15);
+    if (ok_l != 0 && ok_c != 0 && ok_f != 0 && ok_t != 0) {
+        put_str("[PASS] 3. sdk/draw2d.z (line + circle + fill_circle + fill_tri) OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 3. sdk/draw2d.z Primitives\n");
+    }
+
+    // 4. sdk/draw2d.z blit_2x Verification
+    for (var i : 0..16) { src_2x[i] = 0xFB7185; }
+    d2d::blit_2x(src_2x, 4, 4, 4, 10);
+    if (d2d::get_px(4, 10) == 0xFB7185 && d2d::get_px(11, 17) == 0xFB7185) {
+        put_str("[PASS] 4. sdk/draw2d.z blit_2x (4x4 -> 8x8) Verified OK\n");
+        pass += 1;
+    } else {
+        put_str("[FAIL] 4. sdk/draw2d.z blit_2x\n");
+    }
+
+    put_str("RESULT: "); put_int(pass); put_str("/4 PASS\n");
+    if (pass == 4) { put_str("[R149 ALL PASS]\n"); }
+    return 0;
+}

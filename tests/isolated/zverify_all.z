@@ -5,8 +5,8 @@
 // =============================================================================
 
 #define R102_MAGIC 102
-#define R102_EXPECT_ZLANG 160
-#define FLAGSHIP_CNT 40
+#define R102_EXPECT_ZLANG 240
+#define FLAGSHIP_CNT 49
 
 import snap;
 
@@ -145,7 +145,11 @@ func app_path(i) {
     if (i == 41) { return "/bin/voyager.app"; }
     if (i == 42) { return "/bin/scope.app"; }
     if (i == 43) { return "/bin/biome.app"; }
-    return "/bin/kaleido.app";
+    if (i == 44) { return "/bin/kaleido.app"; }
+    if (i == 45) { return "/bin/gambit.app"; }
+    if (i == 46) { return "/bin/origami.app"; }
+    if (i == 47) { return "/bin/pendulum.app"; }
+    return "/bin/harmonia.app";
 }
 
 func desk_path(i) {
@@ -193,7 +197,11 @@ func desk_path(i) {
     if (i == 41) { return "/etc/apps/voyager.desktop"; }
     if (i == 42) { return "/etc/apps/scope.desktop"; }
     if (i == 43) { return "/etc/apps/biome.desktop"; }
-    return "/etc/apps/kaleido.desktop";
+    if (i == 44) { return "/etc/apps/kaleido.desktop"; }
+    if (i == 45) { return "/etc/apps/gambit.desktop"; }
+    if (i == 46) { return "/etc/apps/origami.desktop"; }
+    if (i == 47) { return "/etc/apps/pendulum.desktop"; }
+    return "/etc/apps/harmonia.desktop";
 }
 
 func seed_ramdisk_fs() {
@@ -255,7 +263,7 @@ func main() {
     mnt = fs_mount();
     if (mnt == 0) { seed_ramdisk_fs(); }
 
-    puts_u("=== ZeroOS 26.0 Release 143 Full-Stack Verification ===\n");
+    puts_u("=== ZeroOS 26.0 Release 149 Full-Stack Verification ===\n");
 
     // [1/8] ZLang 17.0 Language, Preprocessor & Initializer Lists
     ok = 0;
@@ -300,7 +308,7 @@ func main() {
         if (fsize(app_path(i)) > 0 && fsize(desk_path(i)) > 0) { cnt = cnt + 1; }
     }
     ok = (cnt == FLAGSHIP_CNT && fsize("/bin/lumen.app") > 20000 && fsize("/bin/zsettings.app") > 15000);
-    puts_u("[4/8] 45/45 All-Flagship Milestone (+BIOME,+KALEIDO)   ... ");
+    puts_u("[4/8] 49/49 All-Flagship Fleet (+GAMBIT..HARMONIA)     ... ");
     passed += print_res(ok);
 
     // [5/8] ZSO 2.0 Shared Libraries
@@ -336,7 +344,7 @@ func main() {
 
     puts_u("RESULT: "); puti_u(passed); puts_u("/8 PASS");
     if (passed == 8) {
-        puts_u(" -- ZEROOS 26.0 RELEASE 143 (45/45 MILESTONE) VERIFIED!\n");
+        puts_u(" -- ZEROOS 26.0 RELEASE 149 (49/49 FLEET + ZLANG 24.0) VERIFIED!\n");
     } else {
         puts_u(" -- VERIFICATION INCOMPLETE!\n");
     }

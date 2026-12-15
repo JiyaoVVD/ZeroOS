@@ -1,0 +1,134 @@
+// =============================================================================
+// /src/sdk/draw2d.z - Reusable 2D Software Graphics Primitives SDK (R149)
+// Built with ZLang 24.0 (#pragma once, module d2d) + sdk/mf.z
+// =============================================================================
+#pragma once
+import mf;
+
+module d2d {
+    var t_buf = 0;
+    var t_w   = 0;
+    var t_h   = 0;
+
+    func bind(buf, bw, bh) {
+        t_buf = buf; t_w = bw; t_h = bh;
+    }
+
+    func put_px(x, y, col) {
+        if (t_buf != 0 && x >= 0 && x < t_w && y >= 0 && y < t_h) {
+            w32(t_buf + (y * t_w + x) * 4, col);
+        }
+    }
+
+    func get_px(x, y) {
+        if (t_buf != 0 && x >= 0 && x < t_w && y >= 0 && y < t_h) {
+            return r32(t_buf + (y * t_w + x) * 4);
+        }
+        return 0;
+    }
+
+    func clear(col) {
+        if (t_buf == 0) { return; }
+        var n = t_w * t_h;
+        for (var i : 0..n) { w32(t_buf + (i << 2), col); }
+    }
+
+    // Clipped Bresenham line
+    func line(x0, y0, x1, y1, col) {
+        var dx = mf::abs(x1 - x0);
+        var dy = mf::abs(y1 - y0);
+        var sx = (x0 < x1) ? 1 : -1;
+        var sy = (y0 < y1) ? 1 : -1;
+        var err = dx - dy;
+        var lim = dx + dy + 2;
+        for (var s : 0..lim) {
+            put_px(x0, y0, col);
+            if (x0 == x1 && y0 == y1) { break; }
+            var e2 = err << 1;
+            if (e2 > (0 - dy)) { err -= dy; x0 += sx; }
+            if (e2 < dx)       { err += dx; y0 += sy; }
+        }
+    }
+
+    // Midpoint circle outline
+    func circle(cx, cy, r, col) {
+        var x = r; var y = 0; var d = 1 - r;
+        while (x >= y) {
+            put_px(cx + x, cy + y, col); put_px(cx + y, cy + x, col);
+            put_px(cx - y, cy + x, col); put_px(cx - x, cy + y, col);
+            put_px(cx - x, cy - y, col); put_px(cx - y, cy - x, col);
+            put_px(cx + y, cy - x, col); put_px(cx + x, cy - y, col);
+            y += 1;
+            if (d < 0) { d += (y << 1) + 1; }
+            else       { x -= 1; d += ((y - x) << 1) + 1; }
+        }
+    }
+
+    // Filled circle
+    func fill_circle(cx, cy, r, col) {
+        var r2 = r * r;
+        var y0 = mf::clamp(cy - r, 0, t_h);
+        var y1 = mf::clamp(cy + r + 1, 0, t_h);
+        var x0 = mf::clamp(cx - r, 0, t_w);
+        var x1 = mf::clamp(cx + r + 1, 0, t_w);
+        for (var y : y0..y1) {
+            var dy = y - cy; var dy2 = dy * dy;
+            for (var x : x0..x1) {
+                var dx = x - cx;
+                if (dx * dx + dy2 <= r2) {
+                    w32(t_buf + (y * t_w + x) * 4, col);
+                }
+            }
+        }
+    }
+
+    func edge_fn(ax, ay, bx, by, px, py) {
+        return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+    }
+
+    // Wireframe triangle
+    func tri(x0, y0, x1, y1, x2, y2, col) {
+        line(x0, y0, x1, y1, col);
+        line(x1, y1, x2, y2, col);
+        line(x2, y2, x0, y0, col);
+    }
+
+    // Scanline barycentric filled triangle
+    func fill_tri(x0, y0, x1, y1, x2, y2, col) {
+        var minx = mf::min(x0, mf::min(x1, x2));
+        var maxx = mf::max(x0, mf::max(x1, x2));
+        var miny = mf::min(y0, mf::min(y1, y2));
+        var maxy = mf::max(y0, mf::max(y1, y2));
+        minx = mf::clamp(minx, 0, t_w); maxx = mf::clamp(maxx + 1, 0, t_w);
+        miny = mf::clamp(miny, 0, t_h); maxy = mf::clamp(maxy + 1, 0, t_h);
+        for (var y : miny..maxy) {
+            for (var x : minx..maxx) {
+                var e0 = edge_fn(x0, y0, x1, y1, x, y);
+                var e1 = edge_fn(x1, y1, x2, y2, x, y);
+                var e2 = edge_fn(x2, y2, x0, y0, x, y);
+                if ((e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0)) {
+                    w32(t_buf + (y * t_w + x) * 4, col);
+                }
+            }
+        }
+    }
+
+    // Fast 2x scaled blit from src_buf(sw, sh) into bound target at (dx, dy)
+    func blit_2x(src_buf, sw, sh, dx, dy) {
+        if (t_buf == 0) { return; }
+        for (var y : 0..sh) {
+            var ty0 = dy + (y << 1);
+            if (ty0 < 0 || ty0 + 1 >= t_h) { continue; }
+            var r0 = t_buf + (ty0 * t_w + dx) * 4;
+            var r1 = t_buf + ((ty0 + 1) * t_w + dx) * 4;
+            var sr = src_buf + (y * sw) * 4;
+            for (var x : 0..sw) {
+                if (dx + (x << 1) + 1 >= t_w) { break; }
+                var c = r32(sr + (x << 2));
+                var o = x << 3;
+                w32(r0 + o, c); w32(r0 + o + 4, c);
+                w32(r1 + o, c); w32(r1 + o + 4, c);
+            }
+        }
+    }
+}
