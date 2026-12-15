@@ -1,6 +1,5 @@
 // =============================================================================
-// /src/apps/strata2/mod_sql.z - STRATA 3.0 Interactive SQL & CSV Export Engine
-// Supports: SELECT * [WHERE val>=N | val<=N] [ORDER DESC|ASC], INSERT name val, COMPACT
+// /src/apps/strata2/mod_sql.z - STRATA 4.0 Interactive SQL + GROUP BY Engine
 // =============================================================================
 
 #define SQL_MAX_ROWS 16
@@ -8,9 +7,10 @@
 
 module sqldb {
     var  row_id[16];
-    byte row_name[256]; // 16 * 16 B
+    byte row_name[256];
     var  row_val[16];
     var  row_tx[16];
+    var  row_dept[16];
     var  row_cnt  = 0;
     var  next_id  = 108;
     var  next_tx  = 5;
@@ -22,12 +22,28 @@ module sqldb {
     var  r_min    = 0;
     var  r_max    = 0;
 
-    var  last_op  = 0; // 0=SELECT, 1=INSERT, 2=COMPACT
-    var  flt_mode = 1; // 0=ALL, 1=GE, 2=LE
+    var  grp_mode = 0;
+    var  grp_ord[4];
+    var  grp_cnt[4];
+    var  grp_sum[4];
+    var  grp_avg[4];
+    var  grp_num  = 0;
+
+    var  last_op  = 0;
+    var  flt_mode = 1;
     var  flt_val  = 50;
     var  ord_desc = 1;
 
     func lower(c) { if (c >= 65 && c <= 90) { return c + 32; } return c; }
+
+    func dept_name(d) {
+        switch (d & 3) {
+            case 0: return "SEC";
+            case 1: return "CORE";
+            case 2: return "VM";
+            default: return "NET";
+        }
+    }
 
     func s_copy(dst, src, maxl) {
         var i = 0; var c = 0;
@@ -80,20 +96,57 @@ module sqldb {
         return v;
     }
 
-    func add_row(id, name, val, tx) {
+    func add_row_d(id, name, val, tx, dept) {
         if (row_cnt >= SQL_MAX_ROWS) { return -1; }
-        row_id[row_cnt] = id;
+        row_id[row_cnt]   = id;
         s_copy(row_name + row_cnt * SQL_NAME_W, name, SQL_NAME_W);
-        row_val[row_cnt] = val;
-        row_tx[row_cnt]  = tx;
+        row_val[row_cnt]  = val;
+        row_tx[row_cnt]   = tx;
+        row_dept[row_cnt] = dept & 3;
         row_cnt += 1;
         return row_cnt - 1;
     }
 
+    func run_group_by() {
+        var d = 0; var i = 0; var j = 0; var v = 0; var t = 0;
+        for (d = 0; d < 4; d += 1) { grp_cnt[d] = 0; grp_sum[d] = 0; grp_avg[d] = 0; }
+        r_sum = 0; r_min = 9999; r_max = 0;
+        for (i = 0; i < row_cnt; i += 1) {
+            d = row_dept[i] & 3;
+            v = row_val[i];
+            grp_cnt[d] += 1;
+            grp_sum[d] += v;
+            r_sum += v;
+            if (v < r_min) { r_min = v; }
+            if (v > r_max) { r_max = v; }
+        }
+        grp_num = 0;
+        for (d = 0; d < 4; d += 1) {
+            if (grp_cnt[d] > 0) {
+                grp_avg[d] = grp_sum[d] / grp_cnt[d];
+                grp_ord[grp_num] = d;
+                grp_num += 1;
+            }
+        }
+        for (i = 0; i < grp_num; i += 1) {
+            for (j = i + 1; j < grp_num; j += 1) {
+                if (grp_avg[grp_ord[j]] > grp_avg[grp_ord[i]]) {
+                    t = grp_ord[i]; grp_ord[i] = grp_ord[j]; grp_ord[j] = t;
+                }
+            }
+        }
+        res_n = row_cnt;
+        r_avg = (row_cnt > 0) ? (r_sum / row_cnt) : 0;
+        grp_mode = 1;
+        last_op = 3;
+        return grp_num;
+    }
+
     func run_select() {
         var i = 0; var j = 0; var ok = 0; var tmp = 0; var v = 0;
+        grp_mode = 0;
         res_n = 0; r_sum = 0; r_min = 9999; r_max = 0;
-        for (i = 0; i < row_cnt; i++) {
+        for (i = 0; i < row_cnt; i += 1) {
             v = row_val[i]; ok = 1;
             if (flt_mode == 1 && v < flt_val) { ok = 0; }
             if (flt_mode == 2 && v > flt_val) { ok = 0; }
@@ -106,9 +159,8 @@ module sqldb {
         }
         if (res_n == 0) { r_min = 0; r_avg = 0; }
         else { r_avg = r_sum / res_n; }
-        // Sort results
-        for (i = 0; i < res_n; i++) {
-            for (j = i + 1; j < res_n; j++) {
+        for (i = 0; i < res_n; i += 1) {
+            for (j = i + 1; j < res_n; j += 1) {
                 if ((ord_desc != 0 && row_val[res_idx[j]] > row_val[res_idx[i]]) ||
                     (ord_desc == 0 && row_val[res_idx[j]] < row_val[res_idx[i]])) {
                     tmp = res_idx[i]; res_idx[i] = res_idx[j]; res_idx[j] = tmp;
@@ -120,14 +172,15 @@ module sqldb {
 
     func init() {
         row_cnt = 0; next_id = 108; next_tx = 5;
-        add_row(104, "aegis_sec",  91, 1);
-        add_row(106, "cronos_svc", 88, 3);
-        add_row(101, "core_mm",    82, 1);
-        add_row(105, "valence_vm", 73, 1);
-        add_row(102, "nexus_bus",  64, 2);
-        add_row(103, "idle_bg",    28, 2);
+        add_row_d(104, "aegis_sec",  92, 1, 0);
+        add_row_d(107, "audit_d",    84, 2, 0);
+        add_row_d(106, "cronos_svc", 88, 3, 1);
+        add_row_d(101, "core_mm",    82, 1, 1);
+        add_row_d(105, "valence_vm", 76, 1, 2);
+        add_row_d(102, "nexus_bus",  64, 2, 3);
+        add_row_d(103, "idle_bg",    44, 2, 3);
         flt_mode = 1; flt_val = 50; ord_desc = 1;
-        return run_select();
+        return run_group_by();
     }
 
     func exec(cmd) {
@@ -135,7 +188,7 @@ module sqldb {
         byte nm[16];
         if (ci_find(cmd, "compact") >= 0) {
             last_op = 2;
-            return run_select();
+            return (grp_mode != 0) ? run_group_by() : run_select();
         }
         pos = ci_find(cmd, "insert");
         if (pos >= 0) {
@@ -152,13 +205,13 @@ module sqldb {
             val = parse_int_at(cmd, pos);
             if (val <= 0) { val = 75; }
             if (val > 100) { val = 100; }
-            add_row(next_id, nm, val, next_tx);
+            add_row_d(next_id, nm, val, next_tx, next_id & 3);
             next_id += 1; next_tx += 1;
             last_op = 1;
-            return run_select();
+            return (grp_mode != 0) ? run_group_by() : run_select();
         }
-        // SELECT parser
-        last_op = 0;
+        if (ci_find(cmd, "group by") >= 0) { return run_group_by(); }
+        if (ci_find(cmd, "select") < 0) { return -1; }
         flt_mode = 0; flt_val = 0; ord_desc = 1;
         pos = ci_find(cmd, ">=");
         if (pos >= 0) { flt_mode = 1; flt_val = parse_int_at(cmd, pos + 2); }
@@ -166,21 +219,27 @@ module sqldb {
             pos = ci_find(cmd, "<=");
             if (pos >= 0) { flt_mode = 2; flt_val = parse_int_at(cmd, pos + 2); }
         }
-        if (ci_find(cmd, "asc") >= 0) { ord_desc = 0; }
+        if (ci_find(cmd, " asc") >= 0) { ord_desc = 0; }
+        last_op = 0;
         return run_select();
     }
 
     func export_csv(dst, cap) {
-        var p = 0; var i = 0; var k = 0;
-        p = s_app(dst, p, cap, "id,service,metric,txid\n");
-        for (i = 0; i < res_n; i++) {
-            k = res_idx[i];
-            p = s_app_i(dst, p, cap, row_id[k]); p = s_app(dst, p, cap, ",");
-            p = s_app(dst, p, cap, row_name + k * SQL_NAME_W); p = s_app(dst, p, cap, ",");
-            p = s_app_i(dst, p, cap, row_val[k]); p = s_app(dst, p, cap, ",");
-            p = s_app_i(dst, p, cap, row_tx[k]); p = s_app(dst, p, cap, "\n");
+        var pos = 0; var i = 0;
+        pos = s_app(dst, pos, cap, "id,service,dept,metric,tx\n");
+        for (i = 0; i < row_cnt; i += 1) {
+            pos = s_app_i(dst, pos, cap, row_id[i]);
+            pos = s_app(dst, pos, cap, ",");
+            pos = s_app(dst, pos, cap, row_name + i * SQL_NAME_W);
+            pos = s_app(dst, pos, cap, ",");
+            pos = s_app(dst, pos, cap, dept_name(row_dept[i]));
+            pos = s_app(dst, pos, cap, ",");
+            pos = s_app_i(dst, pos, cap, row_val[i]);
+            pos = s_app(dst, pos, cap, ",");
+            pos = s_app_i(dst, pos, cap, row_tx[i]);
+            pos = s_app(dst, pos, cap, "\n");
         }
-        return p;
+        return pos;
     }
 
     func res_cnt()    { return res_n; }
@@ -188,10 +247,16 @@ module sqldb {
     func res_avg()    { return r_avg; }
     func res_min()    { return r_min; }
     func res_max()    { return r_max; }
-    func total_rows() { return row_cnt; }
-    func get_op()     { return last_op; }
     func res_id(i)    { return row_id[res_idx[i]]; }
     func res_name(i)  { return row_name + res_idx[i] * SQL_NAME_W; }
     func res_val(i)   { return row_val[res_idx[i]]; }
     func res_tx(i)    { return row_tx[res_idx[i]]; }
+    func res_dept(i)  { return dept_name(row_dept[res_idx[i]]); }
+
+    func is_grp()     { return grp_mode; }
+    func grp_n()      { return grp_num; }
+    func grp_name(i)  { return dept_name(grp_ord[i]); }
+    func grp_cnt_i(i) { return grp_cnt[grp_ord[i]]; }
+    func grp_sum_i(i) { return grp_sum[grp_ord[i]]; }
+    func grp_avg_i(i) { return grp_avg[grp_ord[i]]; }
 }

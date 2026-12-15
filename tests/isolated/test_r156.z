@@ -1,0 +1,68 @@
+static_assert(__ZLANG__ == 250);
+import fmt;
+import sqldb;
+import obj3d;
+import pmon;
+
+var t3d_s64[64] = {
+      0,  25,  50,  74,  98, 121, 142, 162, 181, 198, 213, 226, 237, 245, 251, 255,
+    256, 255, 251, 245, 237, 226, 213, 198, 181, 162, 142, 121,  98,  74,  50,  25,
+      0, -25, -50, -74, -98,-121,-142,-162,-181,-198,-213,-226,-237,-245,-251,-255,
+   -256,-255,-251,-245,-237,-226,-213,-198,-181,-162,-142,-121, -98, -74, -50, -25
+};
+func t3d_sin(a) { return t3d_s64[(a >> 2) & 63] << 2; }
+func t3d_cos(a) { return t3d_s64[((a >> 2) + 16) & 63] << 2; }
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) { var i = 0; var c = r8(s); while (c != 0) { putc_u(c); i += 1; c = r8(s + i); } }
+
+byte vb_tmp[512];
+var st_arr[6];
+var smp_arr[20];
+var pmm_arr[4];
+
+func main() {
+    var pass = 0;
+
+    // 1. STRATA 4.0 GROUP BY + AVG aggregation accuracy
+    sqldb::init();
+    var gn = sqldb::exec("SELECT dept, AVG(val), SUM(val) GROUP BY dept");
+    if (gn == 4 && sqldb::is_grp() == 1 && sqldb::grp_avg_i(0) == 88 && sqldb::grp_avg_i(1) == 85 && sqldb::grp_sum_i(0) == 176) {
+        puts_u("[PASS] 1. STRATA 4.0 GROUP BY + AVG/SUM (SEC avg=88 sum=176, CORE avg=85)\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 1. STRATA 4.0 GROUP BY\n");
+    }
+
+    // 2. TITAN 3D 4.5 Wavefront .obj parser & Z-Buffer triangle builder
+    var obj_src = "# TOPO test\nv -20 0 -20\nv 20 0 -20\nv 20 40 20\nv -20 10 20\nf 1 2 3\nf 1 3 4\n";
+    var nf = obj3d::parse(obj_src, 82);
+    var nt = obj3d::build(vb_tmp, 368, 252, 24, 32, 290, 48);
+    if (obj3d::v_cnt() == 4 && nf == 2 && nt == 2) {
+        puts_u("[PASS] 2. TITAN 3D 4.5 Wavefront .obj parser (V=4 F=2 -> 2 Z-Buffer tris)\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 2. TITAN 3D 4.5 .obj parser\n");
+    }
+
+    // 3. System Monitor 3.5 AEGIS cap mask + sparkline history
+    pmon::init(1);
+    pmm_arr[0] = 114688; pmm_arr[2] = 540; pmm_arr[3] = 12;
+    smp_arr[6] = 0xFFFF;
+    pmon::update_sys(st_arr, smp_arr, pmm_arr);
+    pmon::begin_procs();
+    pmon::add_proc_cap(0, 1, 100, 0, "desktop", 0x3F);
+    pmon::add_proc_cap(2, 1, 250, 4, "strt2",   0x1D);
+    pmon::finish_procs();
+    var hptr = pmon::cpu_hist_ptr();
+    if (pmon::get_row_cnt() == 2 && pmon::get_row_cap(0) == 0x3F && pmon::get_row_cap(1) == 0x1D && r32(hptr + 60) >= 8) {
+        puts_u("[PASS] 3. System Monitor 3.5 AEGIS CAP (0x3F/0x1D) + Sparkline history\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 3. System Monitor 3.5\n");
+    }
+
+    if (pass == 3) { puts_u("TEST_R156 ALL 3/3 PASS!\n"); }
+    else           { puts_u("TEST_R156 FAIL!\n"); }
+    w32(0x003F0050, 0);
+    return 0;
+}

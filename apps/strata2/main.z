@@ -1,9 +1,9 @@
 // =============================================================================
-// /src/apps/strata2/main.z - STRATA 3.0 (LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0)
-// Refactored clean presentation layer over module sqldb + module lsm (620x326)
+// /src/apps/strata2/main.z - STRATA 4.0 (LOOM UI 4.5 + ZLang 25.0 + GROUP BY)
+// Clean decoupled presentation layer over module sqldb + module lsm (620x326)
 // =============================================================================
 
-#define STRATA_VER 31
+#define STRATA_VER 40
 import fmt;
 import loom;
 import sqldb;
@@ -20,6 +20,7 @@ byte clip_tmp[96];
 byte csv_buf[1024];
 
 var cur_tab = 0;
+var sel_row = 0;
 var sql_len = 0;
 var ins_seq = 0;
 
@@ -37,15 +38,24 @@ func bar_col(i) {
 func do_run_sql() {
     var rc = sqldb::exec(sql_buf);
     if (rc < 0) {
-        fmt::cpy(status_s, "SQL ERR: use SELECT / INSERT <name> <val> / DELETE <id>", 78);
+        fmt::cpy(status_s, "SQL ERR: use SELECT / GROUP BY / INSERT <name> <val>", 78);
+    } else if (sqldb::is_grp() != 0) {
+        fmt::sprintf(status_s, 78, "GROUP BY OK | Depts=%d Rows=%d Sum=%d Avg=%d",
+                     sqldb::grp_n(), sqldb::res_cnt(), sqldb::res_sum(), sqldb::res_avg());
     } else {
-        var p = fmt::cat(status_s, 0, 78, "SQL OK | Rows=");
-        p = fmt::i32(status_s, p, 78, sqldb::res_cnt());
-        p = fmt::cat(status_s, p, 78, " Sum=");
-        p = fmt::i32(status_s, p, 78, sqldb::res_sum());
-        p = fmt::cat(status_s, p, 78, " Avg=");
-        fmt::i32(status_s, p, 78, sqldb::res_avg());
+        fmt::sprintf(status_s, 78, "SQL OK | Rows=%d Sum=%d Avg=%d Max=%d",
+                     sqldb::res_cnt(), sqldb::res_sum(), sqldb::res_avg(), sqldb::res_max());
     }
+}
+
+func do_toggle_group() {
+    if (sqldb::is_grp() != 0) {
+        set_sql("SELECT * WHERE val>=50 ORDER DESC");
+    } else {
+        set_sql("SELECT dept, AVG(val), SUM(val) GROUP BY dept");
+    }
+    sel_row = 0;
+    do_run_sql();
 }
 
 func do_quick_insert() {
@@ -57,25 +67,16 @@ func do_quick_insert() {
 func do_export_csv() {
     var nb = sqldb::export_csv(csv_buf, 1020);
     os_fs_write("/home/export.csv", csv_buf, nb, 0);
-    var p = fmt::cat(clip_tmp, 0, 94, "EXPORTED /home/export.csv (");
-    p = fmt::i32(clip_tmp, p, 94, sqldb::res_cnt());
-    p = fmt::cat(clip_tmp, p, 94, " rows, ");
-    p = fmt::i32(clip_tmp, p, 94, nb);
-    fmt::cat(clip_tmp, p, 94, " B)");
-    clip_set(clip_tmp);
+    fmt::sprintf(clip_tmp, 94, "EXPORTED /home/export.csv (%d rows, %d B)", sqldb::res_cnt(), nb, 0, 0);
+    clip_set(clip_tmp, 64);
     fmt::cpy(status_s, clip_tmp, 78);
 }
 
 func do_copy_clip() {
-    var p = fmt::cat(clip_tmp, 0, 94, "STRATA3: COUNT=");
-    p = fmt::i32(clip_tmp, p, 94, sqldb::res_cnt());
-    p = fmt::cat(clip_tmp, p, 94, " SUM=");
-    p = fmt::i32(clip_tmp, p, 94, sqldb::res_sum());
-    p = fmt::cat(clip_tmp, p, 94, " AVG=");
-    p = fmt::i32(clip_tmp, p, 94, sqldb::res_avg());
-    fmt::cat(clip_tmp, p, 94, " | LSM L0->L1 -50%");
-    clip_set(clip_tmp);
-    fmt::cpy(status_s, "Copied STRATA 3.0 summary -> /dev/clip", 78);
+    fmt::sprintf(clip_tmp, 94, "STRATA 4.0: ROWS=%d SUM=%d AVG=%d | LSM -50%%",
+                 sqldb::res_cnt(), sqldb::res_sum(), sqldb::res_avg(), 0);
+    clip_set(clip_tmp, 64);
+    fmt::cpy(status_s, "Copied STRATA 4.0 summary -> /dev/clip", 78);
 }
 
 func main() {
@@ -83,9 +84,8 @@ func main() {
     wg_init();
     sqldb::init();
     lsm::run_suite();
-    set_sql("SELECT * WHERE val>=50 ORDER DESC");
+    set_sql("SELECT dept, AVG(val), SUM(val) GROUP BY dept");
     do_run_sql();
-    fmt::cpy(status_s, "EXPORTED /home/export.csv (5 rows) | LOOM UI 2.0", 78);
 
     while (1) {
         clk = 0; key = 0; whl = 0;
@@ -107,104 +107,111 @@ func main() {
         wg_clear(0x060B17);
         loom::begin(wg_w, wg_h, mx, my, clk);
 
-        // Top Header + LOOM UI 2.0 Tabs
+        // Top Header + LOOM UI 4.5 Tabs
         loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
-        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "STRATA 3.0 | SQL + LSM");
-        var th = loom::tabs(260, 8, 86, 20, cur_tab, "SQL/WAL", "CHART VIEW", "LSM/BLOOM", 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "STRATA 4.0 | SQL + LSM");
+        var th = loom::tabs(248, 8, 88, 20, cur_tab, "SQL/GROUP", "CHART VIEW", "LSM/BLOOM", 0);
         if (th >= 0) { cur_tab = th; }
         fmt::clock(clk_s, os_rtc_time());
         loom::q_glyph(wg_w - 62, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
 
-        // Interactive SQL Bar (LOOM UI 2.0 textbox + action buttons)
-        var p = fmt::cat(sql_show, 0, 76, "SQL> ");
-        fmt::cat(sql_show, p, 76, sql_buf);
-        loom::row_begin(8, 36, 20, 5);
-        loom::textbox(390, sql_show, 1, 0x38BDF8);
-        if (loom::btn(46, "RUN",  0x0F3A26, 0x4ADE80) != 0) { do_run_sql(); }
-        if (loom::btn(48, "+INS", 0x102A48, 0x38BDF8) != 0) { do_quick_insert(); }
-        if (loom::btn(44, "CSV",  0x32220C, 0xFACC15) != 0) { do_export_csv(); }
-        if (loom::btn(48, "COPY", 0x241644, 0xC084FC) != 0) { do_copy_clip(); }
+        // Interactive SQL Bar + GROUP BY Preset Button
+        fmt::sprintf(sql_show, 76, "SQL> %s", sql_buf, 0, 0, 0);
+        loom::row_begin(8, 36, 20, 4);
+        loom::textbox(340, sql_show, 1, 0x38BDF8);
+        if (loom::btn(40, "RUN", 0x0F3A26, 0x4ADE80) != 0) { do_run_sql(); }
+        if (loom::btn(68, sqldb::is_grp() != 0 ? "SELECT" : "GROUP BY", 0x162C4E, 0x38BDF8) != 0) { do_toggle_group(); }
+        if (loom::btn(44, "+INS", 0x102A48, 0x38BDF8) != 0) { do_quick_insert(); }
+        if (loom::btn(40, "CSV", 0x32220C, 0xFACC15) != 0) { do_export_csv(); }
+        if (loom::btn(44, "COPY", 0x241644, 0xC084FC) != 0) { do_copy_clip(); }
         loom::row_end();
 
         if (cur_tab == 0) {
-            // Left: SQL Results Table
-            loom::panel(6, 62, 306, 232, 0x081224, 0x204070, 0x38BDF8, "ID  Service       Metric  TX");
-            var n = sqldb::res_cnt(); if (n > 8) { n = 8; }
-            for (var i = 0; i < n; i++) {
-                var y = 88 + i * 20;
-                fmt::i32(line_s, 0, 12, sqldb::res_id(i));
-                loom::q_glyph(16, y, 9, 0xFF38BDF8, line_s);
-                loom::q_glyph(54, y, 9, 0xFFE2E8F0, sqldb::res_name(i));
-                fmt::i32(line_s, 0, 12, sqldb::res_val(i));
-                loom::q_glyph(186, y, 9 | 0x10000, 0xFF4ADE80, line_s);
-                p = fmt::cat(line_s, 0, 12, "TX#"); fmt::i32(line_s, p, 12, sqldb::res_tx(i));
-                loom::q_glyph(246, y, 9, 0xFFFACC15, line_s);
+            // Left: LOOM UI 4.5 Declarative Data Table (GROUP BY or SELECT rows!)
+            loom::panel(6, 62, 306, 232, 0x081224, 0x204070, 0x38BDF8, 0);
+            if (sqldb::is_grp() != 0) {
+                loom::table_header(298, 10, 66, "DEPT      CNT    SUM    AVG", 0x0F213B);
+                var gn = sqldb::grp_n();
+                for (var i : 0..gn) {
+                    fmt::sprintf(line_s, 64, "%s        %d      %d     %d",
+                                 sqldb::grp_name(i), sqldb::grp_cnt_i(i), sqldb::grp_sum_i(i), sqldb::grp_avg_i(i));
+                    if (loom::table_row(298, 10, 88 + i * 24, 298, 22, line_s, i == sel_row, bar_col(i)) != 0) {
+                        sel_row = i;
+                    }
+                }
+                loom::q_glyph(14, 198, 9 | 0x10000, 0xFF4ADE80, "AGGREGATION: GROUP BY dept");
+                loom::q_glyph(14, 218, 8 | 0x20000, 0xFF94A3B8, "Click [SELECT] for row-level WHERE filter");
+            } else {
+                loom::table_header(298, 10, 66, "ID   Service       Val   TX", 0x0F213B);
+                var n = sqldb::res_cnt(); if (n > 8) { n = 8; }
+                for (var i : 0..n) {
+                    fmt::sprintf(line_s, 64, "%d  %s   %d   TX#%d",
+                                 sqldb::res_id(i), sqldb::res_name(i), sqldb::res_val(i), sqldb::res_tx(i));
+                    if (loom::table_row(298, 10, 88 + i * 20, 298, 18, line_s, i == sel_row, bar_col(i)) != 0) {
+                        sel_row = i;
+                    }
+                }
             }
-            p = fmt::cat(line_s, 0, 64, "CNT="); p = fmt::i32(line_s, p, 64, sqldb::res_cnt());
-            p = fmt::cat(line_s, p, 64, " SUM="); p = fmt::i32(line_s, p, 64, sqldb::res_sum());
-            p = fmt::cat(line_s, p, 64, " AVG="); p = fmt::i32(line_s, p, 64, sqldb::res_avg());
-            p = fmt::cat(line_s, p, 64, " MAX="); fmt::i32(line_s, p, 64, sqldb::res_max());
-            loom::q_glyph(16, 268, 9 | 0x10000, 0xFFFACC15, line_s);
+            fmt::sprintf(line_s, 64, "CNT=%d  SUM=%d  AVG=%d  MAX=%d",
+                         sqldb::res_cnt(), sqldb::res_sum(), sqldb::res_avg(), sqldb::res_max());
+            loom::q_glyph(14, 270, 9 | 0x10000, 0xFFFACC15, line_s);
 
-            // Right Top: Live Metric Bar Chart via LOOM UI 2.0 progress()
-            loom::panel(318, 62, 296, 154, 0x081224, 0x204070, 0x4ADE80, "LIVE METRIC BAR CHART (0..100)");
-            var m = sqldb::res_cnt(); if (m > 5) { m = 5; }
-            loom::col_begin(416, 86, 184, 8);
-            for (var i = 0; i < m; i++) {
-                loom::q_glyph(326, 88 + i * 22, 9, 0xFFE2E8F0, sqldb::res_name(i));
-                fmt::i32(line_s, 0, 12, sqldb::res_val(i));
-                loom::progress(184, sqldb::res_val(i), bar_col(i), line_s);
+            // Right Top: LOOM UI 4.5 bar_chart() Live Visualization
+            loom::panel(318, 62, 296, 154, 0x081224, 0x204070, 0x4ADE80,
+                        sqldb::is_grp() != 0 ? "GROUP BY AVG METRIC (0..100)" : "LIVE METRIC BAR CHART (0..100)");
+            if (sqldb::is_grp() != 0) {
+                var gn2 = sqldb::grp_n();
+                for (var i : 0..gn2) {
+                    loom::bar_chart(284, 324, 90 + i * 28, 284, 22, sqldb::grp_name(i), sqldb::grp_avg_i(i), 100, bar_col(i));
+                }
+            } else {
+                var m = sqldb::res_cnt(); if (m > 5) { m = 5; }
+                for (var i : 0..m) {
+                    loom::bar_chart(284, 324, 88 + i * 24, 284, 20, sqldb::res_name(i), sqldb::res_val(i), 100, bar_col(i));
+                }
             }
-            loom::col_end();
 
             // Right Bottom: LSM + Bloom Engine
             loom::panel(318, 220, 296, 74, 0x081224, 0x204070, 0xC084FC, "WAL + LSM-TREE + BLOOM ENGINE");
-            p = fmt::cat(line_s, 0, 64, "L0->L1: "); p = fmt::i32(line_s, p, 64, lsm::get_l0b());
-            p = fmt::cat(line_s, p, 64, "B -> "); p = fmt::i32(line_s, p, 64, lsm::get_l1b());
-            fmt::cat(line_s, p, 64, "B (-50%)");
+            fmt::sprintf(line_s, 64, "L0->L1: %dB -> %dB (-50%%)", lsm::get_l0b(), lsm::get_l1b(), 0, 0);
             loom::q_glyph(328, 246, 9, 0xFF4ADE80, line_s);
-            p = fmt::cat(line_s, 0, 64, "Bloom Hits: "); p = fmt::i32(line_s, p, 64, lsm::get_phit());
-            fmt::cat(line_s, p, 64, "/9 (0 False Neg)");
+            fmt::sprintf(line_s, 64, "Bloom Hits: %d/9 (0 False Neg)", lsm::get_phit(), 0, 0, 0);
             loom::q_glyph(328, 266, 9, 0xFF38BDF8, line_s);
         } else if (cur_tab == 1) {
             loom::panel(6, 62, 608, 232, 0x081224, 0x204070, 0x4ADE80, "DISTRIBUTION CHART (YELLOW = AVG)");
-            var n = sqldb::res_cnt(); if (n > 8) { n = 8; }
+            var n = sqldb::is_grp() != 0 ? sqldb::grp_n() : sqldb::res_cnt();
+            if (n > 8) { n = 8; }
             var ay = 250 - ((sqldb::res_avg() * 145) / 100);
             wg_fill_rect(18, ay, 584, 1, 0xFACC15);
-            for (var i = 0; i < n; i++) {
+            for (var i : 0..n) {
                 var bx = 30 + i * 70;
-                var bh = (sqldb::res_val(i) * 145) / 100; if (bh < 6) { bh = 6; }
+                var val = sqldb::is_grp() != 0 ? sqldb::grp_avg_i(i) : sqldb::res_val(i);
+                var lbl = sqldb::is_grp() != 0 ? sqldb::grp_name(i) : sqldb::res_name(i);
+                var bh = (val * 145) / 100; if (bh < 6) { bh = 6; }
                 wg_fill_rect(bx, 250 - bh, 42, bh, bar_col(i));
-                fmt::i32(line_s, 0, 12, sqldb::res_val(i));
+                fmt::i32(line_s, 0, 12, val);
                 loom::q_glyph(bx + 10, 234 - bh, 9 | 0x10000, 0xFFFFD166, line_s);
-                loom::q_glyph(bx, 256, 9, 0xFFE2E8F0, sqldb::res_name(i));
+                loom::q_glyph(bx, 256, 9, 0xFFE2E8F0, lbl);
             }
         } else {
-            loom::panel(6, 62, 300, 232, 0x081224, 0x204070, 0x38BDF8, "LSM-TREE L0 -> L1 COMPACTION");
-            p = fmt::cat(line_s, 0, 64, "L0: "); p = fmt::i32(line_s, p, 64, lsm::get_l0k());
-            p = fmt::cat(line_s, p, 64, " keys / "); p = fmt::i32(line_s, p, 64, lsm::get_l0b());
-            fmt::cat(line_s, p, 64, " B");
-            loom::q_glyph(20, 102, 10, 0xFFF59E0B, line_s);
-            p = fmt::cat(line_s, 0, 64, "L1: "); p = fmt::i32(line_s, p, 64, lsm::get_l1k());
-            p = fmt::cat(line_s, p, 64, " keys / "); p = fmt::i32(line_s, p, 64, lsm::get_l1b());
-            fmt::cat(line_s, p, 64, " B (-50%)");
-            loom::q_glyph(20, 134, 10, 0xFF4ADE80, line_s);
-
-            loom::panel(314, 62, 300, 232, 0x081224, 0x204070, 0xC084FC, "256-BIT BLOOM FILTER GUARD");
-            p = fmt::cat(line_s, 0, 64, "Tombstones Purged: "); fmt::i32(line_s, p, 64, lsm::get_tomb());
-            loom::q_glyph(328, 102, 10, 0xFFFACC15, line_s);
-            p = fmt::cat(line_s, 0, 64, "Negative I/O Blocked: "); fmt::i32(line_s, p, 64, lsm::get_nblk());
-            loom::q_glyph(328, 134, 10, 0xFF4ADE80, line_s);
-            loom::q_glyph(328, 166, 10 | 0x10000, 0xFF38BDF8, "/var/db/l1_0.sst VERIFIED OK");
+            loom::panel(6, 62, 608, 232, 0x081224, 0x204070, 0xC084FC, "LSM-TREE COMPACTION & 256-BIT BLOOM AUDIT");
+            fmt::sprintf(line_s, 64, "L0 SSTables: %d keys (%d B) -> Compacted L1: %d keys (%d B)",
+                         lsm::get_l0k(), lsm::get_l0b(), lsm::get_l1k(), lsm::get_l1b());
+            loom::q_glyph(18, 96, 10, 0xFF4ADE80, line_s);
+            fmt::sprintf(line_s, 64, "Overwrites Dropped: %d  |  Tombstones Purged: %d", lsm::get_ovw(), lsm::get_tomb(), 0, 0);
+            loom::q_glyph(18, 124, 10, 0xFF38BDF8, line_s);
+            fmt::sprintf(line_s, 64, "Bloom Negatives Blocked: %d/100 (FP=%d) | Pos Hits: %d/9",
+                         lsm::get_nblk(), lsm::get_nfp(), lsm::get_phit(), 0);
+            loom::q_glyph(18, 152, 10, 0xFFFACC15, line_s);
         }
 
-        // Footer
-        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
-        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
-        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+        // Bottom Status Bar
+        loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0A1528, 0x1E3A64, 0x38BDF8, 0);
+        loom::q_glyph(12, wg_h - 19, 8 | 0x10000, 0xFF4ADE80, status_s);
+        loom::q_glyph(wg_w - 134, wg_h - 19, 8 | 0x20000, 0xFF94A3B8, "LOOM 4.5 | ZLang 25");
 
         loom::end();
-        for (spin = 0; spin < 2200; spin++) {}
+        spin = 0; while (spin < 3500) { spin += 1; }
     }
     return 0;
 }

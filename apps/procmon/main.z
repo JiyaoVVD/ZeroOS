@@ -1,6 +1,6 @@
 // =============================================================================
-// /src/apps/procmon/main.z - System Monitor 3.0 (LOOM UI 2.0 + mod_proc + fmt)
-// Clean decoupled presentation layer for /bin/wprocmon.app (460x240)
+// /src/apps/procmon/main.z - System Monitor 3.5 (LOOM UI 4.5 + ZLang 25.0)
+// 16-Core Heatmap + Live CPU Sparkline + AEGIS Capability Mask Process Table
 // =============================================================================
 
 import fmt;
@@ -17,8 +17,10 @@ var stats[6];
 var smp_st[20];
 var pmm_st[4];
 byte hdr_s[80];
-byte row_s[64];
-byte cid_s[6];
+byte row_s[80];
+byte cid_s[8];
+byte cap_s[12];
+byte st_line[32];
 
 func core_col(cid) {
     switch (cid & 3) {
@@ -31,7 +33,7 @@ func core_col(cid) {
 
 func do_signal(sig, ok_msg) {
     if (pmon::can_signal_sel() != 0) {
-        if (os_kill(pmon::get_sel_pid(), sig) == 0) { pmon::set_status(ok_msg); }
+        if (os_kill_sig(pmon::get_sel_pid(), sig) == 0) { pmon::set_status(ok_msg); }
         else                                        { pmon::set_status("SIG ERR"); }
     }
 }
@@ -42,14 +44,15 @@ func poll_kernel() {
     os_pmm_info(pmm_st, 0);
     pmon::update_sys(stats, smp_st, pmm_st);
     pmon::begin_procs();
-    for (var i = 0; i < 17; i++) {
+    for (var i = 0; i < 17; i += 1) {
         if (os_proc_info(i, &pm_pcb) != 0) {
             var cid = 0;
             if (i > 0) {
                 cid = (i < 9) ? smp_st[10 + i] : (1 + (i % 15));
                 if (cid < 1 || cid > 15) { cid = 1; }
             }
-            pmon::add_proc(i, pm_pcb.state, pm_pcb.ticks, cid, pm_pcb.name);
+            var cmask = (i == 0) ? 0x3F : (os_aegis_get_cap(i) & 0x3F);
+            pmon::add_proc_cap(i, pm_pcb.state, pm_pcb.ticks, cid, pm_pcb.name, cmask);
         }
     }
     pmon::finish_procs();
@@ -68,91 +71,89 @@ func main() {
         if (whl != 0)   { pmon::step_sel(whl); }
         if (key == 128) { pmon::step_sel(-1); }
         if (key == 129) { pmon::step_sel(1); }
-        if (key == 3)   { clip_set(pmon::format_clip()); }
-
-        var by = wg_h - 24;
-        if (clk != 0 && my >= 90 && my < by - 4) {
-            pmon::select_row((my - 90) / 13);
-        }
+        if (key == 3)   { clip_set(pmon::format_clip(), 64); }
 
         poll_kernel();
         wg_clear(0x060C1A);
         loom::begin(wg_w, wg_h, mx, my, clk);
 
-        // Top Telemetry Banner (full 80-byte LOOM UI 2.0 string!)
-        var p = fmt::cat(hdr_s, 0, 78, "16C MT+JIT  RAM:");
-        p = fmt::i32(hdr_s, p, 78, pmon::get_mem_used());
-        p = fmt::cat(hdr_s, p, 78, "/");
-        p = fmt::i32(hdr_s, p, 78, pmon::get_mem_tot());
-        p = fmt::cat(hdr_s, p, 78, " (512M) DP:");
-        p = fmt::i32(hdr_s, p, 78, pmon::get_dp_faults());
-        p = fmt::cat(hdr_s, p, 78, "  F:");
-        fmt::i32(hdr_s, p, 78, pmon::get_sys_flt());
-        loom::q_glyph(8, 6, 9 | 0x10000, pmon::get_sys_flt() > 0 ? 0xFFF43F5E : 0xFF38BDF8, hdr_s);
+        // Top Telemetry Banner
+        fmt::sprintf(hdr_s, 78, "16C MT+JIT  RAM:%d/%d (512M)  DP:%d  F:%d",
+                     pmon::get_mem_used(), pmon::get_mem_tot(), pmon::get_dp_faults(), pmon::get_sys_flt());
+        loom::q_glyph(8, 5, 9 | 0x10000, pmon::get_sys_flt() > 0 ? 0xFFF43F5E : 0xFF38BDF8, hdr_s);
 
-        // 16 Core Activity Cards
-        for (var k = 0; k < 16; k++) {
+        // 16 Core Activity Cards (compact y=19..56)
+        for (var k = 0; k < 16; k += 1) {
             var cx = 6 + k * 28;
             var col = core_col(k);
-            wg_fill_rect(cx, 22, 26, 44, 0x050A18);
-            wg_rect(cx, 22, 26, 44, 0x223A62);
-            p = 0; if (k < 10) { p = fmt::cat(cid_s, 0, 6, "C"); }
+            wg_fill_rect(cx, 19, 26, 37, 0x050A18);
+            wg_rect(cx, 19, 26, 37, 0x223A62);
+            var p = 0; if (k < 10) { p = fmt::cat(cid_s, 0, 6, "C"); }
             fmt::i32(cid_s, p, 6, k);
-            loom::q_glyph(cx + 4, 24, 9 | 0x10000, 0xFF000000 | col, cid_s);
+            loom::q_glyph(cx + 4, 21, 8 | 0x10000, 0xFF000000 | col, cid_s);
             var ch = pmon::get_core_load(k);
-            for (var b = 0; b < 4; b++) {
+            if (ch > 20) { ch = 20; }
+            for (var b = 0; b < 4; b += 1) {
                 var bh = ch - ((b * 3) & 7);
-                if (bh < 4) { bh = 4; }
-                wg_fill_rect(cx + 3 + b * 5, 63 - bh, 4, bh, col);
+                if (bh < 3) { bh = 3; }
+                wg_fill_rect(cx + 3 + b * 5, 54 - bh, 4, bh, col);
             }
         }
 
-        // Process Table Header & Rows
-        loom::q_glyph(10, 72, 9 | 0x10000, 0xFF38BDF8, "PID  Process       Core  State  CPU%   Ticks");
-        wg_fill_rect(8, 85, wg_w - 16, 1, 0x264474);
+        // LOOM UI 4.5 Live CPU Aggregate Sparkline Strip (y=59..84)
+        loom::q_glyph(8, 66, 8 | 0x10000, 0xFF4ADE80, "CPU HIST");
+        loom::sparkline(wg_w - 72, 64, 59, wg_w - 72, 25, pmon::cpu_hist_ptr(), 16, 100, 0x38BDF8);
 
-        var y = 90;
+        // LOOM UI 4.5 Process Table Header + Clickable Rows with AEGIS CAP Column
+        var by = wg_h - 24;
+        loom::table_header(wg_w - 12, 6, 87, "PID  Process       Core  State  CPU%  Ticks   CAP", 0x0F213B);
+
+        var y = 107;
         var rcnt = pmon::get_row_cnt();
-        for (var i = 0; i < rcnt && y <= by - 14; i++) {
+        for (var i = 0; i < rcnt && y + 18 <= by - 2; i += 1) {
             var pid = pmon::get_row_pid(i);
             var sel = (pid == pmon::get_sel_pid());
-            if (sel != 0) {
-                wg_fill_rect(6, y - 1, wg_w - 12, 12, 0x163258);
-                wg_fill_rect(6, y - 1, 3, 12, 0x38BDF8);
+            if (loom::table_row(wg_w - 12, 6, y, wg_w - 12, 18, 0, sel, 0x38BDF8) != 0) {
+                pmon::select_row(i);
             }
             fmt::i32(row_s, 0, 8, pid);
-            loom::q_glyph(12, y, 9 | 0x10000, 0xFFFACC15, row_s);
-            loom::q_glyph(42, y, 9 | 0x10000, 0xFFF8FAFC, pmon::get_row_name(i));
+            loom::q_glyph(12, y + 4, 8 | 0x10000, 0xFFFACC15, row_s);
+            loom::q_glyph(42, y + 4, 8 | 0x10000, 0xFFF8FAFC, pmon::get_row_name(i));
             var cid = pmon::get_row_core(i);
-            p = fmt::cat(cid_s, 0, 6, "C"); fmt::i32(cid_s, p, 6, cid);
-            loom::q_glyph(156, y, 9 | 0x10000, 0xFF000000 | core_col(cid), cid_s);
+            var cp = fmt::cat(cid_s, 0, 6, "C"); fmt::i32(cid_s, cp, 6, cid);
+            loom::q_glyph(142, y + 4, 8 | 0x10000, 0xFF000000 | core_col(cid), cid_s);
             var st_s = (pid == 0) ? "KERN" : (pmon::get_row_state(i) == 3 ? "STOP" : "RUN");
             var st_c = (pid == 0) ? 0xFF38BDF8 : (pmon::get_row_state(i) == 3 ? 0xFFFB923C : 0xFF4ADE80);
-            loom::q_glyph(202, y, 9 | 0x10000, st_c, st_s);
-            p = fmt::i32(row_s, 0, 12, pmon::get_cpu_pct(pid)); fmt::cat(row_s, p, 12, "%");
-            loom::q_glyph(254, y, 9 | 0x10000, 0xFFFACC15, row_s);
-            fmt::i32(row_s, 0, 16, pmon::get_row_ticks(i));
-            loom::q_glyph(304, y, 9 | 0x10000, 0xFF38BDF8, row_s);
-            y += 13;
+            loom::q_glyph(182, y + 4, 8 | 0x10000, st_c, st_s);
+            fmt::sprintf(row_s, 12, "%d%%", pmon::get_row_pct(i), 0, 0, 0);
+            loom::q_glyph(232, y + 4, 8 | 0x10000, 0xFFFACC15, row_s);
+            fmt::i32(row_s, 0, 12, pmon::get_row_ticks(i));
+            loom::q_glyph(276, y + 4, 8 | 0x10000, 0xFF38BDF8, row_s);
+            var cm = pmon::get_row_cap(i);
+            fmt::sprintf(cap_s, 12, "0x%x", cm, 0, 0, 0);
+            // Compact 4-char hex tail "0x3F"
+            var h0 = (cm >> 4) & 15; var h1 = cm & 15;
+            w8(cap_s, '0'); w8(cap_s + 1, 'x');
+            w8(cap_s + 2, h0 < 10 ? (48 + h0) : (55 + h0));
+            w8(cap_s + 3, h1 < 10 ? (48 + h1) : (55 + h1));
+            w8(cap_s + 4, 0);
+            loom::q_glyph(342, y + 4, 8 | 0x10000, cm == 0x3F ? 0xFF4ADE80 : 0xFFFACC15, cap_s);
+            y += 19;
         }
 
-        // LOOM UI 2.0 Control Bar
-        wg_fill_rect(6, by - 4, wg_w - 12, 1, 0x264474);
-        loom::row_begin(8, by, 18, 5);
-        if (loom::btn(54, "PAUSE",  0x2E220C, 0xFACC15) != 0) { do_signal(19, "PAUSED"); }
-        if (loom::btn(60, "RESUME", 0x0C2E1E, 0x4ADE80) != 0) { do_signal(18, "RESUMED"); }
-        if (loom::btn(46, "KILL",   0x36101C, 0xF43F5E) != 0) { do_signal(9,  "KILLED"); }
-        if (loom::btn(46, "COPY",   0x102844, 0x38BDF8) != 0) { clip_set(pmon::format_clip()); }
+        // Bottom Action Bar
+        loom::row_begin(6, by, 19, 6);
+        if (loom::btn(56, "PAUSE",  0x2A2008, 0xFACC15) != 0) { do_signal(19, "PAUSED"); }
+        if (loom::btn(60, "RESUME", 0x0C3420, 0x4ADE80) != 0) { do_signal(18, "RESUMED"); }
+        if (loom::btn(44, "KILL",   0x3A101C, 0xF43F5E) != 0) { do_signal(9,  "KILLED"); }
+        if (loom::btn(48, "COPY",   0x102846, 0x38BDF8) != 0) { clip_set(pmon::format_clip(), 64); }
         loom::row_end();
 
-        p = fmt::cat(row_s, 0, 40, "SEL:P");
-        p = fmt::i32(row_s, p, 40, pmon::get_sel_pid());
-        p = fmt::cat(row_s, p, 40, " ");
-        fmt::cat(row_s, p, 40, pmon::status_ptr());
-        loom::q_glyph(236, by + 4, 9 | 0x10000, 0xFF4ADE80, row_s);
+        fmt::sprintf(st_line, 30, "SEL:P%d %s", pmon::get_sel_pid(), pmon::status_ptr(), 0, 0);
+        loom::q_glyph(246, by + 5, 8 | 0x10000, 0xFF94A3B8, st_line);
 
         loom::end();
-        for (spin = 0; spin < 12000; spin++) {}
+        spin = 0; while (spin < 5000) { spin += 1; }
     }
     return 0;
 }

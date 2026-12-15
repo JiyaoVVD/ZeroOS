@@ -1,0 +1,120 @@
+// =============================================================================
+// /src/apps/titan/mod_obj.z - Wavefront .obj Parser & 3D Mesh Builder (R156)
+// Loads real /home/scene.obj (v x y z / f a b c) from TOPO into TITAN 3D 4.5!
+// =============================================================================
+
+module obj3d {
+    var vx[128];
+    var vy[128];
+    var vz[128];
+    var fa[192];
+    var fb[192];
+    var fc[192];
+    var n_v = 0;
+    var n_f = 0;
+    var p_pos = 0;
+
+    func skip_ws(buf, len) {
+        while (p_pos < len) {
+            var c = r8(buf + p_pos);
+            if (c != 32 && c != 9) { break; }
+            p_pos += 1;
+        }
+    }
+
+    func parse_int_obj(buf, len) {
+        skip_ws(buf, len);
+        var neg = 0; var v = 0;
+        if (p_pos < len && r8(buf + p_pos) == 45) { neg = 1; p_pos += 1; }
+        while (p_pos < len) {
+            var c = r8(buf + p_pos);
+            if (c >= 48 && c <= 57) { v = v * 10 + (c - 48); p_pos += 1; }
+            else { break; }
+        }
+        // Skip optional decimal fraction or /vt/vn suffix
+        while (p_pos < len) {
+            var c = r8(buf + p_pos);
+            if (c == 32 || c == 9 || c == 10 || c == 13) { break; }
+            p_pos += 1;
+        }
+        return neg != 0 ? (0 - v) : v;
+    }
+
+    func parse(buf, len) {
+        n_v = 0; n_f = 0; p_pos = 0;
+        while (p_pos < len) {
+            var c = r8(buf + p_pos);
+            if (c == 'v' && p_pos + 1 < len && r8(buf + p_pos + 1) == 32) {
+                p_pos += 2;
+                var x = parse_int_obj(buf, len);
+                var y = parse_int_obj(buf, len);
+                var z = parse_int_obj(buf, len);
+                if (n_v < 128) {
+                    vx[n_v] = x; vy[n_v] = y; vz[n_v] = z;
+                    n_v += 1;
+                }
+            } else if (c == 'f' && p_pos + 1 < len && r8(buf + p_pos + 1) == 32) {
+                p_pos += 2;
+                var a = parse_int_obj(buf, len) - 1;
+                var b = parse_int_obj(buf, len) - 1;
+                var d = parse_int_obj(buf, len) - 1;
+                if (n_f < 192 && a >= 0 && b >= 0 && d >= 0 && a < n_v && b < n_v && d < n_v) {
+                    fa[n_f] = a; fb[n_f] = b; fc[n_f] = d;
+                    n_f += 1;
+                }
+            }
+            while (p_pos < len && r8(buf + p_pos) != 10) { p_pos += 1; }
+            if (p_pos < len && r8(buf + p_pos) == 10) { p_pos += 1; }
+        }
+        return n_f;
+    }
+
+    func elev_col(y, lum) {
+        var r = 42; var g = 196; var b = 248;
+        if (y > 32)       { r = 245; g = 250; b = 255; } // Snow peak
+        else if (y > 14)  { r = 250; g = 196; b = 42;  } // Alpine ridge
+        else if (y > -6)  { r = 56;  g = 224; b = 132; } // Emerald slope
+        else              { r = 38;  g = 152; b = 244; } // Valley water/cyan
+        r = (r * lum) >> 8; g = (g * lum) >> 8; b = (b * lum) >> 8;
+        if (r > 255) { r = 255; } if (g > 255) { g = 255; } if (b > 255) { b = 255; }
+        return (r << 16) | (g << 8) | b;
+    }
+
+    func proj_vtx(idx, vb_ptr, vw, vh, sx, cx, sy, cy, cz, lum) {
+        var x0 = vx[idx]; var y0 = 0 - vy[idx]; var z0 = vz[idx];
+        var rx = (x0 * cy + z0 * sy) >> 10;
+        var rz = (z0 * cy - x0 * sy) >> 10;
+        var ry = (y0 * cx - rz * sx) >> 10;
+        var rz2 = (y0 * sx + rz * cx) >> 10;
+        var zc = rz2 + cz;
+        if (zc < 64) { zc = 64; }
+        var px = (vw >> 1) + ((rx * 290) / zc);
+        var py = (vh >> 1) + ((ry * 290) / zc);
+        w32(vb_ptr + 0, (px & 0xFFFF) | ((py & 0xFFFF) << 16));
+        w32(vb_ptr + 4, zc);
+        w32(vb_ptr + 8, elev_col(vy[idx], lum));
+    }
+
+    func build(vb, vw, vh, ax, ay, cz, light_ang) {
+        var sx = t3d_sin(ax); var cx = t3d_cos(ax);
+        var sy = t3d_sin(ay); var cy = t3d_cos(ay);
+        var lx = t3d_sin(light_ang) >> 2;
+        var cnt = 0;
+        for (var i = 0; i < n_f; i += 1) {
+            var ia = fa[i]; var ib = fb[i]; var ic = fc[i];
+            var dy = (vy[ib] - vy[ia]) + (vy[ic] - vy[ia]);
+            var lum = 185 + ((dy * 2 + (lx >> 2)));
+            if (lum < 72)  { lum = 72; }
+            if (lum > 255) { lum = 255; }
+            var base = vb + cnt * 36;
+            proj_vtx(ia, base + 0,  vw, vh, sx, cx, sy, cy, cz, lum);
+            proj_vtx(ib, base + 12, vw, vh, sx, cx, sy, cy, cz, lum);
+            proj_vtx(ic, base + 24, vw, vh, sx, cx, sy, cy, cz, lum);
+            cnt += 1;
+        }
+        return cnt;
+    }
+
+    func v_cnt() { return n_v; }
+    func f_cnt() { return n_f; }
+}
