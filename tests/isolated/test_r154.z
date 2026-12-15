@@ -1,0 +1,29 @@
+static_assert(__ZLANG__ == 250);
+extern func m64::fn_short(int a, string tag);
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) { var i = 0; var c = r8(s); while (c != 0) { putc_u(c); i += 1; c = r8(s + i); } }
+func add_tagged(int x, string lbl, int bonus = 5) { var b0 = (lbl != 0) ? r8(lbl) : 0; return x + bonus + b0; }
+func legacy_param_names(str, int) { return r8(str) + int; }
+func main() {
+    var pass = 0;
+    var r1 = add_tagged(7, "A");
+    var r2 = add_tagged(7, "A", 10);
+    var r3 = add_tagged(7, 0);
+    if (__ZLANG__ == 250 && r1 == 77 && r2 == 82 && r3 == 12) {
+        puts_u("[PASS] 1. ZLang 25.0 typed params + default args + NULL string\n");
+        pass += 1;
+    }
+    var r4 = m64::fn_short(10, "A");
+    if (r4 == 95) {
+        puts_u("[PASS] 2. extern func cross-module call (r4=95)\n");
+        pass += 1;
+    }
+    var r5 = legacy_param_names("B", 4);
+    if (r5 == 70) {
+        puts_u("[PASS] 3. Backward-compat untyped params named str/int (r5=70)\n");
+        pass += 1;
+    }
+    if (pass == 3) { puts_u("TEST_R154 ALL 3/3 PASS!\n"); } else { puts_u("TEST_R154 FAIL!\n"); }
+    w32(0x003F0050, 0);
+    return 0;
+}

@@ -1,0 +1,5 @@
+import verylongmodname;
+extern func verylongmodname::compute_sixty_four_byte_symbol(int a, string tag);
+func main() {
+    return verylongmodname::compute_sixty_four_byte_symbol(10, "A");
+}

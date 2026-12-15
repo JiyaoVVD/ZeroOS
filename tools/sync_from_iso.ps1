@@ -10,8 +10,23 @@ $Disk  = "$Build\zeroos_iso.img"
 $TmpD  = "$Build\_sync_tmp"
 New-Item -ItemType Directory -Path $TmpD -Force | Out-Null
 
-[IO.File]::WriteAllText("$TmpD\_ls.tmp", "L")
-$lines = & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$TmpD\_ls.tmp"
+# Recursive multi-block directory enumeration via fs_tool 2.0 (zero 32-entry limit, zero hardcoded $extraPaths!)
+$allFiles = New-Object System.Collections.Generic.List[string]
+function Walk-GuestDir($gDir) {
+    [IO.File]::WriteAllText("$TmpD\_ls.tmp", "L$gDir`n")
+    $out = & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$TmpD\_ls.tmp"
+    foreach ($ln in $out) {
+        if ($ln -match "\[DIR\]\s+(/src/\S+)") {
+            $sub = $Matches[1]
+            if ($sub -match "\.z$") { continue } # Skip legacy stale .z dir entries
+            if ($sub -match "^/src/apps/(apphub|zso_mon|forge|dbg|legacy|stdlib|rune|pack|orion|photon|borealis|lattice|helix|mirage|cipher|aether|conductor|solaris|vulcan|veritas|tessera|echo|foundry|nexus_bus|spectrum|epoch|nebula|sentinel|bridge|cronos|helios|atlas)$") { continue }
+            Walk-GuestDir $sub
+        } elseif ($ln -match "\[FILE\]\s+(/src/\S+)") {
+            $allFiles.Add($Matches[1])
+        }
+    }
+}
+Walk-GuestDir "/src"
 
 function Map-HostPath($gPath) {
     if ($gPath -match "^/src/sdk/(aegis_sec|atlas_pkg|atlas_v2|chrono_vcs|cronos_svc|forge_ci|foundry_ci|helios_simd|kinetic_3d|ledger_sheet|lumen_prof|meridian_net|oracle_ai|prism_3d|spectrum_img|strata_db|symphony_dsp|titan_3d|valence_vm)\.z$") { return $null } # Archived to sdk/legacy/ in Release 101
@@ -36,71 +51,17 @@ function Map-HostPath($gPath) {
 }
 
 $synced = 0
-foreach ($ln in $lines) {
-    if ($ln -match "\[FILE\]\s+(/src/\S+)") {
-        $gPath = $Matches[1]
-        $hPath = Map-HostPath $gPath
-        if ($null -eq $hPath) { continue }
-        # Skip generated runner/probe scratch files & deprecated zgit names
-        if ($gPath -match "test_enum_probe\.z|test_zlang5_runner\.z|zgit") { continue }
-        $dir = Split-Path -Parent $hPath
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        [IO.File]::WriteAllText("$TmpD\_r.tmp", "R$gPath`n")
-        & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$TmpD\_r.tmp" --out $hPath | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Failed exporting $gPath" }
-        $synced++
-    }
-}
-# Extra direct-path exports for directories exceeding 32 entries (fs_tool L block-0 limit)
-$extraPaths = @(
-    "/src/sdk/fmt.z",
-    "/src/sdk/img_codec2.z",
-    "/src/sdk/mp_pool.z",
-    "/src/sdk/mathf.z",
-    "/src/sdk/mf.z",
-    "/src/sdk/draw2d.z",
-    "/src/tools/zfsck.z",
-    "/src/tests/test_r121.z",
-    "/src/tests/test_r122.z",
-    "/src/tests/test_r123.z",
-    "/src/tests/test_r124.z",
-    "/src/tests/test_r125.z",
-    "/src/tests/test_r126.z",
-    "/src/tests/test_r127.z",
-    "/src/tests/test_r128.z",
-    "/src/tests/test_r129.z",
-    "/src/tests/test_r130.z",
-    "/src/tests/test_r131.z",
-    "/src/tests/test_r132.z",
-    "/src/tests/test_r133.z",
-    "/src/tests/test_r134.z",
-    "/src/tests/test_r135.z",
-    "/src/tests/test_r136.z",
-    "/src/tests/test_r137.z",
-    "/src/tests/test_r138.z",
-    "/src/tests/test_r139.z",
-    "/src/tests/test_r140.z",
-    "/src/tests/test_r141.z",
-    "/src/tests/test_r142.z",
-    "/src/tests/test_r143.z",
-    "/src/tests/test_r145.z",
-    "/src/tests/test_r146.z",
-    "/src/tests/test_r147.z",
-    "/src/tests/test_r148.z",
-    "/src/tests/test_r149.z",
-    "/src/tests/test_r150.z",
-    "/src/tests/test_r151.z",
-    "/src/tests/test_r152.z",
-    "/src/tests/test_r153.z"
-)
-foreach ($gPath in $extraPaths) {
+foreach ($gPath in $allFiles) {
     $hPath = Map-HostPath $gPath
     if ($null -eq $hPath) { continue }
+    # Skip generated runner/probe scratch files & deprecated zgit names
+    if ($gPath -match "test_enum_probe\.z|test_zlang5_runner\.z|zgit") { continue }
     $dir = Split-Path -Parent $hPath
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     [IO.File]::WriteAllText("$TmpD\_r.tmp", "R$gPath`n")
     & $VM --headless "$Build\fs_tool.rom" --disk $Disk --in "$TmpD\_r.tmp" --out $hPath | Out-Null
-    if ($LASTEXITCODE -eq 0) { $synced++ }
+    if ($LASTEXITCODE -ne 0) { throw "Failed exporting $gPath" }
+    $synced++
 }
 Remove-Item $TmpD -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item $Disk "$Build\zeroos.img" -Force

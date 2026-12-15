@@ -1,0 +1,259 @@
+// =============================================================================
+// /src/tools/fs_tool2.z - ZeroFS 2.5 Multi-Block fs_tool 2.0 (Release 154)
+// Linked against R145 sdk/fs.z (deleted-slot reuse + 2048 inodes + 128 MB)
+// Fixes legacy 32-entry block-0 cap in `L` by walking ALL allocated dir blocks!
+// =============================================================================
+
+const SER_IN       = 0x003F0020;
+const SER_OUT      = 0x003F0024;
+const IMPORT_BUF   = 0x00800000;
+const MAX_IMPORT   = 1048576;    // 1 MB import buffer
+const FT2_DIR_BUF  = 0x00920000; // 1024 B multi-block dir scratch
+const RAMDISK_BASE = 0x02000000; // Bare-metal self-test RAMDisk
+
+var use_ramdisk = 0;
+var ft2_dig[12];
+byte ft2_cmd[256];
+byte ft2_tmp_fn[32];
+
+func putc_u(c) { w32(SER_OUT, c); }
+func puts_u(s) {
+    var i = 0; var c = r8(s);
+    while (c != 0) { putc_u(c); i += 1; c = r8(s + i); }
+}
+func puti_u(v) {
+    var nb = 0;
+    if (v < 0) { putc_u(45); v = 0 - v; }
+    if (v == 0) { putc_u(48); return 0; }
+    while (v > 0 && nb < 12) { ft2_dig[nb] = 48 + (v % 10); v = v / 10; nb += 1; }
+    while (nb > 0) { nb -= 1; putc_u(ft2_dig[nb]); }
+    return 0;
+}
+
+func memcpy8(dst, src, n) {
+    var i = 0;
+    if ((n & 3) == 0 && ((dst | src) & 3) == 0) { fast_memcpy32(dst, src, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, r8(src + i)); }
+}
+func memset8(dst, val, n) {
+    var i = 0;
+    if (val == 0 && (n & 3) == 0 && (dst & 3) == 0) { fast_memset32(dst, 0, n >> 2); return; }
+    for (i = 0; i < n; i++) { w8(dst + i, val); }
+}
+func hw_blit_fill(dst, val, cnt) { fast_memset32(dst, val, cnt); }
+func strlen(s) { var n = 0; while (r8(s + n) != 0) { n++; } return n; }
+func strcpy(dst, src) {
+    var i = 0; var c = r8(src);
+    while (c != 0) { w8(dst + i, c); i++; c = r8(src + i); }
+    w8(dst + i, 0);
+}
+func strcmp(a, b) {
+    var i = 0; var ca = 0; var cb = 0;
+    while (1) {
+        ca = r8(a + i); cb = r8(b + i);
+        if (ca != cb) { return ca - cb; }
+        if (ca == 0)  { return 0; }
+        i++;
+    }
+}
+func str_eq(a, b) { return strcmp(a, b) == 0; }
+
+func disk_read(sec, buf) {
+    if (use_ramdisk != 0) {
+        fast_memcpy32(buf, RAMDISK_BASE + (sec << 9), 128);
+        return;
+    }
+    w32(0x003F0030, sec);
+    w32(0x003F0034, buf);
+    w32(0x003F0038, 1);
+}
+func disk_write(sec, buf) {
+    if (use_ramdisk != 0) {
+        fast_memcpy32(RAMDISK_BASE + (sec << 9), buf, 128);
+        return;
+    }
+    w32(0x003F0030, sec);
+    w32(0x003F0034, buf);
+    w32(0x003F0038, 2);
+}
+
+// Multi-block directory scanner: walks ALL allocated direct/indirect dir blocks!
+func list_dir_all(dir_ino, prefix, verbose) {
+    var ip = fs_inode_ptr(dir_ino);
+    if (r32(ip) != FS_FLAG_DIR) { return 0; }
+    var nblks = r32(ip + 12);
+    var count = 0;
+    var bi = 0;
+    for (bi = 0; bi < nblks; bi++) {
+        var blk = fs_inode_get_blk(dir_ino, bi);
+        if (blk <= 0) { continue; }
+        fs_read_blk(blk, FT2_DIR_BUF);
+        var si = 0;
+        for (si = 0; si < 32; si++) {
+            var de = FT2_DIR_BUF + (si << 5);
+            var cino = r32(de + 28);
+            if (cino <= 0 || cino >= FS_MAX_INODES) { continue; }
+            if (r8(de) == 0) { continue; }
+            var cip = fs_inode_ptr(cino);
+            var flg = r32(cip);
+            if (flg == FS_FLAG_FREE) { continue; }
+            count += 1;
+            if (verbose != 0) {
+                puts_u("  #"); puti_u(cino);
+                if (flg == FS_FLAG_DIR) { puts_u(" [DIR]  "); }
+                else                    { puts_u(" [FILE] "); }
+                puts_u(prefix);
+                if (!str_eq(prefix, "/")) { putc_u('/'); }
+                puts_u(de);
+                if (flg != FS_FLAG_DIR) {
+                    puts_u("  ("); puti_u(r32(cip + 4));
+                    puts_u(" B, "); puti_u(r32(cip + 12)); puts_u(" blk)");
+                }
+                putc_u(10);
+            }
+        }
+    }
+    return count;
+}
+
+func print_tree_stats() {
+    var used_b = 0;
+    var used_i = 0;
+    var i = 0;
+    for (i = 0; i < FS_TOTAL_BLKS; i++) {
+        if (fs_bm_get(i) != 0) { used_b += 1; }
+    }
+    for (i = 0; i < FS_MAX_INODES; i++) {
+        if (r32(fs_inode_ptr(i)) != FS_FLAG_FREE) { used_i += 1; }
+    }
+    puts_u("Used blocks: "); puti_u(used_b); puts_u(" / "); puti_u(FS_TOTAL_BLKS);
+    puts_u(" KB | Inodes: "); puti_u(used_i); puts_u(" / "); puti_u(FS_MAX_INODES);
+    putc_u(10);
+}
+
+func read_line_ser(dst, max_n) {
+    var n = 0;
+    while (n < max_n - 1) {
+        var c = r32(SER_IN);
+        if (c < 0) {
+            if (n == 0) { return -1; }
+            break;
+        }
+        if (c == 13) { continue; }
+        if (c == 10) { break; }
+        w8(dst + n, c);
+        n += 1;
+    }
+    w8(dst + n, 0);
+    return n;
+}
+
+func run_batch_cmd(line) {
+    var op = r8(line);
+    var arg = line + 1;
+    while (r8(arg) == 32) { arg += 1; }
+    if (op == 'L') {
+        if (r8(arg) != 0) {
+            var dino = fs_resolve_from(arg, 0);
+            if (dino < 0) { puts_u("DIR NOT FOUND: "); puts_u(arg); putc_u(10); return 1; }
+            puts_u("=== fs_tool 2.0 Multi-Block List: "); puts_u(arg); puts_u(" ===\n");
+            var cnt = list_dir_all(dino, arg, 1);
+            puts_u("Total entries: "); puti_u(cnt); putc_u(10);
+        } else {
+            puts_u("=== ZeroFS 2.5 Hierarchical Inode Tree (fs_tool 2.0) ===\n");
+            var rcnt = list_dir_all(0, "/", 1);
+            puts_u("Root entries: "); puti_u(rcnt); putc_u(10);
+            print_tree_stats();
+        }
+        return 0;
+    }
+    if (op == 'R') {
+        var sz = fs_read(arg, IMPORT_BUF, MAX_IMPORT);
+        if (sz < 0) { puts_u("FS_READ FAILED: "); puts_u(arg); putc_u(10); return 1; }
+        var i = 0;
+        for (i = 0; i < sz; i++) { putc_u(r8(IMPORT_BUF + i)); }
+        return 0;
+    }
+    if (op == 'W') {
+        var n = 0;
+        while (n < MAX_IMPORT) {
+            var c = r32(SER_IN);
+            if (c < 0) { break; }
+            w8(IMPORT_BUF + n, c);
+            n += 1;
+        }
+        var rc = fs_write(arg, IMPORT_BUF, n, FS_FLAG_FILE);
+        if (rc < 0) { puts_u("FS_WRITE FAILED: "); puts_u(arg); putc_u(10); return 1; }
+        puts_u("Imported "); puts_u(arg); puts_u(" ("); puti_u(n); puts_u(" B)\n");
+        return 0;
+    }
+    if (op == 'M') {
+        var rc2 = fs_mkdir(arg);
+        if (rc2 < 0) { puts_u("FS_MKDIR FAILED: "); puts_u(arg); putc_u(10); return 1; }
+        puts_u("Created dir "); puts_u(arg); putc_u(10);
+        return 0;
+    }
+    if (op == 'D') {
+        var rc3 = fs_delete(arg);
+        if (rc3 < 0) { puts_u("FS_DELETE FAILED: "); puts_u(arg); putc_u(10); return 1; }
+        puts_u("Deleted "); puts_u(arg); putc_u(10);
+        return 0;
+    }
+    if (op == 'S') {
+        print_tree_stats();
+        return 0;
+    }
+    return 0;
+}
+
+func main() {
+    fs_load_meta();
+    if (r32(FS_SB_BUF) != FS_MAGIC) {
+        // Bare-metal RAMDisk self-test verifying multi-block L (>32 entries) + R145 slot reuse!
+        use_ramdisk = 1;
+        fs_format();
+        fs_mkdir("/src");
+        fs_mkdir("/src/tests");
+        for (var k : 0..40) {
+            w8(ft2_tmp_fn + 0, '/'); w8(ft2_tmp_fn + 1, 's'); w8(ft2_tmp_fn + 2, 'r');
+            w8(ft2_tmp_fn + 3, 'c'); w8(ft2_tmp_fn + 4, '/'); w8(ft2_tmp_fn + 5, 't');
+            w8(ft2_tmp_fn + 6, 'e'); w8(ft2_tmp_fn + 7, 's'); w8(ft2_tmp_fn + 8, 't');
+            w8(ft2_tmp_fn + 9, 's'); w8(ft2_tmp_fn + 10, '/'); w8(ft2_tmp_fn + 11, 't');
+            w8(ft2_tmp_fn + 12, 48 + (k / 10)); w8(ft2_tmp_fn + 13, 48 + (k % 10));
+            w8(ft2_tmp_fn + 14, '.'); w8(ft2_tmp_fn + 15, 'z'); w8(ft2_tmp_fn + 16, 0);
+            fs_write(ft2_tmp_fn, "OK", 2, FS_FLAG_FILE);
+        }
+        // Delete two entries & create test_r154.z to verify R145 deleted-slot reuse
+        fs_delete("/src/tests/t05.z");
+        fs_delete("/src/tests/t12.z");
+        fs_write("/src/tests/test_r154.z", "R154", 4, FS_FLAG_FILE);
+        var dino = fs_resolve_from("/src/tests", 0);
+        var cnt = list_dir_all(dino, "/src/tests", 0);
+        var nblks = r32(fs_inode_ptr(dino) + 12);
+        puts_u("[FS_TOOL2 SELF-TEST] /src/tests entries="); puti_u(cnt);
+        puts_u(" dir_blks="); puti_u(nblks); putc_u(10);
+        if (cnt == 39 && nblks == 2 && fs_resolve_from("/src/tests/test_r154.z", 0) > 0) {
+            puts_u("FS_TOOL2 PASS: multi-block L (>32) & R145 slot reuse verified!\n");
+        } else {
+            puts_u("FS_TOOL2 FAIL!\n");
+        }
+        w32(0x003F0050, 0);
+        return 0;
+    }
+    var n = read_line_ser(ft2_cmd, 256);
+    if (n >= 0) {
+        run_batch_cmd(ft2_cmd);
+        w32(0x003F0050, 0);
+        return 0;
+    }
+    puts_u("=== fs_tool 2.0 (ZLang 25.0 + R145 sdk/fs.z) Live Multi-Block Audit ===\n");
+    var c_tests = list_dir_all(fs_resolve_from("/src/tests", 0), "/src/tests", 0);
+    var c_apps  = list_dir_all(fs_resolve_from("/etc/apps", 0), "/etc/apps", 0);
+    var c_bin   = list_dir_all(fs_resolve_from("/bin", 0), "/bin", 0);
+    puts_u("Multi-block counts: /src/tests="); puti_u(c_tests);
+    puts_u(" /etc/apps="); puti_u(c_apps);
+    puts_u(" /bin="); puti_u(c_bin); putc_u(10);
+    print_tree_stats();
+    w32(0x003F0050, 0);
+    return 0;
+}
