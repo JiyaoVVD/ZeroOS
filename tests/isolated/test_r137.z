@@ -1,0 +1,114 @@
+// =============================================================================
+// /src/tests/test_r137.z - Release 137 Verification (ZLang 20.0 + mp_pool 2.0)
+// =============================================================================
+#pragma once
+typedef int  i32;
+typedef byte u8;
+
+// Bare-metal stubs so real mp_pool 2.0 parallel_for() runs cleanly under run-rom
+func os_mutex_lock(id)          { return 0; }
+func os_mutex_unlock(id)        { return 0; }
+func os_time_ms()               { return 10; }
+func os_thread_spawn(st, entry) { return 0; }
+func os_thread_join(tid, out)   { return 1; }
+func os_exit(rc)                { return 0; }
+
+func put_s(s) { i32 i = 0; while (r8(s + i) != 0) { w32(0x003F0024, r8(s + i)); i += 1; } }
+func put_nl() { w32(0x003F0024, 10); }
+
+// --- Top-level functions for indirect function pointer & dispatch table tests ---
+func op_add(a, b) { return a + b; }
+func op_sub(a, b) { return a - b; }
+func op_mul(a, b) { return a * b; }
+
+struct OpBox {
+    tag;
+    cb;
+};
+
+// --- Module-scoped &fn and &mod::fn tests ---
+module mops {
+    func dbl(x) { return x * 2; }
+    func tri(x) { return x * 3; }
+
+    func get_local_cb(sel) {
+        if (sel == 0) { return &dbl; }
+        return &tri;
+    }
+
+    func apply_local(x) {
+        var f = &dbl;
+        return f(x) + 1;
+    }
+}
+
+// --- Two distinct mp_pool 2.0 callbacks ---
+func job_add(wid, s, e) {
+    i32 sum = 0;
+    for (i32 i = s; i < e; i += 1) { sum += (i + 1); }
+    mp::slot_add(wid, sum);
+}
+
+func job_mul(wid, s, e) {
+    i32 sum = 0;
+    for (i32 i = s; i < e; i += 1) { sum += (i * i); }
+    mp::slot_add(wid, sum);
+}
+
+var g_cb = 0;
+var dispatch_tbl[3];
+
+func call_param_cb(cb, x, y) {
+    return cb(x, y);
+}
+
+func main() {
+    i32 pass = 0;
+    put_s("=== Release 137 Verification (ZLang 20.0 + mp_pool 2.0) ==="); put_nl();
+
+    // 1. __ZLANG__ == 200
+    if (__ZLANG__ == 200) {
+        pass += 1; put_s("[PASS 1/4] ZLang 20.0 (__ZLANG__ == 200)"); put_nl();
+    } else { put_s("[FAIL 1/4] __ZLANG__"); put_nl(); }
+
+    // 2. Native Indirect Function-Pointer Calls (local, param, global, dispatch table, struct field)
+    var cb1 = &op_add;
+    g_cb = &op_mul;
+    dispatch_tbl[0] = &op_add;
+    dispatch_tbl[1] = &op_sub;
+    dispatch_tbl[2] = &op_mul;
+    struct OpBox box = { 7, &op_mul };
+
+    var r1 = cb1(15, 27);                  // 42
+    var r2 = g_cb(6, 7);                   // 42
+    var r3 = call_param_cb(&op_sub, 50, 8);// 42
+    var r4 = dispatch_tbl[2](3, 14);       // 42
+    var r5 = box.cb(2, 21);                // 42
+    if (r1 == 42 && r2 == 42 && r3 == 42 && r4 == 42 && r5 == 42) {
+        pass += 1; put_s("[PASS 2/4] Indirect calls (local/global/param/table/struct) == 42 OK"); put_nl();
+    } else { put_s("[FAIL 2/4] Indirect calls"); put_nl(); }
+
+    // 3. Module-scoped &fn AND qualified &mops::fn
+    var m1 = mops::apply_local(10);        // 21
+    var f_in = mops::get_local_cb(1);      // &mops::tri
+    var f_q  = &mops::dbl;                 // qualified &mod::fn
+    var m2 = f_in(9);                      // 27
+    var m3 = f_q(16);                      // 32
+    if (m1 == 21 && m2 == 27 && m3 == 32) {
+        pass += 1; put_s("[PASS 3/4] Module-scoped &fn and &mod::fn mangling OK"); put_nl();
+    } else { put_s("[FAIL 3/4] Module &fn"); put_nl(); }
+
+    // 4. mp_pool 2.0 running TWO distinct callbacks (&job_add, &job_mul) + reduce_sum()
+    // Sum(1..100) = 5050; Sum(0^2..9^2) = 285
+    mp::parallel_for(4, 100, &job_add);
+    var s_add = mp::reduce_sum();
+    mp::parallel_for(4, 10, &job_mul);
+    var s_mul = mp::reduce_sum();
+    if (s_add == 5050 && s_mul == 285) {
+        pass += 1; put_s("[PASS 4/4] mp_pool 2.0 dual-callback parallel_for + reduce_sum (5050, 285) OK"); put_nl();
+    } else { put_s("[FAIL 4/4] mp_pool 2.0"); put_nl(); }
+
+    if (pass == 4) { put_s("R137 ALL 4/4 TESTS PASS!"); put_nl(); }
+    else { put_s("R137 FAILED!"); put_nl(); }
+    w32(0x003F0050, 0);
+}

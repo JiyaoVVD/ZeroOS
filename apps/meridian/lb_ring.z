@@ -1,0 +1,83 @@
+// =============================================================================
+// /src/apps/meridian/lb_ring.z - 128-VNode Consistent Hash Ring + Breaker (R137)
+// =============================================================================
+#pragma once
+
+module lb {
+    const NSRV   = 4;
+    const VNODES = 32;
+    const RING_N = NSRV * VNODES;
+    static_assert(RING_N == 128);
+
+    var ring_h[128];
+    var ring_s[128];
+    var loads[4];
+    var ch_pct  = 25;
+    var mod_pct = 75;
+    var cb_blk  = 0;
+
+    func h32(x) {
+        var h = (x ^ 0x45D9F3B) * 0x119DE1F3;
+        return (h ^ (h >>> 16)) & 0x7FFFFFFF;
+    }
+
+    func build_ring() {
+        var idx = 0;
+        for (var s = 0; s < NSRV; s += 1) {
+            for (var v = 0; v < VNODES; v += 1) {
+                ring_h[idx] = h32(s * 997 + v * 131 + 17);
+                ring_s[idx] = s;
+                idx += 1;
+            }
+        }
+        for (var i = 1; i < RING_N; i += 1) {
+            var kh = ring_h[i]; var ks = ring_s[i]; var j = i - 1;
+            while (j >= 0 && ring_h[j] > kh) {
+                ring_h[j + 1] = ring_h[j]; ring_s[j + 1] = ring_s[j];
+                j -= 1;
+            }
+            ring_h[j + 1] = kh; ring_s[j + 1] = ks;
+        }
+    }
+
+    func route(key_h, down_srv) {
+        var lo = 0; var hi = RING_N - 1; var ans = 0;
+        while (lo <= hi) {
+            var mid = (lo + hi) >> 1;
+            if (ring_h[mid] >= key_h) { ans = mid; hi = mid - 1; }
+            else { lo = mid + 1; }
+        }
+        for (var step = 0; step < RING_N; step += 1) {
+            var s = ring_s[(ans + step) % RING_N];
+            if (s != down_srv) { return s; }
+        }
+        return 0;
+    }
+
+    func run_suite() {
+        build_ring();
+        for (var s = 0; s < NSRV; s += 1) { loads[s] = 0; }
+        var ch_move = 0; var mod_move = 0;
+        for (var k = 0; k < 100; k += 1) {
+            var kh = h32(k * 7919 + 42);
+            var s4 = route(kh, -1);
+            var s3 = route(kh, 3);
+            loads[s4] += 1;
+            if (s4 != s3) { ch_move += 1; }
+            if ((kh % 4) != (kh % 3)) { mod_move += 1; }
+        }
+        ch_pct = ch_move;
+        mod_pct = mod_move;
+        var state = 0; var fails = 0; cb_blk = 0;
+        for (var r = 0; r < 12; r += 1) {
+            if (state == 1) { cb_blk += 1; if (r >= 9) { state = 2; } }
+            else if (state == 0) { fails += 1; if (fails >= 3) { state = 1; } }
+            else { state = 0; fails = 0; }
+        }
+    }
+
+    func get_load(s) { return (s >= 0 && s < NSRV) ? loads[s] : 0; }
+    func get_chp()   { return ch_pct; }
+    func get_modp()  { return mod_pct; }
+    func get_cbblk() { return cb_blk; }
+}

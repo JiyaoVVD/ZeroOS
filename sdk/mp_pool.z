@@ -1,7 +1,7 @@
 // =============================================================================
-// /src/sdk/mp_pool.z - Reusable 16-Core SMP Thread Pool SDK (R133, ZLang 19.0)
-// App provides hook: func mp_worker_job(wid, nw, y_start, y_end)
-// Call mp::run(workers, total_items) to execute across AURA 6.5 SMP Cores 1..15!
+// /src/sdk/mp_pool.z - Reusable 16-Core SMP Thread Pool SDK 2.0 (R137, ZLang 20.0)
+// Native callback-based parallel_for(workers, total_items, &cb_fn) + Reductions!
+// Callback signature: func my_job(wid, start_i, end_i)
 // =============================================================================
 
 #pragma once
@@ -13,16 +13,29 @@ module mp {
 
     u8  stacks[12288]; // 12 * 1024 B per-worker stacks
     i32 tids[12];
+    i32 slots[12];     // per-worker lock-free reduction accumulators
     i32 g_nw    = 1;
     i32 g_tot   = 0;
     i32 g_next  = 1;
+    i32 g_cb    = 0;
     i32 last_w  = 1;
     i32 last_ms = 1;
+
+    func slot_set(wid, v) { if (wid >= 0 && wid < MAX_W) { slots[wid] = v; } }
+    func slot_add(wid, v) { if (wid >= 0 && wid < MAX_W) { slots[wid] += v; } }
+    func slot_get(wid)    { if (wid >= 0 && wid < MAX_W) { return slots[wid]; } return 0; }
+
+    func reduce_sum() {
+        i32 acc = 0;
+        for (i32 i = 0; i < g_nw; i += 1) { acc += slots[i]; }
+        return acc;
+    }
 
     func run_slice(wid, nw, tot) {
         i32 s = (wid * tot) / nw;
         i32 e = ((wid + 1) * tot) / nw;
-        if (s < e) { mp_worker_job(wid, nw, s, e); }
+        i32 cb = g_cb;
+        if (s < e && cb != 0) { cb(wid, s, e); }
     }
 
     func trampoline() {
@@ -34,19 +47,20 @@ module mp {
         os_exit(0);
     }
 
-    // Dispatches [0..tot) across nw concurrent Ring3 SMP threads (1..12)
-    func run(nw, tot) {
+    // Dispatches [0..tot) across nw concurrent Ring3 SMP threads invoking cb_fn(wid, s, e)
+    func parallel_for(nw, tot, cb_fn) {
         i32 t0 = 0; i32 nsp = 0; i32 fb = 0; i32 i = 0; i32 j = 0;
         i32 st_top = 0; i32 tid = 0; i32 rc = 0; i32 my_w = 0; i32 dt = 0;
 
         if (nw < 1) { nw = 1; }
         if (nw > MAX_W) { nw = MAX_W; }
         t0 = os_time_ms();
-        g_nw = nw; g_tot = tot; g_next = 1;
+        g_nw = nw; g_tot = tot; g_next = 1; g_cb = cb_fn;
+        for (i = 0; i < MAX_W; i += 1) { slots[i] = 0; }
 
         for (i = 1; i < nw; i += 1) {
             st_top = (stacks + i * 1024 + 960) & -16;
-            tid = os_thread_spawn(st_top, &mp_trampoline);
+            tid = os_thread_spawn(st_top, &trampoline);
             if (tid > 0) {
                 tids[nsp] = tid;
                 nsp += 1;
@@ -56,7 +70,7 @@ module mp {
         }
         last_w = nsp + 1;
 
-        // Main thread runs slice 0 concurrently!
+        // Main thread executes slice 0 concurrently
         run_slice(0, nw, tot);
 
         // Absorb any slices whose thread slots were busy
@@ -80,10 +94,8 @@ module mp {
         return dt;
     }
 
-    func get_w()  { return last_w; }
-    func get_ms() { return last_ms; }
-}
-
-func mp_trampoline() {
-    mp::trampoline();
+    func set_cb(cb_fn) { g_cb = cb_fn; }
+    func run(nw, tot)  { return parallel_for(nw, tot, g_cb); }
+    func get_w()       { return last_w; }
+    func get_ms()      { return last_ms; }
 }
