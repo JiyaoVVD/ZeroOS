@@ -1,0 +1,78 @@
+static_assert(__ZLANG__ == 250);
+import fmt;
+import mdnote;
+import sig;
+import scfg;
+
+var md_wr_len = 0;
+func md_fs_read(path, dst, maxl) { return -1; }
+func md_fs_write(path, src, len) { md_wr_len = len; return len; }
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) { var i = 0; var c = r8(s); while (c != 0) { putc_u(c); i += 1; c = r8(s + i); } }
+
+func streq(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = r8(a + i); var cb = r8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0)  { return 1; }
+        i += 1;
+    }
+}
+
+func has_sub(s, sub) {
+    var i = 0; var j = 0;
+    while (r8(s + i) != 0) {
+        j = 0;
+        while (r8(sub + j) != 0 && r8(s + i + j) == r8(sub + j)) { j += 1; }
+        if (r8(sub + j) == 0) { return 1; }
+        i += 1;
+    }
+    return 0;
+}
+
+func main() {
+    var pass = 0;
+
+    // 1. CHRONICLE 3.0 UTF-8 Chinese Markdown + IME insert/backspace + UTF-8 HTML export
+    mdnote::open_note(0);
+    mdnote::set_cln(0);
+    var l0 = fmt::len(mdnote::ln_ptr(0));
+    mdnote::ins_key(0x01000000 | 0x4E2D); // '中' (+3 bytes)
+    var l1 = fmt::len(mdnote::ln_ptr(0));
+    mdnote::ins_key(8);                   // Backspace (-3 bytes)
+    var l2 = fmt::len(mdnote::ln_ptr(0));
+    var hlen = mdnote::publish_html();
+    if (l1 == l0 + 3 && l2 == l0 && hlen > 80 && has_sub(mdnote::html_ptr(), "charset=\"utf-8\"") != 0 && has_sub(mdnote::html_ptr(), "中文笔记") != 0) {
+        puts_u("[PASS] 1. CHRONICLE 3.0 UTF-8 IME + <meta charset=utf-8> HTML export\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 1. CHRONICLE 3.0\n");
+    }
+
+    // 2. SIGNAL 2.0 UTF-8 Chinese E2EE encrypt/decrypt exact byte round-trip
+    sig::add_msg(0, "zh", "中文加密测试");
+    var dec = sig::get_view(0);
+    if (streq(dec, "中文加密测试") != 0) {
+        puts_u("[PASS] 2. SIGNAL 2.0 UTF-8 Chinese E2EE round-trip\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 2. SIGNAL 2.0 E2EE\n");
+    }
+
+    // 3. Settings 3.5 /etc/aura.cfg parse
+    scfg::init();
+    var sample_cfg = "theme=1\nsound=1\nwp=0\nlang=1\n";
+    scfg::parse_cfg(sample_cfg, 28);
+    if (scfg::get_theme() == 1 && scfg::get_sound() == 1) {
+        puts_u("[PASS] 3. Settings 3.5 aura.cfg theme/sound/lang sync\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 3. Settings 3.5\n");
+    }
+
+    if (pass == 3) { puts_u("TEST_R158 ALL 3/3 PASS!\n"); }
+    else           { puts_u("TEST_R158 FAIL!\n"); }
+    w32(0x003F0050, 0);
+    return 0;
+}

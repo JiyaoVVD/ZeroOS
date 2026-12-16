@@ -1,9 +1,9 @@
 // =============================================================================
-// /src/apps/chronicle/main.z - CHRONICLE Notes Split-Pane Markdown Studio (R124)
-// Refactored onto LOOM UI 2.0 + sdk/fmt.z + ZLang 17.0 (/bin/chronicle.app)
+// /src/apps/chronicle/main.z - CHRONICLE 3.0 Bilingual UTF-8 Markdown Studio
+// ZLang 25.0 + LOOM UI 5.0 + Win32 IME Chinese Typing + UTF-8 HTML Publish
 // =============================================================================
 
-#define CHRONICLE_VER 21
+#define CHRONICLE_VER 30
 import fmt;
 import loom;
 import mdnote;
@@ -14,12 +14,16 @@ func md_fs_write(path, src, len) { return os_fs_write(path, src, len, 0); }
 struct UiEvent uev;
 byte clk_s[12];
 byte status_s[78];
+var  ui_lang = 0;
+
+func L(en, zh) { return (ui_lang != 0) ? zh : en; }
 
 func main() {
     var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
     wg_init();
+    ui_lang = (os_theme_cfg(0, 0, 0, 0) >>> 24) & 1;
     mdnote::open_note(0);
-    fmt::cpy(status_s, "CHRONICLE Ready | Split-Pane MD + HTML Publish -> VORTEX 2.0", 76);
+    fmt::cpy(status_s, L("CHRONICLE 3.0 | UTF-8 IME + HTML Publish -> VORTEX 3.0", "双栏笔记 3.0 就绪 | 支持中文输入法与一键发布 UTF-8 网页"), 76);
 
     while (1) {
         clk = 0; key = 0;
@@ -27,14 +31,16 @@ func main() {
             mx = uev.mx; my = uev.my; clk = uev.clicked; key = uev.key;
         }
         if (key != 0) {
-            switch (key) {
-                case 3:  clip_set(mdnote::ln_ptr(mdnote::get_cln())); fmt::cpy(status_s, "Copied line -> /dev/clip", 76); break;
-                case 19: mdnote::save_note(); fmt::cpy(status_s, "Saved note to ZeroFS!", 76); break;
-                case 8:
-                case 127: mdnote::bksp(); break;
-                case 10:
-                case 13:  mdnote::new_ln(); break;
-                case 32 .. 126: mdnote::ins_ch(key); break;
+            if (key == 3) {
+                clip_set(mdnote::ln_ptr(mdnote::get_cln()), 64);
+                fmt::cpy(status_s, L("Copied line -> /dev/clip", "已复制当前行至剪贴板"), 76);
+            } else if (key == 19) {
+                mdnote::save_note();
+                fmt::cpy(status_s, L("Saved UTF-8 note to ZeroFS!", "中文笔记已保存至 ZeroFS!"), 76);
+            } else if (key == 10 || key == 13) {
+                mdnote::new_ln();
+            } else {
+                mdnote::ins_key(key);
             }
         }
         if (clk != 0 && mx >= 10 && mx < 306 && my >= 62 && my < 286) {
@@ -44,41 +50,37 @@ func main() {
         wg_clear(0x060B17);
         loom::begin(wg_w, wg_h, mx, my, clk);
 
-        // Top Bar + LOOM UI 2.0 Note Tabs
         loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0x38BDF8, 0);
-        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, "CHRONICLE");
-        var th = loom::tabs(102, 8, 66, 20, mdnote::get_note(), "NOTE 1", "NOTE 2", "NOTE 3", 0);
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFF38BDF8, L("CHRONICLE 3", "双栏笔记 3.0"));
+        var th = loom::tabs(108, 8, 64, 20, mdnote::get_note(), L("ZH NOTE", "中文笔记"), L("NOTE 2", "笔记 2"), L("NOTE 3", "笔记 3"), 0);
         if (th >= 0) { mdnote::open_note(th); }
 
-        loom::row_begin(322, 8, 20, 5);
-        if (loom::btn(50, "SAVE",    0x0F3A26, 0x4ADE80) != 0) { mdnote::save_note(); fmt::cpy(status_s, "Saved note to ZeroFS!", 76); }
-        if (loom::btn(68, "PUBLISH", 0x2E220C, 0xFACC15) != 0) {
+        loom::row_begin(318, 8, 20, 5);
+        if (loom::btn(52, L("SAVE", "保存"),       0x0F3A26, 0x4ADE80) != 0) { mdnote::save_note(); fmt::cpy(status_s, L("Saved UTF-8 note!", "已保存至 /home/note_zh.md"), 76); }
+        if (loom::btn(72, L("PUBLISH", "发布网页"), 0x2E220C, 0xFACC15) != 0) {
             var nb = mdnote::publish_html();
-            var p = fmt::cat(status_s, 0, 76, "Published /home/published.html (");
-            p = fmt::i32(status_s, p, 76, nb); fmt::cat(status_s, p, 76, " B)");
+            fmt::sprintf(status_s, 76, L("Published /home/pub.html (%d B)", "已发布 UTF-8 网页 /home/pub.html (%d B)"), nb, 0, 0, 0);
         }
-        if (loom::btn(48, "COPY", 0x241644, 0xC084FC) != 0) { clip_set(mdnote::ln_ptr(mdnote::get_cln())); }
+        if (loom::btn(48, L("COPY", "复制"),       0x241644, 0xC084FC) != 0) { clip_set(mdnote::ln_ptr(mdnote::get_cln()), 64); }
         loom::row_end();
 
         fmt::clock(clk_s, os_rtc_time());
         loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
 
-        // Left: Raw Markdown Editor
-        loom::panel(6, 38, 300, 256, 0x071020, 0x204070, 0x38BDF8, "MARKDOWN SOURCE (EDIT)");
-        for (var i = 0; i < mdnote::get_nl() && i < 12; i++) {
+        loom::panel(6, 38, 300, 256, 0x071020, 0x204070, 0x38BDF8, L("MARKDOWN SOURCE (UTF-8 IME)", "Markdown 源码 (支持中文输入)"));
+        for (var i = 0; i < mdnote::get_nl() && i < 12; i += 1) {
             var y = 64 + i * 18;
             if (i == mdnote::get_cln()) { wg_fill_rect(10, y - 1, 292, 16, 0x122A46); }
             loom::q_glyph(14, y, 9, i == mdnote::get_cln() ? 0xFFF8FAFC : 0xFFCBD5E1, mdnote::ln_ptr(i));
         }
 
-        // Right: Live Styled Markdown Preview
-        loom::panel(312, 38, 302, 256, 0x081224, 0x204070, 0x4ADE80, "LIVE PREVIEW");
-        for (var i = 0; i < mdnote::get_nl() && i < 12; i++) {
+        loom::panel(312, 38, 302, 256, 0x081224, 0x204070, 0x4ADE80, L("LIVE PREVIEW", "实时渲染预览"));
+        for (var i = 0; i < mdnote::get_nl() && i < 12; i += 1) {
             var y = 64 + i * 18;
             var rl = mdnote::line_role(i);
             var col = 0xFFE2E8F0; var sz = 9;
             switch (rl) {
-                case 1: col = 0xFF38BDF8; sz = 12 | 0x10000; break;
+                case 1: col = 0xFF38BDF8; sz = 11 | 0x10000; break;
                 case 2: col = 0xFF4ADE80; sz = 10 | 0x10000; break;
                 case 3: col = 0xFF4ADE80; break;
                 case 4: col = 0xFFFACC15; break;
@@ -90,10 +92,10 @@ func main() {
 
         loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
         loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
-        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 2.0 | ZLang 17");
+        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM 5.0 | ZLang 25");
 
         loom::end();
-        for (spin = 0; spin < 4000; spin++) {}
+        for (spin = 0; spin < 4000; spin += 1) {}
     }
     return 0;
 }

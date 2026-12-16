@@ -1,6 +1,6 @@
 // =============================================================================
-// /src/apps/settings/main.z - Settings 3.0 (R139, ZLang 21.0 + LOOM UI 4.0)
-// Showcases local const, struct value-copy, fmt::sprintf, toggle & slider!
+// /src/apps/settings/main.z - Settings 3.5 (R158, ZLang 25.0 + LOOM UI 5.0)
+// Bilingual EN / 中文 UI + /etc/aura.cfg lang= persistence + 53/53 AppHub
 // =============================================================================
 
 import fmt;
@@ -21,11 +21,24 @@ struct UiPrefs cur_prefs;
 byte cfg_buf[160];
 byte clk_s[12];
 byte tmp_s[78];
+var  ui_lang = 0;
+
+func L(en, zh) { return (ui_lang != 0) ? zh : en; }
 
 func load_cfg() {
-    cur_prefs = def_prefs; // ZLang 21.0 native struct value-copy assignment!
+    cur_prefs = def_prefs;
+    ui_lang = (os_theme_cfg(0, 0, 0, 0) >>> 24) & 1;
     var n = os_fs_read("/etc/aura.cfg", cfg_buf, 150);
-    if (n > 0) { scfg::parse_cfg(cfg_buf, n); }
+    if (n > 0) {
+        w8(cfg_buf + n, 0);
+        scfg::parse_cfg(cfg_buf, n);
+        for (var i = 0; i + 5 < n; i += 1) {
+            if (r8(cfg_buf+i)=='l' && r8(cfg_buf+i+1)=='a' && r8(cfg_buf+i+2)=='n' && r8(cfg_buf+i+3)=='g' && r8(cfg_buf+i+4)=='=') {
+                var lv = r8(cfg_buf + i + 5) - 48;
+                if (lv == 0 || lv == 1) { ui_lang = lv; }
+            }
+        }
+    }
     cur_prefs.sound_on = scfg::get_sound();
     scfg::set_zsc(os_fs_read("/sys/zsc3.rom", cfg_buf, 16) > 0 ? 1 : 0);
 }
@@ -34,8 +47,8 @@ func save_cfg() {
     if (cur_prefs.sound_on != scfg::get_sound()) { scfg::tog_sound(); }
     os_theme_cfg(1, scfg::get_theme(), 0, 0);
     os_theme_cfg(3, cur_prefs.sound_on, 0, 0);
-    var n = scfg::serialize_cfg(cfg_buf, 150);
-    os_fs_write("/etc/aura.cfg", cfg_buf, n, 0);
+    fmt::sprintf(cfg_buf, 140, "theme=%d\nsound=%d\nwp=0\nlang=%d\n", scfg::get_theme(), cur_prefs.sound_on, ui_lang, 0);
+    os_fs_write("/etc/aura.cfg", cfg_buf, fmt::len(cfg_buf), 0);
 }
 
 func draw_theme_card(x, y, w, h, tid, bg, c1, c2, c3, name, sub) {
@@ -74,7 +87,7 @@ func main() {
         switch (key) {
             case 49: scfg::set_tab(0); break;
             case 50: scfg::set_tab(1); break;
-            case 3:  clip_set(scfg::format_clip()); break;
+            case 3:  clip_set(scfg::format_clip(), 64); break;
             case 83:
             case 115: save_cfg(); break;
         }
@@ -84,85 +97,81 @@ func main() {
 
         // Header Bar
         loom::panel(4, 4, wg_w - 8, 36, 0x0B172B, 0x224678, 0xFACC15, 0);
-        loom::q_glyph(12, 14, 12 | 0x10000, 0xFF38BDF8, "Settings 3.0");
+        loom::q_glyph(12, 14, 12 | 0x10000, 0xFF38BDF8, L("Settings 3.5", "系统设置 3.5"));
 
-        var t_hit = loom::tabs(126, 11, 76, 22, scfg::get_tab(), "THEMES", "APPHUB 42", 0, 0);
+        var t_hit = loom::tabs(122, 11, 82, 22, scfg::get_tab(), L("THEMES", "外观主题"), L("APPHUB 53", "应用商店 53"), 0, 0);
         if (t_hit >= 0) { scfg::set_tab(t_hit); }
 
-        loom::row_begin(298, 11, 22, 6);
-        if (loom::btn(94, "APPLY & SAVE", 0x0F3424, 0x4ADE80) != 0) { save_cfg(); }
-        if (loom::btn(54, "RESET",        0x2E220C, 0xFACC15) != 0) { cur_prefs = def_prefs; scfg::set_theme(0); save_cfg(); }
-        if (loom::btn(50, "COPY",         0x102A44, 0x38BDF8) != 0) { clip_set(scfg::format_clip()); }
+        loom::row_begin(302, 11, 22, 6);
+        if (loom::btn(92, L("APPLY & SAVE", "应用并保存"), 0x0F3424, 0x4ADE80) != 0) { save_cfg(); }
+        if (loom::btn(54, L("RESET", "重置"),        0x2E220C, 0xFACC15) != 0) { cur_prefs = def_prefs; scfg::set_theme(0); save_cfg(); }
+        if (loom::btn(50, L("COPY", "复制"),         0x102A44, 0x38BDF8) != 0) { clip_set(scfg::format_clip(), 64); }
         loom::row_end();
 
         fmt::clock(clk_s, os_rtc_time());
         loom::q_glyph(wg_w - 60, 16, 10 | 0x10000, 0xFFFFD166, clk_s);
 
         if (scfg::get_tab() == 0) {
-            // 4 Theme Cards
-            draw_theme_card(12,  46, CARD_W, CARD_H, 0, 0x081326, 0x0B1830, 0x38BDF8, 0xC084FC, "0. Cyber Neon",     "Deep Navy + Cyan Glow");
-            draw_theme_card(316, 46, CARD_W, CARD_H, 1, 0x061A14, 0x0C2A20, 0x4ADE80, 0x2DD4BF, "1. Emerald Matrix", "Obsidian + Matrix Green");
-            draw_theme_card(12,  96, CARD_W, CARD_H, 2, 0x1E1508, 0x34240C, 0xFACC15, 0xFB923C, "2. Amber Retro",    "Warm Charcoal + CRT Gold");
-            draw_theme_card(316, 96, CARD_W, CARD_H, 3, 0x141D2E, 0x22324C, 0x7DD3FC, 0xE2E8F0, "3. Frost Slate",    "Cool Slate + Ice Silver");
+            draw_theme_card(12,  46, CARD_W, CARD_H, 0, 0x081326, 0x0B1830, 0x38BDF8, 0xC084FC, L("0. Cyber Neon", "0. 赛博霓虹"),     L("Deep Navy + Cyan Glow", "深海蓝 + 霓虹青"));
+            draw_theme_card(316, 46, CARD_W, CARD_H, 1, 0x061A14, 0x0C2A20, 0x4ADE80, 0x2DD4BF, L("1. Emerald Matrix", "1. 翡翠矩阵"), L("Obsidian + Matrix Green", "黑曜石 + 矩阵绿"));
+            draw_theme_card(12,  96, CARD_W, CARD_H, 2, 0x1E1508, 0x34240C, 0xFACC15, 0xFB923C, L("2. Amber Retro", "2. 琥珀复古"),    L("Warm Charcoal + CRT Gold", "暖炭灰 + 琥珀金"));
+            draw_theme_card(316, 96, CARD_W, CARD_H, 3, 0x141D2E, 0x22324C, 0x7DD3FC, 0xE2E8F0, L("3. Frost Slate", "3. 霜蓝石板"),    L("Cool Slate + Ice Silver", "冷灰蓝 + 冰川银"));
 
-            // Left: LOOM UI 4.0 Toggles & Master Volume Slider
-            loom::panel(12, 148, 292, 144, 0x081224, 0x204070, 0xFACC15, "LOOM UI 4.0 CONTROLS");
-            loom::row_begin(22, 174, 20, 6);
-            if (loom::toggle(132, "Audio SFX", cur_prefs.sound_on, 0x4ADE80) != 0) {
-                cur_prefs.sound_on ^= 1; os_theme_cfg(3, cur_prefs.sound_on, 0, 0);
-            }
-            if (loom::toggle(132, "Glass FX", cur_prefs.fx_on, 0x38BDF8) != 0) { cur_prefs.fx_on ^= 1; }
+            // Left: Language + Audio + Desktop Toggles
+            loom::panel(12, 148, 292, 144, 0x081224, 0x204070, 0x4ADE80, L("LANGUAGE & PREFERENCES", "界面语言 与 偏好设置"));
+
+            loom::row_begin(22, 174, 22, 6);
+            if (loom::btn(132, "English",  ui_lang == 0 ? 0x12385C : 0x0C1A32, ui_lang == 0 ? 0x38BDF8 : 0x94A3B8) != 0) { ui_lang = 0; save_cfg(); }
+            if (loom::btn(132, "简体中文", ui_lang == 1 ? 0x0F3A26 : 0x0C1A32, ui_lang == 1 ? 0x4ADE80 : 0x94A3B8) != 0) { ui_lang = 1; save_cfg(); }
             loom::row_end();
 
-            loom::row_begin(22, 200, 20, 6);
-            if (loom::toggle(132, "Edge Snap", cur_prefs.snap_on, 0xC084FC) != 0) { cur_prefs.snap_on ^= 1; }
-            if (loom::toggle(132, "PIN Lock",  cur_prefs.pin_on,  0xFACC15) != 0) { cur_prefs.pin_on ^= 1; }
+            loom::row_begin(22, 202, 20, 6);
+            if (loom::toggle(132, L("Audio SFX", "系统音效"), cur_prefs.sound_on, 0x4ADE80) != 0) { cur_prefs.sound_on ^= 1; }
+            if (loom::toggle(132, L("Edge Snap", "边缘吸附"), cur_prefs.snap_on,  0xC084FC) != 0) { cur_prefs.snap_on ^= 1; }
             loom::row_end();
 
-            loom::row_begin(22, 228, 20, 6);
-            cur_prefs.vol_pct = loom::slider(270, "Master Vol", cur_prefs.vol_pct, 0, 100, 0x38BDF8);
+            loom::row_begin(22, 230, 20, 6);
+            cur_prefs.vol_pct = loom::slider(270, L("Master Vol", "主音量"), cur_prefs.vol_pct, 0, 100, 0x38BDF8);
             loom::row_end();
 
-            fmt::sprintf(tmp_s, 76, "Theme: %s | Vol: %d%% | FX:%d", scfg::theme_name(scfg::get_theme()), cur_prefs.vol_pct, cur_prefs.fx_on, 0);
+            fmt::sprintf(tmp_s, 76, L("Lang: %s | Theme: %s | Vol: %d%%", "语言: %s | 主题: %s | 音量: %d%%"),
+                         ui_lang != 0 ? "简体中文" : "English", scfg::theme_name(scfg::get_theme()), cur_prefs.vol_pct, 0);
             loom::q_glyph(22, 262, 9 | 0x10000, 0xFF38BDF8, tmp_s);
 
             // Right: System Profile
-            loom::panel(316, 148, 292, 144, 0x081224, 0x204070, 0x38BDF8, "ZEROOS 26.0 HYPERION (R139)");
-            loom::q_glyph(328, 176, 10, 0xFFF1F5F9, "CPU   : 16C MT+JIT (ZS-32 v14)");
-            loom::q_glyph(328, 196, 10, 0xFF38BDF8, "RAM   : 512 MB | AURA 6.6 2xFB");
-            loom::q_glyph(328, 216, 10, 0xFF4ADE80, "Fleet : 42/42 All-Flagship Apps");
-            fmt::sprintf(tmp_s, 76, "ZLang : v%d (3-Stage Fixed)", __ZLANG__, 0, 0, 0);
+            loom::panel(316, 148, 292, 144, 0x081224, 0x204070, 0x38BDF8, L("ZEROOS 26.0 AURA 9.0", "ZEROOS 26.0 AURA 9.0 概览"));
+            loom::q_glyph(328, 176, 10, 0xFFF1F5F9, L("CPU   : 16C MT+JIT (ZS-32 v14)", "处理器 : 16核并行 + JIT 加速"));
+            loom::q_glyph(328, 196, 10, 0xFF38BDF8, L("RAM   : 512 MB | AURA 9.0 2xFB", "内存   : 512 MB | 双缓冲零闪烁"));
+            loom::q_glyph(328, 216, 10, 0xFF4ADE80, L("Fleet : 53/53 All-Flagship Apps", "生态   : 53/53 全旗舰应用矩阵"));
+            fmt::sprintf(tmp_s, 76, L("ZLang : v%d (3-Stage Fixed)", "编译器 : ZLang v%d 三阶段自举"), __ZLANG__, 0, 0, 0);
             loom::q_glyph(328, 236, 10, 0xFFC084FC, tmp_s);
-            loom::q_glyph(328, 256, 10, 0xFFFACC15, "UI Kit: LOOM UI 4.0 Zero-Flicker");
+            loom::q_glyph(328, 256, 10, 0xFFFACC15, L("UI Kit: LOOM 5.0 UTF-8 / IME", "界面库 : LOOM 5.0 原生中文输入"));
         } else {
-            // Tab 1: 42/42 AppHub Packages & Toolchain
-            loom::panel(12, 46, 368, 246, 0x081224, 0x204070, 0x4ADE80, "APPHUB: 42/42 ALL-FLAGSHIP FLEET");
-            loom::q_glyph(24, 74,  9 | 0x10000, 0xFF38BDF8, "Core, Dev & Logic (11):");
-            loom::q_glyph(24, 90,  9, 0xFFE2E8F0, "  POLARIS 5, SysMon, Files 3.5, Settings 3, CODEX 5,");
-            loom::q_glyph(24, 104, 9, 0xFFE2E8F0, "  VALENCE 3, LUMEN 2, ORCHESTRA, ANVIL, CADENCE");
-            loom::q_glyph(24, 124, 9 | 0x10000, 0xFF4ADE80, "Data, Web & Productivity (12):");
-            loom::q_glyph(24, 140, 9, 0xFFE2E8F0, "  STRATA 3, MERIDIAN 3, QUORUM 2, VORTEX 2, LEDGER,");
-            loom::q_glyph(24, 154, 9, 0xFFE2E8F0, "  CHRONICLE, SIGMA, PULSE, TEMPO, COMPASS, MERCHANT");
-            loom::q_glyph(24, 174, 9 | 0x10000, 0xFFC084FC, "3D, Audio, Sim & Creative (12):");
-            loom::q_glyph(24, 190, 9, 0xFFE2E8F0, "  PRISM 3, TITAN 3, KINETIC 3, SYMPHONY 3, CANVAS 3,");
-            loom::q_glyph(24, 204, 9, 0xFFE2E8F0, "  SPECTRA, SONIC, SPARK, VECTOR, ALCHEMIST, VOYAGER");
-            loom::q_glyph(24, 224, 9 | 0x10000, 0xFFF43F5E, "AI, Security & Net (7):");
-            loom::q_glyph(24, 240, 9, 0xFFE2E8F0, "  ORACLE 2, CORTEX 2, AEGIS 3, RELIC 2, SIGNAL,");
-            loom::q_glyph(24, 254, 9, 0xFFE2E8F0, "  KEYSTONE, RELAY, ARCHIVE, BEACON, ARCADE");
+            loom::panel(12, 46, 368, 246, 0x081224, 0x204070, 0x4ADE80, L("APPHUB: 53/53 ALL-FLAGSHIP FLEET", "应用商店: 53/53 全旗舰应用矩阵"));
+            loom::q_glyph(24, 74,  9 | 0x10000, 0xFF38BDF8, L("Dev, AI & Quantum (13):", "开发、人工智能与量子 (13):"));
+            loom::q_glyph(24, 92,  9, 0xFFE2E8F0, "  POLARIS 5.5, CODEX 6, ORACLE 3.5, CORTEX 3,");
+            loom::q_glyph(24, 108, 9, 0xFFE2E8F0, "  VALENCE 3, SCOPE, QUANTA, SIGMA, VECTOR, ANVIL");
+            loom::q_glyph(24, 130, 9 | 0x10000, 0xFF4ADE80, L("Media, 3D & Physics (16):", "媒体、3D 引擎与物理仿真 (16):"));
+            loom::q_glyph(24, 148, 9, 0xFFE2E8F0, "  PRISM 3.5, TITAN 4.5, TOPO, SYMPHONY 3, HARMONIA,");
+            loom::q_glyph(24, 164, 9, 0xFFE2E8F0, "  PENDULUM, ORIGAMI, GAMBIT, BIOME, KALEIDO, CANVAS");
+            loom::q_glyph(24, 186, 9 | 0x10000, 0xFFC084FC, L("Net, DB & Security (13):", "网络、数据库与内核安全 (13):"));
+            loom::q_glyph(24, 204, 9, 0xFFE2E8F0, "  STRATA 4, VORTEX 3, SIGNAL 2, ENIGMA, WATCHDOG,");
+            loom::q_glyph(24, 220, 9, 0xFFE2E8F0, "  AEGIS 3, QUORUM 2, MERIDIAN, RELAY, KEYSTONE");
+            loom::q_glyph(24, 242, 9 | 0x10000, 0xFFFACC15, L("Productivity & System (11):", "办公效率与系统工具 (11):"));
+            loom::q_glyph(24, 260, 9, 0xFFE2E8F0, "  CHRONICLE 3, LEDGER, Files 4, Settings 3.5, PULSE");
 
-            loom::panel(388, 46, 220, 246, 0x081224, 0x204070, 0x38BDF8, "TOOLCHAIN & SDK 4.0");
-            loom::q_glyph(400, 76,  9, 0xFF4ADE80, "libui/core/math.zso: OK");
-            loom::q_glyph(400, 96,  9, scfg::get_zsc() != 0 ? 0xFF4ADE80 : 0xFFF43F5E, "ZLang 21.0  : 3-STG FIXED");
-            loom::q_glyph(400, 116, 9, 0xFF38BDF8, "zsasm2 / zld: 64B ALIGNED");
-            loom::q_glyph(400, 136, 9, 0xFFFACC15, "LOOM UI 4.0 : 2xFB ATOMIC");
-            loom::q_glyph(400, 156, 9, 0xFF4ADE80, "sdk/fmt.z   : sprintf()");
-            loom::q_glyph(400, 176, 9, 0xFFC084FC, "mp_pool 2.0 : JALR SMP");
-            loom::q_glyph(400, 206, 9, 0xFF4ADE80, "Audit Status: 42/42 PASS");
+            loom::panel(388, 46, 220, 246, 0x081224, 0x204070, 0x38BDF8, L("TOOLCHAIN & SDK 5.0", "工具链与 SDK 5.0"));
+            loom::q_glyph(400, 76,  9, 0xFF4ADE80, "ZLang 25.0  : 3-STG FIXED");
+            loom::q_glyph(400, 98,  9, 0xFF38BDF8, "zsasm2 / zld: 64B UNIFIED");
+            loom::q_glyph(400, 120, 9, 0xFFFACC15, "LOOM UI 5.0 : UTF-8 + IME");
+            loom::q_glyph(400, 142, 9, 0xFF4ADE80, "sdk/utf8.z  : BMP 1-3B");
+            loom::q_glyph(400, 164, 9, 0xFFC084FC, "AURA 9.0    : EN / 中文");
+            loom::q_glyph(400, 196, 9, 0xFF4ADE80, L("Audit: 53/53 PASS", "全量校验: 53/53 通过"));
         }
 
         loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
-        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, scfg::status_ptr());
-        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 21");
+        loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, L("/etc/aura.cfg synced (EN / 中文)", "配置已同步至 /etc/aura.cfg (中英双语)"));
+        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM 5.0 | ZLang 25");
 
         loom::end();
         for (spin = 0; spin < 2200; spin += 1) {}

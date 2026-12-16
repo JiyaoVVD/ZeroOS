@@ -1,9 +1,9 @@
 // =============================================================================
-// /src/apps/oracle/main.z - ORACLE AI 3.0 Multi-Doc RAG & ZLang 24 Copilot (R152)
-// ZLang 24.0 + LOOM UI 4.0 + sdk/fmt.z + CODEX IDE 6.0 Handoff (/bin/oracle.app)
+// /src/apps/oracle/main.z - ORACLE AI 3.5 Bilingual RAG & ZLang 25 Copilot
+// ZLang 25.0 + LOOM UI 5.0 (UTF-8 IME) + CODEX IDE 6.0 Handoff (/bin/oracle.app)
 // =============================================================================
 
-#define ORACLE_VER 30
+#define ORACLE_VER 35
 import fmt;
 import loom;
 import rag;
@@ -19,8 +19,23 @@ byte status_s[78];
 byte ln_tmp[52];
 byte sdk_buf[2048];
 byte sdk_hit[56];
+byte zh_ans[78];
 var  q_len   = 0;
 var  sdk_ok  = 0;
+var  ui_lang = 0;
+
+func L(en, zh) { return (ui_lang != 0) ? zh : en; }
+
+func has_sub(s, sub) {
+    var i = 0; var j = 0;
+    while (r8(s + i) != 0) {
+        j = 0;
+        while (r8(sub + j) != 0 && r8(s + i + j) == r8(sub + j)) { j += 1; }
+        if (r8(sub + j) == 0) { return 1; }
+        i += 1;
+    }
+    return 0;
+}
 
 func scan_sdk_one(path, q) {
     var n = os_fs_read(path, sdk_buf, 2000);
@@ -56,11 +71,24 @@ func scan_sdk_one(path, q) {
 
 func run_query(s) {
     q_len = fmt::cpy(q_buf, s, 44);
-    var n = rag::query(q_buf);
-    sdk_ok = scan_sdk_one("/src/sdk/draw2d.z", q_buf);
-    if (sdk_ok == 0) { sdk_ok = scan_sdk_one("/src/sdk/ui_kit.z", q_buf); }
-    if (sdk_ok == 0) { sdk_ok = scan_sdk_one("/src/sdk/mp_pool.z", q_buf); }
-    fmt::sprintf(status_s, 76, "RAG 3.0: %d doc hits + %d SDK hit across /docs & /src/sdk", n, sdk_ok, 0, 0);
+    var eff = q_buf;
+    if (has_sub(q_buf, "多线程") != 0) {
+        eff = "parallel";
+        fmt::cpy(zh_ans, "[AI摘要] mp_pool 2.0 驱动 16 核并行计算 (JALR 回调)", 76);
+    } else if (has_sub(q_buf, "内核") != 0 || has_sub(q_buf, "桌面") != 0) {
+        eff = "AURA";
+        fmt::cpy(zh_ans, "[AI摘要] AURA 9.0 支持双缓冲零闪烁、4 工作区与中英双语", 76);
+    } else if (has_sub(q_buf, "量子") != 0) {
+        eff = "QUANTA";
+        fmt::cpy(zh_ans, "[AI摘要] QUANTA 实现 4-Qubit 复数态矢与 GHZ 纠缠态仿真", 76);
+    } else {
+        fmt::cpy(zh_ans, "[AI摘要] 已检索 /docs 与 /src/sdk 源码并生成 ZLang 25 模板", 76);
+    }
+    var n = rag::query(eff);
+    sdk_ok = scan_sdk_one("/src/sdk/utf8.z", eff);
+    if (sdk_ok == 0) { sdk_ok = scan_sdk_one("/src/sdk/ui_kit.z", eff); }
+    if (sdk_ok == 0) { sdk_ok = scan_sdk_one("/src/sdk/mp_pool.z", eff); }
+    fmt::sprintf(status_s, 76, L("RAG 3.5: %d doc hits + %d SDK hit", "知识检索 3.5: 命中 %d 条文档 + %d 条 SDK 源码"), n, sdk_ok, 0, 0);
 }
 
 func do_send_codex() {
@@ -68,14 +96,15 @@ func do_send_codex() {
     os_fs_write("/home/oracle_gen.z", ogen3::code_ptr(), sz, 0);
     clip_set(ogen3::code_ptr(), sz > 240 ? 240 : sz);
     os_spawn("ide", "ide");
-    fmt::sprintf(status_s, 76, "Sent %d B -> /home/oracle_gen.z + /dev/clip + CODEX IDE 6.0!", sz, 0, 0, 0);
+    fmt::sprintf(status_s, 76, L("Sent %d B -> /home/oracle_gen.z + CODEX IDE!", "已发送 %d B 代码至 /home/oracle_gen.z 并打开 IDE!"), sz, 0, 0, 0);
 }
 
 func main() {
     var mx = -1; var my = -1; var clk = 0; var key = 0; var spin = 0;
     wg_init();
+    ui_lang = (os_theme_cfg(0, 0, 0, 0) >>> 24) & 1;
     ogen3::generate(0);
-    run_query("LOOM");
+    run_query(ui_lang != 0 ? "桌面" : "LOOM");
 
     while (1) {
         clk = 0; key = 0;
@@ -85,67 +114,64 @@ func main() {
         if (key != 0) {
             if (key == 3) {
                 clip_set(ogen3::code_ptr(), ogen3::get_len() > 240 ? 240 : ogen3::get_len());
-                fmt::cpy(status_s, "Copied generated ZLang 24.0 code -> /dev/clip", 76);
+                fmt::cpy(status_s, L("Copied ZLang 25 code -> /dev/clip", "已复制 ZLang 25 代码至剪贴板"), 76);
             } else if (key == 10 || key == 13) {
                 run_query(q_buf);
-            } else if ((key == 8 || key == 127) && q_len > 0) {
-                q_len -= 1; w8(q_buf + q_len, 0);
-            } else if (key >= 32 && key < 127 && q_len < 42) {
-                w8(q_buf + q_len, key); q_len += 1; w8(q_buf + q_len, 0);
+            } else {
+                q_len = loom::textbox_key(q_buf, q_len, 44, key);
             }
         }
 
         wg_clear(0x060B17);
         loom::begin(wg_w, wg_h, mx, my, clk);
 
-        // Top Bar
         loom::panel(4, 4, wg_w - 8, 28, 0x0C1A32, 0x2A5490, 0xC084FC, 0);
-        loom::q_glyph(12, 11, 11 | 0x10000, 0xFFC084FC, "ORACLE AI 3.0 | Multi-Doc RAG & ZLang 24 Copilot");
+        loom::q_glyph(12, 11, 11 | 0x10000, 0xFFC084FC, L("ORACLE AI 3.5 | Bilingual RAG & ZLang 25", "人工智能助手 3.5 | 双语知识检索与代码生成"));
         fmt::clock(clk_s, os_rtc_time());
         loom::q_glyph(wg_w - 60, 12, 10 | 0x10000, 0xFFFFD166, clk_s);
 
-        // Prompt Bar via LOOM UI 4.0
         loom::row_begin(8, 36, 20, 5);
         loom::textbox(336, q_buf, 1, 0xC084FC);
-        if (loom::btn(54, "ASK",          0x0F3A26, 0x4ADE80) != 0) { run_query(q_buf); }
-        if (loom::btn(118,"SEND TO CODEX",0x2E220C, 0xFACC15) != 0) { do_send_codex(); }
-        if (loom::btn(66, "COPY",         0x241644, 0xC084FC) != 0) {
+        if (loom::btn(54,  L("ASK", "提问"),             0x0F3A26, 0x4ADE80) != 0) { run_query(q_buf); }
+        if (loom::btn(118, L("SEND TO CODEX", "发送至 IDE"), 0x2E220C, 0xFACC15) != 0) { do_send_codex(); }
+        if (loom::btn(66,  L("COPY", "复制"),            0x241644, 0xC084FC) != 0) {
             clip_set(ogen3::code_ptr(), ogen3::get_len() > 240 ? 240 : ogen3::get_len());
-            fmt::cpy(status_s, "Copied generated ZLang 24.0 code -> /dev/clip", 76);
+            fmt::cpy(status_s, L("Copied -> /dev/clip", "已复制代码至剪贴板"), 76);
         }
         loom::row_end();
 
-        // 4 Generator Preset Pills
         loom::row_begin(8, 60, 18, 6);
         for (var ti : 0..4) {
             var act = (ogen3::get_tpl() == ti);
             if (loom::btn(112, ogen3::tpl_name(ti), act != 0 ? 0x12324A : 0x0B162C, act != 0 ? 0x4ADE80 : 0x38BDF8) != 0) {
                 ogen3::generate(ti);
-                if (ti == 0)      { run_query("LOOM"); }
-                else if (ti == 1) { run_query("parallel"); }
-                else if (ti == 2) { run_query("circle"); }
-                else              { run_query("ZeroFS"); }
+                if (ti == 0)      { run_query(ui_lang != 0 ? "桌面" : "LOOM"); }
+                else if (ti == 1) { run_query(ui_lang != 0 ? "多线程" : "parallel"); }
+                else if (ti == 2) { run_query(ui_lang != 0 ? "量子" : "circle"); }
+                else              { run_query(ui_lang != 0 ? "内核" : "ZeroFS"); }
             }
         }
         loom::row_end();
 
-        // Left Pane: Multi-Doc RAG Hits (/docs/*.md + /src/sdk/*.z)
-        loom::panel(6, 82, 298, 212, 0x071020, 0x204070, 0x38BDF8, "RAG HITS (/docs + /src/sdk)");
+        loom::panel(6, 82, 298, 212, 0x071020, 0x204070, 0x38BDF8, L("RAG HITS (/docs + /src/sdk)", "知识检索命中 (/docs + /src/sdk)"));
         var y_rag = 106;
+        if (ui_lang != 0) {
+            loom::q_glyph(14, y_rag, 8 | 0x10000, 0xFF4ADE80, zh_ans);
+            y_rag += 22;
+        }
         if (sdk_ok != 0) {
-            loom::q_glyph(14, y_rag, 8 | 0x10000, 0xFF4ADE80, "[SDK] /src/sdk/*.z:");
+            loom::q_glyph(14, y_rag, 8 | 0x10000, 0xFF38BDF8, "[SDK] /src/sdk/*.z:");
             loom::q_glyph(14, y_rag + 14, 8, 0xFFFACC15, sdk_hit);
-            y_rag += 34;
+            y_rag += 32;
         }
         var cnt = rag::get_cnt();
-        var vis = (cnt > 6) ? 6 : cnt;
+        var vis = (cnt > 5) ? 5 : cnt;
         for (var i : 0..vis) {
             fmt::cpy(ln_tmp, rag::get_hit(i), 44);
-            loom::q_glyph(14, y_rag + i * 22, 8, (i & 1) == 0 ? 0xFFE2E8F0 : 0xFF7DD3FC, ln_tmp);
+            loom::q_glyph(14, y_rag + i * 20, 8, (i & 1) == 0 ? 0xFFE2E8F0 : 0xFF7DD3FC, ln_tmp);
         }
 
-        // Right Pane: Generated ZLang 24.0 Code Preview
-        loom::panel(310, 82, 304, 212, 0x050B16, 0x204070, 0x4ADE80, "ZLANG 24.0 GENERATOR (/home/oracle_gen.z)");
+        loom::panel(310, 82, 304, 212, 0x050B16, 0x204070, 0x4ADE80, L("ZLANG 25 GENERATOR (/home/oracle_gen.z)", "ZLang 25 代码生成 (/home/oracle_gen.z)"));
         var cp = ogen3::code_ptr();
         var pos = 0;
         for (var row : 0..10) {
@@ -163,10 +189,10 @@ func main() {
 
         loom::panel(4, wg_h - 26, wg_w - 8, 22, 0x0C1A32, 0x2A4870, 0, 0);
         loom::q_glyph(12, wg_h - 20, 9 | 0x10000, 0xFF4ADE80, status_s);
-        loom::q_glyph(wg_w - 122, wg_h - 20, 9, 0xFF94A3B8, "LOOM UI 4.0 | ZLang 24");
+        loom::q_glyph(wg_w - 134, wg_h - 20, 9, 0xFF94A3B8, "LOOM 5.0 | ZLang 25");
 
         loom::end();
-        for (spin = 0; spin < 4000; spin++) {}
+        for (spin = 0; spin < 4000; spin += 1) {}
     }
     return 0;
 }
