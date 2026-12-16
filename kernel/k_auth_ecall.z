@@ -574,7 +574,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
         }
         win_ev_tmp[2] = val;
         if (win_khead[slot] != win_ktail[slot]) {
-            win_ev_tmp[3] = r8(win_kbuf + (slot << 6) + win_khead[slot]);
+            win_ev_tmp[3] = win_kbuf[(slot << 6) + win_khead[slot]];
             win_khead[slot] = (win_khead[slot] + 1) & 63;
         } else {
             win_ev_tmp[3] = 0;
@@ -891,7 +891,7 @@ func kernel_syscall_locked(num, a1, a2, a3, a4) {
             if (a4 >= 0 && a4 <= 1) { cfg_boot_ws = a4; }
             if (a1 == 2) { save_sys_cfg_locked(); }
         }
-        return cfg_theme | (cfg_grid << 8) | (cfg_boot_ws << 16);
+        return cfg_theme | (cfg_grid << 8) | (cfg_boot_ws << 16) | ((aura_lang & 1) << 24);
     }
     // --- Quad-Core Symmetric SMP Telemetry Syscall (ZeroOS 19.0) ---
     if (num == SYS_SMP_INFO) {

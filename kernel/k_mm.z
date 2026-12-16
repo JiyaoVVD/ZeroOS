@@ -447,7 +447,8 @@ var  win_ev_my[12];
 var  win_ev_btn[12];
 var  win_ev_click[12];
 var  win_ev_wheel[12];
-byte win_kbuf[768]; // 12 slots * 64-byte FIFO
+var  win_kbuf[768]; // 12 slots * 64-word FIFO (32-bit UTF-16/IME passthrough!)
+var  aura_lang = 0; // 0=EN, 1=中文 (persisted in /etc/aura.cfg)
 var  win_khead[12];
 var  win_ktail[12];
 

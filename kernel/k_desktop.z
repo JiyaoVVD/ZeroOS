@@ -70,13 +70,13 @@ func aura_draw_clock_card() {
     w8(d_str + 2, 48 + ((yr / 10) % 10)); w8(d_str + 3, 48 + (yr % 10)); w8(d_str + 4, 45);
     w8(d_str + 5, 48 + (mo / 10)); w8(d_str + 6, 48 + (mo % 10)); w8(d_str + 7, 45);
     w8(d_str + 8, 48 + (dy / 10)); w8(d_str + 9, 48 + (dy % 10)); w8(d_str + 10, 0);
-    strcpy(d_str + 10, "  |  AURA 8.5 HYPERION");
+    strcpy(d_str + 10, "  |  AURA 9.0 HYPERION");
 
     aura_frosted_glass(150, 514, 386, 148, 16, 0x8A0A1428, 0xD800E5FF);
     gfx_fill_rect(162, 530, 4, 114, COL_CYAN);
     aura_glyph_draw(180, 524, 46 | 0x10000, 0xFFE6FFFF, t_str);
     aura_glyph_draw(182, 586, 17 | 0x10000, 0xFFFFD166, d_str);
-    aura_glyph_draw(182, 616, 12 | 0x20000, 0xFFA5B4FC, "Dynamic .desktop | 8-Way Resize & Edge Snap");
+    aura_glyph_draw(182, 616, 12 | 0x20000, 0xFFA5B4FC, aura_lang != 0 ? "中英双语桌面 | 动态应用分类 | 八向缩放" : "Bilingual Desktop | Dynamic .desktop | 8-Way Snap");
 }
 
 // AURA 5.4 Notification Center Ring Buffer (8 entries) & Right-Click Context Menu
@@ -95,15 +95,13 @@ byte cfg_pin[8];
 var  cfg_wp        = 0;   // 0=Static Galaxy, 1=Cyber Grid, 2=Starfield Warp, 3=Aurora Wave
 var  ctrl_open     = 0;   // AURA 7.5 Top-Bar Control Center overlay
 
+func L(en, zh) { return (aura_lang != 0) ? zh : en; }
 func aura_save_cfg() {
-    byte ob[48];
-    var p = 0;
-    strcpy(ob + p, "theme="); p += 6;
-    w8(ob + p, 48 + (cfg_theme & 3)); p += 1; w8(ob + p, 10); p += 1;
-    strcpy(ob + p, "sound="); p += 6;
-    w8(ob + p, (sys_audio_mute == 0) ? 49 : 48); p += 1; w8(ob + p, 10); p += 1;
-    strcpy(ob + p, "wp="); p += 3;
-    w8(ob + p, 48 + (cfg_wp & 3)); p += 1; w8(ob + p, 10); p += 1;
+    byte ob[64]; var p = 0;
+    strcpy(ob + p, "theme="); p += 6; w8(ob + p, 48 + (cfg_theme & 3)); p += 1; w8(ob + p, 10); p += 1;
+    strcpy(ob + p, "sound="); p += 6; w8(ob + p, (sys_audio_mute == 0) ? 49 : 48); p += 1; w8(ob + p, 10); p += 1;
+    strcpy(ob + p, "wp="); p += 3; w8(ob + p, 48 + (cfg_wp & 3)); p += 1; w8(ob + p, 10); p += 1;
+    strcpy(ob + p, "lang="); p += 5; w8(ob + p, 48 + (aura_lang & 1)); p += 1; w8(ob + p, 10); p += 1;
     w8(ob + p, 0);
     fs_write("/etc/aura.cfg", ob, p, FS_FLAG_FILE);
 }
@@ -179,12 +177,12 @@ func aura_draw_dyn_wallpaper() {
 func draw_control_center() {
     var px = 918; var py = 36; var pw = 352; var ph = 304;
     aura_frosted_glass(px, py, pw, ph, 14, 0xB8091326, 0xE838BDF8);
-    aura_glyph_draw(px + 14, py + 12, 13 | 0x10000, 0xFF38BDF8, "AURA 8.5 CONTROL CENTER");
+    aura_glyph_draw(px + 14, py + 12, 13 | 0x10000, 0xFF38BDF8, L("AURA 9.0 CONTROL CENTER", "AURA 9.0 控制中心"));
     if (aura_pill_btn(px + pw - 32, py + 8, 22, 20, "X", 0x481828, COL_WHITE, "Close Control Center")) { ctrl_open = 0; }
     gfx_hline(px + 12, py + 36, pw - 24, 0x244870);
 
     // Audio SFX Toggle + Master Level Bar
-    aura_glyph_draw(px + 14, py + 46, 10 | 0x10000, 0xFFFACC15, "AUDIO & SOUND");
+    aura_glyph_draw(px + 14, py + 46, 10 | 0x10000, 0xFFFACC15, L("LANGUAGE & AUDIO", "界面语言 与 声音"));
     if (aura_pill_btn(px + 14, py + 64, 108, 24, sys_audio_mute == 0 ? "SFX : ON" : "SFX : OFF",
                       sys_audio_mute == 0 ? 0x103826 : 0x4C141E,
                       sys_audio_mute == 0 ? COL_GREEN : COL_RED, "Toggle Audio SFX")) {
@@ -198,28 +196,28 @@ func draw_control_center() {
     aura_glyph_draw(px + 298, py + 71, 9 | 0x10000, 0xFFF8FAFC, sys_audio_mute == 0 ? "80%" : "0%");
 
     // Dynamic Wallpaper Switcher (4 Modes)
-    aura_glyph_draw(px + 14, py + 102, 10 | 0x10000, 0xFF38BDF8, "DYNAMIC WALLPAPER");
+    aura_glyph_draw(px + 14, py + 102, 10 | 0x10000, 0xFF38BDF8, L("DYNAMIC WALLPAPER", "动态壁纸"));
     if (aura_pill_btn(px + 14,  py + 120, 76, 24, "Static",  cfg_wp == 0 ? 0x12385C : 0x0C1A32, cfg_wp == 0 ? COL_CYAN : COL_GRAY, "Classic Galaxy Wallpaper")) { cfg_wp = 0; aura_save_cfg(); }
     if (aura_pill_btn(px + 96,  py + 120, 78, 24, "Grid",    cfg_wp == 1 ? 0x2C1442 : 0x0C1A32, cfg_wp == 1 ? COL_MAGENTA : COL_GRAY, "Cyber Grid Horizon")) { cfg_wp = 1; aura_save_cfg(); }
     if (aura_pill_btn(px + 180, py + 120, 76, 24, "Warp",    cfg_wp == 2 ? 0x103826 : 0x0C1A32, cfg_wp == 2 ? COL_GREEN : COL_GRAY, "Starfield Warp")) { cfg_wp = 2; aura_save_cfg(); }
     if (aura_pill_btn(px + 262, py + 120, 76, 24, "Aurora",  cfg_wp == 3 ? 0x103648 : 0x0C1A32, cfg_wp == 3 ? COL_CYAN : COL_GRAY, "Aurora Northern Lights")) { cfg_wp = 3; aura_save_cfg(); }
 
     // 4-Theme Live Switcher
-    aura_glyph_draw(px + 14, py + 158, 10 | 0x10000, 0xFF4ADE80, "THEME PALETTE (/etc/aura.cfg)");
+    aura_glyph_draw(px + 14, py + 158, 10 | 0x10000, 0xFF4ADE80, L("THEME PALETTE (/etc/aura.cfg)", "主题配色 (/etc/aura.cfg)"));
     if (aura_pill_btn(px + 14,  py + 176, 76, 24, "Cyber",   cfg_theme == 0 ? 0x12385C : 0x0C1A32, cfg_theme == 0 ? COL_CYAN : COL_GRAY, "Cyber Neon Theme")) { cfg_theme = 0; aura_save_cfg(); }
     if (aura_pill_btn(px + 96,  py + 176, 78, 24, "Emerald", cfg_theme == 1 ? 0x0F3A26 : 0x0C1A32, cfg_theme == 1 ? COL_GREEN : COL_GRAY, "Emerald Matrix Theme")) { cfg_theme = 1; aura_save_cfg(); }
     if (aura_pill_btn(px + 180, py + 176, 76, 24, "Amber",   cfg_theme == 2 ? 0x2E220C : 0x0C1A32, cfg_theme == 2 ? COL_YELLOW : COL_GRAY, "Amber Retro Theme")) { cfg_theme = 2; aura_save_cfg(); }
     if (aura_pill_btn(px + 262, py + 176, 76, 24, "Frost",   cfg_theme == 3 ? 0x18304C : 0x0C1A32, cfg_theme == 3 ? COL_WHITE : COL_GRAY, "Frost Slate Theme")) { cfg_theme = 3; aura_save_cfg(); }
 
     // Quick Actions Row
-    aura_glyph_draw(px + 14, py + 214, 10 | 0x10000, 0xFFC084FC, "QUICK ACTIONS");
+    aura_glyph_draw(px + 14, py + 214, 10 | 0x10000, 0xFFC084FC, L("QUICK ACTIONS", "快捷操作"));
     if (aura_pill_btn(px + 14,  py + 232, 76, 26, "SNAP",    0x102E44, COL_YELLOW, "Take Desktop Screenshot")) { ctrl_open = 0; aura_take_snapshot(); }
     if (aura_pill_btn(px + 96,  py + 232, 78, 26, "TILE",    0x10304A, COL_CYAN,   "Auto-Tile Windows")) { ctrl_open = 0; aura_auto_tile(); }
     if (aura_pill_btn(px + 180, py + 232, 76, 26, "APPS",    0x0F3A26, COL_GREEN,  "Open HORIZON 3.5")) { ctrl_open = 0; pulse_open = 1; }
     if (aura_pill_btn(px + 262, py + 232, 76, 26, "LOCK",    0x381848, COL_MAGENTA,"Lock Session")) { ctrl_open = 0; lock_screen_open = 1; }
 
     gfx_hline(px + 12, py + 270, pw - 24, 0x203C64);
-    aura_glyph_draw(px + 14, py + 280, 9 | 0x20000, 0xFF94A3B8, "AURA 8.5 2xFB Atomic | 16C SMP | 53/53 Fleet");
+    aura_glyph_draw(px + 14, py + 280, 9 | 0x20000, 0xFF94A3B8, L("AURA 9.0 2xFB Atomic | 16C SMP | 53/53 Fleet", "AURA 9.0 双缓冲零闪烁 | 16核并行 | 53/53 旗舰"));
 }
 var  cfg_pin_len   = 0;
 byte lock_st_s[64];
@@ -1117,9 +1115,9 @@ func draw_horizon_spotlight() {
     if (hor_qlen > 0) {
         aura_glyph_draw(px + 54, py + 29, 18 | 0x10000, 0xFFF8FAFC, hor_q);
     } else {
-        aura_glyph_draw(px + 54, py + 31, 15, 0xFF94A3B8, "Search [APP], [FILE] & [CMD]... (Ctrl+K)");
+        aura_glyph_draw(px + 54, py + 31, 15, 0xFF94A3B8, L("Search [APP], [FILE] & [CMD]... (Ctrl+K)", "搜索应用、文件或指令... (Ctrl+K)"));
     }
-    aura_glyph_draw(px + pw - 186, py + 31, 13 | 0x10000, 0xFFFFD166, "SPOTLIGHT 8.5");
+    aura_glyph_draw(px + pw - 186, py + 31, 13 | 0x10000, 0xFFFFD166, L("SPOTLIGHT 9.0", "全局搜索 9.0"));
 
     // HORIZON 3.5 Live-Computed Dynamic Category Filter Pills (zero hardcoded counts!)
     var cc0 = hor_cnt; var cc1 = 0; var cc2 = 0; var cc3 = 0; var cc4 = 0;
@@ -1129,12 +1127,12 @@ func draw_horizon_spotlight() {
         if (hor_cat_ok(i, 3) != 0) { cc3++; }
         if (hor_cat_ok(i, 4) != 0) { cc4++; }
     }
-    byte cp0[16]; byte cp1[16]; byte cp2[16]; byte cp3[16]; byte cp4[16];
-    p = hor_append_s(cp0, 0, "ALL (");  p = hor_append_i(cp0, p, cc0); hor_append_s(cp0, p, ")");
-    p = hor_append_s(cp1, 0, "DEV (");  p = hor_append_i(cp1, p, cc1); hor_append_s(cp1, p, ")");
-    p = hor_append_s(cp2, 0, "MEDIA("); p = hor_append_i(cp2, p, cc2); hor_append_s(cp2, p, ")");
-    p = hor_append_s(cp3, 0, "NET (");  p = hor_append_i(cp3, p, cc3); hor_append_s(cp3, p, ")");
-    p = hor_append_s(cp4, 0, "LIFE ("); p = hor_append_i(cp4, p, cc4); hor_append_s(cp4, p, ")");
+    byte cp0[24]; byte cp1[24]; byte cp2[24]; byte cp3[24]; byte cp4[24];
+    p = hor_append_s(cp0, 0, L("ALL (", "全部 ("));  p = hor_append_i(cp0, p, cc0); hor_append_s(cp0, p, ")");
+    p = hor_append_s(cp1, 0, L("DEV (", "开发 ("));  p = hor_append_i(cp1, p, cc1); hor_append_s(cp1, p, ")");
+    p = hor_append_s(cp2, 0, L("MEDIA(", "媒体 (")); p = hor_append_i(cp2, p, cc2); hor_append_s(cp2, p, ")");
+    p = hor_append_s(cp3, 0, L("NET (", "网络 ("));  p = hor_append_i(cp3, p, cc3); hor_append_s(cp3, p, ")");
+    p = hor_append_s(cp4, 0, L("LIFE (", "效率 (")); p = hor_append_i(cp4, p, cc4); hor_append_s(cp4, p, ")");
     if (aura_pill_btn(px + 20,  py + 68, 84, 22, cp0, hor_cat == 0 ? 0x12385C : 0x0C1A32, hor_cat == 0 ? COL_CYAN : COL_GRAY, "All Flagship Apps")) { hor_cat = 0; hor_page = 0; }
     if (aura_pill_btn(px + 110, py + 68, 84, 22, cp1, hor_cat == 1 ? 0x0F3A26 : 0x0C1A32, hor_cat == 1 ? COL_GREEN : COL_GRAY, "Dev, Logic & AI")) { hor_cat = 1; hor_page = 0; }
     if (aura_pill_btn(px + 200, py + 68, 96, 22, cp2, hor_cat == 2 ? 0x261242 : 0x0C1A32, hor_cat == 2 ? 0xC084FC : COL_GRAY, "Media, 3D & Sim")) { hor_cat = 2; hor_page = 0; }
@@ -1142,13 +1140,13 @@ func draw_horizon_spotlight() {
     if (aura_pill_btn(px + 404, py + 68, 98, 22, cp4, hor_cat == 4 ? 0x10324A : 0x0C1A32, hor_cat == 4 ? COL_CYAN : COL_GRAY, "Productivity & Sys")) { hor_cat = 4; hor_page = 0; }
 
     // AURA 8.0 SPOTLIGHT [CMD] Executable System Command Strip
-    aura_glyph_draw(px + 22, py + 102, 10 | 0x10000, 0xFF4ADE80, "[CMD]:");
-    if (aura_pill_btn(px + 74,  py + 98, 86, 22, "> TILE",  0x0E2440, COL_CYAN,   "Auto-Tile Visible Windows")) { pulse_open = 0; aura_auto_tile(); }
-    if (aura_pill_btn(px + 166, py + 98, 86, 22, "> SNAP",  0x2E220C, COL_YELLOW, "Take Desktop Screenshot")) { pulse_open = 0; aura_take_snapshot(); }
-    if (aura_pill_btn(px + 258, py + 98, 92, 22, "> THEME", 0x0E3024, COL_GREEN,  "Cycle Theme Palette")) { cfg_theme = (cfg_theme + 1) & 3; aura_save_cfg(); aura_notify("AURA 8.0", "Theme palette cycled"); }
-    if (aura_pill_btn(px + 356, py + 98, 92, 22, "> WALLP", 0x20143E, COL_MAGENTA,"Cycle Live Wallpaper")) { cfg_wp = (cfg_wp + 1) & 3; aura_save_cfg(); aura_notify("AURA 8.0", "Wallpaper mode cycled"); }
-    if (aura_pill_btn(px + 454, py + 98, 88, 22, "> CTRL",  0x102E44, COL_CYAN,   "Open Control Center")) { pulse_open = 0; ctrl_open = 1; }
-    if (aura_pill_btn(px + 548, py + 98, 90, 22, "> LOCK",  0x3A1424, COL_RED,    "Lock Session")) { pulse_open = 0; lock_screen_open = 1; lock_sel_uid = desk_uid; lock_pw_len = 0; w8(lock_pw, 0); w8(lock_err, 0); }
+    aura_glyph_draw(px + 22, py + 102, 10 | 0x10000, 0xFF4ADE80, L("[CMD]:", "[指令]:"));
+    if (aura_pill_btn(px + 74,  py + 98, 86, 22, L("> TILE", "> 平铺"),  0x0E2440, COL_CYAN,   "Auto-Tile Visible Windows")) { pulse_open = 0; aura_auto_tile(); }
+    if (aura_pill_btn(px + 166, py + 98, 86, 22, L("> SNAP", "> 截屏"),  0x2E220C, COL_YELLOW, "Take Desktop Screenshot")) { pulse_open = 0; aura_take_snapshot(); }
+    if (aura_pill_btn(px + 258, py + 98, 92, 22, L("> THEME", "> 主题"), 0x0E3024, COL_GREEN,  "Cycle Theme Palette")) { cfg_theme = (cfg_theme + 1) & 3; aura_save_cfg(); aura_notify("AURA 8.0", "Theme palette cycled"); }
+    if (aura_pill_btn(px + 356, py + 98, 92, 22, L("> WALLP", "> 壁纸"), 0x20143E, COL_MAGENTA,"Cycle Live Wallpaper")) { cfg_wp = (cfg_wp + 1) & 3; aura_save_cfg(); aura_notify("AURA 8.0", "Wallpaper mode cycled"); }
+    if (aura_pill_btn(px + 454, py + 98, 88, 22, L("> CTRL", "> 控制"),  0x102E44, COL_CYAN,   "Open Control Center")) { pulse_open = 0; ctrl_open = 1; }
+    if (aura_pill_btn(px + 548, py + 98, 90, 22, L("> LOCK", "> 锁屏"),  0x3A1424, COL_RED,    "Lock Session")) { pulse_open = 0; lock_screen_open = 1; lock_sel_uid = desk_uid; lock_pw_len = 0; w8(lock_pw, 0); w8(lock_err, 0); }
 
     // Live filter matching .desktop apps + [DOC]/[SRC] entries when searching
     mcnt = 0;
@@ -1341,34 +1339,34 @@ func draw_desktop_aura() {
         aura_frosted_glass(0, desk_top, desk_left, work_h, 6, 0x8C081224, 0x70264878);
     }
 
-    if (aura_dock_item(36,  ICO_TERM,  "Terminal",   "Shell+VCS",  COL_GREEN,   "Open Terminal Shell")) {
+    if (aura_dock_item(36,  ICO_TERM,  L("Terminal", "终端"), L("Shell+VCS", "命令行+VCS"),  COL_GREEN,   "Open Terminal Shell")) {
         spawn_alias_safe("shell");
     }
-    if (aura_dock_item(84,  ICO_AI,    "ORACLE AI",  "Cloud AI",   COL_MAGENTA, "Open ORACLE Cloud AI & Code Copilot")) {
+    if (aura_dock_item(84,  ICO_AI,    L("ORACLE AI", "人工智能"), L("Cloud AI", "本地助手"),   COL_MAGENTA, "Open ORACLE Cloud AI & Code Copilot")) {
         spawn_alias_safe("oracle");
     }
-    if (aura_dock_item(132, ICO_SQL,   "STRATA 2",   "WAL+BTree",  COL_CYAN,    "Open STRATA 2.0 ACID WAL+B-Tree SQL Engine")) {
+    if (aura_dock_item(132, ICO_SQL,   L("STRATA 4", "数据库"), L("SQL+LSM", "SQL+聚合"), COL_CYAN, "Open STRATA 4.0 ACID SQL+LSM Engine")) {
         spawn_alias_safe("strata2");
     }
-    if (aura_dock_item(180, ICO_CODE,  "Code IDE",   "ZLang 24.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
+    if (aura_dock_item(180, ICO_CODE,  L("Code IDE", "代码 IDE"), "ZLang 25.0",  COL_CYAN,    "Open Code IDE & In-OS Compiler")) {
         spawn_alias_safe("ide");
     }
-    if (aura_dock_item(228, ICO_WEB,   "MERIDIAN",   "HTTPS+DNS",  COL_BLUE,    "Open MERIDIAN TLS/HTTPS Network Client")) {
+    if (aura_dock_item(228, ICO_WEB,   L("MERIDIAN", "网络诊断"), L("HTTPS+DNS", "安全网络"),  COL_BLUE,    "Open MERIDIAN TLS/HTTPS Network Client")) {
         spawn_alias_safe("meridian");
     }
-    if (aura_dock_item(276, ICO_FILES, "Files",      "ZeroFS 128M",COL_YELLOW,  "Open Dual-Pane ZeroFS 2.0 File Explorer")) {
+    if (aura_dock_item(276, ICO_FILES, L("Files", "文件管理"), "ZeroFS 128M",COL_YELLOW,  "Open Dual-Pane ZeroFS 2.0 File Explorer")) {
         spawn_alias_safe("files");
     }
-    if (aura_dock_item(324, ICO_3D,    "TITAN 3D",   "GPU3D HW",   COL_CYAN,    "Launch TITAN Hardware 3D Z-Buffer Studio")) {
+    if (aura_dock_item(324, ICO_3D,    L("TITAN 3D", "3D 引擎"), L("GPU3D HW", "硬件光栅化"), COL_CYAN, "Launch TITAN Hardware 3D Z-Buffer Studio")) {
         spawn_alias_safe("titan");
     }
-    if (aura_dock_item(372, ICO_DBG,   "LUMEN",      "Profiler",   COL_ORANGE,  "Open LUMEN Symbolic Profiler & Flamegraph")) {
+    if (aura_dock_item(372, ICO_DBG,   L("LUMEN", "性能观测"), L("Profiler", "16核热图"), COL_ORANGE, "Open LUMEN Symbolic Profiler & Flamegraph")) {
         spawn_alias_safe("lumen");
     }
-    if (aura_dock_item(420, ICO_FLUID, "KINETIC",    "3D Maze",    COL_CYAN,    "Launch KINETIC 3D Textured Raycaster")) {
+    if (aura_dock_item(420, ICO_FLUID, L("KINETIC", "3D 迷宫"), L("3D Maze", "光线投射"),    COL_CYAN,    "Launch KINETIC 3D Textured Raycaster")) {
         spawn_alias_safe("kinetic");
     }
-    if (aura_dock_item(468, ICO_GEAR,  "Settings",   "Themes",     COL_YELLOW,  "Open Settings Studio: Theme & Wallpaper")) {
+    if (aura_dock_item(468, ICO_GEAR,  L("Settings", "系统设置"), L("Themes", "主题与语言"),     COL_YELLOW,  "Open Settings Studio: Theme & Wallpaper")) {
         spawn_alias_safe("settings");
     }
 
@@ -1383,7 +1381,7 @@ func draw_desktop_aura() {
     gfx_text(14, 606, "128 MB Disk", COL_CYAN, 1);
     gfx_text(14, 622, "JIT + GPU2D", COL_MAGENTA, 1);
     gfx_hline(14, 640, 106, 0x1E365C);
-    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 8.5 HD");
+    aura_glyph_draw(14, 644, 14 | 0x10000, 0xFFFFD166, "AURA 9.0 HD");
     aura_glyph_draw(14, 661, 12,           0xFF94A3B8, "GLYPH + GFX2");
 
     // 2.5 AURA 3.5 Frosted-Glass Aurora Big Clock Card (GLYPH 46px AA)
@@ -1423,10 +1421,10 @@ func draw_desktop_aura() {
         gfx_rect(6, 3, 86, 22, 0x3868A8);
     }
     aura_icon(11, 6, ICO_APPS, COL_YELLOW);
-    gfx_text(33, 10, "Apps", COL_WHITE, 1);
+    if (aura_lang != 0) { aura_glyph_draw(34, 7, 11 | 0x10000, 0xFFF8FAFC, "应用"); } else { gfx_text(33, 10, "Apps", COL_WHITE, 1); }
 
     // PULSE Quick Launcher Button (x=98..166)
-    if (aura_pill_btn(98, 3, 76, 22, "HORIZON", 0x103848, COL_CYAN, "Open HORIZON Spotlight (Ctrl+K)")) {
+    if (aura_pill_btn(98, 3, 76, 22, L("HORIZON", "启动台"), 0x103848, COL_CYAN, "Open HORIZON Spotlight (Ctrl+K)")) {
         pulse_open ^= 1;
         start_menu_open = 0;
     }
@@ -1434,7 +1432,7 @@ func draw_desktop_aura() {
     // AURA 7.5 Clean Window Tabs (x=178..582, 96px wide, generous breathing room before [CTRL] at 602)
     tx = 178;
     for (i = 0; i < MAX_WINS; i++) {
-        if (wins[i].active != 0 && wins[i].ws == cur_ws && tx + 96 < 596) {
+        if (wins[i].active != 0 && wins[i].ws == cur_ws && tx + 96 < 576) {
             for (k = 0; k < 10 && r8(wins[i].title + k) != 0; k++) {
                 w8(tab_t + k, r8(wins[i].title + k));
             }
@@ -1467,11 +1465,11 @@ func draw_desktop_aura() {
     }
 
     // AURA 7.5 Control Center Toggle [CTRL] + Auto-Tile [TILE]
-    if (aura_pill_btn(602, 3, 48, 22, "CTRL", ctrl_open != 0 ? 0x184268 : 0x142644, ctrl_open != 0 ? COL_YELLOW : COL_CYAN, "Open AURA 7.5 Control Center")) {
+    if (aura_pill_btn(580, 3, 44, 22, aura_lang != 0 ? "中文" : "EN", aura_lang != 0 ? 0x0F3A26 : 0x122C4A, aura_lang != 0 ? COL_GREEN : COL_CYAN, "Switch EN / ZH")) { aura_lang ^= 1; aura_save_cfg(); set_toast(L("UI Language: English (AURA 9.0)", "界面语言已切换：简体中文 (AURA 9.0)")); } if (aura_pill_btn(628, 3, 46, 22, L("CTRL", "控制"), ctrl_open != 0 ? 0x184268 : 0x142644, ctrl_open != 0 ? COL_YELLOW : COL_CYAN, "Open AURA 9.0 Control Center")) {
         ctrl_open ^= 1;
         if (ctrl_open != 0) { notif_open = 0; ctx_menu_open = 0; }
     }
-    if (aura_pill_btn(656, 3, 48, 22, "TILE", 0x10304A, COL_CYAN, "Auto-Tile Visible Windows into Grid")) { aura_auto_tile(); }
+    if (aura_pill_btn(678, 3, 46, 22, L("TILE", "平铺"), 0x10304A, COL_CYAN, "Auto-Tile Visible Windows into Grid")) { aura_auto_tile(); }
 
     // AURA 5.4 Notification Center Badge [N:1 / LOG]
     if (notif_rcnt > 0) {
@@ -1479,13 +1477,13 @@ func draw_desktop_aura() {
     } else {
         w8(notif_lbl + 0, 76); w8(notif_lbl + 1, 79); w8(notif_lbl + 2, 71); w8(notif_lbl + 3, 0);
     }
-    if (aura_pill_btn(710, 3, 50, 22, notif_lbl, notif_open != 0 ? 0x184268 : (notif_unread > 0 ? 0x2C1A3E : 0x0E182C), notif_unread > 0 ? COL_MAGENTA : COL_CYAN, "Notification Center History")) {
+    if (aura_pill_btn(728, 3, 42, 22, notif_lbl, notif_open != 0 ? 0x184268 : (notif_unread > 0 ? 0x2C1A3E : 0x0E182C), notif_unread > 0 ? COL_MAGENTA : COL_CYAN, "Notification Center History")) {
         notif_open ^= 1;
         if (notif_open != 0) { notif_unread = 0; ctx_menu_open = 0; }
     }
 
     // AURA 5.3 Native In-OS Screenshot Button [SNAP]
-    if (aura_pill_btn(766, 3, 52, 22, "SNAP", 0x102E44, COL_YELLOW, "Capture Live Screenshot -> /home/shot.bmp")) {
+    if (aura_pill_btn(774, 3, 46, 22, L("SNAP", "截屏"), 0x102E44, COL_YELLOW, "Capture Live Screenshot -> /home/shot.bmp")) {
         aura_take_snapshot();
     }
 
@@ -1517,21 +1515,21 @@ func draw_desktop_aura() {
 
     // Sound / Muted Toggle
     if (sys_audio_mute == 0) {
-        if (aura_pill_btn(1002, 3, 58, 22, "Sound", 0x103826, COL_GREEN, "Mute System Audio Synthesizer")) {
+        if (aura_pill_btn(1002, 3, 58, 22, L("Sound", "声音"), 0x103826, COL_GREEN, "Mute System Audio Synthesizer")) {
             sys_audio_mute = 1;
             w32(MMIO_AUD_CTRL, 0); w32(MMIO_AUD1_CTRL, 0);
             w32(MMIO_AUD2_CTRL, 0); w32(MMIO_AUD3_CTRL, 0);
             set_toast("System audio muted");
         }
     } else {
-        if (aura_pill_btn(1002, 3, 58, 22, "Muted", 0x4C141E, COL_RED, "Unmute System Audio Synthesizer")) {
+        if (aura_pill_btn(1002, 3, 58, 22, L("Muted", "静音"), 0x4C141E, COL_RED, "Unmute System Audio Synthesizer")) {
             sys_audio_mute = 0;
             set_toast("System audio enabled");
         }
     }
 
     // Lock Screen Button
-    if (aura_pill_btn(1064, 3, 54, 22, "Lock", 0x261844, COL_CYAN, "Lock Desktop Session (SHA-256 Auth)")) {
+    if (aura_pill_btn(1064, 3, 54, 22, L("Lock", "锁屏"), 0x261844, COL_CYAN, "Lock Desktop Session (SHA-256 Auth)")) {
         lock_screen_open = 1;
         lock_sel_uid     = desk_uid;
         lock_pw_len      = 0;
@@ -1580,13 +1578,13 @@ func draw_desktop_aura() {
         gfx_alpha_rect(0, bot_y, gfx_w, desk_bot, 0x4C1018, 228);
         gfx_hline(0, bot_y, gfx_w, COL_RED);
         toast_timer--;
-        gfx_text(14, bot_y + 10, toast_msg, COL_YELLOW, 1);
+        if (aura_has_utf8(toast_msg) != 0) { aura_glyph_draw(14, bot_y + 6, 12 | 0x10000, 0xFFFFD166, toast_msg); } else { gfx_text(14, bot_y + 10, toast_msg, COL_YELLOW, 1); }
     } else {
         gfx_alpha_rect(0, bot_y, gfx_w, desk_bot, bar_bg, 222);
         gfx_hline(0, bot_y, gfx_w, dock_line);
         if (toast_timer > 0) {
             toast_timer--;
-            gfx_text(14, bot_y + 10, toast_msg, COL_YELLOW, 1);
+            if (aura_has_utf8(toast_msg) != 0) { aura_glyph_draw(14, bot_y + 6, 12 | 0x10000, 0xFFFFD166, toast_msg); } else { gfx_text(14, bot_y + 10, toast_msg, COL_YELLOW, 1); }
         } else {
             if (cur_ws == 0)      { gfx_text(14, bot_y + 10, "WS 1/4", COL_CYAN, 1); }
             else if (cur_ws == 1) { gfx_text(14, bot_y + 10, "WS 2/4", COL_GREEN, 1); }
@@ -1753,6 +1751,10 @@ func aura_load_cfg() {
             c = r8(cb + i + 3) - 48;
             if (c >= 0 && c <= 3) { cfg_wp = c; }
         }
+        if (i + 5 < n && r8(cb + i) == 108 && r8(cb + i + 1) == 97 && r8(cb + i + 2) == 110 && r8(cb + i + 3) == 103 && r8(cb + i + 4) == 61) {
+            c = r8(cb + i + 5) - 48;
+            if (c == 0 || c == 1) { aura_lang = c; }
+        }
         if (i + 4 < n && r8(cb + i) == 112 && r8(cb + i + 1) == 105 && r8(cb + i + 2) == 110 && r8(cb + i + 3) == 61) {
             cfg_pin_len = 0;
             while (cfg_pin_len < 6 && i + 4 + cfg_pin_len < n) {
@@ -1873,7 +1875,7 @@ func main() {
                 pulse_open = 1;
             }
         }
-        if (boot_m == 2) { aura_boot_wallpaper(); set_toast("ZeroOS 26.0 AURA 8.5 | 16C SMP Threads | Alt+1..4 WS | Ctrl+K Spotlight"); aura_notify("AURA 8.5 | 16C SMP Threads", "Alt+1..4 WS | Ctrl+K Spotlight"); }
+        if (boot_m == 2) { aura_boot_wallpaper(); aura_load_cfg(); set_toast(L("ZeroOS 26.0 AURA 9.0 | 16C SMP | EN/ZH Bilingual | Ctrl+K", "ZeroOS 26.0 AURA 9.0 | 16核并行 | 中英双语桌面 | Ctrl+K 全局搜索")); aura_notify(L("AURA 9.0 | 16C SMP Threads", "AURA 9.0 | 中英双语桌面"), L("Alt+1..4 WS | Ctrl+K | EN/ZH", "Alt+1..4 工作区 | Ctrl+K 全局搜索")); }
         else             { set_toast("ZEROOS 26.0 HYPERION + VORTEX"); }
     }
     k_fsck_boot_repair();
@@ -1937,10 +1939,10 @@ func main() {
                 if (ch == 27) {
                     pulse_open = 0; hor_qlen = 0; w8(hor_q, 0);
                 } else if (ch == 8 && hor_qlen > 0) {
-                    hor_qlen--; w8(hor_q + hor_qlen, 0);
+                    hor_qlen--; while (hor_qlen > 0 && (r8(hor_q + hor_qlen) & 0xC0) == 0x80) { hor_qlen--; } w8(hor_q + hor_qlen, 0);
                 } else if (ch == 13) {
                     if (hor_cnt > 0) { var hi = 0; for (hi = 0; hi < hor_cnt; hi++) { if (hor_match(hor_titles + (hi * 24)) != 0 || hor_match(hor_aliases + (hi << 4)) != 0) { pulse_open = 0; hor_qlen = 0; w8(hor_q, 0); spawn_alias_safe(hor_aliases + (hi << 4)); break; } } }
-                } else if (ch >= 32 && ch <= 126 && hor_qlen < 24) {
+                } else if ((ch & 0x01000000) != 0 && hor_qlen < 21) { var ucp = ch & 0xFFFF; if (ucp >= 0x800) { w8(hor_q + hor_qlen, 0xE0 | ((ucp >>> 12) & 0x0F)); w8(hor_q + hor_qlen + 1, 0x80 | ((ucp >>> 6) & 0x3F)); w8(hor_q + hor_qlen + 2, 0x80 | (ucp & 0x3F)); hor_qlen += 3; w8(hor_q + hor_qlen, 0); } } else if (ch >= 32 && ch <= 126 && hor_qlen < 24) {
                     w8(hor_q + hor_qlen, ch); hor_qlen++; w8(hor_q + hor_qlen, 0);
                 }
             } else if (ch == CH_ALTTAB) {
@@ -1958,7 +1960,7 @@ func main() {
                 } else {
                     nxt = (win_ktail[focused_win] + 1) & 63;
                     if (nxt != win_khead[focused_win]) {
-                        w8(win_kbuf + (focused_win << 6) + win_ktail[focused_win], ch);
+                        win_kbuf[(focused_win << 6) + win_ktail[focused_win]] = ch;
                         win_ktail[focused_win] = nxt;
                     }
                 }
@@ -1975,7 +1977,7 @@ func main() {
             else        { ch = CH_WHEEL_DN; }
             nxt = (win_ktail[focused_win] + 1) & 63;
             if (nxt != win_khead[focused_win]) {
-                w8(win_kbuf + (focused_win << 6) + win_ktail[focused_win], ch);
+                win_kbuf[(focused_win << 6) + win_ktail[focused_win]] = ch;
                 win_ktail[focused_win] = nxt;
             }
             spin_unlock();

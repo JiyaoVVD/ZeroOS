@@ -1,6 +1,6 @@
 // =============================================================================
 // AURA 1280x720 HD Desktop UI Kit, 16x16 Pixel Icons & Tooltip Engine
-// (sdk/aura_ui.z) — ZeroOS 25.0 | ZS-32 v13.0
+// (sdk/aura_ui.z) 鈥?ZeroOS 25.0 | ZS-32 v13.0
 // Clean-room glassmorphic widgets eliminating cryptic abbreviations!
 // =============================================================================
 
@@ -203,6 +203,27 @@ func aura_icon(x, y, id, accent) {
 // =============================================================================
 // AURA Glassmorphic Widgets (Sidebar Dock Item, Launcher Card, Pill Button)
 // =============================================================================
+func aura_has_utf8(s) {
+    var i = 0; var c = 0;
+    while (1) {
+        c = r8(s + i);
+        if (c == 0) { return 0; }
+        if (c >= 128) { return 1; }
+        i += 1;
+    }
+}
+
+func aura_utf8_cols(s) {
+    var i = 0; var cols = 0; var b = 0;
+    while (1) {
+        b = r8(s + i);
+        if (b == 0) { break; }
+        if ((b & 0xC0) != 0x80) { cols += (b >= 0xE0) ? 2 : 1; }
+        i += 1;
+    }
+    return cols;
+}
+
 func aura_pill_btn(x, y, w, h, label, bg, fg, tip) {
     var hov = ui_in_rect(x, y, w, h);
     if (hov) {
@@ -213,7 +234,14 @@ func aura_pill_btn(x, y, w, h, label, bg, fg, tip) {
         gfx_alpha_rect(x, y, w, h, bg, 196);
         gfx_rect(x, y, w, h, fg);
     }
-    gfx_text(x + ((w - (strlen(label) << 3)) >> 1), y + ((h - 8) >> 1), label, fg, 1);
+    if (aura_has_utf8(label) != 0) {
+        var px_w = aura_utf8_cols(label) * 6;
+        var tx = x + ((w - px_w) >> 1);
+        if (tx < x + 3) { tx = x + 3; }
+        aura_glyph_draw(tx, y + ((h - 13) >> 1), 11 | 0x10000, 0xFF000000 | fg, label);
+    } else {
+        gfx_text(x + ((w - (strlen(label) << 3)) >> 1), y + ((h - 8) >> 1), label, fg, 1);
+    }
     return hov && ui_mclick;
 }
 
@@ -232,8 +260,16 @@ func aura_dock_item(y, icon_id, title, sub, accent, tip) {
         gfx_rect(x, y, w, h, 0x1E3454);
     }
     aura_icon(x + 8, y + 14, icon_id, accent);
-    gfx_text(x + 30, y + 10, title, COL_WHITE, 1);
-    gfx_text(x + 30, y + 25, sub, 0x7CA4CC, 1);
+    if (aura_has_utf8(title) != 0) {
+        aura_glyph_draw(x + 30, y + 6, 12 | 0x10000, 0xFFF8FAFC, title);
+    } else {
+        gfx_text(x + 30, y + 10, title, COL_WHITE, 1);
+    }
+    if (aura_has_utf8(sub) != 0) {
+        aura_glyph_draw(x + 30, y + 23, 10, 0xFF7CA4CC, sub);
+    } else {
+        gfx_text(x + 30, y + 25, sub, 0x7CA4CC, 1);
+    }
     return hov && ui_mclick;
 }
 

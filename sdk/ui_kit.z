@@ -409,6 +409,52 @@ module loom {
         }
     }
 
+    // LOOM UI 5.0: UTF-8 / IME Textbox Key Handler & Pill Badge Widget
+    func textbox_key(buf, len, max_len, ch) {
+        if (ch == 8 || ch == 127) {
+            if (len <= 0) { return 0; }
+            len -= 1;
+            while (len > 0 && (r8(buf + len) & 0xC0) == 0x80) { len -= 1; }
+            w8(buf + len, 0);
+            return len;
+        }
+        if ((ch & 0x01000000) != 0) {
+            var cp = ch & 0xFFFF;
+            if (cp < 0x80) {
+                if (len + 1 < max_len) { w8(buf + len, cp); len += 1; w8(buf + len, 0); }
+            } else if (cp < 0x800) {
+                if (len + 2 < max_len) {
+                    w8(buf + len,     0xC0 | ((cp >>> 6) & 0x1F));
+                    w8(buf + len + 1, 0x80 | (cp & 0x3F));
+                    len += 2; w8(buf + len, 0);
+                }
+            } else {
+                if (len + 3 < max_len) {
+                    w8(buf + len,     0xE0 | ((cp >>> 12) & 0x0F));
+                    w8(buf + len + 1, 0x80 | ((cp >>> 6) & 0x3F));
+                    w8(buf + len + 2, 0x80 | (cp & 0x3F));
+                    len += 3; w8(buf + len, 0);
+                }
+            }
+            return len;
+        }
+        if (ch >= 32 && ch < 127 && len + 1 < max_len) {
+            w8(buf + len, ch);
+            len += 1;
+            w8(buf + len, 0);
+        }
+        return len;
+    }
+
+    func badge(w, x, y, text, bg, fg) {
+        var bw = (w > 16) ? w : 48;
+        wg_fill_rect(x, y, bw, 16, bg);
+        wg_rect(x, y, bw, 16, fg);
+        if (text != 0 && r8(text) != 0) {
+            q_glyph(x + 5, y + 3, 8 | 0x10000, 0xFF000000 | fg, text);
+        }
+    }
+
     func end() {
         os_syscall(69, -1, 1, 0, 0);
         wg_present();

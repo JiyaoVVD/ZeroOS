@@ -1,0 +1,72 @@
+static_assert(__ZLANG__ == 250);
+import utf8;
+
+var stub_r = 0; var stub_g = 0;
+func os_syscall(n, a1, a2, a3, a4) { return 0; }
+func wg_fill_rect(x, y, w, h, c) { stub_r += 1; }
+func wg_rect(x, y, w, h, c) { stub_r += 1; }
+func wg_present() { return 0; }
+func wg_glyph(x, y, sz, col, s) { stub_g += 1; }
+func putc_u(c) { w32(0x003F0024, c); }
+func puts_u(s) { var i = 0; var c = r8(s); while (c != 0) { putc_u(c); i += 1; c = r8(s + i); } }
+
+byte ubuf[32];
+byte tbuf[32];
+
+func main() {
+    var pass = 0;
+
+    // 1. utf8::encode_cp("中文A") -> E4 B8 AD E6 96 87 41 (7 bytes)
+    var n = 0;
+    n = utf8::encode_cp(ubuf, n, 32, 0x4E2D);
+    n = utf8::encode_cp(ubuf, n, 32, 0x6587);
+    n = utf8::encode_cp(ubuf, n, 32, 0x41);
+    if (n == 7 && r8(ubuf+0)==0xE4 && r8(ubuf+1)==0xB8 && r8(ubuf+2)==0xAD &&
+        r8(ubuf+3)==0xE6 && r8(ubuf+4)==0x96 && r8(ubuf+5)==0x87 && r8(ubuf+6)==0x41 && r8(ubuf+7)==0) {
+        puts_u("[PASS] 1. utf8::encode_cp('中文A') == E4 B8 AD E6 96 87 41 (7B)\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 1. utf8::encode_cp\n");
+    }
+
+    // 2. utf8::char_count == 3 & display_cols == 5
+    var cc = utf8::char_count(ubuf);
+    var dc = utf8::display_cols(ubuf);
+    if (cc == 3 && dc == 5) {
+        puts_u("[PASS] 2. utf8::char_count=3 & display_cols=5\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 2. utf8 counts\n");
+    }
+
+    // 3. utf8::backspace ('A' -> 6B, '文' -> 3B, '中' -> 0B)
+    var b1 = utf8::backspace(ubuf, n);
+    var b2 = utf8::backspace(ubuf, b1);
+    var b3 = utf8::backspace(ubuf, b2);
+    if (b1 == 6 && b2 == 3 && b3 == 0 && r8(ubuf) == 0) {
+        puts_u("[PASS] 3. utf8::backspace 7->6->3->0 bytes\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 3. utf8::backspace\n");
+    }
+
+    // 4. LOOM UI 5.0 textbox_key IME + Backspace + badge
+    var tl = 0;
+    tl = loom::textbox_key(tbuf, tl, 32, 0x01000000 | 0x4E2D);
+    tl = loom::textbox_key(tbuf, tl, 32, 65);
+    var tl_bs = loom::textbox_key(tbuf, tl, 32, 8);
+    loom::begin(320, 200, 0, 0, 0);
+    loom::badge(64, 10, 10, "中文", 0x0F3A26, 0x4ADE80);
+    loom::end();
+    if (tl == 4 && tl_bs == 3 && r8(tbuf)==0xE4 && stub_g >= 1) {
+        puts_u("[PASS] 4. LOOM UI 5.0 textbox_key IME + badge\n");
+        pass += 1;
+    } else {
+        puts_u("[FAIL] 4. LOOM UI 5.0\n");
+    }
+
+    if (pass == 4) { puts_u("TEST_R157 ALL 4/4 PASS!\n"); }
+    else           { puts_u("TEST_R157 FAIL!\n"); }
+    w32(0x003F0050, 0);
+    return 0;
+}

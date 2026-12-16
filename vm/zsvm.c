@@ -825,9 +825,12 @@ static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CHAR: {
-            uint32_t ch = (uint32_t)(wp & 0xFF);
-            if (ch == 3 || ch == 22 || ch == 13 || ch == 8 || ch == 9 || ch == 27 || (ch >= 32 && ch <= 126)) {
-                push_char_event(&g_vm, ch);
+            uint32_t wch = (uint32_t)(wp & 0xFFFFu);
+            if (wch == 3 || wch == 22 || wch == 13 || wch == 8 || wch == 9 || wch == 27 || (wch >= 32 && wch <= 126)) {
+                push_char_event(&g_vm, wch);
+            } else if (wch >= 0x80u && wch <= 0xFFFFu) {
+                /* Release 157: Tagged 32-bit Unicode codepoint (zero collision with 0x80..0x9F CH_* keys!) */
+                push_char_event(&g_vm, 0x01000000u | wch);
             }
             return 0;
         }
@@ -882,25 +885,25 @@ static LRESULT CALLBACK vm_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
     }
-    return DefWindowProcA(hwnd, msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 static int gui_init(VM *vm) {
-    WNDCLASSA wc;
+    WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = vm_wndproc;
-    wc.hInstance = GetModuleHandleA(NULL);
-    wc.lpszClassName = "ZeroStackZS32";
-    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"ZeroStackZS32";
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    RegisterClassA(&wc);
+    RegisterClassW(&wc);
 
     RECT rc = {0, 0, VRAM_W * vm->scale, VRAM_H * vm->scale};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&rc, style, FALSE);
 
-    vm->hwnd = CreateWindowExA(0, "ZeroStackZS32",
-                               "ZeroStack ZS-32 v14.0 HYPERION / ZeroOS 26.0 (16-Core MT+JIT, 512MB RAM, AURA HD)",
+    vm->hwnd = CreateWindowExW(0, L"ZeroStackZS32",
+                               L"ZeroStack ZS-32 v14.0 HYPERION / ZeroOS 26.0 (16-Core MT+JIT, 512MB RAM, AURA HD)",
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top,
                                NULL, NULL, wc.hInstance, NULL);
@@ -914,9 +917,9 @@ static int gui_init(VM *vm) {
 
 static void gui_present_and_sync(VM *vm) {
     MSG msg;
-    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
         TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+        DispatchMessageW(&msg);
     }
     if (vm->win_closed) return;
 
@@ -1633,7 +1636,12 @@ static void hcr6_exec_glyph(VM *vm, uint32_t cmd) {
     if (px_h < 10) px_h = 10;
     if (px_h > 64) px_h = 64;
     int bold = (hcr6_size & (1u << 16)) ? FW_BOLD : FW_NORMAL;
-    const wchar_t *face = (hcr6_size & (1u << 17)) ? L"Consolas" : L"Segoe UI";
+    int has_non_ascii = 0;
+    for (int i = 0; i < wlen; i++) {
+        if (wbuf[i] >= 0x80) { has_non_ascii = 1; break; }
+    }
+    const wchar_t *face = has_non_ascii ? L"Microsoft YaHei UI"
+                        : ((hcr6_size & (1u << 17)) ? L"Consolas" : L"Segoe UI");
 
     hcr6_ensure_dc();
     HFONT hf = CreateFontW(-px_h, 0, 0, 0, bold, FALSE, FALSE, FALSE,
@@ -3316,9 +3324,9 @@ static void vm_run(VM *vm) {
             step_core(vm, &vm->cores[0], 8192);
             if (!vm->headless && (++msg_tick & 31u) == 0u) {
                 MSG msg;
-                while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+                while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
                     TranslateMessage(&msg);
-                    DispatchMessageA(&msg);
+                    DispatchMessageW(&msg);
                 }
             }
             continue;
@@ -3342,9 +3350,9 @@ static void vm_run(VM *vm) {
 
         if (!vm->headless && (++msg_tick & 63u) == 0u) {
             MSG msg;
-            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&msg);
-                DispatchMessageA(&msg);
+                DispatchMessageW(&msg);
             }
         }
     }
